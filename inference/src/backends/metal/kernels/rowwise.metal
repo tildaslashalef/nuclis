@@ -81,6 +81,30 @@ kernel void nu_rmsnorm(device const float * input [[buffer(0)]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[8];
     device const float * x = input + ulong(row) * p.in_stride;
+    device float * y = output + ulong(row) * p.out_stride;
+    if ((p.flags & 2u) != 0u && p.width <= 4096u) {
+        const uint w4 = p.width >> 2;
+        device const float4 * x4 = (device const float4 *)x;
+        device const float4 * wt4 = (device const float4 *)weight;
+        device float4 * y4 = (device float4 *)y;
+        float4 acc[4];
+        float sum = 0.0f;
+        uint k = 0;
+        for (uint i = tid; i < w4; i += 256u) {
+            const float4 v = x4[i];
+            acc[k++] = v;
+            sum += dot(v, v);
+        }
+        sum = simd_sum(sum);
+        if (lane == 0u) partial[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = 0.0f;
+        for (uint i = 0; i < 8u; ++i) total += partial[i];
+        const float scale = rsqrt(total / float(p.width) + p.eps);
+        k = 0;
+        for (uint i = tid; i < w4; i += 256u) y4[i] = acc[k++] * scale * wt4[i];
+        return;
+    }
     float sum = 0;
     for (uint i = tid; i < p.width; i += 256) sum += x[i] * x[i];
     sum = simd_sum(sum);
@@ -89,7 +113,6 @@ kernel void nu_rmsnorm(device const float * input [[buffer(0)]],
     float total = 0;
     for (uint i = 0; i < 8; ++i) total += partial[i];
     float scale = rsqrt(total / float(p.width) + p.eps);
-    device float * y = output + ulong(row) * p.out_stride;
     device const float * z = multiplier + ulong(row) * p.mult_stride;
     // Every lane finished reading x before any write: rows may alias in place.
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -98,6 +121,41 @@ kernel void nu_rmsnorm(device const float * input [[buffer(0)]],
         if (p.flags & 1) v *= nu_silu(z[i]);
         y[i] = v;
     }
+}
+
+// Batched 3-plane RMSNorm for Inkling 2's (q, k, v) inputs: grid `(3, rows)`,
+// 256 threads per group, float4-vectorized single-read when `width <= 4096`.
+struct Norm3Params { uint width; uint in_row_stride; uint in_mod_stride; uint weight_mod_stride; uint out_plane_stride; uint out_row_stride; float eps; };
+kernel void nu_rmsnorm3(device const float * input [[buffer(0)]],
+                        device const float * weights [[buffer(1)]],
+                        device float * output [[buffer(2)]],
+                        constant Norm3Params & p [[buffer(7)]],
+                        uint2 gid [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    const uint mod = gid.x, row = gid.y;
+    const uint w4 = p.width >> 2;
+    device const float4 * x4 = (device const float4 *)(input + ulong(row) * p.in_row_stride + ulong(mod) * p.in_mod_stride);
+    device const float4 * wt4 = (device const float4 *)(weights + ulong(mod) * p.weight_mod_stride);
+    device float4 * y4 = (device float4 *)(output + ulong(mod) * p.out_plane_stride + ulong(row) * p.out_row_stride);
+    float4 acc[4];
+    float sum = 0.0f;
+    uint k = 0;
+    for (uint i = tid; i < w4; i += 256u) {
+        const float4 v = x4[i];
+        acc[k++] = v;
+        sum += dot(v, v);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) partial[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint i = 0; i < 8u; ++i) total += partial[i];
+    const float scale = rsqrt(total / float(p.width) + p.eps);
+    k = 0;
+    for (uint i = tid; i < w4; i += 256u) y4[i] = acc[k++] * scale * wt4[i];
 }
 
 // The post-norm fusion, norm first: `destination = (destination +
@@ -417,6 +475,21 @@ kernel void nu_l2_clip_rows(device float * data [[buffer(0)]],
     const uint row = group / p.heads, h = group % p.heads;
     device float * x = data + ulong(row) * p.row_stride + h * p.width;
     const bool scaled = (p.flags & 1) != 0;
+    if (p.width <= 128u) {
+        float vals[4];
+        float squares = 0.0f;
+        uint n = 0;
+        for (uint i = lane; i < p.width; i += 32u) {
+            const float v = scaled ? x[i] * scale[h * p.width + i] : x[i];
+            vals[n++] = v;
+            squares += v * v;
+        }
+        float factor = min(1.0f, p.threshold / (sqrt(simd_sum(squares)) + 1e-6f));
+        if ((p.flags & 2) != 0) factor *= 1.0f + p.alpha * log(max(1.0f, float(p.position + row + 1) / float(p.floor)));
+        n = 0;
+        for (uint i = lane; i < p.width; i += 32u) x[i] = vals[n++] * factor;
+        return;
+    }
     float squares = 0.0f;
     for (uint i = lane; i < p.width; i += 32) {
         const float v = scaled ? x[i] * scale[h * p.width + i] : x[i];
@@ -428,4 +501,39 @@ kernel void nu_l2_clip_rows(device float * data [[buffer(0)]],
         const float v = scaled ? x[i] * scale[h * p.width + i] : x[i];
         x[i] = v * factor;
     }
+}
+
+// Fused `l2ClipRows` (length 16) + `relativeBias`: grid `(ceil(extent/256),
+// rows * heads)`, 256 threads/group. SIMD group 0 clips the group's one head
+// into 64 bytes of threadgroup memory; all 256 threads then compute one
+// coalesced `d` each with float4 loads on `weights[d][0..15]`.
+struct ClipRelBiasParams { uint heads; uint extent; uint rows; uint rel_stride; float threshold; uint position; uint floor; float alpha; uint flags; };
+kernel void nu_clip_relative_bias(device const float * rel [[buffer(0)]],
+                                  device const float * scale [[buffer(1)]],
+                                  device const float * weights [[buffer(2)]],
+                                  device float * out [[buffer(3)]],
+                                  constant ClipRelBiasParams & p [[buffer(7)]],
+                                  uint2 gid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 srel[4];
+    const uint n = gid.y;
+    const uint row = n / p.heads, h = n % p.heads;
+    if (sg == 0u) {
+        float v = 0.0f;
+        if (lane < 16u) {
+            v = rel[ulong(row) * p.rel_stride + h * 16u + lane];
+            if ((p.flags & 1u) != 0u) v *= scale[h * 16u + lane];
+        }
+        const float ss = simd_sum(v * v);
+        float factor = min(1.0f, p.threshold / (sqrt(ss) + 1e-6f));
+        if ((p.flags & 2u) != 0u) factor *= 1.0f + p.alpha * log(max(1.0f, float(p.position + row + 1u) / float(p.floor)));
+        if (lane < 16u) ((threadgroup float *)srel)[lane] = v * factor;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d = gid.x * 256u + tid;
+    if (d >= p.extent) return;
+    device const float4 * w = (device const float4 *)(weights + ulong(d) * 16u);
+    out[ulong(n) * p.extent + d] = nu_dot(srel[0], w[0], nu_dot(srel[1], w[1], nu_dot(srel[2], w[2], nu_dot(srel[3], w[3], 0.0f))));
 }

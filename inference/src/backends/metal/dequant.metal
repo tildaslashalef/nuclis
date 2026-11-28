@@ -97,6 +97,14 @@ inline float nu_ue4m3(uint byte) {
     float value = e == 0 ? float(m) * 0x1p-9f : normal;
     return (byte == 0u || byte == 0x7fu) ? 0.0f : value;
 }
+// `nu_ue4m3(byte) * 2^14` with the 2^14 folded into the exponent bias (exact
+// for all 256 bytes), pairing with `nu_e2m1_bits` without an extra multiply.
+inline float nu_ue4m3_scaled(uint byte) {
+    uint low = byte & 0x7fu, e = low >> 3, m = low & 7u;
+    float normal = as_type<float>(((e + 134u) << 23) | (m << 20));
+    float value = e == 0 ? float(m) * 32.0f : normal;
+    return (byte == 0u || byte == 0x7fu) ? 0.0f : value;
+}
 inline void nu_dequant_nvfp4(device const uchar * b, uint first, thread float * out) {
     uint s = first / 16;
     float d = nu_ue4m3(b[s]);

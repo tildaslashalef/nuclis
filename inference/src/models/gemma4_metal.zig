@@ -1278,9 +1278,7 @@ pub const Plan = struct {
         // they carry the soft-cap `step` applies; the greedy sibling's argmax
         // does not need it (the cap is monotonic).
         try b.softcap(self.readout.verify_logits, count * vocabulary, model.final_softcap);
-        if (tops) |out| {
-            for (out, 0..) |top, i| try b.topk(self.readout.verify_logits.slice(i * vocabulary * 4, vocabulary * 4), vocabulary, sampling.TopK.capacity, top.temperature, self.readout.topk_rows[i]);
-        }
+        if (tops) |out| try self.readout.selectVerifyTopK(b, out);
         try b.commit();
         try self.reportTap(observer, .verify, count);
         if (h_rows) |h| {

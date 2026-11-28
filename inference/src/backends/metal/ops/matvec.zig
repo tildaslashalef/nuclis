@@ -46,6 +46,7 @@ fn matvecSplitsImpl(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: 
 /// argument of its instantiation in kernels/.
 pub fn matvecRowsPerSimdgroup(kernel: Kernel) usize {
     return switch (kernel) {
+        .matvec_f32_r1, .matvec_bf16_r1 => 1,
         .matvec_iq2_xxs, .matvec_iq2_xs, .matvec_iq2_s, .matvec_q2_k, .matvec_iq1_m => 2,
         else => rows_per_simdgroup,
     };
@@ -55,6 +56,7 @@ pub fn matvecRowsPerSimdgroup(kernel: Kernel) usize {
 /// 8 KiB grid (2.5–4 % over 4, docs/engine/apple-gpu.md).
 pub fn matvecSimdgroups(kernel: Kernel) usize {
     return switch (kernel) {
+        .matvec_f32_r1, .matvec_bf16_r1 => 1,
         .matvec_iq2_s => 16,
         else => simdgroups_per_matvec_group,
     };
@@ -105,9 +107,14 @@ fn matvecImpl(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer
             return;
         } else return error.InvalidShape;
         const p: MatvecBlockParams = .{ .columns = @intCast(matrix.columns), .stride = @intCast(stride), .rows = @intCast(matrix.rows), .blocks = @intCast(matrix.columns / 256) };
-        const simdgroups = matvecSimdgroups(kernel);
-        const group_rows = matvecRowsPerSimdgroup(kernel) * simdgroups;
-        try self.dispatch(kernel, &.{ weights, input, output }, p, @intCast(@divCeil(matrix.rows, group_rows)), @intCast(32 * simdgroups), shape);
+        const chosen: Kernel = if (matrix.rows <= 128) switch (kernel) {
+            .matvec_f32 => .matvec_f32_r1,
+            .matvec_bf16 => .matvec_bf16_r1,
+            else => kernel,
+        } else kernel;
+        const simdgroups = matvecSimdgroups(chosen);
+        const group_rows = matvecRowsPerSimdgroup(chosen) * simdgroups;
+        try self.dispatch(chosen, &.{ weights, input, output }, p, @intCast(@divCeil(matrix.rows, group_rows)), @intCast(32 * simdgroups), shape);
         return;
     };
     if (splits > 1) return error.InvalidShape;
@@ -196,6 +203,7 @@ fn matvecRowsBodies(comptime name: []const u8) [matvec_rows_max - 1]Kernel {
 pub fn specializedMatvec(encoding: u32, weight_offset: usize, stride: usize, input_offset: usize) ?Kernel {
     if (input_offset % 16 != 0 or !blockAligned(encoding, weight_offset, stride)) return null;
     return switch (encoding) {
+        0 => .matvec_f32,
         2 => .matvec_q4_0,
         6 => .matvec_q5_0,
         7 => .matvec_q5_1,
@@ -216,6 +224,7 @@ pub fn specializedMatvec(encoding: u32, weight_offset: usize, stride: usize, inp
         10 => .matvec_q2_k,
         19 => .matvec_iq1_s,
         29 => .matvec_iq1_m,
+        30 => .matvec_bf16,
         else => unreachable,
     };
 }
@@ -292,6 +301,7 @@ fn matvecSegmentsImpl(self: *Backend, segments: []const Segment, input: Buffer, 
     p.count = @intCast(segments.len);
     p.mode = @backingInt(mode);
     var total_rows: u32 = 0;
+    var total_groups: u32 = 0;
     var bytes: u64 = 0;
     // The forced split path needs every segment specialized *with a split
     // body* (neither the generic body nor the non-split encodings honour a
@@ -299,7 +309,7 @@ fn matvecSegmentsImpl(self: *Backend, segments: []const Segment, input: Buffer, 
     var all_split_capable = mode == .plain;
     for (segments, 0..) |s, i| {
         const m = s.matrix;
-        if (m.rows == 0 or m.rows > std.math.maxInt(u32) / 4 or m.rows % 16 != 0 or m.columns != columns or m.bytes.len % m.rows != 0) return error.InvalidShape;
+        if (m.rows == 0 or m.rows > std.math.maxInt(u32) / 4 or ((mode != .plain or splits_override != null) and m.rows % 16 != 0) or m.columns != columns or m.bytes.len % m.rows != 0) return error.InvalidShape;
         const stride = m.bytes.len / m.rows;
         try quant.validateRow(m.encoding, stride, columns);
         if (s.weights.len < m.bytes.len or s.output.len < m.rows * 4 or s.output.offset % 4 != 0) return error.InvalidShape;
@@ -309,6 +319,7 @@ fn matvecSegmentsImpl(self: *Backend, segments: []const Segment, input: Buffer, 
             if (Buffer.overlaps(s.output, m.rows * 4, other.output, other.matrix.rows * 4)) return error.InvalidShape;
         };
         total_rows = std.math.add(u32, total_rows, @intCast(m.rows)) catch return error.InvalidShape;
+        total_groups = std.math.add(u32, total_groups, @intCast(@divCeil(m.rows, 16))) catch return error.InvalidShape;
         bytes = std.math.add(u64, bytes, m.bytes.len) catch return error.InvalidShape;
         const kernel = if (self.generic_only) null else specializedMatvec(m.encoding, s.weights.offset, stride, input.offset);
         const specialized = kernel != null;
@@ -340,6 +351,6 @@ fn matvecSegmentsImpl(self: *Backend, segments: []const Segment, input: Buffer, 
         try self.dispatch(.segment_reduce_splits, &bindings, p, perElement(total_rows), 256, .{});
         return;
     } else return error.InvalidShape;
-    const groups = if (mode == .plain) total_rows / 16 else p.segments[0].rows / 8;
+    const groups = if (mode == .plain) total_groups else p.segments[0].rows / 8;
     try self.dispatch(.matvec_segments, &bindings, p, groups, 128, .{ .rows = total_rows, .columns = p.columns, .bytes = bytes });
 }

@@ -936,9 +936,7 @@ pub const Plan = struct {
         try self.rotate(self.normalized_c, hidden, count);
         const head = try self.weight(self.binding.output);
         try b.matmul(head.buffer, head.matrix, self.normalized_c, hidden, self.readout.verify_logits, vocabulary, count);
-        if (tops) |out| {
-            for (out, 0..) |top, i| try b.topk(self.readout.verify_logits.slice(i * vocabulary * 4, vocabulary * 4), vocabulary, sampling.TopK.capacity, top.temperature, self.readout.topk_rows[i]);
-        }
+        if (tops) |out| try self.readout.selectVerifyTopK(b, out);
         try b.commit();
         if (h_rows) |h| {
             if (capture) self.readCapture(count, h) else @memcpy(h, self.verify_hidden.floats()[0 .. count * hidden]);

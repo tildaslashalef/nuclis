@@ -187,3 +187,89 @@ kernel void nu_short_convolution_t(device const float * history [[buffer(0)]],
 }
 template [[host_name("nu_short_convolution")]] kernel void nu_short_convolution_t<false>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint);
 template [[host_name("nu_short_convolution_dynamic")]] kernel void nu_short_convolution_t<true>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint);
+
+// Single-token fused K/V post-projection: shortConvolution + in-place history
+// shift + l2Clip (K) / unweighted rmsNorm (V) + direct store to F32 or F16
+// cache slots, in one dispatch of `2 * kv_heads` SIMD groups (32 threads/head,
+// `head_size <= 256`, multiple of 32). K and V histories, inputs, static conv
+// weights, and (when DYN) dynamic taps are each contiguous [K; V].
+struct KvConvNormParams { uint kv_heads; uint head_size; uint taps; float root; float qk_clip; float eps; };
+template <bool DYN, typename KV>
+kernel void nu_kv_conv_norm_store_t(device float * history_kv [[buffer(0)]],
+                                    device const float * proj_kv [[buffer(1)]],
+                                    device const float * conv_w_kv [[buffer(2)]],
+                                    device KV * k_slot [[buffer(3)]],
+                                    device KV * v_slot [[buffer(4)]],
+                                    device const float * dynamic_kv [[buffer(5)]],
+                                    constant KvConvNormParams & p [[buffer(7)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    const bool is_v = group >= p.kv_heads;
+    const uint h = is_v ? (group - p.kv_heads) : group;
+    const uint kw = p.kv_heads * p.head_size;
+    const uint taps = p.taps, n = taps - 1u;
+    const uint iters = p.head_size / 32u;
+    float vals[8];
+    float squares = 0.0f;
+    device const float * d = DYN ? (dynamic_kv + (is_v ? p.kv_heads : 0u) * taps + h * taps) : nullptr;
+    for (uint j = 0; j < iters; ++j) {
+        const uint hc = h * p.head_size + lane + 32u * j;
+        const uint c = (is_v ? kw : 0u) + hc;
+        const float x = proj_kv[c];
+        float conv = x * conv_w_kv[c * taps + n];
+        for (uint tap = 0; tap < n; ++tap) conv += history_kv[c * n + tap] * conv_w_kv[c * taps + tap];
+        float sum = x + conv;
+        if constexpr (DYN) {
+            float extra = x * d[0];
+            for (uint lag = 1u; lag < taps; ++lag) extra += history_kv[c * n + (n - lag)] * d[lag];
+            sum += extra;
+        }
+        for (uint tap = 0; tap + 1u < n; ++tap) history_kv[c * n + tap] = history_kv[c * n + tap + 1u];
+        if (n > 0u) history_kv[c * n + n - 1u] = x;
+        const float v = sum / p.root;
+        vals[j] = v;
+        squares += v * v;
+    }
+    const float ss = simd_sum(squares);
+    const float factor = is_v
+        ? rsqrt(ss / float(p.head_size) + p.eps)
+        : min(1.0f, p.qk_clip / (sqrt(ss) + 1e-6f));
+    device KV * dst = is_v ? v_slot : k_slot;
+    for (uint j = 0; j < iters; ++j) {
+        const uint hc = h * p.head_size + lane + 32u * j;
+        dst[hc] = KV(vals[j] * factor);
+    }
+}
+#define NU_KV_CONV_ARGS device float *, device const float *, device const float *, device float *, device float *, device const float *, constant KvConvNormParams &, uint, uint
+#define NU_KV_CONV_H_ARGS device float *, device const float *, device const float *, device half *, device half *, device const float *, constant KvConvNormParams &, uint, uint
+template [[host_name("nu_kv_conv_norm_store_f32")]] kernel void nu_kv_conv_norm_store_t<false, float>(NU_KV_CONV_ARGS);
+template [[host_name("nu_kv_conv_norm_store_f16")]] kernel void nu_kv_conv_norm_store_t<false, half>(NU_KV_CONV_H_ARGS);
+template [[host_name("nu_kv_conv_norm_store_dyn_f32")]] kernel void nu_kv_conv_norm_store_t<true, float>(NU_KV_CONV_ARGS);
+template [[host_name("nu_kv_conv_norm_store_dyn_f16")]] kernel void nu_kv_conv_norm_store_t<true, half>(NU_KV_CONV_H_ARGS);
+
+// Single-token static shortConvolution + in-place history shift + residual
+// update: when `save_state != 0`, copies `cur` to `state_slot` and sets
+// `cur = out`; otherwise `cur += out`.
+struct ShortConvStepResParams { uint channels; uint taps; uint save_state; float root; };
+kernel void nu_short_conv_step_res(device float * history [[buffer(0)]],
+                                   device const float * input [[buffer(1)]],
+                                   device const float * weights [[buffer(2)]],
+                                   device float * cur [[buffer(3)]],
+                                   device float * state_slot [[buffer(4)]],
+                                   constant ShortConvStepResParams & p [[buffer(7)]],
+                                   uint c [[thread_position_in_grid]]) {
+    if (c >= p.channels) return;
+    const uint taps = p.taps, n = taps - 1u;
+    const float x = input[c];
+    float conv = x * weights[c * taps + n];
+    for (uint tap = 0; tap < n; ++tap) conv += history[c * n + tap] * weights[c * taps + tap];
+    for (uint tap = 0; tap + 1u < n; ++tap) history[c * n + tap] = history[c * n + tap + 1u];
+    if (n > 0u) history[c * n + n - 1u] = x;
+    const float out = (x + conv) / p.root;
+    if (p.save_state != 0u) {
+        state_slot[c] = cur[c];
+        cur[c] = out;
+    } else {
+        cur[c] += out;
+    }
+}

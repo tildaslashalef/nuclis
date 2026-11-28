@@ -54,6 +54,142 @@ kernel void nu_depth_mix(device const float * states [[buffer(0)]],
     }
 }
 
+// `nu_depth_mix` reading `cur` directly as state `closed` (`count = closed + 1`),
+// removing the pre-mix copy of `cur` into `states[closed]`. `flags & 1` selects
+// float4 vector loads/stores when offsets and strides are 16-byte aligned.
+struct DepthMixCurParams { uint width; uint closed; uint queries; uint state_stride; uint cur_stride; uint out_stride; float eps; uint flags; };
+kernel void nu_depth_mix_cur(device const float * states [[buffer(0)]],
+                             device const float * cur [[buffer(1)]],
+                             device const float * queries [[buffer(2)]],
+                             device float * output [[buffer(3)]],
+                             constant DepthMixCurParams & p [[buffer(7)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float squares[8][NU_DEPTH_MAX];
+    threadgroup float dots[8][NU_DEPTH_MAX];
+    const uint token = group / p.queries, j = group % p.queries;
+    const uint total_states = p.closed + 1u;
+    device const float * st = states + ulong(token) * p.state_stride;
+    device const float * cr = cur + ulong(token) * p.cur_stride;
+    device const float * q = queries + ulong(j) * p.width;
+    const bool vec4 = (p.flags & 1u) != 0u;
+    const uint w4 = p.width >> 2;
+    for (uint s = 0; s < total_states; ++s) {
+        device const float * src = (s < p.closed) ? (st + s * p.width) : cr;
+        float a = 0.0f, b = 0.0f;
+        if (vec4) {
+            device const float4 * s4 = (device const float4 *)src;
+            device const float4 * q4 = (device const float4 *)q;
+            for (uint c4 = tid; c4 < w4; c4 += 256u) { const float4 v = s4[c4]; a += dot(v, v); b += dot(q4[c4], v); }
+        } else {
+            for (uint c = tid; c < p.width; c += 256u) { const float v = src[c]; a += v * v; b += q[c] * v; }
+        }
+        a = simd_sum(a);
+        b = simd_sum(b);
+        if (lane == 0u) { squares[sg][s] = a; dots[sg][s] = b; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float weight[NU_DEPTH_MAX], inverse_norm[NU_DEPTH_MAX];
+    float m = -INFINITY;
+    const float scale = rsqrt(float(p.width));
+    for (uint s = 0; s < total_states; ++s) {
+        float a = 0.0f, b = 0.0f;
+        for (uint i = 0; i < 8u; ++i) { a += squares[i][s]; b += dots[i][s]; }
+        inverse_norm[s] = 1.0f / sqrt(a / float(p.width) + p.eps);
+        weight[s] = b * inverse_norm[s] * scale;
+        m = max(m, weight[s]);
+    }
+    float total = 0.0f;
+    for (uint s = 0; s < total_states; ++s) { weight[s] = exp(weight[s] - m); total += weight[s]; }
+    for (uint s = 0; s < total_states; ++s) weight[s] *= inverse_norm[s] / total;
+    device float * out = output + ulong(token) * p.out_stride + ulong(j) * p.width;
+    if (vec4) {
+        device float4 * out4 = (device float4 *)out;
+        device const float4 * cr4 = (device const float4 *)cr;
+        for (uint c4 = tid; c4 < w4; c4 += 256u) {
+            float4 sum = weight[p.closed] * cr4[c4];
+            for (uint s = 0; s < p.closed; ++s) sum = fma(float4(weight[s]), ((device const float4 *)(st + s * p.width))[c4], sum);
+            out4[c4] = sum;
+        }
+    } else {
+        for (uint c = tid; c < p.width; c += 256u) {
+            float sum = 0.0f;
+            for (uint s = 0; s < p.closed; ++s) sum += weight[s] * st[s * p.width + c];
+            sum += weight[p.closed] * cr[c];
+            out[c] = sum;
+        }
+    }
+}
+
+// Fused `nu_depth_mix_cur` + weighted `rmsNorm` (`width <= 4096`, float4-aligned):
+// writes directly to `output + token * out_row_stride + j * out_query_stride`,
+// normalizing query `j` with `norm_weights + j * norm_query_stride`.
+struct DepthMixCurNormParams { uint width; uint closed; uint queries; uint state_stride; uint cur_stride; uint out_row_stride; uint out_query_stride; uint norm_query_stride; float eps; };
+kernel void nu_depth_mix_cur_norm(device const float * states [[buffer(0)]],
+                                  device const float * cur [[buffer(1)]],
+                                  device const float * queries [[buffer(2)]],
+                                  device const float * norm_weights [[buffer(3)]],
+                                  device float * output [[buffer(4)]],
+                                  constant DepthMixCurNormParams & p [[buffer(7)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_position_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float squares[8][NU_DEPTH_MAX];
+    threadgroup float dots[8][NU_DEPTH_MAX];
+    const uint token = group / p.queries, j = group % p.queries;
+    const uint total_states = p.closed + 1u;
+    const uint w4 = p.width >> 2;
+    device const float * st = states + ulong(token) * p.state_stride;
+    device const float * cr = cur + ulong(token) * p.cur_stride;
+    device const float4 * q4 = (device const float4 *)(queries + ulong(j) * p.width);
+    for (uint s = 0; s < total_states; ++s) {
+        device const float4 * s4 = (device const float4 *)((s < p.closed) ? (st + s * p.width) : cr);
+        float a = 0.0f, b = 0.0f;
+        for (uint c4 = tid; c4 < w4; c4 += 256u) { const float4 v = s4[c4]; a += dot(v, v); b += dot(q4[c4], v); }
+        a = simd_sum(a);
+        b = simd_sum(b);
+        if (lane == 0u) { squares[sg][s] = a; dots[sg][s] = b; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float weight[NU_DEPTH_MAX], inverse_norm[NU_DEPTH_MAX];
+    float m = -INFINITY;
+    const float scale = rsqrt(float(p.width));
+    for (uint s = 0; s < total_states; ++s) {
+        float a = 0.0f, b = 0.0f;
+        for (uint i = 0; i < 8u; ++i) { a += squares[i][s]; b += dots[i][s]; }
+        inverse_norm[s] = 1.0f / sqrt(a / float(p.width) + p.eps);
+        weight[s] = b * inverse_norm[s] * scale;
+        m = max(m, weight[s]);
+    }
+    float total = 0.0f;
+    for (uint s = 0; s < total_states; ++s) { weight[s] = exp(weight[s] - m); total += weight[s]; }
+    for (uint s = 0; s < total_states; ++s) weight[s] *= inverse_norm[s] / total;
+    device const float4 * cr4 = (device const float4 *)cr;
+    float4 acc[4];
+    float ss = 0.0f;
+    uint k = 0;
+    for (uint c4 = tid; c4 < w4; c4 += 256u) {
+        float4 sum = weight[p.closed] * cr4[c4];
+        for (uint s = 0; s < p.closed; ++s) sum = fma(float4(weight[s]), ((device const float4 *)(st + s * p.width))[c4], sum);
+        acc[k++] = sum;
+        ss += dot(sum, sum);
+    }
+    ss = simd_sum(ss);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) squares[sg][0] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_ss = 0.0f;
+    for (uint i = 0; i < 8u; ++i) total_ss += squares[i][0];
+    const float nscale = rsqrt(total_ss / float(p.width) + p.eps);
+    device const float4 * nw4 = (device const float4 *)(norm_weights + ulong(j) * p.norm_query_stride);
+    device float4 * out4 = (device float4 *)(output + ulong(token) * p.out_row_stride + ulong(j) * p.out_query_stride);
+    k = 0;
+    for (uint c4 = tid; c4 < w4; c4 += 256u) out4[c4] = acc[k++] * nscale * nw4[c4];
+}
+
 // The controller's input (`cpu.depth.control`): `joined[row]` =
 // [rms(current[row]); rms(message[row])], each half over its own unweighted
 // RMS (`eps` inside the root). One 256-thread group per (row, half).
@@ -96,4 +232,141 @@ kernel void nu_control_blend(device const float * current [[buffer(0)]],
     const ulong g = ulong(row) * p.gate_stride + c;
     const float kept = (1.0f - nu_tanh(forget[g])) * current[ulong(row) * p.current_stride + c];
     output[ulong(row) * p.out_stride + c] = kept + nu_tanh(gain[g]) * message[ulong(row) * p.message_stride + c];
+}
+
+// Fused F32 loop controller gain + forget + blend: loads `rank` (<= 128,
+// multiple of 16) into threadgroup memory, computes g = W_gain[c] · h and
+// f = W_forget[c] · h with 4 lanes per output channel (float4 + fma, 100%
+// lane utilization and coalesced loads), and blends `output` (may alias
+// `current` in place). 8 SIMD groups x 8 channels = 64 channels per group.
+#define NU_CTRL_MAX_RANK 128u
+struct ControlApplyParams { uint width; uint rank; uint current_stride; uint message_stride; uint rank_stride; uint out_stride; };
+kernel void nu_control_apply(device const float * current [[buffer(0)]],
+                             device const float * message [[buffer(1)]],
+                             device const float * rank_in [[buffer(2)]],
+                             device const float * gain_w [[buffer(3)]],
+                             device const float * forget_w [[buffer(4)]],
+                             device float * output [[buffer(5)]],
+                             constant ControlApplyParams & p [[buffer(7)]],
+                             uint2 gid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[NU_CTRL_MAX_RANK];
+    const uint row = gid.y;
+    if (tid < p.rank) sh[tid] = rank_in[ulong(row) * p.rank_stride + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint c = gid.x * 64u + sg * 8u + (lane >> 2);
+    const uint csafe = min(c, p.width - 1u);
+    const uint lane_r = lane & 3u;
+    device const float * gw = gain_w + ulong(csafe) * p.rank;
+    device const float * fw = forget_w + ulong(csafe) * p.rank;
+    float g = 0.0f, f = 0.0f;
+    for (uint r = lane_r * 4u; r < p.rank; r += 16u) {
+        float4 h = *(threadgroup const float4 *)(sh + r);
+        g = nu_dot(*(device const float4 *)(gw + r), h, g);
+        f = nu_dot(*(device const float4 *)(fw + r), h, f);
+    }
+    g += simd_shuffle_xor(g, 2u);
+    g += simd_shuffle_xor(g, 1u);
+    f += simd_shuffle_xor(f, 2u);
+    f += simd_shuffle_xor(f, 1u);
+    if (lane_r == 0u && c < p.width) {
+        const float kept = (1.0f - nu_tanh(f)) * current[ulong(row) * p.current_stride + c];
+        output[ulong(row) * p.out_stride + c] = kept + nu_tanh(g) * message[ulong(row) * p.message_stride + c];
+    }
+}
+
+// Batched 3-module attention controller join (q, k, v): 6 groups x rows.
+// Module m reads `current + row * current_stride + m * current_mod_stride`
+// (`current_mod_stride = 0` shares one mixed vector across all 3 modules on
+// sliding looped blocks without duplicating `depthMix`).
+struct ControlJoin3Params { uint width; uint rows; uint current_stride; uint current_mod_stride; uint message_stride; uint joined_stride; float eps; };
+kernel void nu_control_join3(device const float * current [[buffer(0)]],
+                             device const float * message [[buffer(1)]],
+                             device float * joined [[buffer(2)]],
+                             constant ControlJoin3Params & p [[buffer(7)]],
+                             uint2 gid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    const uint m = gid.x / 2u, half_index = gid.x % 2u, row = gid.y;
+    device const float * x = half_index == 0u
+        ? current + ulong(row) * p.current_stride + ulong(m) * p.current_mod_stride
+        : message + ulong(row) * p.message_stride + ulong(m) * p.width;
+    float a = 0.0f;
+    for (uint c = tid; c < p.width; c += 256u) a += x[c] * x[c];
+    a = simd_sum(a);
+    if (lane == 0u) partial[sg] = a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint i = 0; i < 8u; ++i) total += partial[i];
+    const float inverse = 1.0f / sqrt(total / float(p.width) + p.eps);
+    device float * out = joined + ulong(m * p.rows + row) * p.joined_stride + half_index * p.width;
+    for (uint c = tid; c < p.width; c += 256u) out[c] = x[c] * inverse;
+}
+
+// Batched 3-module F32 down projection (q, k, v): 3*rank groups x rows, 1 SIMD
+// group per output row. Weights live inside one mapped span at byte offsets
+// `down_off[0..2]` (each [rank, columns] F32, 16-byte aligned).
+struct ControlDown3Params { uint columns; uint rank; uint rows; uint joined_stride; uint rank_stride; uint down_off[3]; };
+kernel void nu_control_down3(device const uchar * weights [[buffer(0)]],
+                             device const float * joined [[buffer(1)]],
+                             device float * rank_out [[buffer(2)]],
+                             constant ControlDown3Params & p [[buffer(7)]],
+                             uint2 gid [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    const uint m = gid.x / p.rank, r = gid.x % p.rank, row = gid.y;
+    device const float * w = (device const float *)(weights + p.down_off[m]) + ulong(r) * p.columns;
+    device const float * x = joined + ulong(m * p.rows + row) * p.joined_stride;
+    float sum = 0.0f;
+    for (uint c = lane * 4u; c < p.columns; c += 128u) {
+        sum = nu_dot(*(device const float4 *)(w + c), *(device const float4 *)(x + c), sum);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) rank_out[ulong(m * p.rows + row) * p.rank_stride + r] = sum;
+}
+
+// Batched 3-module fused gain + forget + blend (q, k, v): grid = (3 * groups,
+// rows), 256 threads/group (64 channels/group). `output` may alias `current`
+// when `current_mod_stride == width`; when `current_mod_stride == 0` (shared
+// single-query sliding input), `output` must be disjoint from `current`.
+struct ControlApply3Params { uint width; uint rank; uint rows; uint groups_per_mod; uint current_stride; uint current_mod_stride; uint message_stride; uint rank_stride; uint out_stride; uint gain_off[3]; uint forget_off[3]; };
+kernel void nu_control_apply3(device const float * current [[buffer(0)]],
+                              device const float * message [[buffer(1)]],
+                              device const float * rank_in [[buffer(2)]],
+                              device const uchar * weights [[buffer(3)]],
+                              device float * output [[buffer(4)]],
+                              constant ControlApply3Params & p [[buffer(7)]],
+                              uint2 gid [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[NU_CTRL_MAX_RANK];
+    const uint m = gid.x / p.groups_per_mod, local_g = gid.x % p.groups_per_mod, row = gid.y;
+    if (tid < p.rank) sh[tid] = rank_in[ulong(m * p.rows + row) * p.rank_stride + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint c = local_g * 64u + sg * 8u + (lane >> 2);
+    const uint csafe = min(c, p.width - 1u);
+    const uint lane_r = lane & 3u;
+    device const float * gw = (device const float *)(weights + p.gain_off[m]) + ulong(csafe) * p.rank;
+    device const float * fw = (device const float *)(weights + p.forget_off[m]) + ulong(csafe) * p.rank;
+    float g = 0.0f, f = 0.0f;
+    for (uint r = lane_r * 4u; r < p.rank; r += 16u) {
+        float4 h = *(threadgroup const float4 *)(sh + r);
+        g = nu_dot(*(device const float4 *)(gw + r), h, g);
+        f = nu_dot(*(device const float4 *)(fw + r), h, f);
+    }
+    g += simd_shuffle_xor(g, 2u);
+    g += simd_shuffle_xor(g, 1u);
+    f += simd_shuffle_xor(f, 2u);
+    f += simd_shuffle_xor(f, 1u);
+    if (lane_r == 0u && c < p.width) {
+        const ulong cur_idx = ulong(row) * p.current_stride + ulong(m) * p.current_mod_stride + c;
+        const ulong msg_idx = ulong(row) * p.message_stride + ulong(m) * p.width + c;
+        const ulong out_idx = ulong(row) * p.out_stride + ulong(m) * p.width + c;
+        const float kept = (1.0f - nu_tanh(f)) * current[cur_idx];
+        output[out_idx] = kept + nu_tanh(g) * message[msg_idx];
+    }
 }

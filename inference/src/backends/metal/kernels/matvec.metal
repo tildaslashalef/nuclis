@@ -331,12 +331,12 @@ inline void nu_matvec_nvfp4_body(device const uchar * weights, device const floa
         float4 x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3];
         for (uint r = 0; r < ROWS; ++r) {
             device const uchar * b = weights + ulong(min(row0 + r, p.rows - 1)) * p.stride + block * 36;
-            float d = nu_ue4m3(b[s]) * 0x1p14f;
+            float d = nu_ue4m3_scaled(b[s]);
             // Code words are 4-byte aligned only: two word loads, never one uint2.
             device const uint * w = (device const uint *)(b + 4 + 8 * s);
             uint2 q = uint2(w[0], w[1]);
             float sum = nu_dot(nu_e2m1_bits(q.x), x0, nu_dot(nu_e2m1_bits(q.y), x1, nu_dot(nu_e2m1_bits(q.x >> 4), x2, nu_dot(nu_e2m1_bits(q.y >> 4), x3, 0.0f))));
-            acc[r] += d * sum;
+            acc[r] = fma(d, sum, acc[r]);
         }
     }
 }
@@ -420,7 +420,7 @@ inline void nu_matvec_q8_0_body(device const uchar * weights, device const float
             device const uchar * b = weights + ulong(min(row0 + r, p.rows - 1)) * p.stride + (u / 4) * 34;
             float d = float(as_type<half>(*(device const ushort *)b));
             packed_ushort4 l = *(device const packed_ushort4 *)(b + 2 + 8 * (u % 4));
-            acc[r] += d * nu_dot(nu_signed_bytes(nu_word(l, 0)), x0, nu_dot(nu_signed_bytes(nu_word(l, 1)), x1, 0.0f));
+            acc[r] = fma(d, nu_dot(nu_signed_bytes(nu_word(l, 0)), x0, nu_dot(nu_signed_bytes(nu_word(l, 1)), x1, 0.0f)), acc[r]);
         }
     }
 #endif
@@ -623,5 +623,83 @@ kernel void nu_matvec_three(device const uchar * weights [[buffer(0)]], device c
     nu_matvec_three_body<ROWS>(weights, input, p, group_index, sg, lane, acc);
     if ((group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS < p.rows)
         nu_store_rows<ROWS>(acc, output, (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS, p.rows, lane);
+}
+
+// ---------------------------------------------------------------------------
+// Dense F32 (encoding 0, 16-byte aligned) and BF16 (encoding 30, 8-byte aligned)
+// matrix-vector products: float4/ushort4 loads + explicit fma (nu_dot).
+// Columns are a multiple of 16, so `c = lane * 4; c < columns; c += 128` never
+// crosses a row boundary. `_r1` gives 1 row per 32-thread group for row-poor
+// shapes (router 128, ctrl_down 64, conv_proj 32, sink_projection 24).
+inline float4 nu_bf16_f32x4(ushort4 b) { return as_type<float4>(uint4(b) << 16); }
+
+template <uint ROWS>
+inline void nu_matvec_f32_body(device const uchar * weights, device const float * input, MatvecBlockParams p, uint group_index, uint sg, uint lane, thread float * acc) {
+    uint row0 = (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS;
+    if (row0 >= p.rows) return;
+    for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+    for (uint c = lane * 4; c < p.columns; c += 128) {
+        float4 x = *(device const float4 *)(input + c);
+        for (uint r = 0; r < ROWS; ++r) {
+            device const uchar * row = weights + ulong(min(row0 + r, p.rows - 1)) * p.stride;
+            acc[r] = nu_dot(*(device const float4 *)(row + c * 4), x, acc[r]);
+        }
+    }
+}
+template <uint ROWS>
+kernel void nu_matvec_f32(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
+                          constant MatvecBlockParams & p [[buffer(7)]], uint group_index [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    float acc[ROWS];
+    nu_matvec_f32_body<ROWS>(weights, input, p, group_index, sg, lane, acc);
+    if ((group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS < p.rows)
+        nu_store_rows<ROWS>(acc, output, (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS, p.rows, lane);
+}
+kernel void nu_matvec_f32_r1(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
+                             constant MatvecBlockParams & p [[buffer(7)]], uint row [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= p.rows) return;
+    device const uchar * w = weights + ulong(row) * p.stride;
+    float sum = 0.0f;
+    for (uint c = lane * 4; c < p.columns; c += 128) {
+        sum = nu_dot(*(device const float4 *)(w + c * 4), *(device const float4 *)(input + c), sum);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) output[row] = sum;
+}
+
+template <uint ROWS>
+inline void nu_matvec_bf16_body(device const uchar * weights, device const float * input, MatvecBlockParams p, uint group_index, uint sg, uint lane, thread float * acc) {
+    uint row0 = (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS;
+    if (row0 >= p.rows) return;
+    for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+    for (uint c = lane * 4; c < p.columns; c += 128) {
+        float4 x = *(device const float4 *)(input + c);
+        for (uint r = 0; r < ROWS; ++r) {
+            device const uchar * row = weights + ulong(min(row0 + r, p.rows - 1)) * p.stride;
+            acc[r] = nu_dot(nu_bf16_f32x4(*(device const ushort4 *)(row + c * 2)), x, acc[r]);
+        }
+    }
+}
+template <uint ROWS>
+kernel void nu_matvec_bf16(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
+                           constant MatvecBlockParams & p [[buffer(7)]], uint group_index [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    float acc[ROWS];
+    nu_matvec_bf16_body<ROWS>(weights, input, p, group_index, sg, lane, acc);
+    if ((group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS < p.rows)
+        nu_store_rows<ROWS>(acc, output, (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS, p.rows, lane);
+}
+kernel void nu_matvec_bf16_r1(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
+                              constant MatvecBlockParams & p [[buffer(7)]], uint row [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= p.rows) return;
+    device const uchar * w = weights + ulong(row) * p.stride;
+    float sum = 0.0f;
+    for (uint c = lane * 4; c < p.columns; c += 128) {
+        sum = nu_dot(nu_bf16_f32x4(*(device const ushort4 *)(w + c * 2)), *(device const float4 *)(input + c), sum);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) output[row] = sum;
 }
 

@@ -117,11 +117,14 @@ the retained top-k set relative to the maximum in F64, walks it until the
 running sum reaches `top_p · sum`, and draws once. On the Metal backend the
 same token is produced from a 2 KB readback instead of 1 MB of logits:
 
-- Three kernels after the output projection (`nu_topk_partial`,
-  `nu_topk_final`, `nu_expsum_partial`) produce the best 256 logits in the
-  reference order (ties resolve to the lower id on the GPU exactly as in the
-  sort) and Σ exp((l − max) / T) over every logit as 64 F32 partial sums; the
-  CPU adds the partials in F64 in a fixed order.
+- Four kernels after the output projection (`nu_topk_partial`,
+  `nu_topk_threshold`, `nu_topk_collect_expsum`, `nu_topk_final`; or
+  `nu_topk1_partial`, `nu_topk1_final`, `nu_expsum_partial` when `k = 1`)
+  produce the best 256 logits in the reference order via a 10-bit
+  radix-histogram filter (ties resolve to the lower id on the GPU exactly as
+  in the sort) and Σ exp((l − max) / T) over every logit as 64 F32 partial
+  sums; the CPU adds the partials in F64 in a fixed order. Verify batches run
+  the same four passes over all `R` rows in one 2-D grid.
 - `Sampler.selectFrom` rebuilds the reference computation from the readback.
   Every floating-point step that touches the chosen token — exponentiation,
   the running sum, the threshold comparison, the draw — runs on the CPU in

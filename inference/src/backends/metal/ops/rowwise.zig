@@ -32,6 +32,8 @@ pub const Norm = struct {
     eps: f32 = 1e-6,
     /// Optional per-row multiplier applied as silu(multiplier) after the norm.
     silu_multiplier: ?struct { buffer: Buffer, stride: usize } = null,
+    /// Opt-in float4 single-read fast path (requires 16-byte aligned buffers and width 512..4096).
+    vec4: bool = false,
 };
 /// Weighted RMSNorm over `rows` rows of `width`; input and output may alias exactly.
 pub fn rmsNorm(self: *Backend, input: Buffer, weight: Buffer, output: Buffer, spec: Norm) !void {
@@ -45,9 +47,25 @@ pub fn rmsNorm(self: *Backend, input: Buffer, weight: Buffer, output: Buffer, sp
         mult = m.buffer;
         mult_stride = m.stride;
         flags = 1;
+    } else if (spec.vec4 and !self.generic_only and spec.width >= 512 and spec.width <= 4096 and spec.width % 4 == 0 and spec.in_stride % 4 == 0 and spec.out_stride % 4 == 0 and input.offset % 16 == 0 and weight.offset % 16 == 0 and output.offset % 16 == 0) {
+        flags = 2;
     }
     const p: NormParams = .{ .width = @intCast(spec.width), .in_stride = @intCast(spec.in_stride), .out_stride = @intCast(spec.out_stride), .mult_stride = @intCast(mult_stride), .eps = spec.eps, .flags = flags };
     try self.dispatch(.rmsnorm, &.{ input, weight, output, mult }, p, @intCast(spec.rows), 256, .{});
+}
+pub const Norm3Params = extern struct { width: u32, in_row_stride: u32, in_mod_stride: u32, weight_mod_stride: u32, out_plane_stride: u32, out_row_stride: u32, eps: f32 };
+/// Batched 3-plane RMSNorm over `(mod = 0..2, row = 0..rows-1)`, writing
+/// contiguous planes into `output + mod * out_plane_stride + row * out_row_stride`.
+pub fn rmsNorm3(self: *Backend, input: Buffer, weights: Buffer, output: Buffer, width: usize, rows: usize, in_row_stride: usize, in_mod_stride: usize, weight_mod_stride: usize, out_plane_stride: usize, out_row_stride: usize, eps: f32) !void {
+    if (rows == 0 or width == 0 or width > 4096 or width % 4 != 0 or !(eps > 0) or !std.math.isFinite(eps)) return error.InvalidShape;
+    if (in_row_stride % 4 != 0 or in_mod_stride % 4 != 0 or weight_mod_stride % 4 != 0 or out_plane_stride % 4 != 0 or out_row_stride % 4 != 0) return error.InvalidShape;
+    if (input.offset % 16 != 0 or weights.offset % 16 != 0 or output.offset % 16 != 0) return error.InvalidShape;
+    if (in_row_stride < 2 * in_mod_stride + width or out_row_stride < width or out_plane_stride < (rows - 1) * out_row_stride + width) return error.InvalidShape;
+    if (input.len < ((rows - 1) * in_row_stride + 2 * in_mod_stride + width) * 4) return error.InvalidShape;
+    if (weights.len < (2 * weight_mod_stride + width) * 4) return error.InvalidShape;
+    if (output.len < (2 * out_plane_stride + (rows - 1) * out_row_stride + width) * 4) return error.InvalidShape;
+    const p: Norm3Params = .{ .width = @intCast(width), .in_row_stride = @intCast(in_row_stride), .in_mod_stride = @intCast(in_mod_stride), .weight_mod_stride = @intCast(weight_mod_stride), .out_plane_stride = @intCast(out_plane_stride), .out_row_stride = @intCast(out_row_stride), .eps = eps };
+    try self.dispatch2(.rmsnorm3, &.{ input, weights, output }, p, 3, @intCast(rows), 256);
 }
 pub const NormAddParams = extern struct { width: u32, in_stride: u32, out_stride: u32, eps: f32, scale: f32 };
 /// `(destination + norm(input)·w) · factor` over `rows` rows in one
@@ -347,4 +365,26 @@ pub fn l2ClipRows(self: *Backend, data: Buffer, gains: ?Buffer, threshold: f32, 
         p.flags |= 2;
     }
     try self.dispatch(.l2_clip_rows, &.{ data, gains orelse data }, p, @intCast(rows * heads), 32, .{});
+}
+pub const ClipRelBiasParams = extern struct { heads: u32, extent: u32, rows: u32, rel_stride: u32, threshold: f32, position: u32, floor: u32, alpha: f32, flags: u32 };
+/// Fused `l2ClipRows` (width 16, `heads <= 32`) + `relativeBias` without
+/// writing the clipped relative vectors back to device memory.
+pub fn clipRelativeBias(self: *Backend, relative: Buffer, gains: ?Buffer, weights: Buffer, matrix: cpu.Matrix, output: Buffer, threshold: f32, log_scale: ?LogScale, heads: usize, rows: usize, rel_stride: usize) !void {
+    if (heads == 0 or heads > 32 or rows == 0 or rel_stride < heads * 16 or !std.math.isFinite(threshold) or threshold <= 0) return error.InvalidShape;
+    if (matrix.encoding != 0 or matrix.rows == 0 or matrix.columns != 16 or matrix.bytes.len != matrix.rows * 16 * 4) return error.InvalidShape;
+    if (rows * heads * matrix.rows > std.math.maxInt(u32) or weights.len < matrix.bytes.len or weights.offset % 16 != 0) return error.InvalidShape;
+    const in_len = ((rows - 1) * rel_stride + heads * 16) * 4;
+    const out_len = rows * heads * matrix.rows * 4;
+    if (relative.len < in_len or output.len < out_len or relative.offset % 4 != 0 or output.offset % 4 != 0) return error.InvalidShape;
+    if (Buffer.overlaps(output, out_len, relative, in_len) or Buffer.overlaps(output, out_len, weights, matrix.bytes.len)) return error.InvalidShape;
+    if (gains) |s| if (s.len < heads * 16 * 4 or s.offset % 4 != 0 or Buffer.overlaps(output, out_len, s, heads * 16 * 4)) return error.InvalidShape;
+    var p: ClipRelBiasParams = .{ .heads = @intCast(heads), .extent = @intCast(matrix.rows), .rows = @intCast(rows), .rel_stride = @intCast(rel_stride), .threshold = threshold, .position = 0, .floor = 1, .alpha = 0, .flags = if (gains != null) 1 else 0 };
+    if (log_scale) |l| {
+        if (l.floor == 0 or l.floor > std.math.maxInt(u32) or !std.math.isFinite(l.alpha) or l.position + rows > std.math.maxInt(u32)) return error.InvalidShape;
+        p.position = @intCast(l.position);
+        p.floor = @intCast(l.floor);
+        p.alpha = l.alpha;
+        p.flags |= 2;
+    }
+    try self.dispatch2(.clip_relative_bias, &.{ relative, gains orelse relative, weights, output }, p, @intCast(@divCeil(matrix.rows, 256)), @intCast(rows * heads), 256);
 }

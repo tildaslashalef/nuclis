@@ -23,6 +23,7 @@ inline void nu_segment_sums(device const uchar * w, device const float * x, Matv
     // that have a split body; the others have no K-range support (the host
     // refuses to force a split for them).
     switch (encoding) {
+        case 0: nu_matvec_f32_body<4>(w, x, p, group, sg, lane, acc); return;
         case 2: nu_matvec_q4_0_body<4>(w, x, p, group, sg, lane, acc); return;
         case 8: nu_matvec_q8_0_body<4>(w, x, p, group, sg, lane, acc); return;
         case 6: nu_matvec_five_body<4, false>(w, x, p, group, sg, lane, acc); return;
@@ -36,6 +37,7 @@ inline void nu_segment_sums(device const uchar * w, device const float * x, Matv
         // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q2_K, IQ1_S, and IQ1_M never
         // arrive specialized: the host declines their merges (`mergeDeclined`
         // in ops/matvec.zig), so their segments take the generic branch.
+        case 30: nu_matvec_bf16_body<4>(w, x, p, group, sg, lane, acc); return;
         case 142: nu_matvec_pq2_0_body<4>(w, x, p, group, sg, lane, acc); return;
         case 143: nu_matvec_ptq1_0_body<4>(w, x, p, group, sg, lane, acc); return;
         case 40: nu_matvec_nvfp4_body<4>(w, x, p, group, sg, lane, acc); return;
@@ -58,8 +60,8 @@ kernel void nu_matvec_segments(device const float * input [[buffer(0)]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     uint index = 0, local = group;
     if (p.mode == 0) {
-        while (index + 1 < p.count && local >= p.segments[index].rows / 16) {
-            local -= p.segments[index].rows / 16;
+        while (index + 1 < p.count && local >= (p.segments[index].rows + 15u) / 16u) {
+            local -= (p.segments[index].rows + 15u) / 16u;
             ++index;
         }
     }
@@ -91,7 +93,7 @@ kernel void nu_matvec_segments(device const float * input [[buffer(0)]],
             const float gate = p.mode == 1 ? nu_silu(pair_values[i]) : nu_gelu(pair_values[i]);
             out[group * 8 + i] = gate * pair_values[8 + i];
         }
-    } else nu_store_rows<4>(a, out, row0, s.rows, lane);
+    } else if (row0 < s.rows) nu_store_rows<4>(a, out, row0, s.rows, lane);
 }
 
 // Host-visible instantiations. ROWS must match `rows_per_simdgroup` (4) or
@@ -117,4 +119,6 @@ template [[host_name("nu_matvec_pq2_0")]] kernel void nu_matvec_pq2_0<4>(NU_MATV
 template [[host_name("nu_matvec_ptq1_0")]] kernel void nu_matvec_ptq1_0<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_nvfp4")]] kernel void nu_matvec_nvfp4<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_q8_0")]] kernel void nu_matvec_q8_0<4>(NU_MATVEC_ARGS);
+template [[host_name("nu_matvec_f32")]] kernel void nu_matvec_f32<4>(NU_MATVEC_ARGS);
+template [[host_name("nu_matvec_bf16")]] kernel void nu_matvec_bf16<4>(NU_MATVEC_ARGS);
 

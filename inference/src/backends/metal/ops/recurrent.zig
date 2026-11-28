@@ -136,3 +136,50 @@ pub fn shortConvolution(self: *Backend, history: Buffer, input: Buffer, weights:
         try self.dispatch(.short_convolution_dynamic, &.{ history, input, weights, output, d.taps }, p, perElement(rows * channels), 256, .{});
     } else try self.dispatch(.short_convolution, &.{ history, input, weights, output }, p, perElement(rows * channels), 256, .{});
 }
+
+pub const KvConvNormParams = extern struct { kv_heads: u32, head_size: u32, taps: u32, root: f32, qk_clip: f32, eps: f32 };
+/// Single-token fused K/V post-projection: static (+ optional dynamic) short
+/// convolution + history shift + l2Clip(K) / rmsNorm(V) + store to F32 or F16
+/// cache slots in one dispatch.
+pub fn kvConvNormStore(self: *Backend, history_kv: Buffer, proj_kv: Buffer, conv_w_kv: Buffer, k_slot: Buffer, v_slot: Buffer, dynamic_kv: ?Buffer, kv_heads: usize, head_size: usize, taps: usize, qk_clip: f32, eps: f32, precision: Precision) !void {
+    if (kv_heads == 0 or head_size == 0 or head_size > 256 or head_size % 32 != 0 or taps < 2 or taps > 32) return error.InvalidShape;
+    if (!std.math.isFinite(qk_clip) or qk_clip <= 0 or !std.math.isFinite(eps) or !(eps > 0)) return error.InvalidShape;
+    if (precision != .f32 and precision != .f16) return error.InvalidShape;
+    const kw = kv_heads * head_size;
+    const elem_bytes: usize = if (precision == .f16) 2 else 4;
+    if (history_kv.len < 2 * kw * (taps - 1) * 4 or proj_kv.len < 2 * kw * 4 or conv_w_kv.len < 2 * kw * taps * 4) return error.InvalidShape;
+    if (k_slot.len < kw * elem_bytes or v_slot.len < kw * elem_bytes) return error.InvalidShape;
+    if (dynamic_kv) |d| if (d.len < 2 * kv_heads * taps * 4) return error.InvalidShape;
+    const dyn = dynamic_kv != null;
+    const p: KvConvNormParams = .{
+        .kv_heads = @intCast(kv_heads),
+        .head_size = @intCast(head_size),
+        .taps = @intCast(taps),
+        .root = @floatCast(@sqrt(@as(f64, @floatFromInt(if (dyn) 2 * taps + 1 else taps + 1)))),
+        .qk_clip = qk_clip,
+        .eps = eps,
+    };
+    const kernel: Kernel = switch (precision) {
+        .f32 => if (dyn) .kv_conv_norm_store_dyn_f32 else .kv_conv_norm_store_f32,
+        .f16 => if (dyn) .kv_conv_norm_store_dyn_f16 else .kv_conv_norm_store_f16,
+        else => unreachable,
+    };
+    try self.dispatch(kernel, &.{ history_kv, proj_kv, conv_w_kv, k_slot, v_slot, dynamic_kv orelse proj_kv }, p, @intCast(2 * kv_heads), 32, .{});
+}
+
+pub const ShortConvStepResParams = extern struct { channels: u32, taps: u32, save_state: u32, root: f32 };
+/// Single-token static `shortConvolution` + in-place history shift + residual
+/// update: when `state_slot` is given, saves `cur` there and sets `cur = out`;
+/// otherwise `cur += out`.
+pub fn shortConvStepRes(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, cur: Buffer, state_slot: ?Buffer, channels: usize, taps: usize) !void {
+    if (channels == 0 or taps < 2 or taps > 32) return error.InvalidShape;
+    if (history.len < channels * (taps - 1) * 4 or input.len < channels * 4 or weights.len < channels * taps * 4 or cur.len < channels * 4) return error.InvalidShape;
+    if (state_slot) |s| if (s.len < channels * 4 or Buffer.overlaps(s, channels * 4, cur, channels * 4)) return error.InvalidShape;
+    const p: ShortConvStepResParams = .{
+        .channels = @intCast(channels),
+        .taps = @intCast(taps),
+        .save_state = if (state_slot != null) 1 else 0,
+        .root = @floatCast(@sqrt(@as(f64, @floatFromInt(taps + 1)))),
+    };
+    try self.dispatch(.short_conv_step_res, &.{ history, input, weights, cur, state_slot orelse cur }, p, perElement(channels), 256, .{});
+}

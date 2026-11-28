@@ -241,6 +241,95 @@ fn checkControl(alloc: std.mem.Allocator, io: std.Io, b: *Backend, random: std.R
         // The padding between rows is untouched.
         if (!std.mem.eql(f32, current[r * current_stride + embedding ..][0..32], current_buffer.floats()[r * current_stride + embedding ..][0..32])) return error.MetalMismatch;
     }
+    // Fused `controlApply` against the same CPU reference.
+    @memcpy(current_buffer.floats()[0..current.len], current);
+    try b.begin();
+    try b.controlApply(current_buffer, message_buffer, rank_buffer, gain_buffer, forget_buffer, current_buffer, embedding, rank, rows, current_stride, message_stride, rank, current_stride);
+    try b.commit();
+    for (0..rows) |r| {
+        worst = @max(worst, try expectNear("controlApply", current_buffer.floats()[r * current_stride ..][0..embedding], want[r * embedding ..][0..embedding], 1e-5));
+        if (!std.mem.eql(f32, current[r * current_stride + embedding ..][0..32], current_buffer.floats()[r * current_stride + embedding ..][0..32])) return error.MetalMismatch;
+    }
+    // Batched 3-module `controlJoin3` + `controlDown3` + `controlApply3` against CPU.
+    {
+        var prng3 = std.Random.DefaultPrng.init(0x1c23);
+        const rng3 = prng3.random();
+        const cur3 = try alloc.alloc(f32, rows * 3 * embedding);
+        defer alloc.free(cur3);
+        fill(rng3, cur3, 3);
+        const msg3 = try alloc.alloc(f32, rows * 4 * embedding);
+        defer alloc.free(msg3);
+        fill(rng3, msg3, 0.5);
+        const down_bytes = rank * 2 * embedding * 4;
+        const gf_bytes = embedding * rank * 4;
+        const span_bytes = 3 * (down_bytes + 2 * gf_bytes);
+        const span_buf = try b.create(span_bytes);
+        defer b.release(span_buf) catch {};
+        const span_f = span_buf.floats();
+        var down_off: [3]u32 = undefined;
+        var gain_off: [3]u32 = undefined;
+        var forget_off: [3]u32 = undefined;
+        var off: usize = 0;
+        for (0..3) |m| {
+            down_off[m] = @intCast(off);
+            fill(rng3, span_f[off / 4 ..][0 .. rank * 2 * embedding], 0.03);
+            off += down_bytes;
+            gain_off[m] = @intCast(off);
+            fill(rng3, span_f[off / 4 ..][0 .. embedding * rank], 0.3);
+            off += gf_bytes;
+            forget_off[m] = @intCast(off);
+            fill(rng3, span_f[off / 4 ..][0 .. embedding * rank], 0.3);
+            off += gf_bytes;
+        }
+        const cur3_buf = try upload(b, cur3);
+        defer b.release(cur3_buf) catch {};
+        const msg3_buf = try upload(b, msg3);
+        defer b.release(msg3_buf) catch {};
+        const join3_buf = try b.create(3 * rows * 2 * embedding * 4);
+        defer b.release(join3_buf) catch {};
+        const rank3_buf = try b.create(3 * rows * rank * 4);
+        defer b.release(rank3_buf) catch {};
+        try b.begin();
+        try b.controlJoin3(cur3_buf, msg3_buf, join3_buf, embedding, rows, 3 * embedding, embedding, 4 * embedding, 2 * embedding, 1e-6);
+        try b.controlDown3(span_buf, down_off, join3_buf, rank3_buf, 2 * embedding, rank, rows, 2 * embedding, rank);
+        try b.controlApply3(cur3_buf, msg3_buf, rank3_buf, span_buf, cur3_buf, gain_off, forget_off, embedding, rank, rows, 3 * embedding, embedding, 4 * embedding, rank, 3 * embedding);
+        try b.commit();
+        for (0..3) |m| {
+            const cm: cpu.depth.Controller = .{
+                .down = matrix(rank, 2 * embedding, span_f[down_off[m] / 4 ..][0 .. rank * 2 * embedding]),
+                .gain = matrix(embedding, rank, span_f[gain_off[m] / 4 ..][0 .. embedding * rank]),
+                .forget = matrix(embedding, rank, span_f[forget_off[m] / 4 ..][0 .. embedding * rank]),
+            };
+            for (0..rows) |r| {
+                var want_m: [embedding]f32 = undefined;
+                try cpu.depth.control(io, cm, cur3[r * 3 * embedding + m * embedding ..][0..embedding], msg3[r * 4 * embedding + m * embedding ..][0..embedding], 1e-6, &want_m, scratch);
+                worst = @max(worst, try expectNear("control3", cur3_buf.floats()[r * 3 * embedding + m * embedding ..][0..embedding], &want_m, 1e-5));
+            }
+        }
+        // Shared-input mode (`current_mod_stride = 0`): one input row fans out to 3 modules.
+        const shared_in = try alloc.alloc(f32, rows * embedding);
+        defer alloc.free(shared_in);
+        fill(rng3, shared_in, 3);
+        const shared_buf = try upload(b, shared_in);
+        defer b.release(shared_buf) catch {};
+        try b.begin();
+        try b.controlJoin3(shared_buf, msg3_buf, join3_buf, embedding, rows, embedding, 0, 4 * embedding, 2 * embedding, 1e-6);
+        try b.controlDown3(span_buf, down_off, join3_buf, rank3_buf, 2 * embedding, rank, rows, 2 * embedding, rank);
+        try b.controlApply3(shared_buf, msg3_buf, rank3_buf, span_buf, cur3_buf, gain_off, forget_off, embedding, rank, rows, embedding, 0, 4 * embedding, rank, 3 * embedding);
+        try b.commit();
+        for (0..3) |m| {
+            const cm: cpu.depth.Controller = .{
+                .down = matrix(rank, 2 * embedding, span_f[down_off[m] / 4 ..][0 .. rank * 2 * embedding]),
+                .gain = matrix(embedding, rank, span_f[gain_off[m] / 4 ..][0 .. embedding * rank]),
+                .forget = matrix(embedding, rank, span_f[forget_off[m] / 4 ..][0 .. embedding * rank]),
+            };
+            for (0..rows) |r| {
+                var want_m: [embedding]f32 = undefined;
+                try cpu.depth.control(io, cm, shared_in[r * embedding ..][0..embedding], msg3[r * 4 * embedding + m * embedding ..][0..embedding], 1e-6, &want_m, scratch);
+                worst = @max(worst, try expectNear("control3 shared", cur3_buf.floats()[r * 3 * embedding + m * embedding ..][0..embedding], &want_m, 1e-5));
+            }
+        }
+    }
     return worst;
 }
 
@@ -404,6 +493,311 @@ fn checkRefusals(b: *Backend) !void {
     try std.testing.expectError(error.InvalidShape, b.routeBiased(any, other, 300, 8, 1, 300, 8, other, other));
 }
 
+/// Fused single-token decode kernels (`depthMixCur`, `kvConvNormStore`,
+/// `shortConvStepRes`, `combineConvAdd`) against their CPU equivalents.
+fn checkDecodeFusions(alloc: std.mem.Allocator, b: *Backend, random: std.Random) !f64 {
+    var worst: f64 = 0;
+    // 1. depthMixCur: closed=5 states in `states` plus `cur` separate.
+    {
+        const closed = 5;
+        const tokens = 2;
+        const queries = 3;
+        const state_stride = (closed + 2) * embedding;
+        const out_stride = queries * embedding + 32;
+        const states = try alloc.alloc(f32, tokens * state_stride);
+        defer alloc.free(states);
+        fill(random, states, 2);
+        const cur = try alloc.alloc(f32, tokens * embedding);
+        defer alloc.free(cur);
+        fill(random, cur, 3);
+        const q = try alloc.alloc(f32, queries * embedding);
+        defer alloc.free(q);
+        fill(random, q, 1);
+        const sb = try upload(b, states);
+        defer b.release(sb) catch {};
+        const cb = try upload(b, cur);
+        defer b.release(cb) catch {};
+        const qb = try upload(b, q);
+        defer b.release(qb) catch {};
+        const out = try b.create(tokens * out_stride * 4);
+        defer b.release(out) catch {};
+        try b.begin();
+        try b.depthMixCur(sb, cb, qb, out, embedding, closed, queries, tokens, state_stride, embedding, out_stride, 1e-6);
+        try b.commit();
+        const combined = try alloc.alloc(f32, (closed + 1) * embedding);
+        defer alloc.free(combined);
+        const want = try alloc.alloc(f32, queries * embedding);
+        defer alloc.free(want);
+        const scratch = try alloc.alloc(f64, 2 * (closed + 1));
+        defer alloc.free(scratch);
+        for (0..tokens) |t| {
+            @memcpy(combined[0 .. closed * embedding], states[t * state_stride ..][0 .. closed * embedding]);
+            @memcpy(combined[closed * embedding ..][0..embedding], cur[t * embedding ..][0..embedding]);
+            try cpu.depth.mix(combined, q, embedding, 1e-6, want, scratch);
+            worst = @max(worst, try expectNear("depthMixCur", out.floats()[t * out_stride ..][0 .. queries * embedding], want, 2e-6));
+        }
+    }
+    // 2. kvConvNormStore: static & dynamic, F32 & F16.
+    for ([_]bool{ false, true }) |dyn| {
+        const hist = try alloc.alloc(f32, 2 * kv_width * (taps - 1));
+        defer alloc.free(hist);
+        fill(random, hist, 1);
+        const proj = try alloc.alloc(f32, 2 * kv_width);
+        defer alloc.free(proj);
+        fill(random, proj, 3);
+        const w = try alloc.alloc(f32, 2 * kv_width * taps);
+        defer alloc.free(w);
+        fill(random, w, 0.5);
+        const dtaps = try alloc.alloc(f32, 2 * kv_heads * taps);
+        defer alloc.free(dtaps);
+        fill(random, dtaps, 0.6);
+        const want_hist = try alloc.dupe(f32, hist);
+        defer alloc.free(want_hist);
+        const want_k = try alloc.alloc(f32, kv_width);
+        defer alloc.free(want_k);
+        const want_v = try alloc.alloc(f32, kv_width);
+        defer alloc.free(want_v);
+        const scratch = try alloc.alloc(f64, kv_width);
+        defer alloc.free(scratch);
+        const dk: ?cpu.recurrent.DynamicTaps = if (dyn) .{ .taps = dtaps[0 .. kv_heads * taps], .heads = kv_heads } else null;
+        const dv: ?cpu.recurrent.DynamicTaps = if (dyn) .{ .taps = dtaps[kv_heads * taps ..][0 .. kv_heads * taps], .heads = kv_heads } else null;
+        try cpu.recurrent.shortConvolution(proj[0..kv_width], w[0 .. kv_width * taps], dk, want_hist[0 .. kv_width * (taps - 1)], want_k, taps, scratch);
+        try cpu.recurrent.shortConvolution(proj[kv_width..][0..kv_width], w[kv_width * taps ..][0 .. kv_width * taps], dv, want_hist[kv_width * (taps - 1) ..][0 .. kv_width * (taps - 1)], want_v, taps, scratch);
+        for (0..kv_heads) |h| {
+            try cpu.l2Clip(want_k[h * head_size ..][0..head_size], null, 22.627416610717773, want_k[h * head_size ..][0..head_size]);
+            try cpu.rmsNorm(want_v[h * head_size ..][0..head_size], want_v[h * head_size ..][0..head_size], 1e-6);
+        }
+        for ([_]inference.session.Precision{ .f32, .f16 }) |prec| {
+            const hb = try upload(b, hist);
+            defer b.release(hb) catch {};
+            const pb = try upload(b, proj);
+            defer b.release(pb) catch {};
+            const wb = try upload(b, w);
+            defer b.release(wb) catch {};
+            const db = try upload(b, dtaps);
+            defer b.release(db) catch {};
+            const bytes: usize = kv_width * @as(usize, if (prec == .f16) 2 else 4);
+            const kb = try b.create(bytes);
+            defer b.release(kb) catch {};
+            const vb = try b.create(bytes);
+            defer b.release(vb) catch {};
+            try b.begin();
+            try b.kvConvNormStore(hb, pb, wb, kb, vb, if (dyn) db else null, kv_heads, head_size, taps, 22.627416610717773, 1e-6, prec);
+            try b.commit();
+            if (!std.mem.eql(f32, want_hist, hb.floats()[0..want_hist.len])) return error.MetalMismatch;
+            if (prec == .f32) {
+                worst = @max(worst, try expectNear("kvConvNormStore k f32", kb.floats()[0..kv_width], want_k, 2e-6));
+                worst = @max(worst, try expectNear("kvConvNormStore v f32", vb.floats()[0..kv_width], want_v, 2e-6));
+            } else {
+                const gk = try alloc.alloc(f32, kv_width);
+                defer alloc.free(gk);
+                const gv = try alloc.alloc(f32, kv_width);
+                defer alloc.free(gv);
+                const kh = @as([*]const f16, @ptrCast(@alignCast(kb.host)))[0..kv_width];
+                const vh = @as([*]const f16, @ptrCast(@alignCast(vb.host)))[0..kv_width];
+                for (0..kv_width) |i| {
+                    gk[i] = @floatCast(kh[i]);
+                    gv[i] = @floatCast(vh[i]);
+                }
+                worst = @max(worst, try expectNear("kvConvNormStore k f16", gk, want_k, 1e-3));
+                worst = @max(worst, try expectNear("kvConvNormStore v f16", gv, want_v, 1e-3));
+            }
+        }
+    }
+    // 3. shortConvStepRes: both add and save_state.
+    for ([_]bool{ false, true }) |save_state| {
+        const hist = try alloc.alloc(f32, embedding * (taps - 1));
+        defer alloc.free(hist);
+        fill(random, hist, 1);
+        const inp = try alloc.alloc(f32, embedding);
+        defer alloc.free(inp);
+        fill(random, inp, 2);
+        const w = try alloc.alloc(f32, embedding * taps);
+        defer alloc.free(w);
+        fill(random, w, 0.5);
+        const cur = try alloc.alloc(f32, embedding);
+        defer alloc.free(cur);
+        fill(random, cur, 1.5);
+        const want_hist = try alloc.dupe(f32, hist);
+        defer alloc.free(want_hist);
+        const want_out = try alloc.alloc(f32, embedding);
+        defer alloc.free(want_out);
+        const scratch = try alloc.alloc(f64, embedding);
+        defer alloc.free(scratch);
+        try cpu.recurrent.shortConvolution(inp, w, null, want_hist, want_out, taps, scratch);
+        const want_cur = try alloc.alloc(f32, embedding);
+        defer alloc.free(want_cur);
+        for (0..embedding) |i| want_cur[i] = if (save_state) want_out[i] else cur[i] + want_out[i];
+        const hb = try upload(b, hist);
+        defer b.release(hb) catch {};
+        const ib = try upload(b, inp);
+        defer b.release(ib) catch {};
+        const wb = try upload(b, w);
+        defer b.release(wb) catch {};
+        const cb = try upload(b, cur);
+        defer b.release(cb) catch {};
+        const slot = try b.create(embedding * 4);
+        defer b.release(slot) catch {};
+        try b.begin();
+        try b.shortConvStepRes(hb, ib, wb, cb, if (save_state) slot else null, embedding, taps);
+        try b.commit();
+        if (!std.mem.eql(f32, want_hist, hb.floats()[0..want_hist.len])) return error.MetalMismatch;
+        if (save_state and !std.mem.eql(f32, cur, slot.floats()[0..embedding])) return error.MetalMismatch;
+        worst = @max(worst, try expectNear("shortConvStepRes", cb.floats()[0..embedding], want_cur, 2e-6));
+    }
+    // 4. combineConvAdd: 8 experts, scaled, convolved, added into cur.
+    {
+        const slots = 8;
+        const experts = 16;
+        const rows = try alloc.alloc(f32, slots * embedding);
+        defer alloc.free(rows);
+        fill(random, rows, 1.5);
+        var rw: [slots]f32 = undefined;
+        fill(random, &rw, 0.4);
+        const ids = [slots]u32{ 2, 7, 0, 15, 4, 11, 9, 1 };
+        var scales: [experts]f32 = undefined;
+        for (&scales) |*s| s.* = 0.5 + random.float(f32);
+        const hist = try alloc.alloc(f32, embedding * (taps - 1));
+        defer alloc.free(hist);
+        fill(random, hist, 1);
+        const cw = try alloc.alloc(f32, embedding * taps);
+        defer alloc.free(cw);
+        fill(random, cw, 0.5);
+        const cur = try alloc.alloc(f32, embedding);
+        defer alloc.free(cur);
+        fill(random, cur, 2);
+        const combined = try alloc.alloc(f32, embedding);
+        defer alloc.free(combined);
+        @memset(combined, 0);
+        for (0..slots) |s| {
+            const g = rw[s] * scales[ids[s]];
+            for (0..embedding) |i| combined[i] += g * rows[s * embedding + i];
+        }
+        const want_hist = try alloc.dupe(f32, hist);
+        defer alloc.free(want_hist);
+        const want_conv = try alloc.alloc(f32, embedding);
+        defer alloc.free(want_conv);
+        const scratch = try alloc.alloc(f64, embedding);
+        defer alloc.free(scratch);
+        try cpu.recurrent.shortConvolution(combined, cw, null, want_hist, want_conv, taps, scratch);
+        for (0..embedding) |i| want_conv[i] += cur[i];
+        const rb = try upload(b, rows);
+        defer b.release(rb) catch {};
+        const rwb = try upload(b, &rw);
+        defer b.release(rwb) catch {};
+        const idb = try b.create(slots * 4);
+        defer b.release(idb) catch {};
+        @memcpy(@as([*]u32, @ptrCast(@alignCast(idb.host)))[0..slots], &ids);
+        const scb = try upload(b, &scales);
+        defer b.release(scb) catch {};
+        const hb = try upload(b, hist);
+        defer b.release(hb) catch {};
+        const cwb = try upload(b, cw);
+        defer b.release(cwb) catch {};
+        const cb = try upload(b, cur);
+        defer b.release(cb) catch {};
+        try b.begin();
+        try b.combineConvAdd(rb, rwb, idb, scb, hb, cwb, cb, embedding, slots, embedding, experts, taps);
+        try b.commit();
+        worst = @max(worst, try expectNear("combineConvAdd hist", hb.floats()[0..want_hist.len], want_hist, 2e-6));
+        worst = @max(worst, try expectNear("combineConvAdd", cb.floats()[0..embedding], want_conv, 2e-6));
+    }
+    // 5. depthMixCurNorm (3 queries, 3 separate norms into 3 planes) and rmsNorm3.
+    {
+        const closed = 4;
+        const tokens = 2;
+        const queries = 3;
+        const state_stride = (closed + 2) * embedding;
+        const plane_stride = tokens * embedding;
+        const states = try alloc.alloc(f32, tokens * state_stride);
+        defer alloc.free(states);
+        fill(random, states, 2);
+        const cur = try alloc.alloc(f32, tokens * embedding);
+        defer alloc.free(cur);
+        fill(random, cur, 3);
+        const q = try alloc.alloc(f32, queries * embedding);
+        defer alloc.free(q);
+        fill(random, q, 1);
+        const nw = try alloc.alloc(f32, queries * embedding);
+        defer alloc.free(nw);
+        fill(random, nw, 1.2);
+        const sb = try upload(b, states);
+        defer b.release(sb) catch {};
+        const cb = try upload(b, cur);
+        defer b.release(cb) catch {};
+        const qb = try upload(b, q);
+        defer b.release(qb) catch {};
+        const nwb = try upload(b, nw);
+        defer b.release(nwb) catch {};
+        const out_fused = try b.create(queries * plane_stride * 4);
+        defer b.release(out_fused) catch {};
+        const out_ref_mix = try b.create(tokens * queries * embedding * 4);
+        defer b.release(out_ref_mix) catch {};
+        const out_norm3 = try b.create(queries * plane_stride * 4);
+        defer b.release(out_norm3) catch {};
+        try b.begin();
+        try b.depthMixCurNorm(sb, cb, qb, nwb, out_fused, embedding, closed, queries, tokens, state_stride, embedding, embedding, plane_stride, embedding, 1e-6);
+        try b.depthMixCur(sb, cb, qb, out_ref_mix, embedding, closed, queries, tokens, state_stride, embedding, queries * embedding, 1e-6);
+        try b.rmsNorm3(out_ref_mix, nwb, out_norm3, embedding, tokens, queries * embedding, embedding, embedding, plane_stride, embedding, 1e-6);
+        try b.commit();
+        worst = @max(worst, try expectNear("depthMixCurNorm vs rmsNorm3", out_fused.floats()[0 .. queries * plane_stride], out_norm3.floats()[0 .. queries * plane_stride], 2e-6));
+        // Also check against CPU mix + rmsNorm.
+        const combined = try alloc.alloc(f32, (closed + 1) * embedding);
+        defer alloc.free(combined);
+        const mixed = try alloc.alloc(f32, queries * embedding);
+        defer alloc.free(mixed);
+        const normed = try alloc.alloc(f32, embedding);
+        defer alloc.free(normed);
+        const scratch = try alloc.alloc(f64, 2 * (closed + 1));
+        defer alloc.free(scratch);
+        for (0..tokens) |t| {
+            @memcpy(combined[0 .. closed * embedding], states[t * state_stride ..][0 .. closed * embedding]);
+            @memcpy(combined[closed * embedding ..][0..embedding], cur[t * embedding ..][0..embedding]);
+            try cpu.depth.mix(combined, q, embedding, 1e-6, mixed, scratch);
+            for (0..queries) |j| {
+                try cpu.rmsNorm(mixed[j * embedding ..][0..embedding], normed, 1e-6);
+                for (normed, nw[j * embedding ..][0..embedding]) |*x, wv| x.* *= wv;
+                worst = @max(worst, try expectNear("depthMixCurNorm cpu", out_fused.floats()[j * plane_stride + t * embedding ..][0..embedding], normed, 5e-6));
+            }
+        }
+    }
+    // 6. clipRelativeBias against l2ClipRows + relativeBias.
+    {
+        const rows = 2;
+        const extent = 1024;
+        const rel = try alloc.alloc(f32, rows * heads * 16);
+        defer alloc.free(rel);
+        fill(random, rel, 3);
+        const gains = try alloc.alloc(f32, heads * 16);
+        defer alloc.free(gains);
+        for (gains) |*g| g.* = 0.5 + random.float(f32);
+        const table = try alloc.alloc(f32, extent * 16);
+        defer alloc.free(table);
+        fill(random, table, 0.5);
+        const matrix: cpu.Matrix = .{ .encoding = 0, .rows = extent, .columns = 16, .bytes = std.mem.sliceAsBytes(table) };
+        const rb1 = try upload(b, rel);
+        defer b.release(rb1) catch {};
+        const rb2 = try upload(b, rel);
+        defer b.release(rb2) catch {};
+        const gb = try upload(b, gains);
+        defer b.release(gb) catch {};
+        const wb = try upload(b, table);
+        defer b.release(wb) catch {};
+        const out_fused = try b.create(rows * heads * extent * 4);
+        defer b.release(out_fused) catch {};
+        const out_ref = try b.create(rows * heads * extent * 4);
+        defer b.release(out_ref) catch {};
+        const ls: Backend.LogScale = .{ .position = 12000, .floor = 8192, .alpha = 0.1 };
+        try b.begin();
+        try b.clipRelativeBias(rb1, gb, wb, matrix, out_fused, 8, ls, heads, rows, heads * 16);
+        try b.l2ClipRows(rb2, gb, 8, ls, heads, 16, rows, heads * 16);
+        try b.relativeBias(rb2, wb, matrix, out_ref, rows * heads);
+        try b.commit();
+        worst = @max(worst, try expectNear("clipRelativeBias", out_fused.floats()[0 .. rows * heads * extent], out_ref.floats()[0 .. rows * heads * extent], 2e-6));
+    }
+    return worst;
+}
+
 pub fn check(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
     var prng = std.Random.DefaultPrng.init(0x1c2);
     const random = prng.random();
@@ -422,6 +816,7 @@ pub fn check(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
     const situ = try checkSitu(alloc, b, random);
     const route = try checkRouteBiased(alloc, b, random);
     const bias = try checkRelativeBias(alloc, io, b, random);
+    const fusions = try checkDecodeFusions(alloc, b, random);
     try checkRefusals(b);
-    std.debug.print("Inkling 2 row-wise operations vs the CPU, relative past 1: short convolution (static and dynamic taps, 1 and 5 rows) {e:.3}, the history advanced exactly; l2 clip (gains, log scale) {e:.3}; depth mix (1-32 states) {e:.3} (bounds 2e-6); controller {e:.3} (1e-5); SITU (with expert factors) {e:.3} (2e-5); biased route weights {e:.3}, its choices the CPU's, a NaN row's every slot written; the bias table of 72 heads {e:.3}\n", .{ conv, clip, mix, control, situ, route, bias });
+    std.debug.print("Inkling 2 row-wise operations vs the CPU, relative past 1: short convolution (static and dynamic taps, 1 and 5 rows) {e:.3}, the history advanced exactly; l2 clip (gains, log scale) {e:.3}; depth mix (1-32 states) {e:.3} (bounds 2e-6); controller {e:.3} (1e-5); SITU (with expert factors) {e:.3} (2e-5); biased route weights {e:.3}, its choices the CPU's, a NaN row's every slot written; the bias table of 72 heads {e:.3}; decode fusions {e:.3}\n", .{ conv, clip, mix, control, situ, route, bias, fusions });
 }

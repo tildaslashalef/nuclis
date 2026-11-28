@@ -56,7 +56,13 @@ pub fn matvecExpertsGrouped(self: *Backend, weights: Buffer, tensor: cpu.ExpertM
     if (weights.len < tensor.bytes.len or indices.len < slots * 4 or indices.offset % 4 != 0) return error.InvalidShape;
     if (input.len < ((slots - 1) / in_group * in_stride + tensor.columns) * 4 or output.len < ((slots - 1) * out_stride + tensor.rows) * 4 or output.offset % 4 != 0) return error.InvalidShape;
     const specialized = !self.generic_only and specializedMatvec(tensor.encoding, weights.offset, stride, input.offset) != null;
-    const row_groups = @divCeil(tensor.rows, 16);
+    const kernel: Kernel = if (specialized) switch (tensor.encoding) {
+        40 => if (tensor.columns < 2048) .matvec_experts_nvfp4_8 else .matvec_experts_nvfp4,
+        8 => .matvec_experts_q8_0,
+        else => .matvec_experts,
+    } else .matvec_experts;
+    const rows_per_group: usize = if (kernel == .matvec_experts_nvfp4_8) 32 else 16;
+    const row_groups = @divCeil(tensor.rows, rows_per_group);
     const p: ExpertMatvecParams = .{
         .columns = @intCast(tensor.columns),
         .stride = std.math.cast(u32, stride) orelse return error.InvalidShape,
@@ -73,7 +79,66 @@ pub fn matvecExpertsGrouped(self: *Backend, weights: Buffer, tensor: cpu.ExpertM
     // The bytes that bound the dispatch are the selected experts', read once each;
     // the row label saturates rather than refusing work it only describes.
     const shape: Shape = .{ .encoding = tensor.encoding, .rows = std.math.lossyCast(u32, tensor.rows * slots), .columns = @intCast(tensor.columns), .bytes = @as(u64, per_expert) * slots };
-    try self.dispatch(.matvec_experts, &.{ weights, input, output, indices }, p, @intCast(slots * row_groups), 32 * simdgroups_per_matvec_group, shape);
+    try self.dispatch(kernel, &.{ weights, input, output, indices }, p, @intCast(slots * row_groups), 32 * simdgroups_per_matvec_group, shape);
+}
+
+pub const ExpertSituParams = extern struct { columns: u32, stride: u32, ff: u32, experts: u32, slots: u32, in_stride: u32, out_stride: u32, row_groups: u32, in_group: u32, flags: u32, beta: f32, linear_beta: f32 };
+/// Fused gathered gate-up projection + optional per-expert scale + SITU
+/// activation for NVFP4 (40) and Q8_0 (8) expert tensors. Returns `false`
+/// (nothing recorded) when `generic_only` or alignment/encoding requires the
+/// unfused `matvecExperts` + `situMulRows` path.
+pub fn matvecExpertsSitu(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, indices: Buffer, scales: ?Buffer, slots: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize, beta: f32, linear_beta: f32) !bool {
+    if (self.generic_only or (tensor.encoding != 40 and tensor.encoding != 8)) return false;
+    if (in_group == 0 or in_group > slots or tensor.rows == 0 or tensor.rows % 2 != 0) return error.InvalidShape;
+    const per_expert = tensor.expertBytes() catch return error.InvalidShape;
+    const stride = per_expert / tensor.rows;
+    if (specializedMatvec(tensor.encoding, weights.offset, stride, input.offset) == null) return false;
+    const ff = tensor.rows / 2;
+    if (tensor.columns % 16 != 0 or tensor.rows > std.math.maxInt(u32) / 4 or tensor.experts > std.math.maxInt(u32)) return error.InvalidShape;
+    if (slots == 0 or slots > std.math.maxInt(u16) or out_stride < ff or (in_stride != 0 and in_stride < tensor.columns) or in_stride % 4 != 0) return error.InvalidShape;
+    if (!std.math.isFinite(beta) or beta <= 0 or !std.math.isFinite(linear_beta) or linear_beta <= 0) return error.InvalidShape;
+    if (weights.len < tensor.bytes.len or indices.len < slots * 4 or indices.offset % 4 != 0) return error.InvalidShape;
+    if (input.len < ((slots - 1) / in_group * in_stride + tensor.columns) * 4 or output.len < ((slots - 1) * out_stride + ff) * 4 or output.offset % 4 != 0) return error.InvalidShape;
+    if (scales) |sc| if (sc.len < tensor.experts * 4 or sc.offset % 4 != 0) return error.InvalidShape;
+    const row_groups = @divCeil(ff, 8);
+    const p: ExpertSituParams = .{
+        .columns = @intCast(tensor.columns),
+        .stride = std.math.cast(u32, stride) orelse return error.InvalidShape,
+        .ff = @intCast(ff),
+        .experts = @intCast(tensor.experts),
+        .slots = @intCast(slots),
+        .in_stride = @intCast(in_stride),
+        .out_stride = std.math.cast(u32, out_stride) orelse return error.InvalidShape,
+        .row_groups = @intCast(row_groups),
+        .in_group = @intCast(in_group),
+        .flags = if (scales != null) 1 else 0,
+        .beta = beta,
+        .linear_beta = linear_beta,
+    };
+    const kernel: Kernel = if (tensor.encoding == 40) .matvec_experts_nvfp4_situ else .matvec_experts_q8_0_situ;
+    const shape: Shape = .{ .encoding = tensor.encoding, .rows = std.math.lossyCast(u32, tensor.rows * slots), .columns = @intCast(tensor.columns), .bytes = @as(u64, per_expert) * slots };
+    try self.dispatch(kernel, &.{ weights, input, output, indices, scales orelse input }, p, @intCast(slots * row_groups), 32 * simdgroups_per_matvec_group, shape);
+    return true;
+}
+
+pub const CombineConvAddParams = extern struct { columns: u32, slots: u32, in_stride: u32, experts: u32, taps: u32, flags: u32, root: f32 };
+/// Single-token fused FFN tail: `combineExperts` + static `shortConvolution` +
+/// in-place history shift + residual `add` into `cur`.
+pub fn combineConvAdd(self: *Backend, values: Buffer, weights: Buffer, indices: Buffer, scales: ?Buffer, history: Buffer, conv_weights: Buffer, cur: Buffer, columns: usize, slots: usize, in_stride: usize, experts: usize, taps: usize) !void {
+    if (columns == 0 or slots == 0 or experts == 0 or in_stride < columns or taps < 2 or taps > 32) return error.InvalidShape;
+    if (values.len < ((slots - 1) * in_stride + columns) * 4 or weights.len < slots * 4 or indices.len < slots * 4 or indices.offset % 4 != 0) return error.InvalidShape;
+    if (history.len < columns * (taps - 1) * 4 or conv_weights.len < columns * taps * 4 or cur.len < columns * 4) return error.InvalidShape;
+    if (scales) |sc| if (sc.len < experts * 4) return error.InvalidShape;
+    const p: CombineConvAddParams = .{
+        .columns = @intCast(columns),
+        .slots = @intCast(slots),
+        .in_stride = @intCast(in_stride),
+        .experts = @intCast(experts),
+        .taps = @intCast(taps),
+        .flags = if (scales != null) 1 else 0,
+        .root = @floatCast(@sqrt(@as(f64, @floatFromInt(taps + 1)))),
+    };
+    try self.dispatch(.combine_conv_add, &.{ values, weights, indices, scales orelse weights, history, conv_weights, cur }, p, perElement(columns), 256, .{});
 }
 
 pub const CombineParams = extern struct { columns: u32, slots: u32, rows: u32, in_stride: u32, out_stride: u32, experts: u32, flags: u32 };
@@ -234,5 +299,9 @@ pub fn routeBiased(self: *Backend, logits: Buffer, bias: Buffer, experts: usize,
     if (experts == 0 or experts > route_max_experts or k == 0 or k > experts or k > route_max_k or rows == 0 or in_stride < experts or !std.math.isFinite(scale)) return error.InvalidShape;
     if (logits.len < ((rows - 1) * in_stride + experts) * 4 or bias.len < experts * 4 or indices.len < rows * k * 4 or weights.len < rows * k * 4 or indices.offset % 4 != 0 or weights.offset % 4 != 0) return error.InvalidShape;
     const p: RouteBiasedParams = .{ .experts = @intCast(experts), .k = @intCast(k), .rows = @intCast(rows), .in_stride = @intCast(in_stride), .scale = scale };
+    if (!self.generic_only and experts <= 128 and k <= 16) {
+        try self.dispatch(.route_biased_128, &.{ logits, bias, indices, weights }, p, @intCast(rows), 32, .{});
+        return;
+    }
     try self.dispatch(.route_biased, &.{ logits, bias, indices, weights }, p, @intCast(rows), 256, .{});
 }

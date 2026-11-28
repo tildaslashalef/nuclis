@@ -2676,10 +2676,24 @@ fn checkSegments(alloc: std.mem.Allocator) !void {
     try b.matvecSegments(&.{s}, input, .plain);
     try b.commit();
     for (s.output.floats()[0..rows], expected.floats()[0..rows]) |got, want| if (got != want) return error.MergedAlignmentMismatch;
+    // Plain mode accepts non-16-multiple row counts (e.g. 24-row sink projections).
+    {
+        var tail = s;
+        const row_stride = s.matrix.bytes.len / s.matrix.rows;
+        tail.matrix.rows = 24;
+        tail.matrix.bytes = s.matrix.bytes[0 .. 24 * row_stride];
+        tail.weights = s.weights.slice(0, tail.matrix.bytes.len);
+        try b.begin();
+        try b.matvec(tail.weights, tail.matrix, input, expected.slice(0, 24 * 4));
+        try b.matvecSegments(&.{tail}, input, .plain);
+        try b.commit();
+        for (tail.output.floats()[0..24], expected.floats()[0..24]) |got, want| if (got != want) return error.MergedMatvecMismatch;
+    }
     // Rejections happen before recording work, so no begin/commit is required.
     var bad = s;
     bad.matrix.rows = 40;
-    try std.testing.expectError(error.InvalidShape, b.matvecSegments(&.{bad}, input, .plain));
+    bad.matrix.bytes = s.matrix.bytes[0 .. 40 * (s.matrix.bytes.len / s.matrix.rows)];
+    try std.testing.expectError(error.InvalidShape, b.matvecSegments(&.{ bad, bad }, input, .silu_mul_pair));
     try std.testing.expectError(error.InvalidShape, b.matvecSegments(&.{ s, s }, input, .plain));
     try std.testing.expectError(error.InvalidShape, b.matvecSegments(&.{s}, input, .silu_mul_pair));
     try std.testing.expectError(error.InvalidShape, b.matvecSegments(&.{s}, input, .gelu_mul_pair));
@@ -4826,7 +4840,10 @@ pub fn main(init: std.process.Init) !void {
         if (Backend.specializedMatvec(8, 0, 72 * 34, 0) != .matvec_q8_0 or Backend.specializedMatvec(8, 1, 72 * 34, 0) != null) return error.AlignmentRuleMismatch;
         // Its tiles: the fragment tile to `small_chunk_tokens`, the generic one to 32, then 64×64.
         if (Backend.specializedTile(8, 0, 72 * 34, 8) != .matmul_q8_0_f2 or Backend.specializedTile(8, 0, 72 * 34, 32) != null or Backend.specializedTile(8, 0, 72 * 34, 256) != .matmul_q8_0) return error.AlignmentRuleMismatch;
-        for ([_]u32{ 0, 1, 20, 30 }) |encoding| if (Backend.specializedMatvec(encoding, 0, 4096, 0) != null or Backend.specializedMatmul(encoding, 0, 4096, 64) != null) return error.GenericEncodingSpecialized;
+        // F32 (16-byte) and BF16 (8-byte) have specialized matvecs and no specialized matmul tiles.
+        if (Backend.specializedMatvec(0, 0, 4096, 0) != .matvec_f32 or Backend.specializedMatvec(0, 8, 4096, 0) != null or Backend.specializedMatmul(0, 0, 4096, 64) != null) return error.AlignmentRuleMismatch;
+        if (Backend.specializedMatvec(30, 0, 4096, 0) != .matvec_bf16 or Backend.specializedMatvec(30, 4, 4096, 0) != null or Backend.specializedMatmul(30, 0, 4096, 64) != null) return error.AlignmentRuleMismatch;
+        for ([_]u32{ 1, 20 }) |encoding| if (Backend.specializedMatvec(encoding, 0, 4096, 0) != null or Backend.specializedMatmul(encoding, 0, 4096, 64) != null) return error.GenericEncodingSpecialized;
         // A misaligned weight slice still computes correctly through the fallback:
         // the same Q4_K matrix copied 8 bytes into a larger buffer.
         {
@@ -5911,6 +5928,64 @@ pub fn main(init: std.process.Init) !void {
         if (b.topk(logits, 248320, 0, temperature, scratch)) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
         if (b.topk(logits, 248320, k, 0, scratch)) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
         if (b.topk(logits, k - 1, k, temperature, scratch)) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
+
+        // Batched top-k over 4 rows (including massive ties > 2048 that exercise
+        // the radix fallback, and -0.0 / +0.0 tie-breaking by lowest index) and k=1.
+        {
+            const batch_rows: usize = 4;
+            const batch_n: usize = 16384;
+            const batch_logits = try b.create(batch_rows * batch_n * 4);
+            const batch_scratch = try b.topkBatchBuffers(k, batch_rows);
+            // Row 0: normal random; Row 1: 8000 identical 12.5f + 10 higher (fallback);
+            // Row 2: all -0.0f / +0.0f alternating (canonicalized zero tie-breaking);
+            // Row 3: tight cluster 10.0 + tiny perturbation (fallback with distinct values).
+            const bl = batch_logits.floats();
+            for (0..batch_n) |i| bl[i] = random.floatNorm(f32) * 3;
+            for (0..batch_n) |i| bl[batch_n + i] = if (i % 2 == 0) 12.5 else -1.0;
+            for (0..10) |j| bl[batch_n + 500 + j * 137] = 15.0 + @as(f32, @floatFromInt(j)) * 0.25;
+            for (0..batch_n) |i| bl[2 * batch_n + i] = if (i % 2 == 0) -0.0 else 0.0;
+            for (0..batch_n) |i| bl[3 * batch_n + i] = 10.0 + @as(f32, @floatFromInt(i % 4096)) * 1e-6;
+            try b.begin();
+            try b.topkBatch(batch_logits, batch_n, batch_n, batch_rows, k, temperature, batch_scratch);
+            try b.commit();
+            const row_sorted = try alloc.alloc(inference.sampling.Candidate, batch_n);
+            defer alloc.free(row_sorted);
+            const batch_ids = @as([*]const u32, @ptrCast(@alignCast(batch_scratch.indices.host)));
+            const batch_vals = batch_scratch.values.floats();
+            for (0..batch_rows) |r| {
+                for (row_sorted, bl[r * batch_n ..][0..batch_n], 0..) |*c, v, i| c.* = .{ .id = @intCast(i), .weight = v };
+                std.mem.sort(inference.sampling.Candidate, row_sorted, {}, struct {
+                    fn less(_: void, lhs: inference.sampling.Candidate, rhs: inference.sampling.Candidate) bool {
+                        return lhs.weight > rhs.weight or (lhs.weight == rhs.weight and lhs.id < rhs.id);
+                    }
+                }.less);
+                for (0..k) |i| {
+                    const got_id = batch_ids[r * k + i];
+                    const got_val = batch_vals[r * k + i];
+                    if (got_id != row_sorted[i].id or got_val != @as(f32, @floatCast(row_sorted[i].weight))) {
+                        std.debug.print("batched top-k row {d} entry {d}: got ({d}, {d}) want ({d}, {d})\n", .{ r, i, got_id, got_val, row_sorted[i].id, row_sorted[i].weight });
+                        return error.MetalTopKMismatch;
+                    }
+                }
+            }
+            // k == 1 path (used by drafters) with a NaN element.
+            bl[1234] = std.math.nan(f32);
+            const k1_scratch = try b.topkBuffers(1);
+            try b.begin();
+            try b.topk(batch_logits, batch_n, 1, temperature, k1_scratch);
+            try b.commit();
+            var k1_max: f32 = -std.math.inf(f32);
+            var k1_idx: u32 = 0xffffffff;
+            for (bl[0..batch_n], 0..) |v, i| if (!std.math.isNan(v) and (v > k1_max or (v == k1_max and i < k1_idx))) {
+                k1_max = v;
+                k1_idx = @intCast(i);
+            };
+            const k1_got_idx = @as(*const u32, @ptrCast(@alignCast(k1_scratch.indices.host))).*;
+            if (k1_got_idx != k1_idx or k1_scratch.values.floats()[0] != k1_max) return error.MetalTopKMismatch;
+            var k1_flagged = false;
+            for (@as([*]const u32, @ptrCast(@alignCast(k1_scratch.flags.host)))[0..Backend.topk_partials]) |f| k1_flagged = k1_flagged or f != 0;
+            if (!k1_flagged) return error.MetalTopKFlagMismatch;
+        }
     }
 
     // 9c. The history penalties on the device: the kernel's vector equals

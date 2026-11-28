@@ -54,14 +54,20 @@ pub const Created = struct {
     /// `Backend.topkBuffers`' six buffers for `k` entries, each recorded as
     /// it is made, so a failure part way leaks none.
     pub fn topk(self: *Created, k: usize) !Backend.TopKBuffers {
+        return self.topkBatch(k, 1);
+    }
+
+    /// `Backend.topkBatchBuffers`' six buffers for `rows` parallel rows of `k`
+    /// entries, each recorded as it is made.
+    pub fn topkBatch(self: *Created, k: usize, rows: usize) !Backend.TopKBuffers {
         const partials = Backend.topk_partials;
         return .{
-            .partial_values = try self.create(partials * k * 4),
-            .partial_indices = try self.create(partials * k * 4),
-            .values = try self.create(k * 4),
-            .indices = try self.create(k * 4),
-            .sums = try self.create(partials * 4),
-            .flags = try self.create(partials * 4),
+            .partial_values = try self.create(Backend.topkPartialValuesBytes(k, rows)),
+            .partial_indices = try self.create(Backend.topkPartialIndicesBytes(k, rows)),
+            .values = try self.create(rows * k * 4),
+            .indices = try self.create(rows * k * 4),
+            .sums = try self.create(rows * partials * 4),
+            .flags = try self.create(rows * partials * 4),
         };
     }
 };

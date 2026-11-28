@@ -549,3 +549,49 @@ verdict carries 3 drafts and the stop `chain_min 0.4` for a session that
 turns drafting on, and no `max_depth` (greedy stays above 1.00× at 16,384
 in the Metal drafter's section). Not measured: τ 0.4 under sampling, and
 the agent's task list with drafting on.
+
+## Decode kernel, top-k, controller, and dispatch pass (2026-11-28)
+
+M4 Pro, 48 GB; `ReleaseSafe`, Metal, F16 cache, context 32,768; interleaved
+5-pair A/B (`make speed` and sampled sibling, `fc3a590` saved base vs this
+change, nothing else on the GPU), `prompt-{512,4096}.json` from
+`tests/fixtures/run-2026-11-27-inkling2/`, 32 decode tokens / 16 verify
+batches, prefixes restored from `.zig-cache/speed/prefix`.
+
+| Workload | `fc3a590` | After | Change | Pairs |
+| --- | ---: | ---: | ---: | --- |
+| 512 decode, greedy (off) | 32.33 tok/s | 39.21 tok/s | +21.30 % | +20.86 to +21.35 % |
+| 512 decode, `T=1` (off) | 31.80 tok/s | 39.02 tok/s | +22.69 % | +22.27 to +22.83 % |
+| 4,096 decode, greedy (off) | 30.21 tok/s | 36.16 tok/s | +19.69 % | +19.60 to +19.76 % |
+| 512 verify `R=4`, `a=1`, greedy | 72.28 ms | 65.61 ms | −6.67 ms (+9.23 %) | +8.94 to +9.65 % |
+| 4,096 verify `R=4`, `a=1`, greedy | 79.06 ms | 72.38 ms | −6.68 ms (+8.45 %) | +8.06 to +8.84 % |
+| 512 verify `R=4`, `a=1`, `T=1` (total) | 80.05 ms | 72.05 ms | −8.00 ms (+10.00 %) | +9.55 to +10.88 % |
+| 512 verify `R=4`, `a=1`, `T=1` (verify only) | 69.93 ms | 62.37 ms | −7.56 ms (+10.81 %) | +10.65 to +10.89 % |
+
+- **Sampling parity and agreement.** Sampled `T=1` decode sits within 0.5 %
+  of greedy (39.02 vs 39.21 tok/s; unprofiled GPU busy time 24.98 vs 24.96 ms,
+  host gap 0.48 ms). `generate --max-tokens 32 --json` matches `fc3a590`
+  token-for-token on both greedy (`T=0`) and sampled (`T=1 --seed 1`).
+- **Profile breakdown (`--profile`, 512 decode).** Dispatches per decode step
+  fell from 2,492 to 1,073 (−56.9 %); attributed GPU time is 25.3 ms/step
+  (24.8 ms command-buffer time), with 67.5 % in matrix kernels (17.10 ms),
+  15.9 % other (4.02 ms), 12.3 % attention (3.12 ms; `attention_heads_f16_128_biased`
+  alone is 2.77 ms at 37.5 GB/s), 4.3 % norms (1.08 ms), and 0.1 % selection
+  (0.016 ms greedy; 0.043 ms at `T=1`, down from 0.471 ms). Loop controller
+  kernels fell from 12.34 ms (480 dispatches) to 1.98 ms (144 dispatches).
+- **Kept vs dropped.** Kept: 10-bit radix-histogram batched `nu_topk` (4
+  passes, 1-pass `k=1` fast path, contiguous verify batch), specialized
+  F32/BF16 matvecs (`_r1` for `rows <= 128`), fused/batched 3-module loop
+  controller over a single wrapped `LoopSpan`, dedicated NVFP4/Q8_0 expert
+  decode kernels (32 lanes/row on `columns >= 2048`, 8 lanes/row on
+  `columns < 2048`), fused expert gate-up + SITU (+0.4 % decode, +0.3 %
+  verify over unfused), fused FFN tail `combine_conv_add`, fused K/V
+  `kv_conv_norm_store`, fused `short_conv_step_res`, `depth_mix_cur` /
+  `depth_mix_cur_norm`, `rmsnorm3`, `clip_relative_bias` (1 head per 256-thread
+  group; an earlier 24-head-loop 32-thread variant took 1.01 ms vs 0.48 ms),
+  1-SIMD-group `route_biased_128`, merged `q+gate+rel+sink` / `k+v` /
+  `k+dk` / `v+dv` projections, pre-resolved plan weights, and flat C-array
+  ObjC bridge. Dropped: 8-lanes/row NVFP4 on `gate_up` (`columns = 2304`,
+  regressed 245.8 → 219.3 GB/s); double-buffered `nu_embed` (unneeded with
+  host gap already at 0.48 ms). Every new and touched pipeline reports
+  `MAX THREADS = 1024` under `nuclis bench --kernel-stats`.

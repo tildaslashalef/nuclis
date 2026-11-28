@@ -24,10 +24,17 @@ typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
-    NSMutableArray<id<MTLComputePipelineState>> * pipelines;
-    NSMutableArray<id<MTLBuffer>> * buffers;
+    id<MTLComputePipelineState> * pipelines;
+    uint32_t * max_threads;
+    uint32_t pipeline_count;
+    uint32_t pipeline_cap;
+    id<MTLBuffer> * buffers;
+    size_t * buffer_lengths;
+    uint32_t buffer_count;
+    uint32_t buffer_cap;
     id<MTLCommandBuffer> command;
     id<MTLComputeCommandEncoder> encoder; // nil while profiling: one encoder per dispatch
+    uint32_t last_pipeline; // cached pipeline id in `encoder`; UINT32_MAX when unset
     double gpu_seconds; // accumulated GPU busy time of completed command buffers
     uint32_t dispatches; // recorded in the current command buffer
     // Profiling state; `samples` is nil when profiling is off.
@@ -50,12 +57,41 @@ static void message(char * error, size_t capacity, NSString * text) {
     if (capacity) snprintf(error, capacity, "%s", text.UTF8String ?: "Metal failure");
 }
 
+static int ensurePipelines(NuMetal * m) {
+    if (m->pipeline_count < m->pipeline_cap) return 0;
+    uint32_t cap = m->pipeline_cap ? m->pipeline_cap * 2u : 64u;
+    if (cap <= m->pipeline_cap) return 1;
+    id<MTLComputePipelineState> * p = realloc(m->pipelines, (size_t)cap * sizeof(*p));
+    if (!p) return 1;
+    m->pipelines = p;
+    uint32_t * mt = realloc(m->max_threads, (size_t)cap * sizeof(*mt));
+    if (!mt) return 1;
+    m->max_threads = mt;
+    m->pipeline_cap = cap;
+    return 0;
+}
+
+static int ensureBuffers(NuMetal * m) {
+    if (m->buffer_count < m->buffer_cap) return 0;
+    uint32_t cap = m->buffer_cap ? m->buffer_cap * 2u : 256u;
+    if (cap <= m->buffer_cap) return 1;
+    id<MTLBuffer> * b = realloc(m->buffers, (size_t)cap * sizeof(*b));
+    if (!b) return 1;
+    m->buffers = b;
+    size_t * lens = realloc(m->buffer_lengths, (size_t)cap * sizeof(*lens));
+    if (!lens) return 1;
+    m->buffer_lengths = lens;
+    m->buffer_cap = cap;
+    return 0;
+}
+
 // Ends and releases an open command buffer without committing it. An open
 // buffer is never committed (commit clears `command` first), and waiting on
 // an uncommitted buffer never returns, so dropping it is the only release.
 static void discardCommand(NuMetal * m) {
     if (m->encoder) { [m->encoder endEncoding]; [m->encoder release]; m->encoder = nil; }
     if (m->command) { [m->command release]; m->command = nil; }
+    m->last_pipeline = UINT32_MAX;
     m->dispatches = 0;
     m->sampled = 0;
 }
@@ -66,7 +102,11 @@ void nu_metal_destroy(void * opaque) {
     discardCommand(m);
     if (m->capturing) [[MTLCaptureManager sharedCaptureManager] stopCapture];
     [m->samples release]; free(m->durations);
-    [m->buffers release]; [m->pipelines release]; [m->library release];
+    for (uint32_t i = 0; i < m->buffer_count; ++i) if (m->buffers[i]) [m->buffers[i] release];
+    free(m->buffers); free(m->buffer_lengths);
+    for (uint32_t i = 0; i < m->pipeline_count; ++i) if (m->pipelines[i]) [m->pipelines[i] release];
+    free(m->pipelines); free(m->max_threads);
+    [m->library release];
     [m->queue release]; [m->device release];
     free(m);
 }
@@ -75,6 +115,7 @@ void * nu_metal_create(const char * source, size_t length, char * error, size_t 
     @autoreleasepool {
         NuMetal * m = calloc(1, sizeof(*m));
         if (!m) { message(error, capacity, @"Host allocation failed"); return NULL; }
+        m->last_pipeline = UINT32_MAX;
         m->device = MTLCreateSystemDefaultDevice();
         if (!m->device) { message(error, capacity, @"Metal device unavailable"); nu_metal_destroy(m); return NULL; }
         m->queue = [m->device newCommandQueue];
@@ -84,9 +125,7 @@ void * nu_metal_create(const char * source, size_t length, char * error, size_t 
         NSError * failure = nil;
         m->library = [m->device newLibraryWithSource:text options:options error:&failure];
         [text release]; [options release];
-        m->pipelines = [NSMutableArray new];
-        m->buffers = [NSMutableArray new];
-        if (!m->queue || !m->library || !m->pipelines || !m->buffers) {
+        if (!m->queue || !m->library) {
             message(error, capacity, failure.localizedDescription ?: @"Metal preparation failed");
             nu_metal_destroy(m); return NULL;
         }
@@ -98,14 +137,19 @@ void * nu_metal_create(const char * source, size_t length, char * error, size_t 
 int nu_metal_pipeline(void * opaque, const char * name, uint32_t * out_id, char * error, size_t capacity) {
     @autoreleasepool {
         NuMetal * m = opaque;
+        if (m->pipeline_count >= UINT32_MAX || ensurePipelines(m) != 0) {
+            message(error, capacity, @"pipeline table allocation failed"); return 1;
+        }
         id<MTLFunction> function = [m->library newFunctionWithName:[NSString stringWithUTF8String:name]];
         if (!function) { message(error, capacity, [NSString stringWithFormat:@"missing kernel %s", name]); return 1; }
         NSError * failure = nil;
         id<MTLComputePipelineState> pipeline = [m->device newComputePipelineStateWithFunction:function error:&failure];
         [function release];
         if (!pipeline) { message(error, capacity, failure.localizedDescription ?: @"pipeline creation failed"); return 1; }
-        *out_id = (uint32_t)m->pipelines.count;
-        [m->pipelines addObject:pipeline]; [pipeline release];
+        uint32_t id = m->pipeline_count++;
+        m->pipelines[id] = pipeline; // retained by newComputePipelineStateWithFunction
+        m->max_threads[id] = (uint32_t)pipeline.maxTotalThreadsPerThreadgroup;
+        *out_id = id;
         return 0;
     }
 }
@@ -115,9 +159,9 @@ int nu_metal_pipeline(void * opaque, const char * name, uint32_t * out_id, char 
 // out[1] its SIMD width, out[2] its static threadgroup memory in bytes.
 int nu_metal_pipeline_stats(void * opaque, uint32_t index, uint32_t * out) {
     NuMetal * m = opaque;
-    if (index >= m->pipelines.count) return 1;
+    if (index >= m->pipeline_count) return 1;
     id<MTLComputePipelineState> state = m->pipelines[index];
-    out[0] = (uint32_t)state.maxTotalThreadsPerThreadgroup;
+    out[0] = m->max_threads[index];
     out[1] = (uint32_t)state.threadExecutionWidth;
     out[2] = (uint32_t)state.staticThreadgroupMemoryLength;
     return 0;
@@ -127,12 +171,15 @@ int nu_metal_pipeline_stats(void * opaque, uint32_t index, uint32_t * out) {
 int nu_metal_buffer_create(void * opaque, size_t length, uint32_t * out_id) {
     @autoreleasepool {
         NuMetal * m = opaque;
-        if (length == 0 || length > m->device.maxBufferLength || m->buffers.count >= UINT32_MAX) return 1;
+        if (length == 0 || length > m->device.maxBufferLength || m->buffer_count >= UINT32_MAX) return 1;
+        if (ensureBuffers(m) != 0) return 1;
         id<MTLBuffer> buffer = [m->device newBufferWithLength:length options:MTLResourceStorageModeShared];
         if (!buffer) return 1;
         memset(buffer.contents, 0, length);
-        *out_id = (uint32_t)m->buffers.count;
-        [m->buffers addObject:buffer]; [buffer release];
+        uint32_t id = m->buffer_count++;
+        m->buffers[id] = buffer; // retained by newBufferWithLength
+        m->buffer_lengths[id] = buffer.length;
+        *out_id = id;
         return 0;
     }
 }
@@ -147,22 +194,21 @@ int nu_metal_buffer_wrap(void * opaque, const void * bytes, size_t length, uint3
         *offset = (uintptr_t)bytes - base;
         if (length > SIZE_MAX - *offset - (page - 1)) return 1;
         size_t size = (length + *offset + page - 1) & ~(page - 1);
-        if (size > m->device.maxBufferLength || m->buffers.count >= UINT32_MAX) return 1;
+        if (size > m->device.maxBufferLength || m->buffer_count >= UINT32_MAX) return 1;
+        if (ensureBuffers(m) != 0) return 1;
         id<MTLBuffer> buffer = [m->device newBufferWithBytesNoCopy:(void *)base length:size options:MTLResourceStorageModeShared deallocator:nil];
         if (!buffer) return 1;
-        *out_id = (uint32_t)m->buffers.count;
-        [m->buffers addObject:buffer]; [buffer release];
+        uint32_t id = m->buffer_count++;
+        m->buffers[id] = buffer; // retained by newBufferWithBytesNoCopy
+        m->buffer_lengths[id] = buffer.length;
+        *out_id = id;
         return 0;
     }
 }
 
-static bool released(NuMetal * m, uint32_t index) {
-    return [(id)m->buffers[index] isKindOfClass:[NSNull class]];
-}
-
 void * nu_metal_buffer_contents(void * opaque, uint32_t index) {
     NuMetal * m = opaque;
-    if (index >= m->buffers.count || released(m, index)) return NULL;
+    if (index >= m->buffer_count || !m->buffers[index]) return NULL;
     return m->buffers[index].contents;
 }
 
@@ -172,8 +218,10 @@ void * nu_metal_buffer_contents(void * opaque, uint32_t index) {
 // after the last commit that used it (commit waits, so any time between).
 int nu_metal_buffer_release(void * opaque, uint32_t index) {
     NuMetal * m = opaque;
-    if (m->command || index >= m->buffers.count || released(m, index)) return 1;
-    [m->buffers replaceObjectAtIndex:index withObject:(id)[NSNull null]];
+    if (m->command || index >= m->buffer_count || !m->buffers[index]) return 1;
+    [m->buffers[index] release];
+    m->buffers[index] = nil;
+    m->buffer_lengths[index] = 0;
     return 0;
 }
 
@@ -190,6 +238,7 @@ int nu_metal_begin(void * opaque) {
             m->encoder = [[m->command computeCommandEncoder] retain];
             if (!m->encoder) { [m->command release]; m->command = nil; return 1; }
         }
+        m->last_pipeline = UINT32_MAX;
         m->dispatches = 0;
         m->sampled = 0;
         return 0;
@@ -221,29 +270,45 @@ static id<MTLComputeCommandEncoder> profiledEncoder(NuMetal * m) {
 }
 
 // Records one kernel: buffers at indices 0..count-1, constants at index 7.
+// Non-profiling fast path avoids @autoreleasepool, NSMutableArray indexing,
+// redundant setComputePipelineState, and per-binding Obj-C message sends.
 int nu_metal_dispatch(void * opaque, uint32_t pipeline, const NuBinding * bindings, uint32_t count,
                       const void * constants, size_t constants_length,
                       uint32_t groups_x, uint32_t groups_y, uint32_t threads_x, uint32_t threads_y) {
-    @autoreleasepool {
-        NuMetal * m = opaque;
-        if (!m->command || (!m->encoder && !m->samples)) return 1;
-        if (pipeline >= m->pipelines.count || count > 7 || constants_length > 4096) return 1;
-        if (groups_x == 0 || groups_y == 0 || threads_x == 0 || threads_y == 0) return 1;
-        id<MTLComputePipelineState> state = m->pipelines[pipeline];
-        if (threads_x * threads_y > state.maxTotalThreadsPerThreadgroup) return 1;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (bindings[i].buffer >= m->buffers.count || released(m, bindings[i].buffer)) return 1;
-            id<MTLBuffer> buffer = m->buffers[bindings[i].buffer];
-            if (bindings[i].offset >= buffer.length) return 1;
+    NuMetal * m = opaque;
+    if (!m->command || (!m->encoder && !m->samples)) return 1;
+    if (pipeline >= m->pipeline_count || count > 7 || constants_length > 4096) return 1;
+    if (groups_x == 0 || groups_y == 0 || threads_x == 0 || threads_y == 0) return 1;
+    if (threads_x * threads_y > m->max_threads[pipeline]) return 1;
+    id<MTLBuffer> bufs[7];
+    NSUInteger offs[7];
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t bid = bindings[i].buffer;
+        if (bid >= m->buffer_count || !m->buffers[bid] || bindings[i].offset >= m->buffer_lengths[bid]) return 1;
+        bufs[i] = m->buffers[bid];
+        offs[i] = bindings[i].offset;
+    }
+    id<MTLComputePipelineState> state = m->pipelines[pipeline];
+    if (m->encoder) {
+        id<MTLComputeCommandEncoder> encoder = m->encoder;
+        if (pipeline != m->last_pipeline) {
+            [encoder setComputePipelineState:state];
+            m->last_pipeline = pipeline;
         }
-        id<MTLComputeCommandEncoder> encoder = m->encoder ?: profiledEncoder(m);
-        if (!encoder) return 1;
-        [encoder setComputePipelineState:state];
-        for (uint32_t i = 0; i < count; ++i)
-            [encoder setBuffer:m->buffers[bindings[i].buffer] offset:bindings[i].offset atIndex:i];
+        if (count) [encoder setBuffers:bufs offsets:offs withRange:NSMakeRange(0, count)];
         if (constants_length) [encoder setBytes:constants length:constants_length atIndex:7];
         [encoder dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, 1) threadsPerThreadgroup:MTLSizeMake(threads_x, threads_y, 1)];
-        if (!m->encoder) [encoder endEncoding];
+        m->dispatches += 1;
+        return 0;
+    }
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = profiledEncoder(m);
+        if (!encoder) return 1;
+        [encoder setComputePipelineState:state];
+        if (count) [encoder setBuffers:bufs offsets:offs withRange:NSMakeRange(0, count)];
+        if (constants_length) [encoder setBytes:constants length:constants_length atIndex:7];
+        [encoder dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, 1) threadsPerThreadgroup:MTLSizeMake(threads_x, threads_y, 1)];
+        [encoder endEncoding];
         m->dispatches += 1;
         return 0;
     }

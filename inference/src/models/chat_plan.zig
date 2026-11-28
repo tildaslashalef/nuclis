@@ -40,7 +40,7 @@ pub fn Readout(comptime vocabulary: usize, comptime verify_rows: usize) type {
         verify: bool,
         verify_logits: Buffer,
         verify_argmax: Buffer,
-        topk_rows: [verify_rows]TopKBuffers,
+        topk_batch: TopKBuffers,
 
         /// Creates every buffer through `created`, the verify scratch only
         /// when `verify`.
@@ -51,7 +51,7 @@ pub fn Readout(comptime vocabulary: usize, comptime verify_rows: usize) type {
             if (verify) {
                 self.verify_logits = try created.create(metal.Backend.matmulPadded(verify_rows) * vocabulary * 4);
                 self.verify_argmax = try created.create(verify_rows * 4);
-                for (&self.topk_rows) |*scratch| scratch.* = try created.topk(sampling.TopK.capacity);
+                self.topk_batch = try created.topkBatch(sampling.TopK.capacity, verify_rows);
             } else {
                 self.verify_logits = try created.create(4);
                 self.verify_argmax = try created.create(4);
@@ -127,21 +127,53 @@ pub fn Readout(comptime vocabulary: usize, comptime verify_rows: usize) type {
             for (out) |v| if (!std.math.isFinite(v)) return error.NonFiniteResult;
         }
 
-        /// One verify row's partial top-k readback from its own scratch set.
+        /// Records top-k selection for `tops.len` verify rows in `verify_logits`.
+        /// When all rows share one temperature (the standard speculative loop),
+        /// dispatches all rows in parallel across grid-Y; otherwise runs per row.
+        pub fn selectVerifyTopK(self: *Self, b: *metal.Backend, tops: []const sampling.TopK) !void {
+            if (tops.len == 0) return;
+            const k = sampling.TopK.capacity;
+            var same_temp = true;
+            for (tops[1..]) |top| if (top.temperature != tops[0].temperature) {
+                same_temp = false;
+                break;
+            };
+            if (same_temp) {
+                return b.topkBatch(self.verify_logits, vocabulary, vocabulary, tops.len, k, tops[0].temperature, self.topk_batch);
+            }
+            const pv_bytes = metal.Backend.topkPartialValuesBytes(k, 1);
+            const pi_bytes = metal.Backend.topkPartialIndicesBytes(k, 1);
+            const p_bytes = metal.Backend.topk_partials * 4;
+            for (tops, 0..) |top, i| {
+                const row_scratch: TopKBuffers = .{
+                    .partial_values = self.topk_batch.partial_values.slice(i * pv_bytes, pv_bytes),
+                    .partial_indices = self.topk_batch.partial_indices.slice(i * pi_bytes, pi_bytes),
+                    .values = self.topk_batch.values.slice(i * k * 4, k * 4),
+                    .indices = self.topk_batch.indices.slice(i * k * 4, k * 4),
+                    .sums = self.topk_batch.sums.slice(i * p_bytes, p_bytes),
+                    .flags = self.topk_batch.flags.slice(i * p_bytes, p_bytes),
+                };
+                try b.topk(self.verify_logits.slice(i * vocabulary * 4, vocabulary * 4), vocabulary, k, top.temperature, row_scratch);
+            }
+        }
+
+        /// One verify row's partial top-k readback from `topk_batch`.
         /// The values are the raw logits (the penalties, when active, are the
         /// sampler's on the host and `selectFromHistory` checks the bound).
         pub fn readVerifyTopK(self: *Self, row: usize, top: *sampling.TopK) !void {
-            const scratch = self.topk_rows[row];
-            const ids = @as([*]const u32, @ptrCast(@alignCast(scratch.indices.host)))[0..sampling.TopK.capacity];
+            const k = sampling.TopK.capacity;
+            const partials = metal.Backend.topk_partials;
+            const scratch = self.topk_batch;
+            const ids = @as([*]const u32, @ptrCast(@alignCast(scratch.indices.host)))[row * k ..][0..k];
             for (ids) |id| if (id >= vocabulary) return error.NonFiniteResult;
             @memcpy(top.ids[0..], ids);
-            @memcpy(top.values[0..], scratch.values.floats()[0..sampling.TopK.capacity]);
-            top.count = sampling.TopK.capacity;
+            @memcpy(top.values[0..], scratch.values.floats()[row * k ..][0..k]);
+            top.count = k;
             var total: f64 = 0;
-            for (scratch.sums.floats()[0..metal.Backend.topk_partials]) |partial| total += partial;
+            for (scratch.sums.floats()[row * partials ..][0..partials]) |partial| total += partial;
             top.total = total;
             top.finite = true;
-            for (@as([*]const u32, @ptrCast(@alignCast(scratch.flags.host)))[0..metal.Backend.topk_partials]) |flag| if (flag != 0) {
+            for (@as([*]const u32, @ptrCast(@alignCast(scratch.flags.host)))[row * partials ..][0..partials]) |flag| if (flag != 0) {
                 top.finite = false;
             };
             top.penalized = false;

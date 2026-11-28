@@ -113,8 +113,8 @@ fn matmulImpl(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer
 /// matmul tile, so each picker below answers null for its own gaps.
 pub fn blockAligned(encoding: u32, weight_offset: usize, stride: usize) bool {
     const alignment: usize = switch (encoding) {
-        12, 13 => 16,
-        23, 29 => 8,
+        0, 12, 13 => 16,
+        23, 29, 30 => 8,
         10, 40, 143 => 4,
         2, 6, 7, 8, 11, 14, 16, 17, 18, 19, 21, 22, 142 => 2,
         else => return false,

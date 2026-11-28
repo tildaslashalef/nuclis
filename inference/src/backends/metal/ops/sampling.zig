@@ -12,45 +12,76 @@ const enabled = root.enabled;
 const Shape = @import("../profile.zig").Shape;
 const perElement = Backend.perElement;
 
-pub const TopKParams = extern struct { count: u32, partials: u32, k: u32, temperature: f32 };
+pub const TopKParams = extern struct { count: u32, partials: u32, k: u32, temperature: f32, row_stride: u32 };
 pub const topk_partials = 64;
-/// Values each partial-pass thread keeps in registers (`NU_TOPK_LOCAL`);
-/// bounds the vocabulary size the kernels accept.
-const topk_local = 16;
-pub const topk_max_count = topk_partials * 256 * topk_local;
-/// Scratch and result buffers for `topk`, sized by `topkBuffers`.
+const topk_hist_groups = 32;
+const topk_bins = 1024;
+const topk_max_cands = 2048;
+/// Scratch words per row in `partial_values` (`cand_values` + `group_max`) and
+/// `partial_indices` (`hist[32][1024]` + `cand_indices` + `state[8]`) for k > 1.
+pub const topk_pv_stride: usize = topk_max_cands + topk_hist_groups; // 2080
+pub const topk_pi_stride: usize = topk_hist_groups * topk_bins + topk_max_cands + 8; // 34824
+/// Upper bound on vocabulary size accepted by `topk`.
+pub const topk_max_count = topk_partials * 256 * 16;
+/// Scratch and result buffers for `topk` / `topkBatch`, sized by `topkBuffers`
+/// or `topkBatchBuffers`.
 pub const TopKBuffers = struct {
-    partial_values: Buffer, // partials * k floats
-    partial_indices: Buffer, // partials * k u32
-    values: Buffer, // k floats, sorted (value desc, index asc)
-    indices: Buffer, // k u32
-    sums: Buffer, // partials floats: F32 partial sums of exp((l - max) / T)
-    flags: Buffer, // partials u32: nonzero when the partition saw a non-finite logit
+    partial_values: Buffer,
+    partial_indices: Buffer,
+    values: Buffer, // rows * k floats, sorted (value desc, index asc) per row
+    indices: Buffer, // rows * k u32
+    sums: Buffer, // rows * partials floats: F32 partial sums of exp((l - max) / T)
+    flags: Buffer, // rows * partials u32: nonzero when the partition saw a non-finite logit
 };
+pub fn topkPartialValuesBytes(k: usize, rows: usize) usize {
+    return rows * (if (k == 1) topk_partials else topk_pv_stride) * 4;
+}
+pub fn topkPartialIndicesBytes(k: usize, rows: usize) usize {
+    return rows * (if (k == 1) topk_partials else topk_pi_stride) * 4;
+}
 pub fn topkBuffers(self: *Backend, k: usize) !TopKBuffers {
+    return self.topkBatchBuffers(k, 1);
+}
+pub fn topkBatchBuffers(self: *Backend, k: usize, rows: usize) !TopKBuffers {
+    if (k == 0 or rows == 0) return error.InvalidShape;
     return .{
-        .partial_values = try self.create(topk_partials * k * 4),
-        .partial_indices = try self.create(topk_partials * k * 4),
-        .values = try self.create(k * 4),
-        .indices = try self.create(k * 4),
-        .sums = try self.create(topk_partials * 4),
-        .flags = try self.create(topk_partials * 4),
+        .partial_values = try self.create(topkPartialValuesBytes(k, rows)),
+        .partial_indices = try self.create(topkPartialIndicesBytes(k, rows)),
+        .values = try self.create(rows * k * 4),
+        .indices = try self.create(rows * k * 4),
+        .sums = try self.create(rows * topk_partials * 4),
+        .flags = try self.create(rows * topk_partials * 4),
     };
 }
 /// The `k` best of `count` logits by (value desc, index asc) into
 /// `scratch.values`/`indices`, and Σ exp((l − max) / temperature) as
 /// `topk_partials` F32 partial sums with per-partition non-finite flags.
-/// The CPU adds the partials in F64 (see `sampling.TopK`). Three dispatches.
+/// The CPU adds the partials in F64 (see `sampling.TopK`).
 pub fn topk(self: *Backend, logits: Buffer, count: usize, k: usize, temperature: f32, scratch: TopKBuffers) !void {
+    return self.topkBatch(logits, count, count, 1, k, temperature, scratch);
+}
+/// Batched `topk` over `rows` rows of `count` logits (`row_stride` floats apart)
+/// in parallel across grid-Y.
+pub fn topkBatch(self: *Backend, logits: Buffer, count: usize, row_stride: usize, rows: usize, k: usize, temperature: f32, scratch: TopKBuffers) !void {
     if (!enabled) return error.MetalNotEnabled;
-    if (count == 0 or count > topk_max_count or k == 0 or k > 256 or k > count or logits.len < count * 4) return error.InvalidShape;
+    if (rows == 0 or count == 0 or count > topk_max_count or row_stride < count or k == 0 or k > 256 or k > count) return error.InvalidShape;
+    if (logits.len < ((rows - 1) * row_stride + count) * 4) return error.InvalidShape;
     if (!std.math.isFinite(temperature) or temperature <= 0) return error.InvalidShape;
-    if (scratch.partial_values.len < topk_partials * k * 4 or scratch.partial_indices.len < topk_partials * k * 4 or
-        scratch.values.len < k * 4 or scratch.indices.len < k * 4 or scratch.sums.len < topk_partials * 4 or scratch.flags.len < topk_partials * 4) return error.InvalidShape;
-    const p: TopKParams = .{ .count = @intCast(count), .partials = topk_partials, .k = @intCast(k), .temperature = temperature };
-    try self.dispatch(.topk_partial, &.{ logits, scratch.partial_values, scratch.partial_indices }, p, topk_partials, 256, .{});
-    try self.dispatch(.topk_final, &.{ scratch.partial_values, scratch.partial_indices, scratch.values, scratch.indices }, p, 1, 256, .{});
-    try self.dispatch(.expsum_partial, &.{ logits, scratch.values, scratch.sums, scratch.flags }, p, topk_partials, 256, .{});
+    if (scratch.partial_values.len < topkPartialValuesBytes(k, rows) or scratch.partial_indices.len < topkPartialIndicesBytes(k, rows) or
+        scratch.values.len < rows * k * 4 or scratch.indices.len < rows * k * 4 or
+        scratch.sums.len < rows * topk_partials * 4 or scratch.flags.len < rows * topk_partials * 4) return error.InvalidShape;
+    const p: TopKParams = .{ .count = @intCast(count), .partials = topk_partials, .k = @intCast(k), .temperature = temperature, .row_stride = @intCast(row_stride) };
+    const r: u32 = @intCast(rows);
+    if (k == 1) {
+        try self.dispatch2(.topk1_partial, &.{ logits, scratch.partial_values, scratch.partial_indices }, p, topk_partials, r, 256);
+        try self.dispatch2(.topk1_final, &.{ scratch.partial_values, scratch.partial_indices, scratch.values, scratch.indices }, p, 1, r, 32);
+        try self.dispatch2(.expsum_partial, &.{ logits, scratch.values, scratch.sums, scratch.flags }, p, topk_partials, r, 256);
+        return;
+    }
+    try self.dispatch2(.topk_partial, &.{ logits, scratch.partial_values, scratch.partial_indices }, p, topk_hist_groups, r, 256);
+    try self.dispatch2(.topk_threshold, &.{ scratch.partial_values, scratch.partial_indices }, p, 1, r, 256);
+    try self.dispatch2(.topk_collect_expsum, &.{ logits, scratch.partial_values, scratch.partial_indices, scratch.sums, scratch.flags }, p, topk_partials, r, 256);
+    try self.dispatch2(.topk_final, &.{ logits, scratch.partial_values, scratch.partial_indices, scratch.values, scratch.indices }, p, 1, r, 256);
 }
 
 pub const PenalizeParams = extern struct { count: u32, history_words: u32, repetition: f32, presence: f32 };

@@ -2211,3 +2211,58 @@ Qwen3.8-27B UD-Q4_K_M, `make bench` (the default prompt, 64 tokens),
 `4a4a0d6` → this change: prefill 52.78 → 54.64 tok/s, decode 11.88 →
 12.04; with DFlash2 (`--speculative on --draft dflash2`) decode 26.14 →
 26.21 at draft length 7, 3.57 of 4.36 drafts accepted on both.
+
+## Inkling 2 decode kernels, radix top-k, and dispatch pass (2026-11-28)
+
+M4 Pro 48 GB, `ReleaseSafe`, Metal, working tree on `fc3a590`.
+
+- **Radix-histogram batched `nu_topk`.** Replaced the 256-round serial
+  selection in `nu_topk_partial` and 64-way merge in `nu_topk_final` with a
+  4-pass 10-bit radix-histogram selection (`nu_topk_partial` →
+  `nu_topk_threshold` → `nu_topk_collect_expsum` → `nu_topk_final`, with a
+  3-pass in-threadgroup radix fallback past 2,048 ties and a 2-pass
+  `nu_topk1_{partial,final}` + `nu_expsum_partial` path for `k = 1`). All
+  four passes accept a 2-D row grid so verify batches select `R` rows in one
+  batched submission (`Readout.topk_batch` / `selectVerifyTopK`). Profiled
+  `T=1` selection on Inkling 2 (200,058 logits) dropped from 0.471 ms to
+  0.043 ms (11.0× faster); 4-row sampled verify (`R=4`, `T=1`) dropped by
+  8.00 ms total (7.56 ms in the verify phase). `test-metal` verifies 248,320
+  logits (`expsum` rel error 1.00e-7, bound 2e-6), 4-row `topkBatch`,
+  8,000-way tie fallback, `-0.0/+0.0` canonicalized tie-breaking, and NaN
+  handling.
+- **Specialized F32/BF16 matvecs and fused loop controller.** Added
+  `nu_matvec_f32` / `_r1` and `nu_matvec_bf16` / `_r1` (`float4`/`ushort4`
+  with `nu_dot`, `_r1` dispatching 1 row per 32-thread group for
+  `rows <= 128`), plus `nu_control_apply` (4 lanes/channel, TG-cached rank)
+  and batched 3-module `nu_control_{join,down,apply}3` over a single wrapped
+  `LoopSpan`. On Inkling 2 decode, loop controller GPU time fell from
+  12.34 ms (480 dispatches) to 1.98 ms (144 dispatches).
+- **Dedicated expert decode kernels and NVFP4 lane geometry.** Added
+  `nu_ue4m3_scaled` (folding 2¹⁴ into the exponent bias) and dedicated
+  `nu_matvec_experts_nvfp4`, `nu_matvec_experts_nvfp4_8` (8 lanes/row, 32
+  rows/TG for `columns < 2048`), `nu_matvec_experts_q8_0`, fused
+  `nu_matvec_experts_{nvfp4,q8_0}_situ`, and `nu_combine_conv_add`.
+  `make bench-experts` (best / mean GB/s of 5 rounds, Inkling 2 geometry):
+
+  | Case | `fc3a590` | After |
+  | --- | ---: | ---: |
+  | NVFP4 gathered gate-up `8 × (2304×2304)` | 245.8 | 242.2 / 240.4 |
+  | NVFP4 gathered down `8 × (2304×1152)` | 206.6 | **258.7** / 251.2 |
+  | NVFP4 expert chain | 219.8 | 222.1 / 221.6 |
+  | Q8_0 gathered gate-up `8 × (2304×2304)` | 249.8 | 250.9 / 250.7 |
+  | Q8_0 gathered down `8 × (2304×1152)` | 256.7 | 260.8 / 259.8 |
+
+  8 lanes/row eliminated the 25 % tail waste on `down` (`columns = 1152`, 72
+  sub-blocks = 9 × 8, +25.2 % to match dense 255.0 GB/s), while on `gate_up`
+  (`columns = 2304`, 144 sub-blocks) it regressed to 219.3 GB/s and was
+  dropped for `columns >= 2048`.
+- **Decode fusions and bridge overhead.** Added `nu_depth_mix_cur` /
+  `nu_depth_mix_cur_norm`, `nu_rmsnorm3`, `nu_clip_relative_bias`,
+  `nu_route_biased_128`, `nu_kv_conv_norm_store_{f32,f16,dyn_f32,dyn_f16}`,
+  and `nu_short_conv_step_res`; relaxed plain-mode `matvecSegments` to allow
+  non-16-multiple row counts (merging 24-row `sink_projection`); replaced
+  `NSMutableArray` and per-dispatch `@autoreleasepool` in `bridge.m` with
+  flat C arrays, cached pipeline state, and batched `setBuffers:offsets:withRange:`.
+  Every new and touched pipeline reports `MAX THREADS = 1024` under
+  `nuclis bench --kernel-stats`. Inkling 2 decode summary is in
+  [inkling2.md § Decode kernel, top-k, controller, and dispatch pass](inkling2.md#decode-kernel-top-k-controller-and-dispatch-pass-2026-11-28).

@@ -45,9 +45,9 @@ Thread counts are the numbers `Backend` passes to `dispatch`.
 | `nu_shared_expert_add` | 256 | one row | a strided slice of the gate dot | `simd_sum` then 8-way combine | 8 floats |
 | `nu_rmsnorm` (and the fused norms) | 256 | one row | a 32-value strip | `simd_sum` then 8-way combine | 8 floats |
 | `nu_hadamard` | 256 | one 1,024-block of one row | 128 values, four per thread | none: two butterfly stages in registers, eight through threadgroup memory | 4 KB, a barrier per stage |
-| `nu_argmax_partial`, `nu_topk_partial`, `nu_expsum_partial` | 256 | a strided slice of the vocabulary | its 32 values | `simd_shuffle_down` reduction, 8-way threadgroup pick | 8–16 entries |
-| `nu_argmax_final` | 32 | the partials | all of them | `simd_shuffle_down` | none |
-| `nu_topk_final` | 256 | the 64 sorted lists | cursors | k-way merge on plain threads | list cursors |
+| `nu_argmax_partial`, `nu_expsum_partial` | 256 | a strided slice of the vocabulary | its 32 values | `simd_shuffle_down` reduction, 8-way threadgroup pick | 8–16 entries |
+| `nu_argmax_final`, `nu_topk1_final` | 32 | the partials | all of them | `simd_shuffle_down` | none |
+| `nu_topk_partial`, `nu_topk_threshold`, `nu_topk_collect_expsum`, `nu_topk_final` | 256 | one vocabulary slice or row (2-D grid for verify batches) | 10-bit order-preserving radix histogram, fused exp-sum + survivor gather, bitonic sort (≤ 2,048) with 3-pass radix tie fallback | `simd_max`, `simd_sum`, `simd_prefix_exclusive_sum`, TG atomics | 4–17 KB |
 | elementwise (`nu_add`, `nu_silu_*`, `nu_gelu_mul`, `nu_gelu_mul_rows`, `nu_combine_experts`, `nu_scale`, `nu_add_scale`, `nu_softcap`, `nu_rope*`, `nu_convolution*`, `nu_copy`, `nu_pack_half`, `nu_unpack_q8_0`, `nu_sigmoid_gate`, `nu_delta_gates`, `nu_embed`, `nu_gather_rows`, `nu_penalize`) | 256 | 256 elements | 32 elements, one per lane | none | none |
 
 Three patterns cover the table: a *reduction* kernel gives a SIMD group one
@@ -72,10 +72,9 @@ stride, and input are aligned for its vector loads.
 ### Specialized matvec
 
 Decode reads every weight once per token, so these kernels decide decode
-speed. They exist for Q4_K, Q5_K, Q6_K, Q3_K, Q2_K, IQ4_XS, IQ3_S,
-IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, Q4_0, Q5_0, Q5_1, PQ2_0,
-PTQ1_0, NVFP4, and Q8_0, as templates instantiated with `[[host_name]]`, so
-the bridge needs no function constants.
+speed. They exist for F32, BF16 (`_r1` for `rows <= 128`), Q4_K, Q5_K, Q6_K,
+Q3_K, Q2_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M,
+Q4_0, Q5_0, Q5_1, PQ2_0, PTQ1_0, NVFP4, and Q8_0, as `[[host_name]]` templates.
 
 - **Geometry.** 128-thread groups of four SIMD groups; each SIMD group owns
   four consecutive output rows (`Backend.rows_per_simdgroup`) and walks their
@@ -377,13 +376,12 @@ grouped one by `nu_gather_rows` (`dst[r][g] = src[r][map[g]]`).
 - `nu_argmax_partial` + `nu_argmax_final`: greedy selection with
   lowest-index tie breaking; the CPU reads back 4 bytes instead of the
   logits.
-- `nu_topk_partial` + `nu_topk_final` + `nu_expsum_partial`: the best 256
-  logits by (value desc, index asc) and Σ exp((l − max) / T) as 64 F32
-  partials with non-finite flags. The partial pass keeps 16
-  register-resident values per thread and runs k rounds of "best untaken";
-  the final pass is a 64-way merge of sorted lists. 2 KB read back per
-  sampled token; the contract is in
-  [sampling.md](sampling.md#sampling-on-the-gpu-without-reading-the-vocabulary-back).
+- `nu_topk_partial` + `nu_topk_threshold` + `nu_topk_collect_expsum` +
+  `nu_topk_final` (`nu_topk1_{partial,final}` + `nu_expsum_partial` for
+  `k = 1`): 10-bit radix-histogram filter + fused exp-sum + bitonic sort
+  (3-pass radix tie fallback past 2,048), 2-D row grid for verify batches;
+  2 KB read back per sampled token
+  ([sampling.md](sampling.md#sampling-on-the-gpu-without-reading-the-vocabulary-back)).
 
 ### History penalties
 
