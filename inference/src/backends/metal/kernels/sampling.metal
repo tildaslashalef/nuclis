@@ -473,3 +473,118 @@ kernel void nu_argmax_final(device const float * values [[buffer(0)]],
     result[0] = idx;
 }
 
+// Fused DSpark Markov head (`rank == 256`, BF16 `w2`): computes
+//   x[r] = softcap * tanh((logits[r] + w2_bias[r] + w2[r] · markov) / softcap)
+// in one pass over `w2`, optionally writing `logits[r]` (flag 1), tracking
+// argmax, and maintaining online `Σ exp(x - max)` per threadgroup (flag 2).
+// 64 threadgroups x 8 SIMD groups (256 threads): each lane holds its 8 floats
+// of `markov` in registers and reads 16 coalesced bytes (8 BF16) per row.
+struct DsparkHeadParams { uint vocab; uint partials; uint flags; uint code_index; float softcap; };
+kernel void nu_dspark_head_bf16(device const uchar * w2 [[buffer(0)]],
+                                device const float * markov [[buffer(1)]],
+                                device float * logits [[buffer(2)]],
+                                device const float * w2_bias [[buffer(3)]],
+                                device uint * partials [[buffer(4)]],
+                                constant DsparkHeadParams & p [[buffer(7)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    threadgroup float sg_s[8];
+    threadgroup uint sg_nf[8];
+    const float4 m0 = *(device const float4 *)(markov + lane * 8u);
+    const float4 m1 = *(device const float4 *)(markov + lane * 8u + 4u);
+    const bool write_logits = (p.flags & 1u) != 0u;
+    const bool want_prob = (p.flags & 2u) != 0u;
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    float run_s = 0.0f;
+    uint nf = 0u;
+    const uint step = p.partials * 8u;
+    for (uint r = group * 8u + sg; r < p.vocab; r += step) {
+        device const ushort4 * wp = (device const ushort4 *)(w2 + ulong(r) * 512u + lane * 16u);
+        const float dot = nu_dot(nu_bf16_f32x4(wp[0]), m0, nu_dot(nu_bf16_f32x4(wp[1]), m1, 0.0f));
+        const float b = simd_sum(dot);
+        if (lane == 0u) {
+            const float x = p.softcap * nu_tanh((logits[r] + w2_bias[r] + b) / p.softcap);
+            if (write_logits) logits[r] = x;
+            if (!isfinite(x)) {
+                nf = 1u;
+            } else {
+                const bool gt = x > best_v;
+                if (want_prob) {
+                    if (run_s == 0.0f) run_s = 1.0f;
+                    else if (gt) run_s = run_s * exp(best_v - x) + 1.0f;
+                    else run_s += exp(x - best_v);
+                }
+                if (gt || (x == best_v && r < best_i)) { best_v = x; best_i = r; }
+            }
+        }
+    }
+    if (lane == 0u) {
+        sg_v[sg] = best_v;
+        sg_i[sg] = best_i;
+        sg_s[sg] = run_s;
+        sg_nf[sg] = nf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tv = -INFINITY;
+        uint ti = 0xffffffffu;
+        uint tnf = 0u;
+        for (uint k = 0u; k < 8u; ++k) {
+            tnf |= sg_nf[k];
+            if (sg_v[k] > tv || (sg_v[k] == tv && sg_i[k] < ti)) { tv = sg_v[k]; ti = sg_i[k]; }
+        }
+        float ts = 0.0f;
+        if (want_prob) {
+            for (uint k = 0u; k < 8u; ++k) {
+                if (sg_s[k] > 0.0f) ts += sg_s[k] * exp(sg_v[k] - tv);
+            }
+        }
+        partials[group * 4u + 0u] = as_type<uint>(tv);
+        partials[group * 4u + 1u] = ti;
+        partials[group * 4u + 2u] = as_type<uint>(ts);
+        partials[group * 4u + 3u] = tnf;
+    }
+}
+
+kernel void nu_dspark_head_final(device const uint * partials [[buffer(0)]],
+                                 device uint * codes [[buffer(1)]],
+                                 device float * sums [[buffer(2)]],
+                                 device uint * flags [[buffer(3)]],
+                                 constant DsparkHeadParams & p [[buffer(7)]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float pv[64];
+    threadgroup uint pi[64];
+    threadgroup float ps[64];
+    threadgroup uint pnf[64];
+    threadgroup float g_max;
+    if (tid < p.partials) {
+        pv[tid] = as_type<float>(partials[tid * 4u + 0u]);
+        pi[tid] = partials[tid * 4u + 1u];
+        ps[tid] = as_type<float>(partials[tid * 4u + 2u]);
+        pnf[tid] = partials[tid * 4u + 3u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float gv = -INFINITY;
+        uint gi = 0xffffffffu;
+        uint gnf = 0u;
+        for (uint k = 0u; k < p.partials; ++k) {
+            gnf |= pnf[k];
+            if (pv[k] > gv || (pv[k] == gv && pi[k] < gi)) { gv = pv[k]; gi = pi[k]; }
+        }
+        g_max = gv;
+        if ((p.flags & 4u) == 0u) codes[p.code_index] = (gnf != 0u) ? 0xffffffffu : gi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((p.flags & 2u) != 0u && tid < p.partials) {
+        const float s = ps[tid];
+        sums[tid] = (s > 0.0f) ? (s * exp(pv[tid] - g_max)) : 0.0f;
+        flags[tid] = pnf[tid];
+    }
+}
+

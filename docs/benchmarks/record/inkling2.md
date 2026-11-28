@@ -672,3 +672,68 @@ against saved base `a2342f6` (`prompt-{512,4096,16384,32639,65407}.json` from
   reports `MAX THREADS = 1024` under `nuclis bench --kernel-stats`.
   Microbenchmarks are recorded in
   [metal-backend.md § Prefill expert tiles, chunk attention, and rowwise kernels](metal-backend.md#prefill-expert-tiles-chunk-attention-and-rowwise-kernels-2026-11-28).
+
+## Decode attention, distinct-expert verify, and DSpark chain (2026-11-28)
+
+16-core Apple M4 Pro, 48 GB, AC power; `ReleaseSafe`, Metal, F16 cache,
+context 32,768; interleaved 3-pair A/B against saved base `8973d55`
+(`make speed`, `prompt-{512,4096,16384}.json` from
+`tests/fixtures/run-2026-11-27-inkling2/`, 32 decode tokens / 16 verify
+batches, prefixes restored from `.zig-cache/speed/prefix`):
+
+| Workload | `8973d55` | After | Change | Pairs |
+| --- | ---: | ---: | ---: | --- |
+| 512 decode, greedy (off) | 39.26 tok/s | **44.63 tok/s** | +13.68 % | +13.46 to +13.84 % |
+| 4,096 decode, greedy (off) | 36.36 tok/s | **42.87 tok/s** | +17.91 % | +17.88 to +18.12 % |
+| 512 verify `R=2`, `a=0` | 47.15 ms | **41.38 ms** | −5.77 ms (+12.25 %) | KEEP |
+| 512 verify `R=4`, `a=1` | 65.05 ms | **58.43 ms** | −6.62 ms (+10.18 %) | KEEP |
+| 512 verify `R=8`, `a=3` | 100.62 ms | **97.23 ms** | −3.39 ms (+3.37 %) | KEEP |
+| 4,096 verify `R=2`, `a=0` | 51.80 ms | **42.90 ms** | −8.90 ms (+17.18 %) | KEEP |
+| 4,096 verify `R=4`, `a=1` | 72.01 ms | **62.51 ms** | −9.50 ms (+13.19 %) | KEEP |
+| 4,096 verify `R=8`, `a=3` | 123.38 ms | **101.06 ms** | −22.32 ms (+18.09 %) | KEEP |
+| 16,384 verify `R=2`, `a=0` | 59.83 ms | **46.40 ms** | −13.43 ms (+22.44 %) | KEEP |
+| 16,384 verify `R=4`, `a=1` | 86.60 ms | **67.82 ms** | −18.78 ms (+21.69 %) | KEEP |
+| 16,384 verify `R=8`, `a=3` | 142.76 ms | **108.69 ms** | −34.07 ms (+23.86 %) | KEEP |
+
+The final `depth_mix_cur_join` fusion (−48 dispatches on decode and verify) and
+5-row `nu_matvec_multi_rows` routing were added after the idle run above and
+verified on a follow-up 3-pair A/B on a shared GPU (decode +18.9 % / +19.8 %,
+verify +10.0 to +24.1 % across all nine cells; 512 decode dispatches fell
+further from 853 to **805** per step, −67.7 % vs `fc3a590`'s 2,492). Sampled
+`T=1, top_p=0.95` decode parity stays within 0.2 % of greedy with zero
+readback fallbacks.
+
+**Speculative decode (`make spec-matrix`)**, `inkling2_dspark_pair`, 128
+tokens, 3 interleaved off/on pairs per cell, `draft = 3`, `chain_min = 0.4`,
+`p_min = 0` (greedy, idle AC power):
+
+| Context | Off (plain) | On (DSpark) | Speedup | Phase split (propose / verify / C) |
+| --- | ---: | ---: | ---: | --- |
+| 512 | 44.17 tok/s | **50.85 tok/s** | **1.151×** | 5.8 / 36.5 / 42.3 ms (recover 0.0, commit 0.0) |
+| 4,096 | 42.74 tok/s | **50.47 tok/s** | **1.181×** | 6.1 / 38.0 / 44.1 ms (recover 0.0, commit 0.0) |
+| 16,384 | 39.54 tok/s | **40.37 tok/s** | **1.018×** | 7.1 / 44.5 / 51.6 ms (recover 0.0, commit 0.0) |
+| code | 44.72 tok/s | **58.97 tok/s** | **1.312×** | 5.8 / 41.0 / 46.8 ms (recover 0.0, commit 0.0) |
+
+- **Sampled drafting verdict.** Under the profile's sampling (`T=1, top_k=0,
+  top_p=1`), `Stop.cut` now allows `n = 0` drafts when `p_0 < chain_min` so a
+  low-confidence step skips speculative verify and decodes plainly. At
+  `chain_min = 0.55`, `draft = 3` (3 pairs, battery/shared GPU), speedup read
+  1.069× at 512, 1.021× at 4,096, and 1.018× on code (`draft = 4` dropped to
+  0.882× with only 0.37–0.40 accepted drafts/batch). Because Inkling 2's
+  48-application MoE verify has a ~1.6× DRAM floor over plain decode (~16
+  distinct experts/layer at `R ≈ 2.7`), sampled acceptance does not reach a
+  consistent 1.08× gain without cells below 1.00×; the catalogue entry keeps
+  `speculative = false`.
+- **Memory and dispatch counts.** Fusing `r · B[d]` relative bias and `l2_clip`
+  directly into decode/verify attention deleted `Plan.bias_table` completely
+  (−1.57 MiB; −100.7 MiB total vs `fc3a590`). Decode dispatches fell from 1,073
+  to **805** per token (attention share 12.3 → 7.5 %, with
+  `attention_heads_f16_128_g3_rel` at 5.1 %).
+- **Numerical agreement.** `inkling2-trace-f32` (max abs 4.58e-5, rel RMS
+  6.99e-7), `inkling2-trace-f16` (3.04e-3 / 1.28e-4), `inkling2-trace-q8_0`
+  (6.34e-2 / 2.64e-3), `inkling2-generation-metal`, and
+  `inkling2-dspark-{trace-metal,trace-metal-generic,speculative-metal}` all
+  hold inside their pinned tolerances; every pipeline in the library reports
+  `MAX THREADS = 1024` under `nuclis bench --kernel-stats`.
+  Kernel details are recorded in
+  [metal-backend.md § Decode attention, distinct-expert verify, and DSpark chain](metal-backend.md#decode-attention-distinct-expert-verify-and-dspark-chain-2026-11-28).

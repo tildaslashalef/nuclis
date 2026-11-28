@@ -78,7 +78,8 @@ kernel void nu_matvec_segments(device const float * input [[buffer(0)]],
     device const uchar * w = nu_segment_buffer(s.weight_slot, b1,b2,b3,b4,b5,b6) + s.weight_offset;
     device float * out = (device float *)(nu_segment_buffer(s.output_slot, b1,b2,b3,b4,b5,b6) + s.output_offset);
     threadgroup float iq4[16];
-    nu_iq4_table(iq4, sg, lane);
+    if (pair ? (p.segments[0].encoding == 23u || p.segments[1].encoding == 23u) : (s.encoding == 23u))
+        nu_iq4_table(iq4, sg, lane);
     float a[4];
     nu_segment_sums(w, input, shape, s.encoding, local, body_sg, lane, a, 0u, p.blocks, iq4);
     uint row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 4;
@@ -121,4 +122,117 @@ template [[host_name("nu_matvec_nvfp4")]] kernel void nu_matvec_nvfp4<4>(NU_MATV
 template [[host_name("nu_matvec_q8_0")]] kernel void nu_matvec_q8_0<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_f32")]] kernel void nu_matvec_f32<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_bf16")]] kernel void nu_matvec_bf16<4>(NU_MATVEC_ARGS);
+
+// Multi-segment Q8_0/BF16 matvec over one wrapped weight span and one input
+// buffer (with per-segment input float offsets) into up to two output buffers:
+// merges Inkling 2's 6 or 8 attention-input projections into one dispatch with
+// zero threadgroup memory and zero barriers.
+struct MultiMatvecSeg { uint rows, weight_off, encoding, stride, in_off, out_buf, out_off; };
+struct MultiMatvecParams { uint columns, count; MultiMatvecSeg segs[8]; };
+kernel void nu_matvec_multi(device const uchar * weights [[buffer(0)]],
+                            device const float * input [[buffer(1)]],
+                            device float * out0 [[buffer(2)]],
+                            device float * out1 [[buffer(3)]],
+                            constant MultiMatvecParams & p [[buffer(7)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint index = 0u, local = group;
+    while (index + 1u < p.count && local >= (p.segs[index].rows + 15u) / 16u) {
+        local -= (p.segs[index].rows + 15u) / 16u;
+        ++index;
+    }
+    const MultiMatvecSeg s = p.segs[index];
+    MatvecBlockParams shape = { p.columns, s.stride, s.rows, p.columns / 256u };
+    device const uchar * w = weights + s.weight_off;
+    device const float * x = input + s.in_off;
+    device float * out = (s.out_buf == 0u ? out0 : out1) + s.out_off;
+    float a[4];
+    if (s.encoding == 8u) nu_matvec_q8_0_body<4>(w, x, shape, local, sg, lane, a);
+    else nu_matvec_bf16_body<4>(w, x, shape, local, sg, lane, a);
+    const uint row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 4u;
+    if (row0 < s.rows) nu_store_rows<4>(a, out, row0, s.rows, lane);
+}
+
+// Multi-row sibling of `nu_matvec_multi` for 2..4 verify tokens: 2 rows per
+// SIMD group (8 rows/TG), reading each Q8_0 or BF16 weight block once across
+// compile-time `TOKENS` (2..4) and reusing input loads across the 2 rows.
+struct MultiMatvecRowsParams { uint columns, count, tokens; MultiMatvecSeg segs[8]; };
+template <uint TOKENS>
+inline void nu_matvec_multi_rows_t(device const uchar * w, device const float * x, device float * out,
+                                   uint columns, uint stride, uint rows, uint encoding, uint row0, uint lane) {
+    const uint r0 = row0, r1 = min(row0 + 1u, rows - 1u);
+    device const uchar * wrow0 = w + ulong(r0) * stride;
+    device const uchar * wrow1 = w + ulong(r1) * stride;
+    float a0[TOKENS], a1[TOKENS];
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    if (encoding == 8u) {
+        const uint units = columns / 8u;
+        for (uint u = lane; u < units; u += 32u) {
+            const uint boff = (u >> 2) * 34u, qoff = 2u + 8u * (u & 3u);
+            device const uchar * b0 = wrow0 + boff;
+            const float d0 = float(as_type<half>(*(device const ushort *)b0));
+            const packed_ushort4 l0 = *(device const packed_ushort4 *)(b0 + qoff);
+            const float4 w00 = nu_signed_bytes(nu_word(l0, 0)), w01 = nu_signed_bytes(nu_word(l0, 1));
+            device const uchar * b1 = wrow1 + boff;
+            const float d1 = float(as_type<half>(*(device const ushort *)b1));
+            const packed_ushort4 l1 = *(device const packed_ushort4 *)(b1 + qoff);
+            const float4 w10 = nu_signed_bytes(nu_word(l1, 0)), w11 = nu_signed_bytes(nu_word(l1, 1));
+#pragma unroll
+            for (uint t = 0; t < TOKENS; ++t) {
+                device const float4 * xv = (device const float4 *)(x + ulong(t) * columns + u * 8u);
+                const float4 x0 = xv[0], x1 = xv[1];
+                a0[t] = fma(d0, nu_dot(w00, x0, nu_dot(w01, x1, 0.0f)), a0[t]);
+                a1[t] = fma(d1, nu_dot(w10, x0, nu_dot(w11, x1, 0.0f)), a1[t]);
+            }
+        }
+    } else {
+        for (uint c = lane * 4u; c < columns; c += 128u) {
+            const float4 wv0 = nu_bf16_f32x4(*(device const ushort4 *)(wrow0 + c * 2u));
+            const float4 wv1 = nu_bf16_f32x4(*(device const ushort4 *)(wrow1 + c * 2u));
+#pragma unroll
+            for (uint t = 0; t < TOKENS; ++t) {
+                const float4 xv = *(device const float4 *)(x + ulong(t) * columns + c);
+                a0[t] = nu_dot(wv0, xv, a0[t]);
+                a1[t] = nu_dot(wv1, xv, a1[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) {
+        const float s0 = simd_sum(a0[t]);
+        const float s1 = simd_sum(a1[t]);
+        if (lane == 0u) {
+            out[ulong(t) * rows + r0] = s0;
+            if (row0 + 1u < rows) out[ulong(t) * rows + row0 + 1u] = s1;
+        }
+    }
+}
+kernel void nu_matvec_multi_rows(device const uchar * weights [[buffer(0)]],
+                                 device const float * input [[buffer(1)]],
+                                 device float * out0 [[buffer(2)]],
+                                 device float * out1 [[buffer(3)]],
+                                 constant MultiMatvecRowsParams & p [[buffer(7)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint index = 0u, local = group;
+    while (index + 1u < p.count && local >= (p.segs[index].rows + 7u) / 8u) {
+        local -= (p.segs[index].rows + 7u) / 8u;
+        ++index;
+    }
+    const MultiMatvecSeg s = p.segs[index];
+    const uint row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 2u;
+    if (row0 >= s.rows) return;
+    device const uchar * w = weights + s.weight_off;
+    device const float * x = input + s.in_off;
+    device float * out = (s.out_buf == 0u ? out0 : out1) + s.out_off;
+    switch (p.tokens) {
+        case 2u: nu_matvec_multi_rows_t<2u>(w, x, out, p.columns, s.stride, s.rows, s.encoding, row0, lane); return;
+        case 3u: nu_matvec_multi_rows_t<3u>(w, x, out, p.columns, s.stride, s.rows, s.encoding, row0, lane); return;
+        case 4u: nu_matvec_multi_rows_t<4u>(w, x, out, p.columns, s.stride, s.rows, s.encoding, row0, lane); return;
+        default: nu_matvec_multi_rows_t<5u>(w, x, out, p.columns, s.stride, s.rows, s.encoding, row0, lane); return;
+    }
+}
 

@@ -172,7 +172,7 @@ inline float nu_distance_bias(device const float * table, uint extent, uint head
 // `nu_attention_heads_t` below; this kernel takes every other shape.
 // `BIAS` adds `nu_distance_bias` (`bias`, `[row][query head][bias_extent]`)
 // to each score; the sinks join in `nu_attention_merge_t`.
-struct AttentionDecodeParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint visible; uint splits; float scale; uint rows; uint q_stride; uint out_stride; uint window; uint bias_extent; };
+struct AttentionDecodeParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint visible; uint splits; float scale; uint rows; uint q_stride; uint out_stride; uint window; uint bias_extent; uint rows_per_tg; uint rel_stride; float q_clip; float rel_clip; uint position; uint log_floor; float log_alpha; };
 // GROUP query heads per threadgroup and CH channels per lane (widths up to
 // 32 * CH); the register budget is GROUP * CH * 2 floats per lane in both
 // instantiation pairs (8 × 8 for widths up to 256, 4 × 16 up to 512). A KV
@@ -301,14 +301,33 @@ inline void nu_heads_row(device const T * k, device const T * v, uint lane, thre
     nu_heads_load<CH>(v, lane, vr);
     for (uint h = 0; h < GROUP; ++h) {
         float partial = 0.0f;
-        for (uint i = 0; i < CH; ++i) partial += q[h][i] * kr[i];
+        for (uint i = 0; i < CH; ++i) partial = fma(q[h][i], kr[i], partial);
         float sc = simd_sum(partial);
         if constexpr (BIAS) sc += extra[h];
         const float m_new = max(m[h], sc);
         const float alpha = exp(m[h] - m_new), pr = exp(sc - m_new);
-        l[h] = l[h] * alpha + pr;
+        l[h] = fma(l[h], alpha, pr);
         m[h] = m_new;
-        for (uint i = 0; i < CH; ++i) acc[h][i] = acc[h][i] * alpha + pr * vr[i];
+        for (uint i = 0; i < CH; ++i) acc[h][i] = fma(acc[h][i], alpha, pr * vr[i]);
+    }
+}
+// Fused `r · B[d]` relative-bias row: lanes 0..15 hold `r_val[h]` and `b_val`
+// (`0.0f` for lanes >= 16 or out-of-extent), folded into the score `simd_sum`.
+template <uint CH, uint GROUP, typename T>
+inline void nu_heads_row_rel(device const T * k, device const T * v, uint lane, thread const float (&q)[GROUP][CH],
+                             thread const float (&r_val)[GROUP], float b_val, thread float * m, thread float * l, thread float (&acc)[GROUP][CH]) {
+    float kr[CH], vr[CH];
+    nu_heads_load<CH>(k, lane, kr);
+    nu_heads_load<CH>(v, lane, vr);
+    for (uint h = 0; h < GROUP; ++h) {
+        float partial = r_val[h] * b_val;
+        for (uint i = 0; i < CH; ++i) partial = fma(q[h][i], kr[i], partial);
+        const float sc = simd_sum(partial);
+        const float m_new = max(m[h], sc);
+        const float alpha = exp(m[h] - m_new), pr = exp(sc - m_new);
+        l[h] = fma(l[h], alpha, pr);
+        m[h] = m_new;
+        for (uint i = 0; i < CH; ++i) acc[h][i] = fma(acc[h][i], alpha, pr * vr[i]);
     }
 }
 // U consecutive codes of one Q8_0 block from code `at`: the codes sit 2
@@ -359,114 +378,304 @@ inline void nu_heads_row(device const nu_q8_0 * k, device const nu_q8_0 * v, uin
         }
     }
 }
-template <typename KV, uint GROUP, uint CH, bool BIAS>
+template <uint CH, uint GROUP>
+inline void nu_heads_row_rel(device const nu_q8_0 * k, device const nu_q8_0 * v, uint lane, thread const float (&q)[GROUP][CH],
+                             thread const float (&r_val)[GROUP], float b_val, thread float * m, thread float * l, thread float (&acc)[GROUP][CH]) {
+    constexpr uint U = CH < 8 ? CH : 8;
+    float partial[GROUP], pr[GROUP], alpha[GROUP];
+    for (uint h = 0; h < GROUP; ++h) partial[h] = 0.0f;
+    for (uint j = 0; j < CH / U; ++j) {
+        const uint c = CH * lane + U * j;
+        const float d = float(k[c >> 5].d);
+        float x[U];
+        nu_heads_codes<U>(k[c >> 5], c & 31, x);
+        for (uint h = 0; h < GROUP; ++h) {
+            float s = 0.0f;
+            for (uint u = 0; u < U; ++u) s += q[h][U * j + u] * x[u];
+            partial[h] += d * s;
+        }
+    }
+    for (uint h = 0; h < GROUP; ++h) {
+        const float sc = simd_sum(partial[h]) + simd_sum(r_val[h] * b_val);
+        const float m_new = max(m[h], sc);
+        alpha[h] = exp(m[h] - m_new);
+        pr[h] = exp(sc - m_new);
+        l[h] = l[h] * alpha[h] + pr[h];
+        m[h] = m_new;
+    }
+    for (uint j = 0; j < CH / U; ++j) {
+        const uint c = CH * lane + U * j;
+        const float d = float(v[c >> 5].d);
+        float x[U];
+        nu_heads_codes<U>(v[c >> 5], c & 31, x);
+        for (uint h = 0; h < GROUP; ++h) {
+            const float pd = pr[h] * d;
+            for (uint u = 0; u < U; ++u) acc[h][U * j + u] = acc[h][U * j + u] * alpha[h] + pd * x[u];
+        }
+    }
+}
+template <typename KV, uint GROUP, uint CH, uint BIAS_MODE>
 kernel void nu_attention_heads_t(device const KV * keys [[buffer(0)]],
                                  device const KV * values [[buffer(1)]],
                                  device const float * queries [[buffer(2)]],
                                  device float * partials [[buffer(3)]],
                                  device const float * bias [[buffer(4)]],
+                                 device const float * bias_w [[buffer(5)]],
+                                 device const float * qr_clip [[buffer(6)]],
                                  constant AttentionDecodeParams & p [[buffer(7)]],
                                  uint group [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint simdgroups [[simdgroups_per_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float stage_acc[4096];
-    threadgroup float stage_m[128];
-    threadgroup float stage_l[128];
-    constexpr uint W = 32 * CH;
+    // Keep TG memory <= 6.4 KB for GROUP=3,CH=4 (5 TGs/core) and <= 16 KB
+    // for all other shapes (2 TGs/core instead of 1).
+    constexpr uint STAGE_ACC = (GROUP == 3u && CH == 4u) ? 1536u : 3840u;
+    constexpr uint STAGE_ML = (GROUP == 3u && CH == 4u) ? 32u : 128u;
+    threadgroup float stage_acc[STAGE_ACC];
+    threadgroup float stage_m[STAGE_ML];
+    threadgroup float stage_l[STAGE_ML];
+    constexpr uint W = 32u * CH;
     const uint g = p.query_heads / p.kv_heads;
-    const uint head_groups = (g + GROUP - 1) / GROUP, lanes = simdgroups / head_groups;
+    const uint head_groups = (g + GROUP - 1u) / GROUP;
+    const uint rpt = p.rows_per_tg;
+    const uint rg_slots = rpt * head_groups;
+    const uint lanes = simdgroups / rg_slots;
     const uint kv = group % p.kv_heads, rest = group / p.kv_heads;
-    const uint split = rest % p.splits, row = rest / p.splits;
-    const uint hg = sg % head_groups, rl = sg / head_groups;
-    const uint h0 = hg * GROUP, hn = min(GROUP, g - h0); // this SIMD group's query heads: kv * g + h0 .. + hn
-    const uint per = (p.visible + p.splits - 1) / p.splits;
-    const uint seen = p.visible - (p.rows - 1 - row);
-    const uint low = (p.window != 0 && seen > p.window) ? seen - p.window : 0;
-    const uint start = max(split * per, low), end = min(seen, split * per + per);
-    queries += ulong(row) * p.q_stride;
+    const uint split = rest % p.splits, rg = rest / p.splits;
+    const uint slot = sg % rg_slots, rl = sg / rg_slots;
+    const uint local_row = slot / head_groups, hg = slot % head_groups;
+    const uint row = rg * rpt + local_row;
+    const bool row_ok = row < p.rows;
+    const uint h0 = hg * GROUP, hn = min(GROUP, g - h0);
+    const uint per = (p.visible + p.splits - 1u) / p.splits;
+    const uint seen = row_ok ? (p.visible - (p.rows - 1u - row)) : 0u;
+    const uint low = (row_ok && p.window != 0u && seen > p.window) ? (seen - p.window) : 0u;
+    const uint start = row_ok ? max(split * per, low) : 0u;
+    const uint end = row_ok ? min(seen, split * per + per) : 0u;
+    device const float * qrow = queries + ulong(row_ok ? row : 0u) * p.q_stride;
     float q[GROUP][CH];
-    for (uint h = 0; h < GROUP; ++h) for (uint i = 0; i < CH; ++i)
-        q[h][i] = h < hn ? queries[(kv * g + h0 + h) * W + CH * lane + i] * p.scale : 0.0f;
+    float r_val[GROUP];
+    if constexpr (BIAS_MODE == 2u) {
+        const float ls = (row_ok && p.log_alpha != 0.0f) ? (1.0f + p.log_alpha * log(max(1.0f, float(p.position + row + 1u) / float(p.log_floor)))) : 1.0f;
+        for (uint h = 0; h < GROUP; ++h) {
+            if (row_ok && h < hn) {
+                const uint qh = kv * g + h0 + h;
+                device const float * qsrc = qrow + ulong(qh) * W;
+                if (p.q_clip > 0.0f) {
+                    device const float * qc = qr_clip + ulong(qh) * W;
+                    float sq = 0.0f;
+                    for (uint i = 0; i < CH; ++i) {
+                        const uint c = lane + 32u * i;
+                        const float t = qsrc[c] * qc[c];
+                        sq += t * t;
+                    }
+                    const float factor = min(1.0f, p.q_clip / (sqrt(simd_sum(sq)) + 1e-6f)) * ls;
+                    for (uint i = 0; i < CH; ++i) {
+                        const uint c = CH * lane + i;
+                        q[h][i] = (qsrc[c] * qc[c] * factor) * p.scale;
+                    }
+                } else {
+                    for (uint i = 0; i < CH; ++i) q[h][i] = qsrc[CH * lane + i] * p.scale;
+                }
+            } else {
+                for (uint i = 0; i < CH; ++i) q[h][i] = 0.0f;
+            }
+        }
+        device const float * r_clip_base = qr_clip + ulong(p.query_heads) * W;
+        device const float * r_row = bias + ulong(row_ok ? row : 0u) * p.rel_stride;
+        for (uint h = 0; h < GROUP; ++h) {
+            float rv = 0.0f;
+            if (row_ok && h < hn && lane < 16u) {
+                const uint qh = kv * g + h0 + h;
+                rv = r_row[qh * 16u + lane];
+                if (p.rel_clip > 0.0f) rv *= r_clip_base[qh * 16u + lane];
+            }
+            if (p.rel_clip > 0.0f) {
+                const float ss = simd_sum(rv * rv);
+                const float factor = min(1.0f, p.rel_clip / (sqrt(ss) + 1e-6f)) * ls;
+                rv *= factor;
+            }
+            r_val[h] = rv;
+        }
+    } else {
+        for (uint h = 0; h < GROUP; ++h) {
+            r_val[h] = 0.0f;
+            for (uint i = 0; i < CH; ++i)
+                q[h][i] = (row_ok && h < hn) ? qrow[(kv * g + h0 + h) * W + CH * lane + i] * p.scale : 0.0f;
+        }
+    }
     float m[GROUP], l[GROUP], acc[GROUP][CH];
     for (uint h = 0; h < GROUP; ++h) { m[h] = -INFINITY; l[h] = 0.0f; for (uint i = 0; i < CH; ++i) acc[h][i] = 0.0f; }
     const ulong stride_row = ulong(p.kv_heads) * W;
-    for (uint t = start + rl; t < end; t += lanes) {
-        float extra[GROUP];
-        if constexpr (BIAS) for (uint h = 0; h < GROUP; ++h) extra[h] = h < hn ? nu_distance_bias(bias, p.bias_extent, p.query_heads, row, kv * g + h0 + h, seen - 1 - t) : 0.0f;
-        nu_heads_row<CH, GROUP, BIAS>(nu_kv_row(keys, ulong(t) * stride_row + ulong(kv) * W), nu_kv_row(values, ulong(t) * stride_row + ulong(kv) * W), lane, q, extra, m, l, acc);
-    }
-    // Merge row lanes 1.. into lane 0, one at a time; every head group at once.
-    const uint slot = hg * GROUP;
-    for (uint r = 1; r < lanes; ++r) {
-        if (rl == r) {
-            for (uint h = 0; h < GROUP; ++h) {
-                if (lane == 0) { stage_m[slot + h] = m[h]; stage_l[slot + h] = l[h]; }
-                for (uint i = 0; i < CH; ++i) stage_acc[((slot + h) * CH + i) * 32 + lane] = acc[h][i];
-            }
+    // Every key in [start, end) has distance >= seen - end; skip bias work when out of extent.
+    const bool split_has_bias = (BIAS_MODE != 0u) && (end > start) && (seen - end < p.bias_extent);
+    if (!split_has_bias) {
+        for (uint t = start + rl; t < end; t += lanes) {
+            float extra[GROUP];
+            nu_heads_row<CH, GROUP, false>(nu_kv_row(keys, ulong(t) * stride_row + ulong(kv) * W), nu_kv_row(values, ulong(t) * stride_row + ulong(kv) * W), lane, q, extra, m, l, acc);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (rl == 0) {
-            for (uint h = 0; h < GROUP; ++h) {
-                const float mr = stage_m[slot + h];
-                if (mr != -INFINITY) {
-                    const float m_new = max(m[h], mr);
-                    const float a0 = exp(m[h] - m_new), ar = exp(mr - m_new);
-                    l[h] = l[h] * a0 + stage_l[slot + h] * ar;
-                    m[h] = m_new;
-                    for (uint i = 0; i < CH; ++i) acc[h][i] = acc[h][i] * a0 + stage_acc[((slot + h) * CH + i) * 32 + lane] * ar;
+    } else if constexpr (BIAS_MODE == 1u) {
+        for (uint t = start + rl; t < end; t += lanes) {
+            float extra[GROUP];
+            for (uint h = 0; h < GROUP; ++h) extra[h] = h < hn ? nu_distance_bias(bias, p.bias_extent, p.query_heads, row, kv * g + h0 + h, seen - 1u - t) : 0.0f;
+            nu_heads_row<CH, GROUP, true>(nu_kv_row(keys, ulong(t) * stride_row + ulong(kv) * W), nu_kv_row(values, ulong(t) * stride_row + ulong(kv) * W), lane, q, extra, m, l, acc);
+        }
+    } else if constexpr (BIAS_MODE == 2u) {
+        for (uint t = start + rl; t < end; t += lanes) {
+            const uint d = seen - 1u - t;
+            const float b_val = (d < p.bias_extent && lane < 16u) ? bias_w[ulong(d) * 16u + lane] : 0.0f;
+            nu_heads_row_rel<CH, GROUP>(nu_kv_row(keys, ulong(t) * stride_row + ulong(kv) * W), nu_kv_row(values, ulong(t) * stride_row + ulong(kv) * W), lane, q, r_val, b_val, m, l, acc);
+        }
+    }
+    // Merge row lanes 1.. into lane 0: 1-barrier parallel merge when all
+    // non-zero lanes fit TG memory simultaneously, serial fallback otherwise.
+    if (lanes > 1u) {
+        if ((lanes - 1u) * rg_slots * GROUP * W <= STAGE_ACC && (lanes - 1u) * rg_slots * GROUP <= STAGE_ML) {
+            if (rl > 0u) {
+                const uint s_off = ((rl - 1u) * rg_slots + slot) * GROUP;
+                for (uint h = 0; h < GROUP; ++h) {
+                    if (lane == 0u) { stage_m[s_off + h] = m[h]; stage_l[s_off + h] = l[h]; }
+                    for (uint i = 0; i < CH; ++i) stage_acc[((s_off + h) * CH + i) * 32u + lane] = acc[h][i];
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (rl == 0u) {
+                for (uint r = 1u; r < lanes; ++r) {
+                    const uint r_off = ((r - 1u) * rg_slots + slot) * GROUP;
+                    for (uint h = 0; h < GROUP; ++h) {
+                        const float mr = stage_m[r_off + h];
+                        if (mr != -INFINITY) {
+                            const float m_new = max(m[h], mr);
+                            const float a0 = exp(m[h] - m_new), ar = exp(mr - m_new);
+                            l[h] = fma(l[h], a0, stage_l[r_off + h] * ar);
+                            m[h] = m_new;
+                            for (uint i = 0; i < CH; ++i) acc[h][i] = fma(acc[h][i], a0, stage_acc[((r_off + h) * CH + i) * 32u + lane] * ar);
+                        }
+                    }
+                }
+            }
+        } else {
+            const uint slot_h = slot * GROUP;
+            for (uint r = 1u; r < lanes; ++r) {
+                if (rl == r) {
+                    for (uint h = 0; h < GROUP; ++h) {
+                        if (lane == 0u) { stage_m[slot_h + h] = m[h]; stage_l[slot_h + h] = l[h]; }
+                        for (uint i = 0; i < CH; ++i) stage_acc[((slot_h + h) * CH + i) * 32u + lane] = acc[h][i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (rl == 0u) {
+                    for (uint h = 0; h < GROUP; ++h) {
+                        const float mr = stage_m[slot_h + h];
+                        if (mr != -INFINITY) {
+                            const float m_new = max(m[h], mr);
+                            const float a0 = exp(m[h] - m_new), ar = exp(mr - m_new);
+                            l[h] = fma(l[h], a0, stage_l[slot_h + h] * ar);
+                            m[h] = m_new;
+                            for (uint i = 0; i < CH; ++i) acc[h][i] = fma(acc[h][i], a0, stage_acc[((slot_h + h) * CH + i) * 32u + lane] * ar);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (rl != 0) return;
+    if (rl != 0u || !row_ok) return;
     for (uint h = 0; h < GROUP; ++h) {
         if (h >= hn) break;
-        device float * out = partials + ((ulong(row) * p.query_heads + kv * g + h0 + h) * p.splits + split) * (2 + W);
-        if (lane == 0) { out[0] = m[h]; out[1] = l[h]; }
-        for (uint i = 0; i < CH; ++i) out[2 + CH * lane + i] = acc[h][i];
+        device float * out = partials + ((ulong(row) * p.query_heads + kv * g + h0 + h) * p.splits + split) * (2u + W);
+        if (lane == 0u) { out[0] = m[h]; out[1] = l[h]; }
+        for (uint i = 0; i < CH; ++i) out[2u + CH * lane + i] = acc[h][i];
     }
 }
 // GROUP per (precision, width) must match `decodePlan`'s `Choice.group` in
 // ops/attention.zig.
+#define NU_ATTN_HEADS_ARGS device const float *, device float *, device const float *, device const float *, device const float *, constant AttentionDecodeParams &, uint, uint, uint, uint
 #define NU_ATTN_HEADS(NAME, KV, GROUP, CH) \
-    template [[host_name("nu_attention_heads_" NAME)]] kernel void nu_attention_heads_t<KV, GROUP, CH, false>(device const KV *, device const KV *, device const float *, device float *, device const float *, constant AttentionDecodeParams &, uint, uint, uint, uint); \
-    template [[host_name("nu_attention_heads_" NAME "_biased")]] kernel void nu_attention_heads_t<KV, GROUP, CH, true>(device const KV *, device const KV *, device const float *, device float *, device const float *, constant AttentionDecodeParams &, uint, uint, uint, uint);
+    template [[host_name("nu_attention_heads_" NAME)]] kernel void nu_attention_heads_t<KV, GROUP, CH, 0u>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS); \
+    template [[host_name("nu_attention_heads_" NAME "_biased")]] kernel void nu_attention_heads_t<KV, GROUP, CH, 1u>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS);
+#define NU_ATTN_HEADS_REL(NAME, KV, GROUP, CH) \
+    template [[host_name("nu_attention_heads_" NAME "_rel")]] kernel void nu_attention_heads_t<KV, GROUP, CH, 2u>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS);
 NU_ATTN_HEADS("f32_128", float, 4, 4) NU_ATTN_HEADS("f32_256", float, 2, 8) NU_ATTN_HEADS("f32_512", float, 1, 16)
 NU_ATTN_HEADS("f16_128", half, 4, 4) NU_ATTN_HEADS("f16_256", half, 2, 8) NU_ATTN_HEADS("f16_512", half, 1, 16)
 NU_ATTN_HEADS("q8_128", nu_q8_0, 4, 4) NU_ATTN_HEADS("q8_256", nu_q8_0, 3, 8) NU_ATTN_HEADS("q8_512", nu_q8_0, 1, 16)
-// One threadgroup per (row, query head), 256 threads striding the value
-// channels: rescale every split's partial to the global max, divide by the
-// merged sum. `SINK` adds `exp(sinks[row][head])` to the sum, a key that
-// carries no value.
-template <bool SINK>
+NU_ATTN_HEADS("f32_128_g3", float, 3, 4) NU_ATTN_HEADS("f16_128_g3", half, 3, 4) NU_ATTN_HEADS("q8_128_g3", nu_q8_0, 3, 4)
+NU_ATTN_HEADS_REL("f32_128_g3", float, 3, 4) NU_ATTN_HEADS_REL("f16_128_g3", half, 3, 4) NU_ATTN_HEADS_REL("q8_128_g3", nu_q8_0, 3, 4)
+NU_ATTN_HEADS_REL("f32_128", float, 4, 4) NU_ATTN_HEADS_REL("f16_128", half, 4, 4) NU_ATTN_HEADS_REL("q8_128", nu_q8_0, 4, 4)
+// One threadgroup per (row, query head), `tg_size` threads (128 for width<=128,
+// else 256) striding value channels: rescale every split's partial to the global
+// max, divide by the merged sum. `SINK` adds `exp(sinks[row][head])` to the sum;
+// `GATE` multiplies the output by `sigmoid(gates[row][head][c])` in place.
+template <bool SINK, bool GATE>
 kernel void nu_attention_merge_t(device const float * partials [[buffer(0)]],
                                  device float * output [[buffer(1)]],
                                  device const float * sinks [[buffer(2)]],
+                                 device const float * gates [[buffer(3)]],
                                  constant AttentionDecodeParams & p [[buffer(7)]],
                                  uint head [[threadgroup_position_in_grid]],
-                                 uint channel [[thread_position_in_threadgroup]]) {
-    const uint stride = 2 + p.value_width;
+                                 uint channel [[thread_position_in_threadgroup]],
+                                 uint tg_size [[threads_per_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    const uint stride = 2u + p.value_width;
     device const float * part = partials + ulong(head) * p.splits * stride;
-    float global_max = -INFINITY;
-    for (uint s = 0; s < p.splits; ++s) global_max = max(global_max, part[s * stride]);
-    float sink = 0.0f;
-    if constexpr (SINK) { sink = sinks[head]; global_max = max(global_max, sink); }
-    for (uint c = channel; c < p.value_width; c += 256) {
-        float total = SINK ? exp(sink - global_max) : 0.0f, sum = 0.0f;
+    const ulong out_base = ulong(head / p.query_heads) * p.out_stride + (head % p.query_heads) * p.value_width;
+    if (p.splits <= 4u) {
+        float global_max = -INFINITY;
+        for (uint s = 0; s < p.splits; ++s) global_max = max(global_max, part[s * stride]);
+        float sink = 0.0f;
+        if constexpr (SINK) { sink = sinks[head]; global_max = max(global_max, sink); }
+        float a[4];
+        float total = SINK ? exp(sink - global_max) : 0.0f;
         for (uint s = 0; s < p.splits; ++s) {
             const float ms = part[s * stride];
-            if (ms == -INFINITY) continue;
-            const float a = exp(ms - global_max);
-            total += part[s * stride + 1] * a;
-            sum += part[s * stride + 2 + c] * a;
+            if (ms == -INFINITY) { a[s] = 0.0f; continue; }
+            a[s] = exp(ms - global_max);
+            total += part[s * stride + 1u] * a[s];
         }
-        output[ulong(head / p.query_heads) * p.out_stride + (head % p.query_heads) * p.value_width + c] = sum / total;
+        for (uint c = channel; c < p.value_width; c += tg_size) {
+            float sum = 0.0f;
+            for (uint s = 0; s < p.splits; ++s) if (a[s] != 0.0f) sum = fma(part[s * stride + 2u + c], a[s], sum);
+            float res = sum / total;
+            if constexpr (GATE) res *= nu_sigmoid(gates[out_base + c]);
+            output[out_base + c] = res;
+        }
+        return;
+    }
+    threadgroup float sw[64];
+    threadgroup float sm[2];
+    const float local_m = (channel < p.splits) ? part[channel * stride] : -INFINITY;
+    const float sg_m = simd_max(local_m);
+    if (lane == 0u && sg < 2u) sm[sg] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float global_max = max(sm[0], p.splits > 32u ? sm[1] : -INFINITY);
+    float sink = 0.0f;
+    if constexpr (SINK) { sink = sinks[head]; global_max = max(global_max, sink); }
+    float local_l = 0.0f;
+    if (channel < p.splits) {
+        const float w = (local_m == -INFINITY) ? 0.0f : exp(local_m - global_max);
+        sw[channel] = w;
+        local_l = (local_m == -INFINITY) ? 0.0f : part[channel * stride + 1u] * w;
+    }
+    const float sg_l = simd_sum(local_l);
+    if (lane == 0u && sg < 2u) sm[sg] = sg_l;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = (SINK ? exp(sink - global_max) : 0.0f) + sm[0] + (p.splits > 32u ? sm[1] : 0.0f);
+    for (uint c = channel; c < p.value_width; c += tg_size) {
+        float sum = 0.0f;
+        for (uint s = 0; s < p.splits; ++s) {
+            const float w = sw[s];
+            if (w != 0.0f) sum = fma(part[s * stride + 2u + c], w, sum);
+        }
+        float res = sum / total;
+        if constexpr (GATE) res *= nu_sigmoid(gates[out_base + c]);
+        output[out_base + c] = res;
     }
 }
-template [[host_name("nu_attention_merge")]] kernel void nu_attention_merge_t<false>(device const float *, device float *, device const float *, constant AttentionDecodeParams &, uint, uint);
-template [[host_name("nu_attention_merge_sink")]] kernel void nu_attention_merge_t<true>(device const float *, device float *, device const float *, constant AttentionDecodeParams &, uint, uint);
+#define NU_ATTN_MERGE_ARGS device const float *, device float *, device const float *, device const float *, constant AttentionDecodeParams &, uint, uint, uint, uint, uint
+template [[host_name("nu_attention_merge")]] kernel void nu_attention_merge_t<false, false>(NU_ATTN_MERGE_ARGS);
+template [[host_name("nu_attention_merge_sink")]] kernel void nu_attention_merge_t<true, false>(NU_ATTN_MERGE_ARGS);
+template [[host_name("nu_attention_merge_sink_gate")]] kernel void nu_attention_merge_t<true, true>(NU_ATTN_MERGE_ARGS);
 
 // ---------------------------------------------------------------------------
 // Causal tiled attention for a prefill chunk: `count` query rows at

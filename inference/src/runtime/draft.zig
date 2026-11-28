@@ -63,7 +63,8 @@ pub const Drafter = struct {
 /// probability `p` (the full-vocabulary softmax at its choice): after a
 /// position whose `p` is below `p_min`, that position still proposed; and
 /// before a position that would take the product of the chain's `p` below
-/// `chain_min`, the first position always proposed. 0 turns either off.
+/// `chain_min` (including position 0, proposing none when `p_0 < chain_min`).
+/// 0 turns either off.
 pub const Stop = struct {
     p_min: f32 = 0,
     chain_min: f32 = 0,
@@ -84,7 +85,7 @@ pub const Stop = struct {
     /// product, 1 before the first position.
     pub fn cut(self: Stop, chain: *f64, index: usize, p: f64) ?usize {
         chain.* *= p;
-        if (index > 0 and chain.* < self.chain_min) return index;
+        if (chain.* < self.chain_min) return index;
         return if (p < self.p_min) index + 1 else null;
     }
 };
@@ -104,8 +105,8 @@ test "a stop cuts after a low position and before a low product" {
     // 0.9, 0.72, 0.432: the third position falls below 0.5.
     try testing.expectEqual(@as(usize, 2), run(.{ .chain_min = 0.5 }, &ps));
     try testing.expectEqual(@as(usize, 2), run(.{ .p_min = 0.85, .chain_min = 0.5 }, &ps));
-    // The first position is proposed whatever its product.
-    try testing.expectEqual(@as(usize, 1), run(.{ .chain_min = 0.99 }, &ps));
+    // When position 0 itself falls below chain_min, propose 0 drafts.
+    try testing.expectEqual(@as(usize, 0), run(.{ .chain_min = 0.99 }, &ps));
     try testing.expect(!(Stop{ .chain_min = 1.5 }).valid());
     try testing.expect(!(Stop{}).active());
 }

@@ -23,17 +23,26 @@ pub const Bias = struct { table: Buffer, extent: usize };
 /// (`[row][query head][16]` F32, rows `rel_stride` floats apart) dotted with
 /// `weights` (`[extent][16]` F32): avoids materializing `[row][head][extent]`.
 pub const RelativeBias = struct { relative: Buffer, weights: Buffer, extent: usize, rel_stride: usize };
+/// Optional fused per-head L2 clip (+ log position scale) on queries and/or
+/// relative vectors inside `attentionDecode` / `attentionVerify` when `rel_bias`
+/// is active. `qr_clip` packs `[query_clip (heads*key_width); relative_clip (heads*16)]`.
+pub const FusedClip = struct {
+    qr_clip: Buffer,
+    q_threshold: f32 = 0,
+    rel_threshold: f32 = 0,
+    log_scale: ?Backend.LogScale = null,
+};
 /// `precision` is how `keys`/`values` are stored; queries, scores,
 /// and the output are always F32. This three-pass path reads F32 or
 /// F16; `attentionDecode` also reads Q8_0. `bias` and `sinks` (F32
 /// `[row][query head]`, a logit in each softmax's sum that carries no
 /// value) are the CPU reference's modes; this path takes neither. Queries
 /// may arrive scaled, with a `scale` of 1.
-pub const AttentionShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, visible: usize, scale: f32, precision: Precision = .f32, bias: ?Bias = null, sinks: ?Buffer = null };
+pub const AttentionShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, visible: usize, scale: f32, precision: Precision = .f32, bias: ?Bias = null, rel_bias: ?RelativeBias = null, clip: ?FusedClip = null, sinks: ?Buffer = null, gate: ?Buffer = null };
 /// Three dispatches; `scores` needs query_heads * visible floats.
 pub fn attention(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, scores: Buffer, output: Buffer, s: AttentionShape) !void {
     if (s.query_heads == 0 or s.kv_heads == 0 or s.query_heads % s.kv_heads != 0 or s.key_width == 0 or s.value_width == 0 or s.visible == 0 or !std.math.isFinite(s.scale) or s.scale <= 0) return error.InvalidShape;
-    if (s.precision == .q8_0 or s.bias != null or s.sinks != null) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.gate != null) return error.InvalidShape;
     try checkCache(s.precision, keys, values, s.visible * s.kv_heads, s.key_width, s.value_width);
     if (queries.len < s.query_heads * s.key_width * 4 or scores.len < s.query_heads * s.visible * 4 or output.len < s.query_heads * s.value_width * 4) return error.InvalidShape;
     const p: AttentionParams = .{ .query_heads = @intCast(s.query_heads), .kv_heads = @intCast(s.kv_heads), .key_width = @intCast(s.key_width), .value_width = @intCast(s.value_width), .visible = @intCast(s.visible), .scale = s.scale };
@@ -42,7 +51,27 @@ pub fn attention(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, 
     try self.dispatch(.attention_softmax, &.{scores}, p, @intCast(s.query_heads), 32, .{});
     try self.dispatch(if (half) .attention_values_h else .attention_values, &.{ values, scores, output }, p, @intCast(s.query_heads * s.value_width), 32, .{});
 }
-pub const AttentionDecodeParams = extern struct { query_heads: u32, kv_heads: u32, key_width: u32, value_width: u32, visible: u32, splits: u32, scale: f32, rows: u32, q_stride: u32, out_stride: u32, window: u32, bias_extent: u32 = 0 };
+pub const AttentionDecodeParams = extern struct {
+    query_heads: u32,
+    kv_heads: u32,
+    key_width: u32,
+    value_width: u32,
+    visible: u32,
+    splits: u32,
+    scale: f32,
+    rows: u32,
+    q_stride: u32,
+    out_stride: u32,
+    window: u32,
+    bias_extent: u32 = 0,
+    rows_per_tg: u32 = 1,
+    rel_stride: u32 = 0,
+    q_clip: f32 = 0,
+    rel_clip: f32 = 0,
+    position: u32 = 0,
+    log_floor: u32 = 1,
+    log_alpha: f32 = 0,
+};
 /// Most splits of the visible range one `attentionDecode` uses, and the
 /// rows each split holds before another split is added; must match the
 /// partial layout the kernels write.
@@ -50,6 +79,17 @@ pub const decode_splits_max = 64;
 pub const decode_split_rows = 256;
 pub fn attentionDecodeSplits(visible: usize) usize {
     return @min(decode_splits_max, @divCeil(visible, decode_split_rows));
+}
+/// Split count for a decode/verify dispatch: keeps enough threadgroups to
+/// saturate 16 GPU cores at short contexts while staying within
+/// `decode_splits_max` (the partials buffer's stride).
+fn chooseSplits(visible: usize, kv_heads: usize, rows_per_tg: usize) usize {
+    const base = attentionDecodeSplits(visible);
+    if (visible < 128 or kv_heads == 0) return base;
+    const min_keys: usize = if (rows_per_tg > 1) 128 else 64;
+    const target_splits = @divCeil(64, kv_heads);
+    const max_for_keys = @max(1, visible / min_keys);
+    return @min(decode_splits_max, @max(base, @min(target_splits, max_for_keys)));
 }
 /// Floats the partial buffer must hold: `[query_heads][splits][2 + value_width]`.
 pub fn attentionDecodePartials(query_heads: usize, value_width: usize) usize {
@@ -65,74 +105,150 @@ pub fn attentionDecodeHeadGroups(query_heads: usize, kv_heads: usize, key_width:
     return @divCeil(g, per_group);
 }
 /// How the split pass runs a shape: the kernel, its threadgroups
-/// per (KV head, split, row), and its threads per threadgroup.
-const DecodePlan = struct { kernel: Kernel, groups_per_split: usize, threads: u32 };
+/// per (KV head, split, row_group), rows folded into each threadgroup,
+/// and its threads per threadgroup.
+const DecodePlan = struct { kernel: Kernel, groups_per_split: usize, rows_per_tg: usize, threads: u32 };
 /// The head-split instantiation (`nu_attention_heads_t`) when keys and
 /// values share a width of 128, 256, or 512 and the KV head's query
-/// heads fit one threadgroup; the general kernel otherwise. Query heads
-/// per SIMD group and preferred row lanes per (precision, width) are
-/// the measured optimum (docs/benchmarks/record/metal-backend.md § The
-/// split pass at the memory roof); row lanes halve until the threadgroup holds
-/// at most 1,024 threads and their merge fits the kernel's 4,096-float
-/// stage. The group counts must match the kernel's instantiations.
-/// `biased` takes each kernel's distance-bias instantiation.
-fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, biased: bool) DecodePlan {
-    const general: DecodePlan = .{ .kernel = decodeKernel(precision, key_width, value_width, biased), .groups_per_split = attentionDecodeHeadGroups(query_heads, kv_heads, key_width, value_width), .threads = 128 };
-    if (key_width != value_width) return general;
-    const Choice = struct { kernel: Kernel, group: usize, lanes: usize };
+/// heads fit one threadgroup; the general kernel otherwise. `rows > 1`
+/// folds up to 8 verify rows into each threadgroup so one KV cache pass
+/// serves all rows. `rel_bias` requires `hd = 128` (`nu_attention_heads_*_rel`).
+fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, rows: usize, biased: bool, rel_bias: bool) !DecodePlan {
+    const general: DecodePlan = .{ .kernel = decodeKernel(precision, key_width, value_width, biased), .groups_per_split = attentionDecodeHeadGroups(query_heads, kv_heads, key_width, value_width), .rows_per_tg = 1, .threads = 128 };
+    if (key_width != value_width) {
+        if (rel_bias) return error.InvalidShape;
+        return general;
+    }
+    const g = query_heads / kv_heads;
+    const use_g3 = key_width == 128 and g % 3 == 0 and g % 4 != 0;
+    const Choice = struct { kernel: Kernel, group: usize, lanes: usize, stage_acc: usize, stage_ml: usize };
     const choice: Choice = switch (key_width) {
-        128 => switch (precision) {
-            .f32 => .{ .kernel = if (biased) .attention_heads_f32_128_biased else .attention_heads_f32_128, .group = 4, .lanes = 2 },
-            .f16 => .{ .kernel = if (biased) .attention_heads_f16_128_biased else .attention_heads_f16_128, .group = 4, .lanes = 2 },
-            .q8_0 => .{ .kernel = if (biased) .attention_heads_q8_128_biased else .attention_heads_q8_128, .group = 4, .lanes = 2 },
+        128 => if (use_g3) switch (precision) {
+            .f32 => .{ .kernel = if (rel_bias) .attention_heads_f32_128_g3_rel else if (biased) .attention_heads_f32_128_g3_biased else .attention_heads_f32_128_g3, .group = 3, .lanes = 4, .stage_acc = 1536, .stage_ml = 32 },
+            .f16 => .{ .kernel = if (rel_bias) .attention_heads_f16_128_g3_rel else if (biased) .attention_heads_f16_128_g3_biased else .attention_heads_f16_128_g3, .group = 3, .lanes = 4, .stage_acc = 1536, .stage_ml = 32 },
+            .q8_0 => .{ .kernel = if (rel_bias) .attention_heads_q8_128_g3_rel else if (biased) .attention_heads_q8_128_g3_biased else .attention_heads_q8_128_g3, .group = 3, .lanes = 4, .stage_acc = 1536, .stage_ml = 32 },
+        } else switch (precision) {
+            .f32 => .{ .kernel = if (rel_bias) .attention_heads_f32_128_rel else if (biased) .attention_heads_f32_128_biased else .attention_heads_f32_128, .group = 4, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+            .f16 => .{ .kernel = if (rel_bias) .attention_heads_f16_128_rel else if (biased) .attention_heads_f16_128_biased else .attention_heads_f16_128, .group = 4, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+            .q8_0 => .{ .kernel = if (rel_bias) .attention_heads_q8_128_rel else if (biased) .attention_heads_q8_128_biased else .attention_heads_q8_128, .group = 4, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
         },
-        256 => switch (precision) {
-            .f32 => .{ .kernel = if (biased) .attention_heads_f32_256_biased else .attention_heads_f32_256, .group = 2, .lanes = 2 },
-            .f16 => .{ .kernel = if (biased) .attention_heads_f16_256_biased else .attention_heads_f16_256, .group = 2, .lanes = 2 },
-            .q8_0 => .{ .kernel = if (biased) .attention_heads_q8_256_biased else .attention_heads_q8_256, .group = 3, .lanes = 4 },
+        256 => blk: {
+            if (rel_bias) return error.InvalidShape;
+            break :blk switch (precision) {
+                .f32 => .{ .kernel = if (biased) .attention_heads_f32_256_biased else .attention_heads_f32_256, .group = 2, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+                .f16 => .{ .kernel = if (biased) .attention_heads_f16_256_biased else .attention_heads_f16_256, .group = 2, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+                .q8_0 => .{ .kernel = if (biased) .attention_heads_q8_256_biased else .attention_heads_q8_256, .group = 3, .lanes = 4, .stage_acc = 3840, .stage_ml = 128 },
+            };
         },
-        512 => switch (precision) {
-            .f32 => .{ .kernel = if (biased) .attention_heads_f32_512_biased else .attention_heads_f32_512, .group = 1, .lanes = 2 },
-            .f16 => .{ .kernel = if (biased) .attention_heads_f16_512_biased else .attention_heads_f16_512, .group = 1, .lanes = 2 },
-            .q8_0 => .{ .kernel = if (biased) .attention_heads_q8_512_biased else .attention_heads_q8_512, .group = 1, .lanes = 2 },
+        512 => blk: {
+            if (rel_bias) return error.InvalidShape;
+            break :blk switch (precision) {
+                .f32 => .{ .kernel = if (biased) .attention_heads_f32_512_biased else .attention_heads_f32_512, .group = 1, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+                .f16 => .{ .kernel = if (biased) .attention_heads_f16_512_biased else .attention_heads_f16_512, .group = 1, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+                .q8_0 => .{ .kernel = if (biased) .attention_heads_q8_512_biased else .attention_heads_q8_512, .group = 1, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+            };
         },
-        else => return general,
+        else => {
+            if (rel_bias) return error.InvalidShape;
+            return general;
+        },
     };
-    const head_groups = @divCeil(query_heads / kv_heads, choice.group);
-    if (head_groups * 32 > 1024) return general;
+    const head_groups = @divCeil(g, choice.group);
+    if (head_groups * 32 > 1024) {
+        if (rel_bias) return error.InvalidShape;
+        return general;
+    }
+    const max_rpt = @max(1, @min(@min(rows, 8), 1024 / (head_groups * 32)));
+    const rows_per_tg = if (rows > 1) max_rpt else 1;
+    const rg_slots = rows_per_tg * head_groups;
+    const max_threads: usize = if (rg_slots <= 8) 256 else 1024;
     var lanes = choice.lanes;
-    while (lanes > 1 and (head_groups * lanes * 32 > 1024 or head_groups * choice.group * key_width > 4096)) lanes /= 2;
-    return .{ .kernel = choice.kernel, .groups_per_split = 1, .threads = @intCast(head_groups * lanes * 32) };
+    while (lanes > 1 and (rg_slots * lanes * 32 > max_threads or rg_slots * choice.group * key_width > choice.stage_acc or rg_slots * choice.group > choice.stage_ml)) lanes /= 2;
+    return .{ .kernel = choice.kernel, .groups_per_split = 1, .rows_per_tg = rows_per_tg, .threads = @intCast(rg_slots * lanes * 32) };
 }
 /// Flash-decoding attention: two dispatches (split pass, merge)
 /// and no score buffer; `partials` needs `attentionDecodePartials`
 /// floats. The shape contract of `attention`, plus widths of at most
 /// 512 (above 256 through the wide instantiation); the cache may also
 /// be `q8_0`, whose widths are multiples of 32 (a block per head row).
-/// A `bias` takes the split pass's biased instantiation, `sinks` the
-/// merge's sink one; the bias's distances count back from the last row.
+/// A `bias` or `rel_bias` takes the split pass's biased instantiation,
+/// `sinks` (and optional `gate`) the merge's sink/gate instantiation.
 pub fn attentionDecode(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, partials: Buffer, output: Buffer, s: AttentionShape) !void {
     if (s.query_heads == 0 or s.kv_heads == 0 or s.query_heads % s.kv_heads != 0 or s.key_width == 0 or s.key_width > 512 or s.value_width == 0 or s.value_width > 512 or s.visible == 0 or !std.math.isFinite(s.scale) or s.scale <= 0) return error.InvalidShape;
-    const splits = attentionDecodeSplits(s.visible);
-    const plan = decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, s.bias != null);
+    if (s.bias != null and s.rel_bias != null) return error.InvalidShape;
+    if (s.clip != null and s.rel_bias == null) return error.InvalidShape;
+    if (s.gate != null and s.sinks == null) return error.InvalidShape;
+    const plan = try decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, 1, s.bias != null, s.rel_bias != null);
+    const splits = chooseSplits(s.visible, s.kv_heads, plan.rows_per_tg);
     try checkCache(s.precision, keys, values, s.visible * s.kv_heads, s.key_width, s.value_width);
     try checkModes(s.bias, s.sinks, 1, s.query_heads);
+    try checkRelAndClip(s.rel_bias, s.clip, s.gate, 1, s.query_heads, s.key_width, s.value_width, s.query_heads * s.value_width);
     if (queries.len < s.query_heads * s.key_width * 4 or partials.len < s.query_heads * splits * (2 + s.value_width) * 4 or output.len < s.query_heads * s.value_width * 4) return error.InvalidShape;
-    const p: AttentionDecodeParams = .{ .query_heads = @intCast(s.query_heads), .kv_heads = @intCast(s.kv_heads), .key_width = @intCast(s.key_width), .value_width = @intCast(s.value_width), .visible = @intCast(s.visible), .splits = @intCast(splits), .scale = s.scale, .rows = 1, .q_stride = @intCast(s.query_heads * s.key_width), .out_stride = @intCast(s.query_heads * s.value_width), .window = 0, .bias_extent = biasExtent(s.bias) };
+    var p: AttentionDecodeParams = .{
+        .query_heads = @intCast(s.query_heads),
+        .kv_heads = @intCast(s.kv_heads),
+        .key_width = @intCast(s.key_width),
+        .value_width = @intCast(s.value_width),
+        .visible = @intCast(s.visible),
+        .splits = @intCast(splits),
+        .scale = s.scale,
+        .rows = 1,
+        .q_stride = @intCast(s.query_heads * s.key_width),
+        .out_stride = @intCast(s.query_heads * s.value_width),
+        .window = 0,
+        .bias_extent = if (s.rel_bias) |r| @intCast(r.extent) else biasExtent(s.bias),
+        .rows_per_tg = @intCast(plan.rows_per_tg),
+        .rel_stride = if (s.rel_bias) |r| @intCast(r.rel_stride) else 0,
+    };
+    fillClipParams(&p, s.clip);
     // Cache traffic per dispatch, for the profile: every row once.
     const bytes: u64 = @intCast(s.visible * s.precision.bytes(s.kv_heads * (s.key_width + s.value_width)));
-    try splitAndMerge(self, plan, keys, values, queries, partials, output, p, s.bias, s.sinks, @intCast(s.kv_heads * plan.groups_per_split * splits), @intCast(s.query_heads), bytes);
+    try splitAndMerge(self, plan, keys, values, queries, partials, output, p, s.bias, s.rel_bias, s.clip, s.sinks, s.gate, @intCast(s.kv_heads * plan.groups_per_split * splits), @intCast(s.query_heads), bytes);
+}
+fn fillClipParams(p: *AttentionDecodeParams, clip: ?FusedClip) void {
+    const c = clip orelse return;
+    p.q_clip = c.q_threshold;
+    p.rel_clip = c.rel_threshold;
+    if (c.log_scale) |l| {
+        p.position = @intCast(l.position);
+        p.log_floor = @intCast(l.floor);
+        p.log_alpha = l.alpha;
+    }
+}
+fn checkRelAndClip(rel_bias: ?RelativeBias, clip: ?FusedClip, gate: ?Buffer, rows: usize, query_heads: usize, key_width: usize, value_width: usize, out_stride: usize) !void {
+    if (rel_bias) |r| {
+        if (r.extent == 0 or r.extent > max_capacity or r.rel_stride < query_heads * 16 or r.rel_stride % 4 != 0) return error.InvalidShape;
+        if (r.relative.offset % 4 != 0 or r.weights.offset % 16 != 0) return error.InvalidShape;
+        if (r.relative.len < ((rows - 1) * r.rel_stride + query_heads * 16) * 4 or r.weights.len < r.extent * 16 * 4) return error.InvalidShape;
+    }
+    if (clip) |c| {
+        if (!std.math.isFinite(c.q_threshold) or c.q_threshold < 0 or !std.math.isFinite(c.rel_threshold) or c.rel_threshold < 0) return error.InvalidShape;
+        if (c.qr_clip.offset % 4 != 0 or c.qr_clip.len < (query_heads * key_width + query_heads * 16) * 4) return error.InvalidShape;
+        if (c.log_scale) |l| if (l.floor == 0 or l.floor > std.math.maxInt(u32) or !std.math.isFinite(l.alpha) or l.position + rows > std.math.maxInt(u32)) return error.InvalidShape;
+    }
+    if (gate) |g| {
+        if (g.offset % 4 != 0 or g.len < ((rows - 1) * out_stride + query_heads * value_width) * 4) return error.InvalidShape;
+    }
 }
 /// The split pass and the merge of `attentionDecode` and `attentionVerify`.
-fn splitAndMerge(self: *Backend, plan: DecodePlan, keys: Buffer, values: Buffer, queries: Buffer, partials: Buffer, output: Buffer, p: AttentionDecodeParams, bias: ?Bias, sinks: ?Buffer, groups: u32, heads: u32, bytes: u64) !void {
-    if (bias) |x|
-        try self.dispatch(plan.kernel, &.{ keys, values, queries, partials, x.table }, p, groups, plan.threads, .{ .bytes = bytes })
-    else
+fn splitAndMerge(self: *Backend, plan: DecodePlan, keys: Buffer, values: Buffer, queries: Buffer, partials: Buffer, output: Buffer, p: AttentionDecodeParams, bias: ?Bias, rel_bias: ?RelativeBias, clip: ?FusedClip, sinks: ?Buffer, gate: ?Buffer, groups: u32, heads: u32, bytes: u64) !void {
+    if (rel_bias) |r| {
+        const qr = if (clip) |c| c.qr_clip else queries;
+        try self.dispatch(plan.kernel, &.{ keys, values, queries, partials, r.relative, r.weights, qr }, p, groups, plan.threads, .{ .bytes = bytes });
+    } else if (bias) |x| {
+        try self.dispatch(plan.kernel, &.{ keys, values, queries, partials, x.table }, p, groups, plan.threads, .{ .bytes = bytes });
+    } else {
         try self.dispatch(plan.kernel, &.{ keys, values, queries, partials }, p, groups, plan.threads, .{ .bytes = bytes });
-    if (sinks) |x|
-        try self.dispatch(.attention_merge_sink, &.{ partials, output, x }, p, heads, 256, .{})
-    else
-        try self.dispatch(.attention_merge, &.{ partials, output }, p, heads, 256, .{});
+    }
+    const merge_threads: u32 = if (p.value_width <= 128) 128 else 256;
+    if (sinks) |x| {
+        if (gate) |g|
+            try self.dispatch(.attention_merge_sink_gate, &.{ partials, output, x, g }, p, heads, merge_threads, .{})
+        else
+            try self.dispatch(.attention_merge_sink, &.{ partials, output, x }, p, heads, merge_threads, .{});
+    } else {
+        try self.dispatch(.attention_merge, &.{ partials, output }, p, heads, merge_threads, .{});
+    }
 }
 /// A bias table of whole `[rows][query_heads][extent]` F32 rows and sinks of
 /// `[rows][query_heads]`, when given.
@@ -152,23 +268,40 @@ pub fn attentionVerifyPartials(rows: usize, query_heads: usize, value_width: usi
 }
 /// Few-query causal attention: the chunk contract of `attentionChunk`
 /// (row t sees the cache rows `[0, position + t]`) for at most
-/// `verify_max_rows` rows, through the flash-decoding split pass, so the
-/// grid is (KV head, split, row) instead of one threadgroup per query
-/// head. Queries are F32 whatever the cache's `precision`, which may be
-/// `q8_0` (as in `attentionDecode`); `partials` needs
+/// `verify_max_rows` rows, through the row-folded flash-decoding split pass
+/// so one KV cache pass serves up to 8 verify rows together. Queries are F32
+/// whatever the cache's `precision`, which may be `q8_0`; `partials` needs
 /// `attentionVerifyPartials` floats.
-/// A window as in `attentionChunk`; no span. The bias and sinks as in
-/// `attentionDecode`, one table row per query row.
 pub fn attentionVerify(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, partials: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.count > verify_max_rows or s.span.end != 0 or s.key_width > 512 or s.rel_bias != null) return error.InvalidShape;
+    if (s.count > verify_max_rows or s.span.end != 0 or s.key_width > 512) return error.InvalidShape;
+    if (s.clip != null and s.rel_bias == null) return error.InvalidShape;
+    if (s.gate != null and s.sinks == null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, 4);
+    try checkRelAndClip(s.rel_bias, s.clip, s.gate, s.count, s.query_heads, s.key_width, s.value_width, s.out_stride);
     const visible = s.position + s.count;
-    const splits = attentionDecodeSplits(visible);
-    const plan = decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, s.bias != null);
+    const plan = try decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, s.count, s.bias != null, s.rel_bias != null);
+    const splits = chooseSplits(visible, s.kv_heads, plan.rows_per_tg);
     if (partials.len < s.count * s.query_heads * splits * (2 + s.value_width) * 4) return error.InvalidShape;
-    const p: AttentionDecodeParams = .{ .query_heads = @intCast(s.query_heads), .kv_heads = @intCast(s.kv_heads), .key_width = @intCast(s.key_width), .value_width = @intCast(s.value_width), .visible = @intCast(visible), .splits = @intCast(splits), .scale = s.scale, .rows = @intCast(s.count), .q_stride = @intCast(s.q_stride), .out_stride = @intCast(s.out_stride), .window = @intCast(s.window), .bias_extent = biasExtent(s.bias) };
-    const bytes: u64 = @intCast(s.count * visible * s.precision.bytes(s.kv_heads * (s.key_width + s.value_width)));
-    try splitAndMerge(self, plan, keys, values, queries, partials, output, p, s.bias, s.sinks, @intCast(s.kv_heads * plan.groups_per_split * splits * s.count), @intCast(s.query_heads * s.count), bytes);
+    const row_groups = @divCeil(s.count, plan.rows_per_tg);
+    var p: AttentionDecodeParams = .{
+        .query_heads = @intCast(s.query_heads),
+        .kv_heads = @intCast(s.kv_heads),
+        .key_width = @intCast(s.key_width),
+        .value_width = @intCast(s.value_width),
+        .visible = @intCast(visible),
+        .splits = @intCast(splits),
+        .scale = s.scale,
+        .rows = @intCast(s.count),
+        .q_stride = @intCast(s.q_stride),
+        .out_stride = @intCast(s.out_stride),
+        .window = @intCast(s.window),
+        .bias_extent = if (s.rel_bias) |r| @intCast(r.extent) else biasExtent(s.bias),
+        .rows_per_tg = @intCast(plan.rows_per_tg),
+        .rel_stride = if (s.rel_bias) |r| @intCast(r.rel_stride) else 0,
+    };
+    fillClipParams(&p, s.clip);
+    const bytes: u64 = @intCast(row_groups * visible * s.precision.bytes(s.kv_heads * (s.key_width + s.value_width)));
+    try splitAndMerge(self, plan, keys, values, queries, partials, output, p, s.bias, s.rel_bias, s.clip, s.sinks, s.gate, @intCast(s.kv_heads * plan.groups_per_split * splits * row_groups), @intCast(s.query_heads * s.count), bytes);
 }
 pub const PackParams = extern struct { count0: u32, count1: u32 };
 /// One F32 → F16 conversion: `count` floats of `src` into `dst`.
@@ -274,7 +407,7 @@ pub const Span = struct { begin: usize = 0, end: usize = 0 };
 /// no `q8_0` cache: the caller expands it to F16 first (`unpackQ8`).
 /// `bias` and `sinks` as in `AttentionShape`, one row per chunk row; the
 /// register-reuse body takes neither.
-pub const AttentionChunkShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, position: usize, count: usize, q_stride: usize, out_stride: usize, scale: f32, precision: Precision = .f32, window: usize = 0, span: Span = .{}, bias: ?Bias = null, rel_bias: ?RelativeBias = null, sinks: ?Buffer = null };
+pub const AttentionChunkShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, position: usize, count: usize, q_stride: usize, out_stride: usize, scale: f32, precision: Precision = .f32, window: usize = 0, span: Span = .{}, bias: ?Bias = null, rel_bias: ?RelativeBias = null, clip: ?FusedClip = null, sinks: ?Buffer = null, gate: ?Buffer = null };
 /// The most rows one chunk dispatch covers: a projector's whole patch
 /// set (10,080 for Gemma 4's largest image) runs as one span.
 pub const max_chunk_rows = 16384;
@@ -289,7 +422,7 @@ pub fn attentionChunkRows(count: usize) usize {
 /// (up to 512) take one threadgroup per 256 columns. Counts at or below
 /// `attention_reuse_max_rows` take the register-reuse body instead.
 pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0 or s.rel_bias != null) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.rel_bias != null or s.clip != null or s.gate != null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
     const p = attentionChunkParams(s);
     const tiles = @divCeil(s.count, 32);
@@ -315,7 +448,7 @@ pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buf
 pub fn attentionChunkReuse(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
     if (s.precision == .q8_0) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
-    if (s.span.end != 0 or s.bias != null or s.rel_bias != null or s.sinks != null) return error.InvalidShape;
+    if (s.span.end != 0 or s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.gate != null) return error.InvalidShape;
     const p = attentionChunkParams(s);
     const tiles = @divCeil(s.count, 32);
     const value_splits = (s.value_width + 255) / 256;
@@ -364,7 +497,7 @@ pub fn attentionStripScratch(query_heads: usize, chunk: usize, capacity: usize) 
 /// the result does not depend on how many tiles a group takes. A `bias`
 /// takes the scores' biased instantiation, `sinks` the statistics' sink one.
 pub fn attentionChunkMaterialized(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, scratch: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0 or s.span.end != 0) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.span.end != 0 or s.clip != null or s.gate != null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, 4);
     if (queries.offset % 16 != 0 or output.offset % 16 != 0 or scratch.offset % 16 != 0) return error.InvalidShape;
     const padded = attentionChunkRows(s.count);

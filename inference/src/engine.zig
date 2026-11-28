@@ -324,6 +324,31 @@ pub fn Executor(comptime Family: type) type {
         pub fn checkpoint(self: *Self) !void {
             return self.sessionMut().checkpoint();
         }
+        /// Position-only checkpoint when the plan verifies onto a tape without
+        /// mutating recurrent state; full recurrent checkpoint otherwise.
+        pub fn checkpointForVerify(self: *Self) !void {
+            switch (self.*) {
+                .metal => |*m| if (comptime @hasDecl(Family.Plan, "verify_uses_tape") and Family.Plan.verify_uses_tape) {
+                    return m.plan.state.checkpointPositionOnly();
+                },
+                .cpu => {},
+            }
+            return self.sessionMut().checkpoint();
+        }
+        pub fn supportsRecoverCommitPropose(self: *const Self) bool {
+            return switch (self.*) {
+                .cpu => false,
+                .metal => @hasDecl(Family.Plan, "recoverCommitPropose"),
+            };
+        }
+        pub fn recoverCommitPropose(self: *Self, kept: usize, seed: u32, out: []u32, stop: inference.draft.Stop) !usize {
+            switch (self.*) {
+                .cpu => return error.InvalidShape,
+                .metal => |*m| if (comptime @hasDecl(Family.Plan, "recoverCommitPropose")) {
+                    return m.plan.recoverCommitPropose(kept, seed, out, stop);
+                } else return error.InvalidShape,
+            }
+        }
         /// Applies the first `kept` pending rows of the last verify (see
         /// `Session.pending_rows`); only a plan that keeps a tape has them.
         pub fn replayRows(self: *Self, kept: usize) !void {
@@ -510,6 +535,22 @@ pub const Model = struct {
         try self.settle();
         switch (self.exec) {
             inline else => |*e| try e.checkpoint(),
+        }
+    }
+    pub fn checkpointForVerify(self: *Model) !void {
+        try self.settle();
+        switch (self.exec) {
+            inline else => |*e| try e.checkpointForVerify(),
+        }
+    }
+    pub fn supportsRecoverCommitPropose(self: *const Model) bool {
+        return switch (self.exec) {
+            inline else => |*e| e.supportsRecoverCommitPropose(),
+        };
+    }
+    pub fn recoverCommitPropose(self: *Model, kept: usize, seed: u32, out: []u32, stop: inference.draft.Stop) !usize {
+        switch (self.exec) {
+            inline else => |*e| return e.recoverCommitPropose(kept, seed, out, stop),
         }
     }
     /// Replays a verify's pending rows in full (a no-op without them), for a
@@ -1655,14 +1696,18 @@ pub fn runLoop(
     var count: usize = 0;
     var stop: StopReason = .token_budget;
     // A batch's correction: already chosen and emitted, it seeds the next
-    // batch without being sampled or emitted again.
+    // batch without being sampled or emitted again. `next_proposed` carries
+    // the count already proposed into `s.drafts` when the previous batch used
+    // the fused `recoverCommitPropose` command buffer.
     var seed: ?u32 = null;
+    var next_proposed: ?usize = null;
     while (count < limit) {
         var token: u32 = undefined;
         if (seed) |carried| {
             token = carried;
             seed = null;
         } else {
+            next_proposed = null;
             token = if (forcedToken(hooks)) |f| f else if (gpu_greedy) chosen else if (gpu_topk) (try sampler.selectFrom(&top, candidates)) orelse blk: {
                 // The readback could not decide exactly (nucleus beyond the
                 // readback, a borderline denominator, or a non-finite logit):
@@ -1697,8 +1742,10 @@ pub fn runLoop(
         if (spec) |s| if (position + 1 < eng.model.session().capacity) {
             const room = eng.model.session().capacity - position - 1;
             const k = @min(settings.draft_length, @min(room, limit - count));
+            const pre_proposed = next_proposed;
+            next_proposed = null;
             if (hooks) |h| if (h.before_step) |call| try call(h.context, position);
-            var result = speculativeBatch(eng, sampler, history, observer, s, token, k, settings.stop, greedy_verify, vocabulary, drafter.?) catch |err| switch (err) {
+            var result = speculativeBatch(eng, sampler, history, observer, s, token, k, pre_proposed, settings.stop, greedy_verify, vocabulary, drafter.?) catch |err| switch (err) {
                 // A cancelled batch poisons the session exactly as a cancelled
                 // step does; the loop resets it and reports cancellation.
                 error.Cancelled => {
@@ -1708,7 +1755,6 @@ pub fn runLoop(
                 },
                 else => return err,
             };
-            if (hooks) |h| if (h.step) |call| try call(h.context, eng.model.session().position);
             timing.speculative_steps += 1;
             timing.accepted_drafts += result.accepted;
             timing.proposed_drafts += result.proposed;
@@ -1717,10 +1763,11 @@ pub fn runLoop(
             timing.verify = .{ .nanoseconds = timing.verify.nanoseconds + result.verify.nanoseconds };
             timing.accept = .{ .nanoseconds = timing.accept.nanoseconds + result.accept.nanoseconds };
             timing.checkpoint = .{ .nanoseconds = timing.checkpoint.nanoseconds + result.checkpoint.nanoseconds };
-            recordRecovery(&timing, result.accepted + 1, result.recover, result.recover_split);
             // The accepted drafts and the correction go through the ordinary
             // per-token checks in order; the correction is the next batch's
-            // seed, so it is not sampled again.
+            // seed, so it is not sampled again. Recovery is deferred until
+            // after this cut so a stop/budget/force cut still replays directly
+            // from the verify tape without a rewind + full prefill.
             @memcpy(s.choices[0..result.accepted], s.drafts[0..result.accepted]);
             s.choices[result.accepted] = result.correction;
             const extras = s.choices[0 .. result.accepted + 1];
@@ -1755,17 +1802,26 @@ pub fn runLoop(
                 }
                 if (forced_at != null) break;
             }
-            // The session holds the seed and every accepted draft. A forced
-            // token keeps only those before the replaced one, as a correction
-            // would; a stop or the budget keeps the tokens actually emitted.
-            const cut: ?usize = if (broke) (if (kept < result.accepted) kept else null) else forced_at;
-            if (cut) |i| {
+            const kept_rows = 1 + ((if (broke) (if (kept < result.accepted) kept else null) else forced_at) orelse result.accepted);
+            const next_pos = position + kept_rows;
+            const can_fuse_next = !broke and next_pos + 1 < eng.model.session().capacity and
+                eng.model.supportsRecoverCommitPropose() and eng.model.session().pending_rows > 0;
+            const next_k: usize = if (can_fuse_next) @min(settings.draft_length, @min(eng.model.session().capacity - next_pos - 1, limit - count)) else 0;
+            if (can_fuse_next and next_k > 0) {
+                const rcp_start = std.Io.Clock.awake.now(eng.io);
+                next_proposed = try eng.model.recoverCommitPropose(kept_rows, result.correction, s.drafts[0..next_k], settings.stop);
+                const rcp_dur = rcp_start.durationTo(std.Io.Clock.awake.now(eng.io));
+                timing.propose = .{ .nanoseconds = timing.propose.nanoseconds + rcp_dur.nanoseconds };
+                recordRecovery(&timing, kept_rows, .zero, .{});
+                if (hooks) |h| if (h.step) |call| try call(h.context, eng.model.session().position);
+            } else {
                 const recover_start = std.Io.Clock.awake.now(eng.io);
-                const split = try eng.model.recover(eng.io, s.tokens[0 .. 1 + i]);
-                recordRecovery(&timing, i + 1, recover_start.durationTo(std.Io.Clock.awake.now(eng.io)), split);
+                const split = try eng.model.recover(eng.io, s.tokens[0..kept_rows]);
+                recordRecovery(&timing, kept_rows, recover_start.durationTo(std.Io.Clock.awake.now(eng.io)), split);
+                if (hooks) |h| if (h.step) |call| try call(h.context, eng.model.session().position);
+                const committed = try commitKept(eng, s, kept_rows, drafter.?.hidden);
+                timing.commit = .{ .nanoseconds = timing.commit.nanoseconds + committed.nanoseconds };
             }
-            const committed = try commitKept(eng, s, 1 + (cut orelse result.accepted), drafter.?.hidden);
-            timing.commit = .{ .nanoseconds = timing.commit.nanoseconds + committed.nanoseconds };
             if (broke) break;
             if (eng.model.session().position >= eng.model.session().capacity) {
                 stop = .context_limit;
@@ -1812,16 +1868,21 @@ fn speculativeBatch(
     s: *SpeculativeScratch,
     seed_token: u32,
     k: usize,
+    pre_proposed: ?usize,
     stop: inference.draft.Stop,
     greedy: bool,
     vocabulary: usize,
     drafter: inference.draft.Drafter,
 ) !BatchResult {
-    const propose_start = std.Io.Clock.awake.now(eng.io);
-    const n = try eng.model.propose(seed_token, s.drafts[0..k], stop);
-    const propose = propose_start.durationTo(std.Io.Clock.awake.now(eng.io));
+    var propose: std.Io.Duration = .zero;
+    const n: usize = if (pre_proposed) |p| @min(p, k) else blk: {
+        const propose_start = std.Io.Clock.awake.now(eng.io);
+        const count = try eng.model.propose(seed_token, s.drafts[0..k], stop);
+        propose = propose_start.durationTo(std.Io.Clock.awake.now(eng.io));
+        break :blk count;
+    };
     const checkpoint_start = std.Io.Clock.awake.now(eng.io);
-    try eng.model.checkpoint();
+    try eng.model.checkpointForVerify();
     const checkpoint = checkpoint_start.durationTo(std.Io.Clock.awake.now(eng.io));
     s.tokens[0] = seed_token;
     @memcpy(s.tokens[1 .. 1 + n], s.drafts[0..n]);
@@ -1897,9 +1958,6 @@ fn speculativeBatch(
         }
         result.accept = accept_start.durationTo(std.Io.Clock.awake.now(eng.io));
     }
-    const recover_start = std.Io.Clock.awake.now(eng.io);
-    result.recover_split = try eng.model.recover(eng.io, batch[0 .. 1 + result.accepted]);
-    result.recover = recover_start.durationTo(std.Io.Clock.awake.now(eng.io));
     return result;
 }
 
@@ -1958,7 +2016,7 @@ pub fn forcedBatch(eng: *Engine, seed: u32, drafts: []const u32, accepted: usize
     var mark = start;
     _ = try eng.model.propose(seed, s.drafts[0..n], .{});
     cost.propose = lap(io, &mark);
-    try eng.model.checkpoint();
+    try eng.model.checkpointForVerify();
     cost.checkpoint = lap(io, &mark);
     s.tokens[0] = seed;
     @memcpy(s.tokens[1 .. 1 + n], drafts);

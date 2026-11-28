@@ -111,7 +111,28 @@ pub fn convolutionHistory(self: *Backend, history: Buffer, input: Buffer, channe
     const p: ConvRowsParams = .{ .channels = @intCast(channels), .taps = @intCast(taps), .rows = @intCast(rows), .stride = @intCast(stride) };
     try self.dispatch(.convolution_history, &.{ history, input }, p, perElement(channels), 256, .{});
 }
-pub const ShortConvParams = extern struct { channels: u32, taps: u32, rows: u32, stride: u32, out_stride: u32, heads: u32, dyn_stride: u32, root: f32 };
+pub const ConvHistoryBatchParams = extern struct { channels: u32, taps: u32, rows: u32, stride: u32, layers: u32, history_layer_stride: u32, tape_layer_stride: u32 };
+/// Shifts `rows` taped inputs into `layers` uniform-stride convolution
+/// histories in a single 2-D dispatch.
+pub fn convolutionHistoryBatch(self: *Backend, history_base: Buffer, tape_base: Buffer, channels: usize, taps: usize, rows: usize, stride: usize, layers: usize, history_layer_stride: usize, tape_layer_stride: usize) !void {
+    if (channels == 0 or taps < 2 or taps > 32 or rows == 0 or stride < channels or layers == 0) return error.InvalidShape;
+    const hist_need = channels * (taps - 1);
+    const tape_need = (rows - 1) * stride + channels;
+    if (history_layer_stride < hist_need or tape_layer_stride < tape_need) return error.InvalidShape;
+    if (history_base.len < ((layers - 1) * history_layer_stride + hist_need) * 4) return error.InvalidShape;
+    if (tape_base.len < ((layers - 1) * tape_layer_stride + tape_need) * 4) return error.InvalidShape;
+    const p: ConvHistoryBatchParams = .{
+        .channels = @intCast(channels),
+        .taps = @intCast(taps),
+        .rows = @intCast(rows),
+        .stride = @intCast(stride),
+        .layers = @intCast(layers),
+        .history_layer_stride = @intCast(history_layer_stride),
+        .tape_layer_stride = @intCast(tape_layer_stride),
+    };
+    try self.dispatch2(.convolution_history_batch, &.{ history_base, tape_base }, p, perElement(channels), @intCast(layers), 256);
+}
+pub const ShortConvParams = extern struct { channels: u32, taps: u32, rows: u32, stride: u32, out_stride: u32, heads: u32, dyn_stride: u32, root: f32, tape_stride: u32 = 0 };
 /// Per-head taps for `shortConvolution`: `taps` holds `[row][heads][taps]`
 /// F32 rows `stride` floats apart, lag 0 the current input.
 pub const DynamicTaps = struct { taps: Buffer, heads: usize, stride: usize };
@@ -121,22 +142,36 @@ pub const DynamicTaps = struct { taps: Buffer, heads: usize, stride: usize };
 /// and leaving it: `convolutionHistory` advances it. The output must not
 /// overlap the other buffers.
 pub fn shortConvolution(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, dynamic: ?DynamicTaps, output: Buffer, channels: usize, taps: usize, rows: usize, stride: usize, out_stride: usize) !void {
+    return shortConvolutionImpl(self, history, input, weights, dynamic, output, null, channels, taps, rows, stride, out_stride, 0);
+}
+/// `shortConvolution` that also writes each input row into `tape` at
+/// `tape_stride`, saving a separate copy/gather dispatch on verify batches.
+pub fn shortConvolutionTaped(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, dynamic: ?DynamicTaps, output: Buffer, tape: Buffer, channels: usize, taps: usize, rows: usize, stride: usize, out_stride: usize, tape_stride: usize) !void {
+    if (tape_stride < channels) return error.InvalidShape;
+    return shortConvolutionImpl(self, history, input, weights, dynamic, output, tape, channels, taps, rows, stride, out_stride, tape_stride);
+}
+fn shortConvolutionImpl(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, dynamic: ?DynamicTaps, output: Buffer, tape: ?Buffer, channels: usize, taps: usize, rows: usize, stride: usize, out_stride: usize, tape_stride: usize) !void {
     if (channels == 0 or taps < 2 or taps > 32 or rows == 0 or stride < channels or out_stride < channels) return error.InvalidShape;
     const in_len = ((rows - 1) * stride + channels) * 4;
     const out_len = ((rows - 1) * out_stride + channels) * 4;
     if (history.len < channels * (taps - 1) * 4 or input.len < in_len or weights.len < channels * taps * 4 or output.len < out_len) return error.InvalidShape;
     if (Buffer.overlaps(output, out_len, input, in_len) or Buffer.overlaps(output, out_len, history, channels * (taps - 1) * 4) or Buffer.overlaps(output, out_len, weights, channels * taps * 4)) return error.InvalidShape;
-    var p: ShortConvParams = .{ .channels = @intCast(channels), .taps = @intCast(taps), .rows = @intCast(rows), .stride = @intCast(stride), .out_stride = @intCast(out_stride), .heads = 1, .dyn_stride = 0, .root = @floatCast(@sqrt(@as(f64, @floatFromInt(taps + 1)))) };
+    if (tape) |tp| {
+        const tape_len = ((rows - 1) * tape_stride + channels) * 4;
+        if (tp.len < tape_len or Buffer.overlaps(tp, tape_len, input, in_len) or Buffer.overlaps(tp, tape_len, output, out_len)) return error.InvalidShape;
+    }
+    var p: ShortConvParams = .{ .channels = @intCast(channels), .taps = @intCast(taps), .rows = @intCast(rows), .stride = @intCast(stride), .out_stride = @intCast(out_stride), .heads = 1, .dyn_stride = 0, .root = @floatCast(@sqrt(@as(f64, @floatFromInt(taps + 1)))), .tape_stride = @intCast(tape_stride) };
     const gx = perElement(channels);
     const gy: u32 = @intCast(@divCeil(rows, 16));
+    const tape_buf = tape orelse output;
     if (dynamic) |d| {
         const taps_len = ((rows - 1) * d.stride + d.heads * taps) * 4;
         if (d.heads == 0 or channels % d.heads != 0 or d.stride < d.heads * taps or d.taps.len < taps_len or d.taps.offset % 4 != 0 or Buffer.overlaps(output, out_len, d.taps, taps_len)) return error.InvalidShape;
         p.heads = @intCast(d.heads);
         p.dyn_stride = @intCast(d.stride);
         p.root = @floatCast(@sqrt(@as(f64, @floatFromInt(2 * taps + 1))));
-        try self.dispatch2(.short_convolution_dynamic, &.{ history, input, weights, output, d.taps }, p, gx, gy, 256);
-    } else try self.dispatch2(.short_convolution, &.{ history, input, weights, output }, p, gx, gy, 256);
+        try self.dispatch2(.short_convolution_dynamic, &.{ history, input, weights, output, d.taps, tape_buf }, p, gx, gy, 256);
+    } else try self.dispatch2(.short_convolution, &.{ history, input, weights, output, input, tape_buf }, p, gx, gy, 256);
 }
 
 pub const KvConvNormParams = extern struct { kv_heads: u32, head_size: u32, taps: u32, root: f32, qk_clip: f32, eps: f32 };

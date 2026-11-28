@@ -197,6 +197,9 @@ pub const Session = struct {
     span_count: usize = 0,
     /// `span_count` when `checkpoint` ran, restored by `rewind`.
     checkpoint_span_count: usize = 0,
+    /// Whether `checkpoint_region` holds a live copy of the recurrent layers
+    /// (true after `checkpoint`, false after `checkpointPositionOnly`).
+    checkpoint_has_recurrent: bool = false,
     /// The lowest position a later `rewindTo` may name (`hold`); a windowed
     /// compaction keeps its window while it fits, and drops the hold when
     /// it does not.
@@ -502,6 +505,18 @@ pub const Session = struct {
         std.debug.assert(cursor == self.checkpoint_region.len);
         self.checkpoint_position = self.position;
         self.checkpoint_span_count = self.span_count;
+        self.checkpoint_has_recurrent = true;
+    }
+    /// Records the current position and span count without copying the
+    /// recurrent layers: valid before a taped verify batch that leaves the
+    /// recurrent layers untouched (`deferRows` / `settleRows`).
+    pub fn checkpointPositionOnly(self: *Session) !void {
+        if (self.status != .ready) return error.SessionNotReady;
+        if (self.pending_rows > 0) return error.ReplayPending;
+        if (!self.checkpoint_enabled) return error.NoCheckpointRegion;
+        self.checkpoint_position = self.position;
+        self.checkpoint_span_count = self.span_count;
+        self.checkpoint_has_recurrent = false;
     }
     /// Returns to the last `checkpoint`: the recurrent copy is restored and
     /// the position set. `NoCheckpoint` without one; `SessionNotReady` on an
@@ -510,16 +525,22 @@ pub const Session = struct {
         if (self.status != .ready) return error.SessionNotReady;
         const at = self.checkpoint_position orelse return error.NoCheckpoint;
         if (!self.checkpoint_enabled) return error.NoCheckpointRegion;
-        var cursor: usize = 0;
-        for (self.layers) |layer| switch (layer) {
-            .attention => {},
-            .recurrent => |r| for ([_][]f32{ r.history, r.matrix }) |values| {
-                const slice = std.mem.sliceAsBytes(values);
-                @memcpy(slice, self.checkpoint_region[cursor..][0..slice.len]);
-                cursor += aligned(slice.len);
-            },
-        };
-        std.debug.assert(cursor == self.checkpoint_region.len);
+        if (self.checkpoint_has_recurrent) {
+            var cursor: usize = 0;
+            for (self.layers) |layer| switch (layer) {
+                .attention => {},
+                .recurrent => |r| for ([_][]f32{ r.history, r.matrix }) |values| {
+                    const slice = std.mem.sliceAsBytes(values);
+                    @memcpy(slice, self.checkpoint_region[cursor..][0..slice.len]);
+                    cursor += aligned(slice.len);
+                },
+            };
+            std.debug.assert(cursor == self.checkpoint_region.len);
+        } else if (self.hasRecurrent()) {
+            // A position-only checkpoint is only valid to rewind while the
+            // taped batch has not mutated the recurrent layers.
+            if (self.pending_rows == 0 or self.position - self.pending_rows != at) return error.NoCheckpoint;
+        }
         self.position = at;
         self.span_count = self.checkpoint_span_count;
         self.pending_rows = 0;
@@ -575,6 +596,7 @@ pub const Session = struct {
         self.position = 0;
         self.status = .ready;
         self.checkpoint_position = null;
+        self.checkpoint_has_recurrent = false;
         self.pending_rows = 0;
         self.span_count = 0;
         self.checkpoint_span_count = 0;
@@ -694,6 +716,7 @@ pub const Session = struct {
         // The rewrite leaves the region stale: it is only read after a fresh
         // `checkpoint`, and no recorded position may point at it.
         self.checkpoint_position = null;
+        self.checkpoint_has_recurrent = false;
         self.pending_rows = 0;
         self.hold_position = null;
     }

@@ -152,6 +152,25 @@ kernel void nu_convolution_history(device float * history [[buffer(0)]],
     for (uint j = 0; j < n; ++j) next[j] = nu_conv_input(history, input, c, int(p.rows) - int(n) + int(j), p.taps, p.stride);
     for (uint j = 0; j < n; ++j) history[c * n + j] = next[j];
 }
+// Batched `nu_convolution_history` across `layers` uniform-stride histories
+// and tape slices: 2-D grid `(ceil(channels / 256), layers)` replaces 48
+// per-application replay dispatches with 1.
+struct ConvHistoryBatchParams { uint channels, taps, rows, stride, layers, history_layer_stride, tape_layer_stride; };
+kernel void nu_convolution_history_batch(device float * history_base [[buffer(0)]],
+                                         device const float * tape_base [[buffer(1)]],
+                                         constant ConvHistoryBatchParams & p [[buffer(7)]],
+                                         uint2 gid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    const uint c = gid.x * 256u + tid;
+    const uint layer = gid.y;
+    if (c >= p.channels || layer >= p.layers) return;
+    device float * history = history_base + ulong(layer) * p.history_layer_stride;
+    device const float * input = tape_base + ulong(layer) * p.tape_layer_stride;
+    const uint n = p.taps - 1u;
+    float next[31];
+    for (uint j = 0u; j < n; ++j) next[j] = nu_conv_input(history, input, c, int(p.rows) - int(n) + int(j), p.taps, p.stride);
+    for (uint j = 0u; j < n; ++j) history[c * n + j] = next[j];
+}
 
 
 // The short convolution with its own residual (`cpu.recurrent.shortConvolution`)
@@ -165,13 +184,14 @@ kernel void nu_convolution_history(device float * history [[buffer(0)]],
 // across up to 16 consecutive rows, holding the 4 static weights and 3-tap
 // sliding window in registers when `taps == 4` (4× fewer input loads, 16×
 // fewer weight loads, bit-identical summation order).
-struct ShortConvParams { uint channels; uint taps; uint rows; uint stride; uint out_stride; uint heads; uint dyn_stride; float root; };
+struct ShortConvParams { uint channels; uint taps; uint rows; uint stride; uint out_stride; uint heads; uint dyn_stride; float root; uint tape_stride; };
 template <bool DYN>
 kernel void nu_short_convolution_t(device const float * history [[buffer(0)]],
                                    device const float * input [[buffer(1)]],
                                    device const float * weights [[buffer(2)]],
                                    device float * output [[buffer(3)]],
                                    device const float * dynamic [[buffer(4)]],
+                                   device float * tape [[buffer(5)]],
                                    constant ShortConvParams & p [[buffer(7)]],
                                    uint2 gid [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
@@ -189,6 +209,7 @@ kernel void nu_short_convolution_t(device const float * history [[buffer(0)]],
         const uint head_off = DYN ? (c / (p.channels / p.heads)) * 4u : 0u;
         for (uint t = t0; t < t_end; ++t) {
             const float x = input[ulong(t) * p.stride + c];
+            if (p.tape_stride != 0u) tape[ulong(t) * p.tape_stride + c] = x;
             float conv = x * w3;
             conv += h0 * w0;
             conv += h1 * w1;
@@ -212,6 +233,7 @@ kernel void nu_short_convolution_t(device const float * history [[buffer(0)]],
     const uint head_off = DYN ? (c / (p.channels / p.heads)) * taps : 0u;
     for (uint t = t0; t < t_end; ++t) {
         const float x = input[ulong(t) * p.stride + c];
+        if (p.tape_stride != 0u) tape[ulong(t) * p.tape_stride + c] = x;
         float conv = x * weights[ulong(c) * taps + taps - 1u];
         for (uint tap = 0; tap + 1u < taps; ++tap) conv += nu_conv_input(history, input, c, int(t) - int(taps - 1u) + int(tap), taps, p.stride) * weights[ulong(c) * taps + tap];
         float sum = x + conv;
@@ -224,8 +246,8 @@ kernel void nu_short_convolution_t(device const float * history [[buffer(0)]],
         output[ulong(t) * p.out_stride + c] = sum / p.root;
     }
 }
-template [[host_name("nu_short_convolution")]] kernel void nu_short_convolution_t<false>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint2, uint);
-template [[host_name("nu_short_convolution_dynamic")]] kernel void nu_short_convolution_t<true>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint2, uint);
+template [[host_name("nu_short_convolution")]] kernel void nu_short_convolution_t<false>(device const float *, device const float *, device const float *, device float *, device const float *, device float *, constant ShortConvParams &, uint2, uint);
+template [[host_name("nu_short_convolution_dynamic")]] kernel void nu_short_convolution_t<true>(device const float *, device const float *, device const float *, device float *, device const float *, device float *, constant ShortConvParams &, uint2, uint);
 
 // Single-token fused K/V post-projection: shortConvolution + in-place history
 // shift + l2Clip (K) / unweighted rmsNorm (V) + direct store to F32 or F16

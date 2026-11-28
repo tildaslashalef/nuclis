@@ -127,6 +127,51 @@ kernel void nu_matvec_experts_q8_0(device const uchar * weights [[buffer(0)]],
     const uint row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 4u;
     if (row0 < p.rows) nu_store_rows<4>(a, out, row0, p.rows, lane);
 }
+// 16 lanes/row, 4 rows per 16-lane half-SG -> 8 rows/SG, 32 rows/TG: avoids
+// half-idle tail iterations on narrower Q8_0 rows (e.g. down 1152 = 144 units = 9x16).
+kernel void nu_matvec_experts_q8_0_16(device const uchar * weights [[buffer(0)]],
+                                      device const float * input [[buffer(1)]],
+                                      device float * output [[buffer(2)]],
+                                      device const uint * indices [[buffer(3)]],
+                                      constant ExpertMatvecParams & p [[buffer(7)]],
+                                      uint group [[threadgroup_position_in_grid]],
+                                      uint sg [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint slot = group / p.row_groups, local = group % p.row_groups;
+    const uint expert = min(indices[slot], p.experts - 1u);
+    device const uchar * w = weights + ulong(expert) * ulong(p.rows) * ulong(p.stride);
+    device const float * x = input + ulong(slot / p.in_group) * p.in_stride;
+    device float * out = output + ulong(slot) * p.out_stride;
+    const uint sg_row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 8u;
+    if (sg_row0 >= p.rows) return;
+    const uint sub = lane >> 4, slane = lane & 15u;
+    const uint row0 = sg_row0 + sub * 4u;
+    device const uchar * rows_ptr[4];
+    float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint r = 0; r < 4u; ++r) rows_ptr[r] = w + ulong(min(row0 + r, p.rows - 1u)) * p.stride;
+    const uint units = p.columns / 8u;
+    for (uint u = slane; u < units; u += 16u) {
+        device const float4 * xv = (device const float4 *)(x + u * 8u);
+        const float4 x0 = xv[0], x1 = xv[1];
+        const uint boff = (u >> 2) * 34u, qoff = 2u + 8u * (u & 3u);
+        for (uint r = 0; r < 4u; ++r) {
+            device const uchar * b = rows_ptr[r] + boff;
+            const float d = float(as_type<half>(*(device const ushort *)b));
+            const packed_ushort4 l = *(device const packed_ushort4 *)(b + qoff);
+            a[r] = fma(d, nu_dot(nu_signed_bytes(nu_word(l, 0)), x0, nu_dot(nu_signed_bytes(nu_word(l, 1)), x1, 0.0f)), a[r]);
+        }
+    }
+    for (uint r = 0; r < 4u; ++r) {
+        a[r] += simd_shuffle_xor(a[r], 8u);
+        a[r] += simd_shuffle_xor(a[r], 4u);
+        a[r] += simd_shuffle_xor(a[r], 2u);
+        a[r] += simd_shuffle_xor(a[r], 1u);
+    }
+    if (slane == 0u) {
+        for (uint r = 0; r < 4u; ++r) if (row0 + r < p.rows) out[row0 + r] = a[r];
+    }
+}
+
 
 // Fused gate_up + optional per-expert scale + SITU activation for NVFP4 and
 // Q8_0 gathered experts: `ff = rows / 2`. Each SIMD group computes 2 (gate, up)
@@ -214,6 +259,387 @@ kernel void nu_matvec_experts_q8_0_situ(device const uchar * weights [[buffer(0)
         const float sc = (p.flags & 1u) ? scales[expert] : 1.0f;
         out[g0] = nu_situ_eval(a[0] * sc, a[1] * sc, p.beta, p.linear_beta);
         if (row0 + 1u < p.ff) out[row0 + 1u] = nu_situ_eval(a[2] * sc, a[3] * sc, p.beta, p.linear_beta);
+    }
+}
+
+// Per-distinct-expert verify matvec reading `nu_expert_lists` 32-row tiles:
+// each active expert's weight matrix is read once per chunk of up to 4 tokens
+// sharing it, with compile-time chunk size `C` branched outside the K-loop and
+// one `float4` decoded at a time so accumulators stay in registers without spilling.
+struct ExpertDistinctParams {
+    uint columns, stride, rows, experts, in_stride, out_stride, row_groups, in_group, flags;
+    uint tiles_at, rows_at;
+    float beta, linear_beta;
+};
+template <uint C>
+inline void nu_distinct_nvfp4_situ_pair(device const uchar * wg, device const uchar * wu,
+                                        device const float * input, device float * output,
+                                        device const uint * row_list, uint first, float sc,
+                                        uint row, uint lane, ExpertDistinctParams p) {
+    device const float * xp[C];
+    float ag[C], au[C];
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        xp[j] = input + ulong(row_list[first + j] / p.in_group) * p.in_stride;
+        ag[j] = 0.0f;
+        au[j] = 0.0f;
+    }
+    const uint units = p.columns / 16u;
+    for (uint u = lane; u < units; u += 32u) {
+        const uint block_off = (u >> 2) * 36u, s = u & 3u, u16 = u * 16u;
+        {
+            device const uchar * b = wg + block_off;
+            const float d = nu_ue4m3_scaled(b[s]);
+            device const uint * w = (device const uint *)(b + 4u + 8u * s);
+            const uint2 q = uint2(w[0], w[1]);
+            const float4 w0 = d * nu_e2m1_bits(q.x);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) ag[j] = nu_dot(w0, *(device const float4 *)(xp[j] + u16), ag[j]);
+            const float4 w1 = d * nu_e2m1_bits(q.y);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) ag[j] = nu_dot(w1, *(device const float4 *)(xp[j] + u16 + 4u), ag[j]);
+            const float4 w2 = d * nu_e2m1_bits(q.x >> 4);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) ag[j] = nu_dot(w2, *(device const float4 *)(xp[j] + u16 + 8u), ag[j]);
+            const float4 w3 = d * nu_e2m1_bits(q.y >> 4);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) ag[j] = nu_dot(w3, *(device const float4 *)(xp[j] + u16 + 12u), ag[j]);
+        }
+        {
+            device const uchar * b = wu + block_off;
+            const float d = nu_ue4m3_scaled(b[s]);
+            device const uint * w = (device const uint *)(b + 4u + 8u * s);
+            const uint2 q = uint2(w[0], w[1]);
+            const float4 w0 = d * nu_e2m1_bits(q.x);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) au[j] = nu_dot(w0, *(device const float4 *)(xp[j] + u16), au[j]);
+            const float4 w1 = d * nu_e2m1_bits(q.y);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) au[j] = nu_dot(w1, *(device const float4 *)(xp[j] + u16 + 4u), au[j]);
+            const float4 w2 = d * nu_e2m1_bits(q.x >> 4);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) au[j] = nu_dot(w2, *(device const float4 *)(xp[j] + u16 + 8u), au[j]);
+            const float4 w3 = d * nu_e2m1_bits(q.y >> 4);
+#pragma unroll
+            for (uint j = 0; j < C; ++j) au[j] = nu_dot(w3, *(device const float4 *)(xp[j] + u16 + 12u), au[j]);
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        const float g = simd_sum(ag[j]);
+        const float u = simd_sum(au[j]);
+        if (lane == 0u) output[ulong(row_list[first + j]) * p.out_stride + row] = nu_situ_eval(g * sc, u * sc, p.beta, p.linear_beta);
+    }
+}
+kernel void nu_matvec_experts_distinct_nvfp4_situ(device const uchar * weights [[buffer(0)]],
+                                                  device const float * input [[buffer(1)]],
+                                                  device float * output [[buffer(2)]],
+                                                  device const uint * lists [[buffer(3)]],
+                                                  device const float * scales [[buffer(4)]],
+                                                  constant ExpertDistinctParams & p [[buffer(7)]],
+                                                  uint group [[threadgroup_position_in_grid]],
+                                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint tile_idx = group / p.row_groups;
+    if (tile_idx >= lists[0]) return;
+    const uint local = group % p.row_groups;
+    // 2 (gate, up) pairs per SG (8 pairs/TG), matching decode's 4-row input
+    // reuse on single-token experts while staying spill-free for C = 2..4.
+    const uint row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 2u;
+    if (row0 >= p.rows) return;
+    device const uint * tile = lists + p.tiles_at + 3u * tile_idx;
+    const uint expert = min(tile[0], p.experts - 1u);
+    const uint first = tile[1], count = tile[2];
+    device const uchar * w = weights + ulong(expert) * ulong(2u * p.rows) * ulong(p.stride);
+    const uint g0 = row0, g1 = min(row0 + 1u, p.rows - 1u);
+    device const uchar * wg0 = w + ulong(g0) * p.stride;
+    device const uchar * wu0 = w + ulong(g0 + p.rows) * p.stride;
+    device const uchar * wg1 = w + ulong(g1) * p.stride;
+    device const uchar * wu1 = w + ulong(g1 + p.rows) * p.stride;
+    device const uint * row_list = lists + p.rows_at;
+    const float sc = (p.flags & 1u) ? scales[expert] : 1.0f;
+    for (uint off = 0u; off < count; off += 4u) {
+        const uint take = min(4u, count - off);
+        if (take == 1u) {
+            const uint slot = row_list[first + off];
+            device const float * x = input + ulong(slot / p.in_group) * p.in_stride;
+            float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+            const uint units = p.columns / 16u;
+            for (uint u = lane; u < units; u += 32u) {
+                const uint block_off = (u >> 2) * 36u, s = u & 3u;
+                device const float4 * xv = (device const float4 *)(x + u * 16u);
+                const float4 x0 = xv[0], x1 = xv[1], x2 = xv[2], x3 = xv[3];
+                ag0 = nu_nvfp4_subblock_fma(wg0 + block_off, s, x0, x1, x2, x3, ag0);
+                au0 = nu_nvfp4_subblock_fma(wu0 + block_off, s, x0, x1, x2, x3, au0);
+                ag1 = nu_nvfp4_subblock_fma(wg1 + block_off, s, x0, x1, x2, x3, ag1);
+                au1 = nu_nvfp4_subblock_fma(wu1 + block_off, s, x0, x1, x2, x3, au1);
+            }
+            ag0 = simd_sum(ag0); au0 = simd_sum(au0);
+            ag1 = simd_sum(ag1); au1 = simd_sum(au1);
+            if (lane == 0u) {
+                device float * out = output + ulong(slot) * p.out_stride;
+                out[g0] = nu_situ_eval(ag0 * sc, au0 * sc, p.beta, p.linear_beta);
+                if (row0 + 1u < p.rows) out[row0 + 1u] = nu_situ_eval(ag1 * sc, au1 * sc, p.beta, p.linear_beta);
+            }
+        } else {
+            switch (take) {
+                case 2u:
+                    nu_distinct_nvfp4_situ_pair<2u>(wg0, wu0, input, output, row_list, first + off, sc, g0, lane, p);
+                    if (row0 + 1u < p.rows) nu_distinct_nvfp4_situ_pair<2u>(wg1, wu1, input, output, row_list, first + off, sc, row0 + 1u, lane, p);
+                    break;
+                case 3u:
+                    nu_distinct_nvfp4_situ_pair<3u>(wg0, wu0, input, output, row_list, first + off, sc, g0, lane, p);
+                    if (row0 + 1u < p.rows) nu_distinct_nvfp4_situ_pair<3u>(wg1, wu1, input, output, row_list, first + off, sc, row0 + 1u, lane, p);
+                    break;
+                default:
+                    nu_distinct_nvfp4_situ_pair<4u>(wg0, wu0, input, output, row_list, first + off, sc, g0, lane, p);
+                    if (row0 + 1u < p.rows) nu_distinct_nvfp4_situ_pair<4u>(wg1, wu1, input, output, row_list, first + off, sc, row0 + 1u, lane, p);
+                    break;
+            }
+        }
+    }
+}
+
+template <uint C>
+inline void nu_distinct_q8_0_situ_chunk(device const uchar * wg, device const uchar * wu,
+                                        device const float * input, device float * output,
+                                        device const uint * row_list, uint first, float sc,
+                                        uint row, uint lane, ExpertDistinctParams p) {
+    uint in_rows[C];
+    float ag[C], au[C];
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        in_rows[j] = row_list[first + j] / p.in_group;
+        ag[j] = 0.0f;
+        au[j] = 0.0f;
+    }
+    const uint units = p.columns / 8u;
+    for (uint u = lane; u < units; u += 32u) {
+        const uint boff = (u >> 2) * 34u, qoff = 2u + 8u * (u & 3u);
+        device const uchar * bg = wg + boff;
+        const float dg = float(as_type<half>(*(device const ushort *)bg));
+        const packed_ushort4 lg = *(device const packed_ushort4 *)(bg + qoff);
+        const float4 wg0 = nu_signed_bytes(nu_word(lg, 0)), wg1 = nu_signed_bytes(nu_word(lg, 1));
+        device const uchar * bu = wu + boff;
+        const float du = float(as_type<half>(*(device const ushort *)bu));
+        const packed_ushort4 lu = *(device const packed_ushort4 *)(bu + qoff);
+        const float4 wu0 = nu_signed_bytes(nu_word(lu, 0)), wu1 = nu_signed_bytes(nu_word(lu, 1));
+#pragma unroll
+        for (uint j = 0; j < C; ++j) {
+            device const float4 * xv = (device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u * 8u);
+            const float4 x0 = xv[0], x1 = xv[1];
+            ag[j] = fma(dg, nu_dot(wg0, x0, nu_dot(wg1, x1, 0.0f)), ag[j]);
+            au[j] = fma(du, nu_dot(wu0, x0, nu_dot(wu1, x1, 0.0f)), au[j]);
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        const float g = simd_sum(ag[j]);
+        const float u = simd_sum(au[j]);
+        if (lane == 0u) output[ulong(row_list[first + j]) * p.out_stride + row] = nu_situ_eval(g * sc, u * sc, p.beta, p.linear_beta);
+    }
+}
+kernel void nu_matvec_experts_distinct_q8_0_situ(device const uchar * weights [[buffer(0)]],
+                                                 device const float * input [[buffer(1)]],
+                                                 device float * output [[buffer(2)]],
+                                                 device const uint * lists [[buffer(3)]],
+                                                 device const float * scales [[buffer(4)]],
+                                                 constant ExpertDistinctParams & p [[buffer(7)]],
+                                                 uint group [[threadgroup_position_in_grid]],
+                                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                                 uint lane [[thread_index_in_simdgroup]]) {
+    const uint tile_idx = group / p.row_groups;
+    if (tile_idx >= lists[0]) return;
+    const uint local = group % p.row_groups;
+    const uint row = local * NU_MATVEC_SIMDGROUPS + sg;
+    if (row >= p.rows) return;
+    device const uint * tile = lists + p.tiles_at + 3u * tile_idx;
+    const uint expert = min(tile[0], p.experts - 1u);
+    const uint first = tile[1], count = tile[2];
+    device const uchar * w = weights + ulong(expert) * ulong(2u * p.rows) * ulong(p.stride);
+    device const uchar * wg = w + ulong(row) * p.stride;
+    device const uchar * wu = w + ulong(row + p.rows) * p.stride;
+    device const uint * row_list = lists + p.rows_at;
+    const float sc = (p.flags & 1u) ? scales[expert] : 1.0f;
+    for (uint off = 0u; off < count; off += 4u) {
+        const uint take = min(4u, count - off);
+        switch (take) {
+            case 1u: nu_distinct_q8_0_situ_chunk<1u>(wg, wu, input, output, row_list, first + off, sc, row, lane, p); break;
+            case 2u: nu_distinct_q8_0_situ_chunk<2u>(wg, wu, input, output, row_list, first + off, sc, row, lane, p); break;
+            case 3u: nu_distinct_q8_0_situ_chunk<3u>(wg, wu, input, output, row_list, first + off, sc, row, lane, p); break;
+            default: nu_distinct_q8_0_situ_chunk<4u>(wg, wu, input, output, row_list, first + off, sc, row, lane, p); break;
+        }
+    }
+}
+
+template <uint C>
+inline void nu_distinct_nvfp4_8_chunk(device const uchar * w0_ptr, device const uchar * w1_ptr,
+                                      device const float * input, device float * output,
+                                      device const uint * row_list, uint first, uint row0, uint slane, ExpertDistinctParams p) {
+    uint in_rows[C];
+    float a0[C], a1[C];
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        in_rows[j] = row_list[first + j] / p.in_group;
+        a0[j] = 0.0f;
+        a1[j] = 0.0f;
+    }
+    const uint units = p.columns / 16u;
+    if constexpr (C == 1u) {
+        device const float * x = input + ulong(in_rows[0]) * p.in_stride;
+        for (uint u = slane; u < units; u += 8u) {
+            const uint block_off = (u >> 2) * 36u, s = u & 3u;
+            device const float4 * xv = (device const float4 *)(x + u * 16u);
+            const float4 x0 = xv[0], x1 = xv[1], x2 = xv[2], x3 = xv[3];
+            a0[0] = nu_nvfp4_subblock_fma(w0_ptr + block_off, s, x0, x1, x2, x3, a0[0]);
+            a1[0] = nu_nvfp4_subblock_fma(w1_ptr + block_off, s, x0, x1, x2, x3, a1[0]);
+        }
+    } else {
+        for (uint u = slane; u < units; u += 8u) {
+            const uint block_off = (u >> 2) * 36u, s = u & 3u, u16 = u * 16u;
+            {
+                device const uchar * b = w0_ptr + block_off;
+                const float d = nu_ue4m3_scaled(b[s]);
+                device const uint * w = (device const uint *)(b + 4u + 8u * s);
+                const uint2 q = uint2(w[0], w[1]);
+                const float4 w0 = d * nu_e2m1_bits(q.x);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a0[j] = nu_dot(w0, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16), a0[j]);
+                const float4 w1 = d * nu_e2m1_bits(q.y);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a0[j] = nu_dot(w1, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16 + 4u), a0[j]);
+                const float4 w2 = d * nu_e2m1_bits(q.x >> 4);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a0[j] = nu_dot(w2, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16 + 8u), a0[j]);
+                const float4 w3 = d * nu_e2m1_bits(q.y >> 4);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a0[j] = nu_dot(w3, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16 + 12u), a0[j]);
+            }
+            {
+                device const uchar * b = w1_ptr + block_off;
+                const float d = nu_ue4m3_scaled(b[s]);
+                device const uint * w = (device const uint *)(b + 4u + 8u * s);
+                const uint2 q = uint2(w[0], w[1]);
+                const float4 w0 = d * nu_e2m1_bits(q.x);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a1[j] = nu_dot(w0, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16), a1[j]);
+                const float4 w1 = d * nu_e2m1_bits(q.y);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a1[j] = nu_dot(w1, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16 + 4u), a1[j]);
+                const float4 w2 = d * nu_e2m1_bits(q.x >> 4);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a1[j] = nu_dot(w2, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16 + 8u), a1[j]);
+                const float4 w3 = d * nu_e2m1_bits(q.y >> 4);
+#pragma unroll
+                for (uint j = 0; j < C; ++j) a1[j] = nu_dot(w3, *(device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u16 + 12u), a1[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        float v0 = a0[j], v1 = a1[j];
+        v0 += simd_shuffle_xor(v0, 4u); v0 += simd_shuffle_xor(v0, 2u); v0 += simd_shuffle_xor(v0, 1u);
+        v1 += simd_shuffle_xor(v1, 4u); v1 += simd_shuffle_xor(v1, 2u); v1 += simd_shuffle_xor(v1, 1u);
+        if (slane == 0u && row0 < p.rows) {
+            device float * dst = output + ulong(row_list[first + j]) * p.out_stride;
+            dst[row0] = v0;
+            if (row0 + 1u < p.rows) dst[row0 + 1u] = v1;
+        }
+    }
+}
+kernel void nu_matvec_experts_distinct_nvfp4_8(device const uchar * weights [[buffer(0)]],
+                                               device const float * input [[buffer(1)]],
+                                               device float * output [[buffer(2)]],
+                                               device const uint * lists [[buffer(3)]],
+                                               constant ExpertDistinctParams & p [[buffer(7)]],
+                                               uint group [[threadgroup_position_in_grid]],
+                                               uint sg [[simdgroup_index_in_threadgroup]],
+                                               uint lane [[thread_index_in_simdgroup]]) {
+    const uint tile_idx = group / p.row_groups;
+    if (tile_idx >= lists[0]) return;
+    const uint local = group % p.row_groups;
+    const uint sg_row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 8u;
+    if (sg_row0 >= p.rows) return;
+    const uint row0 = sg_row0 + (lane >> 3) * 2u;
+    const uint r0 = min(row0, p.rows - 1u), r1 = min(row0 + 1u, p.rows - 1u);
+    const uint slane = lane & 7u;
+    device const uint * tile = lists + p.tiles_at + 3u * tile_idx;
+    const uint expert = min(tile[0], p.experts - 1u);
+    const uint first = tile[1], count = tile[2];
+    device const uchar * w = weights + ulong(expert) * ulong(p.rows) * ulong(p.stride);
+    device const uchar * w0_ptr = w + ulong(r0) * p.stride;
+    device const uchar * w1_ptr = w + ulong(r1) * p.stride;
+    device const uint * row_list = lists + p.rows_at;
+    for (uint off = 0u; off < count; off += 4u) {
+        const uint take = min(4u, count - off);
+        switch (take) {
+            case 1u: nu_distinct_nvfp4_8_chunk<1u>(w0_ptr, w1_ptr, input, output, row_list, first + off, row0, slane, p); break;
+            case 2u: nu_distinct_nvfp4_8_chunk<2u>(w0_ptr, w1_ptr, input, output, row_list, first + off, row0, slane, p); break;
+            case 3u: nu_distinct_nvfp4_8_chunk<3u>(w0_ptr, w1_ptr, input, output, row_list, first + off, row0, slane, p); break;
+            default: nu_distinct_nvfp4_8_chunk<4u>(w0_ptr, w1_ptr, input, output, row_list, first + off, row0, slane, p); break;
+        }
+    }
+}
+
+template <uint C>
+inline void nu_distinct_q8_0_16_chunk(device const uchar * wr, device const float * input, device float * output,
+                                      device const uint * row_list, uint first, uint row, uint slane, ExpertDistinctParams p) {
+    uint in_rows[C];
+    float a[C];
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        in_rows[j] = row_list[first + j] / p.in_group;
+        a[j] = 0.0f;
+    }
+    const uint units = p.columns / 8u;
+    for (uint u = slane; u < units; u += 16u) {
+        device const uchar * b = wr + (u >> 2) * 34u;
+        const float d = float(as_type<half>(*(device const ushort *)b));
+        const packed_ushort4 l = *(device const packed_ushort4 *)(b + 2u + 8u * (u & 3u));
+        const float4 w0 = nu_signed_bytes(nu_word(l, 0)), w1 = nu_signed_bytes(nu_word(l, 1));
+#pragma unroll
+        for (uint j = 0; j < C; ++j) {
+            device const float4 * xv = (device const float4 *)(input + ulong(in_rows[j]) * p.in_stride + u * 8u);
+            a[j] = fma(d, nu_dot(w0, xv[0], nu_dot(w1, xv[1], 0.0f)), a[j]);
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < C; ++j) {
+        float v = a[j];
+        v += simd_shuffle_xor(v, 8u);
+        v += simd_shuffle_xor(v, 4u);
+        v += simd_shuffle_xor(v, 2u);
+        v += simd_shuffle_xor(v, 1u);
+        if (slane == 0u) output[ulong(row_list[first + j]) * p.out_stride + row] = v;
+    }
+}
+kernel void nu_matvec_experts_distinct_q8_0_16(device const uchar * weights [[buffer(0)]],
+                                               device const float * input [[buffer(1)]],
+                                               device float * output [[buffer(2)]],
+                                               device const uint * lists [[buffer(3)]],
+                                               constant ExpertDistinctParams & p [[buffer(7)]],
+                                               uint group [[threadgroup_position_in_grid]],
+                                               uint sg [[simdgroup_index_in_threadgroup]],
+                                               uint lane [[thread_index_in_simdgroup]]) {
+    const uint tile_idx = group / p.row_groups;
+    if (tile_idx >= lists[0]) return;
+    const uint local = group % p.row_groups;
+    const uint row = (local * NU_MATVEC_SIMDGROUPS + sg) * 2u + (lane >> 4);
+    if (row >= p.rows) return;
+    const uint slane = lane & 15u;
+    device const uint * tile = lists + p.tiles_at + 3u * tile_idx;
+    const uint expert = min(tile[0], p.experts - 1u);
+    const uint first = tile[1], count = tile[2];
+    device const uchar * wr = weights + (ulong(expert) * ulong(p.rows) + ulong(row)) * ulong(p.stride);
+    device const uint * row_list = lists + p.rows_at;
+    for (uint off = 0u; off < count; off += 4u) {
+        const uint take = min(4u, count - off);
+        switch (take) {
+            case 1u: nu_distinct_q8_0_16_chunk<1u>(wr, input, output, row_list, first + off, row, slane, p); break;
+            case 2u: nu_distinct_q8_0_16_chunk<2u>(wr, input, output, row_list, first + off, row, slane, p); break;
+            case 3u: nu_distinct_q8_0_16_chunk<3u>(wr, input, output, row_list, first + off, row, slane, p); break;
+            default: nu_distinct_q8_0_16_chunk<4u>(wr, input, output, row_list, first + off, row, slane, p); break;
+        }
     }
 }
 
@@ -404,58 +830,102 @@ struct ExpertListsParams { uint experts, n, max_tiles, rows_at, pos_experts_at, 
 kernel void nu_expert_lists(device const uint * indices [[buffer(0)]],
                             device uint * lists [[buffer(1)]],
                             constant ExpertListsParams & p [[buffer(7)]],
-                            uint tid [[thread_position_in_threadgroup]]) {
+                            uint tid [[thread_position_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
     threadgroup atomic_uint cursor[NU_LISTS_MAX_EXPERTS];
     threadgroup uint offset[NU_LISTS_MAX_EXPERTS];
-    for (uint e = tid; e < p.experts; e += 256) atomic_store_explicit(&cursor[e], 0u, memory_order_relaxed);
+    threadgroup uint sg_tot[5][8];
+    if (tid < p.experts) atomic_store_explicit(&cursor[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < p.n; i += 256) atomic_fetch_add_explicit(&cursor[min(indices[i], p.experts - 1)], 1u, memory_order_relaxed);
+    for (uint i = tid; i < p.n; i += 256u) atomic_fetch_add_explicit(&cursor[min(indices[i], p.experts - 1u)], 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        device uint * tile = lists + p.experts + 3;
-        device uint * t64 = lists + p.tiles64_at;
-        device uint * t32 = lists + p.tiles32s_at;
-        device uint * t16 = lists + p.tiles16s_at;
-        uint start = 0, tiles = 0, n64 = 0, n32 = 0, n16 = 0;
-        for (uint e = 0; e < p.experts; ++e) {
-            uint count = atomic_load_explicit(&cursor[e], memory_order_relaxed);
-            offset[e] = start;
-            lists[2 + e] = start;
-            for (uint t = 0; t < count && tiles < p.max_tiles; t += 32, ++tiles) {
-                tile[3 * tiles] = e; tile[3 * tiles + 1] = start + t; tile[3 * tiles + 2] = min(32u, count - t);
-            }
-            uint rem = count, off = start;
-            while (rem >= 49u && n64 < p.max_tiles64) {
-                const uint take = min(64u, rem);
-                t64[3 * n64] = e; t64[3 * n64 + 1] = off; t64[3 * n64 + 2] = take;
-                ++n64; off += take; rem -= take;
-            }
-            if (rem >= 17u && n32 < p.max_tiles32s) {
-                const uint take = min(32u, rem);
-                t32[3 * n32] = e; t32[3 * n32 + 1] = off; t32[3 * n32 + 2] = take;
-                ++n32; off += take; rem -= take;
-            }
-            if (rem > 0u && n16 < p.max_tiles16s) {
-                t16[3 * n16] = e; t16[3 * n16 + 1] = off; t16[3 * n16 + 2] = rem;
-                ++n16;
-            }
-            start += count;
-        }
-        lists[2 + p.experts] = start;
-        lists[0] = tiles;
-        lists[1] = start;
-        lists[p.counts_at] = n64;
-        lists[p.counts_at + 1] = n32;
-        lists[p.counts_at + 2] = n16;
+    const bool live = tid < p.experts;
+    const uint count = live ? atomic_load_explicit(&cursor[tid], memory_order_relaxed) : 0u;
+    const uint nt = (count + 31u) >> 5;
+    uint c64 = 0u, c32 = 0u, c16 = 0u;
+    {
+        uint rem = count;
+        while (rem >= 49u) { ++c64; rem -= min(64u, rem); }
+        if (rem >= 17u) { ++c32; rem -= min(32u, rem); }
+        if (rem > 0u) { ++c16; }
+    }
+    const uint ex_c = simd_prefix_exclusive_sum(count);
+    const uint ex_t = simd_prefix_exclusive_sum(nt);
+    const uint ex_64 = simd_prefix_exclusive_sum(c64);
+    const uint ex_32 = simd_prefix_exclusive_sum(c32);
+    const uint ex_16 = simd_prefix_exclusive_sum(c16);
+    if (lane == 31u) {
+        sg_tot[0][sg] = ex_c + count;
+        sg_tot[1][sg] = ex_t + nt;
+        sg_tot[2][sg] = ex_64 + c64;
+        sg_tot[3][sg] = ex_32 + c32;
+        sg_tot[4][sg] = ex_16 + c16;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < p.experts; e += 256) atomic_store_explicit(&cursor[e], 0u, memory_order_relaxed);
+    uint base_c = 0u, base_t = 0u, base_64 = 0u, base_32 = 0u, base_16 = 0u;
+    for (uint s = 0u; s < sg; ++s) {
+        base_c += sg_tot[0][s];
+        base_t += sg_tot[1][s];
+        base_64 += sg_tot[2][s];
+        base_32 += sg_tot[3][s];
+        base_16 += sg_tot[4][s];
+    }
+    if (live) {
+        const uint start = base_c + ex_c;
+        offset[tid] = start;
+        lists[2u + tid] = start;
+        atomic_store_explicit(&cursor[tid], 0u, memory_order_relaxed);
+        if (count > 0u) {
+            device uint * tile = lists + p.experts + 3u;
+            uint ti = base_t + ex_t;
+            for (uint t = 0u; t < count && ti < p.max_tiles; t += 32u, ++ti) {
+                tile[3u * ti] = tid; tile[3u * ti + 1u] = start + t; tile[3u * ti + 2u] = min(32u, count - t);
+            }
+            device uint * t64 = lists + p.tiles64_at;
+            device uint * t32 = lists + p.tiles32s_at;
+            device uint * t16 = lists + p.tiles16s_at;
+            uint rem = count, off = start;
+            uint i64 = base_64 + ex_64;
+            while (rem >= 49u && i64 < p.max_tiles64) {
+                const uint take = min(64u, rem);
+                t64[3u * i64] = tid; t64[3u * i64 + 1u] = off; t64[3u * i64 + 2u] = take;
+                ++i64; off += take; rem -= take;
+            }
+            uint i32 = base_32 + ex_32;
+            if (rem >= 17u && i32 < p.max_tiles32s) {
+                const uint take = min(32u, rem);
+                t32[3u * i32] = tid; t32[3u * i32 + 1u] = off; t32[3u * i32 + 2u] = take;
+                off += take; rem -= take;
+            }
+            uint i16 = base_16 + ex_16;
+            if (rem > 0u && i16 < p.max_tiles16s) {
+                t16[3u * i16] = tid; t16[3u * i16 + 1u] = off; t16[3u * i16 + 2u] = rem;
+            }
+        }
+    }
+    if (tid == 0u) {
+        uint tot_c = 0u, tot_t = 0u, tot_64 = 0u, tot_32 = 0u, tot_16 = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            tot_c += sg_tot[0][s];
+            tot_t += sg_tot[1][s];
+            tot_64 += sg_tot[2][s];
+            tot_32 += sg_tot[3][s];
+            tot_16 += sg_tot[4][s];
+        }
+        lists[2u + p.experts] = tot_c;
+        lists[0] = min(tot_t, p.max_tiles);
+        lists[1] = tot_c;
+        lists[p.counts_at] = min(tot_64, p.max_tiles64);
+        lists[p.counts_at + 1u] = min(tot_32, p.max_tiles32s);
+        lists[p.counts_at + 2u] = min(tot_16, p.max_tiles16s);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device uint * rows = lists + p.rows_at;
     device uint * pos_experts = lists + p.pos_experts_at;
-    for (uint i = tid; i < p.n; i += 256) {
-        uint e = min(indices[i], p.experts - 1);
-        uint pos = offset[e] + atomic_fetch_add_explicit(&cursor[e], 1u, memory_order_relaxed);
+    for (uint i = tid; i < p.n; i += 256u) {
+        const uint e = min(indices[i], p.experts - 1u);
+        const uint pos = offset[e] + atomic_fetch_add_explicit(&cursor[e], 1u, memory_order_relaxed);
         rows[pos] = i;
         pos_experts[pos] = e;
     }

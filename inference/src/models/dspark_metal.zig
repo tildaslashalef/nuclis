@@ -63,6 +63,15 @@ const Constants = struct {
     context_mix: Buffer,
     context_norm: Buffer,
     context_key_norm: Buffer,
+    w_query: Weight,
+    w_key: Weight,
+    w_value: Weight,
+    w_output: Weight,
+    w_context_key: Weight,
+    w_context_value: Weight,
+    w_ffn_gate: Weight,
+    w_ffn_up: Weight,
+    w_ffn_down: Weight,
 };
 
 pub const Draft = struct {
@@ -70,6 +79,9 @@ pub const Draft = struct {
     /// The first of the drafter's three session layers.
     first_layer: usize,
     constants: [dspark.block_count]Constants,
+    w_w1: Weight,
+    w_joint: Weight,
+    w_w2: Weight,
     token_norm: Buffer,
     mask: Buffer, // (block_size − 1) × E
     output_norm: Buffer,
@@ -78,6 +90,7 @@ pub const Draft = struct {
     markov_mix: Buffer,
     markov_norm: Buffer,
     rope: Buffer,
+    zero_rank: Buffer, // rank zeroed floats for GPU-only state reset
     carried: Buffer, // carried_len
     /// Commit workspace: the uploaded rows, their mixed feature, keys, values.
     stage: Buffer, // commit_rows × W
@@ -112,6 +125,7 @@ pub const Draft = struct {
     markov: Buffer, // rank
     bias: Buffer, // V
     codes: Buffer, // block_size u32
+    head_partials: Buffer, // dspark_head_partials × 4 u32
     argmax_values: Buffer,
     argmax_indices: Buffer,
     topk: [dspark.max_proposals]metal.Backend.TopKBuffers,
@@ -124,6 +138,7 @@ pub const Draft = struct {
         self.binding = binding;
         self.first_layer = first_layer;
         const view = binding.view;
+        const b = created.backend;
         const constant = struct {
             fn f(a: std.mem.Allocator, c: *metal.Created, v: @TypeOf(view), tensor: *const Tensor) !Buffer {
                 const values = try v.vector(a, tensor);
@@ -131,6 +146,12 @@ pub const Draft = struct {
                 const buffer = try c.create(values.len * 4);
                 @memcpy(buffer.floats()[0..values.len], values);
                 return buffer;
+            }
+        }.f;
+        const wrapWeight = struct {
+            fn f(bk: *metal.Backend, v: @TypeOf(view), tensor: *const Tensor) !Weight {
+                const matrix = try v.matrix(tensor);
+                return .{ .buffer = try bk.wrap(matrix.bytes), .matrix = matrix };
             }
         }.f;
         for (&self.constants, binding.layers) |*c, layer| c.* = .{
@@ -141,7 +162,19 @@ pub const Draft = struct {
             .context_mix = try constant(alloc, created, view, layer.context_mix),
             .context_norm = try constant(alloc, created, view, layer.context_norm),
             .context_key_norm = try constant(alloc, created, view, layer.context_key_norm),
+            .w_query = try wrapWeight(b, view, layer.query),
+            .w_key = try wrapWeight(b, view, layer.key),
+            .w_value = try wrapWeight(b, view, layer.value),
+            .w_output = try wrapWeight(b, view, layer.output),
+            .w_context_key = try wrapWeight(b, view, layer.context_key),
+            .w_context_value = try wrapWeight(b, view, layer.context_value),
+            .w_ffn_gate = try wrapWeight(b, view, layer.ffn_gate),
+            .w_ffn_up = try wrapWeight(b, view, layer.ffn_up),
+            .w_ffn_down = try wrapWeight(b, view, layer.ffn_down),
         };
+        self.w_w1 = try wrapWeight(b, view, binding.markov_w1);
+        self.w_joint = try wrapWeight(b, view, binding.joint);
+        self.w_w2 = try wrapWeight(b, view, binding.markov_w2);
         self.token_norm = try constant(alloc, created, view, binding.token_norm);
         self.mask = try constant(alloc, created, view, binding.mask);
         self.output_norm = try constant(alloc, created, view, binding.output_norm);
@@ -151,6 +184,8 @@ pub const Draft = struct {
         self.markov_norm = try constant(alloc, created, view, binding.markov_norm);
         self.rope = try created.create(capacity * (hd / 2) * 8);
         try metal.Backend.ropeTable(self.rope, capacity, hd, dspark.rope_base, null);
+        self.zero_rank = try created.create(rank * 4);
+        @memset(self.zero_rank.floats(), 0);
         self.carried = try created.create(carried_len * 4);
         @memset(self.carried.floats(), 0);
         const commit_pad = metal.Backend.matmulPadded(commit_rows);
@@ -173,6 +208,7 @@ pub const Draft = struct {
         self.markov = try created.create(rank * 4);
         self.bias = try created.create(V * 4);
         self.codes = try created.create(rows * 4);
+        self.head_partials = try created.create(metal.Backend.dspark_head_partials * 4 * 4);
         self.argmax_values = try created.create(metal.Backend.argmax_partials * 4);
         self.argmax_indices = try created.create(metal.Backend.argmax_partials * 4);
         for (&self.topk) |*scratch| scratch.* = try created.topk(1);
@@ -182,7 +218,7 @@ pub const Draft = struct {
     /// Device bytes the drafter owns beyond the session.
     pub fn bytes(self: *const Draft) usize {
         var total: usize = 0;
-        inline for (.{ "token_norm", "mask", "output_norm", "joint_bias", "w2_bias", "markov_mix", "markov_norm", "rope", "carried", "stage", "context", "context_k", "context_v", "x", "normalized", "q", "k", "v", "mixed", "projected", "gate", "up", "hidden", "partials", "folded_q", "folded_out", "fold", "joint_in", "joint_out", "markov", "bias", "codes", "argmax_values", "argmax_indices" }) |f| total += @field(self, f).len;
+        inline for (.{ "token_norm", "mask", "output_norm", "joint_bias", "w2_bias", "markov_mix", "markov_norm", "rope", "zero_rank", "carried", "stage", "context", "context_k", "context_v", "x", "normalized", "q", "k", "v", "mixed", "projected", "gate", "up", "hidden", "partials", "folded_q", "folded_out", "fold", "joint_in", "joint_out", "markov", "bias", "codes", "head_partials", "argmax_values", "argmax_indices" }) |f| total += @field(self, f).len;
         for (self.constants) |c| inline for (.{ "attention_norm", "query_norm", "key_norm", "ffn_norm", "context_mix", "context_norm", "context_key_norm" }) |f| {
             total += @field(c, f).len;
         };
@@ -206,13 +242,23 @@ pub const Draft = struct {
         return position > 0 and self.carried.floats()[E] == @as(f32, @floatFromInt(position));
     }
 
-    /// A projection whose weight lives in the companion's file: the decode
-    /// matvec for one row, the tiles otherwise (inputs and outputs padded).
-    fn mm(self: *const Draft, b: *metal.Backend, tensor: *const Tensor, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
-        const matrix = try self.binding.view.matrix(tensor);
-        const weights = try b.wrap(matrix.bytes);
-        if (count == 1) return b.matvec(weights, matrix, input.slice(0, matrix.columns * 4), output.slice(0, matrix.rows * 4));
-        try b.matmul(weights, matrix, input, in_stride, output, out_stride, count);
+    /// Marks the carried feature ready at `position` after a recorded commit
+    /// completes.
+    pub fn markCommitted(self: *Draft, position: usize) void {
+        self.carried.floats()[E] = @floatFromInt(position);
+    }
+
+    /// Writes `anchor` into `codes[0]` before opening a command buffer that
+    /// records `recordBlock`.
+    pub fn setAnchor(self: *Draft, anchor: u32) void {
+        @as([*]u32, @ptrCast(@alignCast(self.codes.host)))[0] = anchor;
+    }
+
+    /// A pre-resolved projection: the decode matvec for one row, the tiles
+    /// otherwise (inputs and outputs padded).
+    fn mmWeight(b: *metal.Backend, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
+        if (count == 1) return b.matvec(w.buffer, w.matrix, input.slice(0, w.matrix.columns * 4), output.slice(0, w.matrix.rows * 4));
+        try b.matmul(w.buffer, w.matrix, input, in_stride, output, out_stride, count);
     }
 
     /// Commits the target rows of `tokens` (`W` floats each, row-major as
@@ -231,7 +277,7 @@ pub const Draft = struct {
             try self.commitRows(t, h_rows[offset * W ..][0 .. count * W], start + offset, offset + count == tokens.len);
             offset += count;
         }
-        self.carried.floats()[E] = @floatFromInt(t.state.position);
+        self.markCommitted(t.state.position);
     }
 
     fn commitRows(self: *Draft, t: Target, h_rows: []const f32, start: usize, last: bool) !void {
@@ -241,11 +287,20 @@ pub const Draft = struct {
         @memcpy(self.stage.floats()[0..h_rows.len], h_rows);
         try b.begin();
         errdefer b.discard();
-        for (self.binding.layers, self.constants, 0..) |layer, c, il| {
-            try b.dsparkMix(self.stage, c.context_mix, self.context, count, E, dspark.taps, W, E);
+        try self.recordCommitRows(t, self.stage, count, start, last);
+        try b.commit();
+    }
+
+    /// Records the commit dispatches for `count` target commit rows sitting
+    /// in GPU buffer `src_stage` (`count * W` floats) into an already-open
+    /// command buffer.
+    pub fn recordCommitRows(self: *Draft, t: Target, src_stage: Buffer, count: usize, start: usize, last: bool) !void {
+        const b = t.backend;
+        for (self.constants, 0..) |c, il| {
+            try b.dsparkMix(src_stage, c.context_mix, self.context, count, E, dspark.taps, W, E);
             try b.rmsNorm(self.context, c.context_norm, self.context, norm(count, E));
-            try self.mm(b, layer.context_key, self.context, E, self.context_k, kw, count);
-            try self.mm(b, layer.context_value, self.context, E, self.context_v, kw, count);
+            try mmWeight(b, c.w_context_key, self.context, E, self.context_k, kw, count);
+            try mmWeight(b, c.w_context_value, self.context, E, self.context_v, kw, count);
             try b.rmsNorm(self.context_k, c.context_key_norm, self.context_k, norm(count * dspark.kv_heads, hd));
             try b.ropeRows(self.context_k, self.rope, dspark.kv_heads, hd, hd, start, count, kw, .split_half);
             const cache = t.state.layers[self.first_layer + il].attention;
@@ -256,10 +311,9 @@ pub const Draft = struct {
         }
         if (last) {
             const f_rnn = self.carried.slice(0, E * 4);
-            try b.dsparkMix(self.stage.slice((count - 1) * W * 4, W * 4), self.markov_mix, f_rnn, 1, E, dspark.taps, W, E);
+            try b.dsparkMix(src_stage.slice((count - 1) * W * 4, W * 4), self.markov_mix, f_rnn, 1, E, dspark.taps, W, E);
             try b.rmsNorm(f_rnn, self.markov_norm, f_rnn, norm(1, E));
         }
-        try b.commit();
     }
 
     /// One block from `anchor` at the session position, then the greedy
@@ -274,7 +328,17 @@ pub const Draft = struct {
         const count: usize = @min(out.len, dspark.max_proposals);
         const base = t.state.position;
         if (count == 0 or !self.ready(base) or base + rows > t.state.capacity) return 0;
-        try self.block(t, anchor, base, count, stop.active(), false);
+        self.setAnchor(anchor);
+        try t.backend.begin();
+        errdefer t.backend.discard();
+        try self.recordBlock(t, anchor, base, count, stop.active(), false, false);
+        try t.backend.commit();
+        return self.finishPropose(out, count, stop);
+    }
+
+    /// Reads the `count` proposed ids after a command buffer containing
+    /// `recordBlock` completes, applying `stop`.
+    pub fn finishPropose(self: *const Draft, out: []u32, count: usize, stop: DraftStop) !usize {
         const ids = @as([*]const u32, @ptrCast(@alignCast(self.codes.host)))[0..rows];
         var chain: f64 = 1;
         for (0..count) |i| {
@@ -304,7 +368,11 @@ pub const Draft = struct {
                 codes[i] = id;
             }
         }
-        try self.block(t, anchor, base, count, false, forced != null);
+        self.setAnchor(anchor);
+        try t.backend.begin();
+        errdefer t.backend.discard();
+        try self.recordBlock(t, anchor, base, count, false, forced != null, true);
+        try t.backend.commit();
         if (forced != null) return &.{};
         for (codes[1 .. count + 1]) |id| if (id >= V) return error.NonFiniteResult;
         return codes[1 .. count + 1];
@@ -315,27 +383,27 @@ pub const Draft = struct {
         return t.logits.floats()[(i + 1) * PV ..][0..V];
     }
 
-    /// Records and runs the block and `count` chain positions; `probability`
-    /// also takes each position's partial softmax sums. `forced` keeps the
-    /// host-written ids in `codes` as each position's previous token instead
-    /// of the chain's own argmax.
-    fn block(self: *Draft, t: Target, anchor: u32, base: usize, count: usize, probability: bool, forced: bool) !void {
+    /// Records the block and `count` chain positions into an already-open
+    /// command buffer (`codes[0]` must already hold `anchor`); `probability`
+    /// populates each position's partial softmax sums, `forced` keeps
+    /// host-written ids in `codes`, and `write_logits` retains capped logits
+    /// in `t.logits` (only `statsChain` reads them).
+    pub fn recordBlock(self: *Draft, t: Target, anchor: u32, base: usize, count: usize, probability: bool, forced: bool, write_logits: bool) !void {
         const b = t.backend;
         const last = base + rows - 1;
-        // The chain's fixed inputs: a zero state, the carried f_rnn, the anchor.
-        @memset(self.joint_in.floats()[0..rank], 0);
-        @memcpy(self.joint_in.floats()[2 * rank + E ..][0..E], self.carried.floats()[0..E]);
-        @as([*]u32, @ptrCast(@alignCast(self.codes.host)))[0] = anchor;
-        try b.begin();
-        errdefer b.discard();
+        const state = self.joint_in.slice(0, rank * 4);
+        // Chain setup on GPU so `recordCommitRows` + `recordBlock` can share
+        // one command buffer without a host round trip for `carried`.
+        try b.copy(state, self.zero_rank, rank);
+        try b.copy(self.joint_in.slice((2 * rank + E) * 4, E * 4), self.carried.slice(0, E * 4), E);
         try b.embed(t.token_embedding.buffer, t.token_embedding.matrix, anchor, self.x.slice(0, E * 4));
         try b.rmsNorm(self.x, self.token_norm, self.x, norm(1, E));
         try b.copy(self.x.slice(E * 4, (rows - 1) * E * 4), self.mask, (rows - 1) * E);
-        for (self.binding.layers, self.constants, 0..) |layer, c, il| {
+        for (self.constants, 0..) |c, il| {
             try b.rmsNorm(self.x, c.attention_norm, self.normalized, norm(rows, E));
-            try self.mm(b, layer.query, self.normalized, E, self.q, qw, rows);
-            try self.mm(b, layer.key, self.normalized, E, self.k, kw, rows);
-            try self.mm(b, layer.value, self.normalized, E, self.v, kw, rows);
+            try mmWeight(b, c.w_query, self.normalized, E, self.q, qw, rows);
+            try mmWeight(b, c.w_key, self.normalized, E, self.k, kw, rows);
+            try mmWeight(b, c.w_value, self.normalized, E, self.v, kw, rows);
             try b.rmsNorm(self.q, c.query_norm, self.q, norm(rows * dspark.heads, hd));
             try b.ropeRows(self.q, self.rope, dspark.heads, hd, hd, base, rows, qw, .split_half);
             try b.rmsNorm(self.k, c.key_norm, self.k, norm(rows * dspark.kv_heads, hd));
@@ -365,13 +433,13 @@ pub const Draft = struct {
                 .precision = cache.keys.precision,
             });
             try b.gatherRows(self.mixed, self.folded_out, self.fold, group, groups, 1, rows * qw, rows * qw);
-            try self.mm(b, layer.output, self.mixed, qw, self.projected, E, rows);
+            try mmWeight(b, c.w_output, self.mixed, qw, self.projected, E, rows);
             try b.add(self.x, self.projected, rows * E);
             try b.rmsNorm(self.x, c.ffn_norm, self.normalized, norm(rows, E));
-            try self.mm(b, layer.ffn_gate, self.normalized, E, self.gate, ff, rows);
-            try self.mm(b, layer.ffn_up, self.normalized, E, self.up, ff, rows);
+            try mmWeight(b, c.w_ffn_gate, self.normalized, E, self.gate, ff, rows);
+            try mmWeight(b, c.w_ffn_up, self.normalized, E, self.up, ff, rows);
             try b.siluMul(self.gate, self.up, rows * ff);
-            try self.mm(b, layer.ffn_down, self.gate, ff, self.projected, E, rows);
+            try mmWeight(b, c.w_ffn_down, self.gate, ff, self.projected, E, rows);
             try b.add(self.x, self.projected, rows * E);
         }
         try b.rmsNorm(self.x, self.output_norm, self.hidden, norm(rows, E));
@@ -380,29 +448,39 @@ pub const Draft = struct {
         // matvec does, and the chain needs no other head read.
         const logits = t.logits;
         try b.matmul(t.output.buffer, t.output.matrix, self.hidden, E, logits, PV, count + 1);
-        try b.addBiasRows(logits.slice(PV * 4, logits.len - PV * 4), self.w2_bias, V, count, PV);
-        const w1 = try self.wrapped(b, self.binding.markov_w1);
-        const joint = try self.wrapped(b, self.binding.joint);
-        const w2 = try self.wrapped(b, self.binding.markov_w2);
-        const state = self.joint_in.slice(0, rank * 4);
+        const fused_head = !b.generic_only and self.w_w2.matrix.encoding == 30 and self.w_w2.buffer.offset % 8 == 0;
+        if (!fused_head) try b.addBiasRows(logits.slice(PV * 4, logits.len - PV * 4), self.w2_bias, V, count, PV);
         for (1..count + 1) |i| {
             try b.copy(self.joint_in.slice(2 * rank * 4, E * 4), self.hidden.slice(i * E * 4, E * 4), E);
-            try b.ttsEmbedRow(w1.buffer, V, rank, self.codes, i - 1, self.joint_in.slice(rank * 4, rank * 4), false);
-            try b.matvec(joint.buffer, joint.matrix, self.joint_in, self.joint_out);
+            try b.ttsEmbedRow(self.w_w1.buffer, V, rank, self.codes, i - 1, self.joint_in.slice(rank * 4, rank * 4), false);
+            try b.matvec(self.w_joint.buffer, self.w_joint.matrix, self.joint_in, self.joint_out);
             try b.dsparkMarkov(self.joint_out, self.joint_bias, state, self.markov, rank);
-            try b.matvec(w2.buffer, w2.matrix, self.markov, self.bias);
             const row = logits.slice(i * PV * 4, V * 4);
-            try b.add(row, self.bias, V);
-            try b.softcap(row, V, dspark.softcap);
-            if (!forced) try b.argmax(row, V, self.argmax_values, self.argmax_indices, self.codes.slice(i * 4, 4));
-            if (probability) try b.topk(row, V, 1, 1.0, self.topk[i - 1]);
+            if (fused_head) {
+                try b.dsparkHeadBf16(
+                    self.w_w2.buffer,
+                    self.markov,
+                    row,
+                    self.w2_bias,
+                    self.head_partials,
+                    self.codes,
+                    self.topk[i - 1].sums,
+                    self.topk[i - 1].flags,
+                    V,
+                    i,
+                    dspark.softcap,
+                    write_logits,
+                    probability,
+                    forced,
+                );
+            } else {
+                try b.matvec(self.w_w2.buffer, self.w_w2.matrix, self.markov, self.bias);
+                try b.add(row, self.bias, V);
+                try b.softcap(row, V, dspark.softcap);
+                if (!forced) try b.argmax(row, V, self.argmax_values, self.argmax_indices, self.codes.slice(i * 4, 4));
+                if (probability) try b.topk(row, V, 1, 1.0, self.topk[i - 1]);
+            }
         }
-        try b.commit();
-    }
-
-    fn wrapped(self: *const Draft, b: *metal.Backend, tensor: *const Tensor) !Weight {
-        const matrix = try self.binding.view.matrix(tensor);
-        return .{ .buffer = try b.wrap(matrix.bytes), .matrix = matrix };
     }
 };
 

@@ -115,3 +115,44 @@ pub fn argmax(self: *Backend, logits: Buffer, count: usize, values: Buffer, indi
     try self.dispatch(.argmax_partial, &.{ logits, values, indices }, p, argmax_partials, 256, .{});
     try self.dispatch(.argmax_final, &.{ values, indices, result }, p, 1, 32, .{});
 }
+
+pub const DsparkHeadParams = extern struct { vocab: u32, partials: u32, flags: u32, code_index: u32, softcap: f32 };
+pub const dspark_head_partials = topk_partials;
+/// Fused DSpark Markov head for BF16 `w2` (`vocab × 256`): computes
+/// `softcap * tanh((logits + w2_bias + w2 · markov) / softcap)` in one pass,
+/// optionally writing `logits`, storing argmax into `codes[code_index]`, and
+/// populating `sums`/`flags` (`topk_partials` entries) for `topProbability`.
+pub fn dsparkHeadBf16(
+    self: *Backend,
+    w2: Buffer,
+    markov: Buffer,
+    logits: Buffer,
+    w2_bias: Buffer,
+    partials: Buffer,
+    codes: Buffer,
+    sums: Buffer,
+    flags_buf: Buffer,
+    vocab: usize,
+    code_index: usize,
+    softcap: f32,
+    write_logits: bool,
+    probability: bool,
+    forced: bool,
+) !void {
+    if (vocab == 0 or vocab >= argmax_nonfinite or !std.math.isFinite(softcap) or softcap <= 0) return error.InvalidShape;
+    if (w2.offset % 8 != 0 or markov.offset % 16 != 0) return error.InvalidShape;
+    if (w2.len < vocab * 512 or markov.len < 256 * 4 or logits.len < vocab * 4 or w2_bias.len < vocab * 4) return error.InvalidShape;
+    if (partials.len < dspark_head_partials * 4 * 4 or codes.len < (code_index + 1) * 4) return error.InvalidShape;
+    if (probability and (sums.len < dspark_head_partials * 4 or flags_buf.len < dspark_head_partials * 4)) return error.InvalidShape;
+    const flags: u32 = (if (write_logits) @as(u32, 1) else 0) | (if (probability) @as(u32, 2) else 0) | (if (forced) @as(u32, 4) else 0);
+    const p: DsparkHeadParams = .{
+        .vocab = @intCast(vocab),
+        .partials = dspark_head_partials,
+        .flags = flags,
+        .code_index = @intCast(code_index),
+        .softcap = softcap,
+    };
+    const shape: Shape = .{ .encoding = 30, .rows = @intCast(vocab), .columns = 256, .bytes = vocab * 512 };
+    try self.dispatch(.dspark_head_bf16, &.{ w2, markov, logits, w2_bias, partials }, p, dspark_head_partials, 256, shape);
+    try self.dispatch(.dspark_head_final, &.{ partials, codes, sums, flags_buf }, p, 1, dspark_head_partials, .{});
+}

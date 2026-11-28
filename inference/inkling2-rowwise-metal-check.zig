@@ -810,6 +810,96 @@ fn checkDecodeFusions(alloc: std.mem.Allocator, b: *Backend, random: std.Random)
         try b.commit();
         worst = @max(worst, try expectNear("clipRelativeBias", out_fused.floats()[0 .. rows * heads * extent], out_ref.floats()[0 .. rows * heads * extent], 2e-6));
     }
+    // 7. depthMixCurJoin against depthMixCur + controlJoin3 (3 queries & 1 shared query).
+    {
+        const closed = 4;
+        const tokens = 3;
+        const state_stride = (closed + 2) * embedding;
+        const states = try alloc.alloc(f32, tokens * state_stride);
+        defer alloc.free(states);
+        fill(random, states, 2);
+        const cur = try alloc.alloc(f32, tokens * embedding);
+        defer alloc.free(cur);
+        fill(random, cur, 3);
+        const q = try alloc.alloc(f32, 3 * embedding);
+        defer alloc.free(q);
+        fill(random, q, 1);
+        const msg = try alloc.alloc(f32, tokens * 4 * embedding);
+        defer alloc.free(msg);
+        fill(random, msg, 0.8);
+        const sb = try upload(b, states);
+        defer b.release(sb) catch {};
+        const cb = try upload(b, cur);
+        defer b.release(cb) catch {};
+        const qb = try upload(b, q);
+        defer b.release(qb) catch {};
+        const mb = try upload(b, msg);
+        defer b.release(mb) catch {};
+        const out_fused = try b.create(tokens * 3 * embedding * 4);
+        defer b.release(out_fused) catch {};
+        const out_ref = try b.create(tokens * 3 * embedding * 4);
+        defer b.release(out_ref) catch {};
+        const join_fused = try b.create(3 * tokens * 2 * embedding * 4);
+        defer b.release(join_fused) catch {};
+        const join_ref = try b.create(3 * tokens * 2 * embedding * 4);
+        defer b.release(join_ref) catch {};
+        try b.begin();
+        try b.depthMixCurJoin(sb, cb, qb, mb, out_fused, join_fused, embedding, closed, 3, 3, tokens, state_stride, embedding, 3 * embedding, embedding, 4 * embedding, 2 * embedding, 1e-6);
+        try b.depthMixCur(sb, cb, qb, out_ref, embedding, closed, 3, tokens, state_stride, embedding, 3 * embedding, 1e-6);
+        try b.controlJoin3(out_ref, mb, join_ref, embedding, tokens, 3 * embedding, embedding, 4 * embedding, 2 * embedding, 1e-6);
+        try b.commit();
+        worst = @max(worst, try expectNear("depthMixCurJoin mixed", out_fused.floats()[0 .. tokens * 3 * embedding], out_ref.floats()[0 .. tokens * 3 * embedding], 2e-6));
+        worst = @max(worst, try expectNear("depthMixCurJoin joined", join_fused.floats()[0 .. 3 * tokens * 2 * embedding], join_ref.floats()[0 .. 3 * tokens * 2 * embedding], 2e-6));
+    }
+    // 8. shortConvolutionTaped + convolutionHistoryBatch against unfused shortConvolution + convolutionHistory.
+    {
+        const layers = 4;
+        const channels = 512;
+        const rows = 5;
+        const kept = 3;
+        const hist_len = channels * (taps - 1);
+        const hist_stride = hist_len + 4;
+        const tape_stride = rows * channels;
+        const h1 = try alloc.alloc(f32, layers * hist_stride);
+        defer alloc.free(h1);
+        fill(random, h1, 1.5);
+        const inp = try alloc.alloc(f32, layers * rows * channels);
+        defer alloc.free(inp);
+        fill(random, inp, 2.0);
+        const cw = try alloc.alloc(f32, channels * taps);
+        defer alloc.free(cw);
+        fill(random, cw, 0.4);
+        const hb1 = try upload(b, h1);
+        defer b.release(hb1) catch {};
+        const hb2 = try upload(b, h1);
+        defer b.release(hb2) catch {};
+        const inb = try upload(b, inp);
+        defer b.release(inb) catch {};
+        const cwb = try upload(b, cw);
+        defer b.release(cwb) catch {};
+        const tape = try b.create(layers * tape_stride * 4);
+        defer b.release(tape) catch {};
+        const out1 = try b.create(layers * rows * channels * 4);
+        defer b.release(out1) catch {};
+        const out2 = try b.create(layers * rows * channels * 4);
+        defer b.release(out2) catch {};
+        try b.begin();
+        for (0..layers) |l| {
+            const h_slice1 = hb1.slice(l * hist_stride * 4, hist_len * 4);
+            const h_slice2 = hb2.slice(l * hist_stride * 4, hist_len * 4);
+            const in_slice = inb.slice(l * rows * channels * 4, rows * channels * 4);
+            const t_slice = tape.slice(l * tape_stride * 4, tape_stride * 4);
+            const o1 = out1.slice(l * rows * channels * 4, rows * channels * 4);
+            const o2 = out2.slice(l * rows * channels * 4, rows * channels * 4);
+            try b.shortConvolutionTaped(h_slice1, in_slice, cwb, null, o1, t_slice, channels, taps, rows, channels, channels, channels);
+            try b.shortConvolution(h_slice2, in_slice, cwb, null, o2, channels, taps, rows, channels, channels);
+            try b.convolutionHistory(h_slice2, in_slice, channels, taps, kept, channels);
+        }
+        try b.convolutionHistoryBatch(hb1, tape, channels, taps, kept, channels, layers, hist_stride, tape_stride);
+        try b.commit();
+        worst = @max(worst, try expectNear("shortConvolutionTaped out", out1.floats()[0 .. layers * rows * channels], out2.floats()[0 .. layers * rows * channels], 1e-6));
+        worst = @max(worst, try expectNear("convolutionHistoryBatch", hb1.floats()[0 .. layers * hist_stride], hb2.floats()[0 .. layers * hist_stride], 1e-6));
+    }
     return worst;
 }
 

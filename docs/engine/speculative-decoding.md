@@ -228,15 +228,18 @@ through `inkling2.attachDraft` when its taps `[5, 23, 41, 48]` fit.
   full vocabulary, and `30 · tanh((base + bias) / 30)` the draft's logits;
   `prev` is the anchor, then the draft before.
 
-Three full-capacity caches follow the target's 96 (a block writes 8 rows
-past a window's compaction). The CPU reference (`dspark_runtime.zig`)
-recovers by rewind and replay, Metal (`dspark_metal.zig`) from the verify
-tape. The Metal plan captures commit rows in `prefill` and `verify*`
-(`nu_dspark_mix`); one command buffer runs the block, its 8 rows as 192
-query heads of one `attentionDecode` (`gatherRows` folds them into each KV
-head's group), and the chain: `ttsEmbedRow` of `markov_w1[prev]` by the
-device-held id, `nu_dspark_markov`, `markov_w2`, the cap, `argmax`. Off;
-its verdict stops on chain product 0.4 ([record](../benchmarks/record/inkling2.md#the-drafters-policy-and-verdict-2026-11-27)).
+Three full-capacity caches follow the target's 96 (a block writes 8 rows past
+a window's compaction). The CPU reference (`dspark_runtime.zig`) recovers by
+rewind and replay; Metal (`dspark_metal.zig`) shifts all 48 convolution
+histories from the verify tape in one 2-D dispatch (`nu_convolution_history_batch`),
+skips the host recurrent checkpoint copy (`checkpointPositionOnly`), captures
+commit rows in `prefill`/`verify*` (`nu_dspark_mix`), and merges replay,
+commit, and the next proposal into one command buffer (`recoverCommitPropose`).
+The block runs its 8 rows as 192 query heads of one `attentionDecode`, then
+chains `ttsEmbedRow(markov_w1[prev])`, `nu_dspark_markov`, and fused
+`nu_dspark_head_bf16` + `_final` (Markov `w2`, base logits, bias, soft-cap,
+argmax, and `expsum` in one pass; unfused under `generic_only`). Off; its
+verdict stops on chain product 0.4 ([record](../benchmarks/record/inkling2.md#the-drafters-policy-and-verdict-2026-11-27)).
 
 ## The verify batch
 
@@ -250,14 +253,12 @@ of two modes (`engine.VerifyOutput`):
   every row's logits left resident so `Plan.readVerifyRow(row, out)` serves
   a fallback.
 
-`verifyGreedy` returns each row's argmax from the device without a logit
-readback. The CPU reference loops `Runtime.step`; a Metal plan records the
-layer stack once (shared with `prefillChunk`) and runs the head over all
-rows through the batched matmul. A batch is at most the plan's chunk and
-its `max_verify_rows` (16 on Qwen; `max_draft_proposals + 1` on Gemma and
-Muse). `Backend.matmul` routes batches of up to `small_batch_rows` (3) rows
-of the specialized encodings to the multi-row matvec and larger ones to the
-tile.
+`verifyGreedy` returns each row's argmax without a logit readback. The CPU
+loops `Runtime.step`; Metal records the layer stack once (shared with
+`prefillChunk`) and runs the head through the batched matmul. A batch is at
+most the plan's chunk and `max_verify_rows` (16 on Qwen; `max_draft_proposals + 1`
+on Gemma and Muse); `Backend.matmul` routes ≤ `small_batch_rows` (3) rows of
+specialized encodings to the multi-row matvec and larger ones to the tile.
 
 ## The loop
 
@@ -267,21 +268,21 @@ loaded and the switch is on, it commits the prompt to the drafter through
 
 1. proposes `k = min(draft_length, max_proposals, capacity − position − 1,
    budget_left)` drafts, cut by `Speculative.stop` (`draft.Stop`: the draft
-   file's verdict, else `engine.draft_stop`) on each position's top
-   probability p (full-vocabulary softmax): after a p below `p_min` (0.7;
-   still proposed), before a chain product of p below `chain_min` (0);
-2. checkpoints, verifies `[seed] ++ drafts`, and accepts the longest
-   prefix;
-3. recovers the accepted prefix, commits it to the drafter, and emits the
-   accepted drafts and the correction through the ordinary per-token
-   checks. The correction is carried as the next step's seed.
+   file's verdict, else `engine.draft_stop`) on each top probability p
+   (full-vocabulary softmax): after p < `p_min` (0.7; still proposed),
+   before chain product < `chain_min` (0; `n = 0` skips verify for a plain step);
+2. checkpoints (position-only on taped plans), verifies `[seed] ++ drafts`,
+   and accepts the longest prefix;
+3. emits accepted drafts and the correction through per-token checks (deferring
+   recovery past any EOS, budget, or forced-token cut), then recovers the
+   accepted prefix and commits it to the drafter (merged with the next proposal
+   on Metal for Inkling 2). The correction becomes the next seed.
 
-EOS, the budget, or the context limit inside a batch ends the turn there
-and the session recovers to the emitted prefix; a cancelled `verify`
-resets the session and reports `.cancelled`; a context with no room for a
-batch stops at `context_limit`. A per-layer observer disables speculation.
-The drafter is asked only while `Speculative.enabled` is set, so a loaded
-block costs nothing when the switch is off.
+EOS, the budget, or the context limit inside a batch ends the turn and
+recovers to the emitted prefix; a cancelled `verify` resets and reports
+`.cancelled`; no room for a batch stops at `context_limit`. A per-layer
+observer disables speculation; when `Speculative.enabled` is false a loaded
+drafter costs nothing.
 
 **Acceptance.** Greedy compares `verifyGreedy`'s argmax with the draft.
 Sampled acceptance (`inference/src/sampling/speculative.zig`) draws the
@@ -302,10 +303,8 @@ or a full-distribution draw past the 256 candidates or inside
 penalties applies them on the device (`nu_penalize`, see
 [sampling.md](sampling.md)).
 
-The agent's `Completer.prime` commits the primed prefix through
-`commitPrompt`, so the primed snapshot carries the drafter's cache rows,
-and the status bar shows the turn's mean accepted drafts per batch
-(`spec N.NN/step`).
+The agent's `Completer.prime` commits the primed prefix (`commitPrompt`) so the
+snapshot carries the drafter's cache; the status bar shows `spec N.NN/step`.
 
 ## The switch and the bench pair
 

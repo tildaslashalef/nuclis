@@ -312,3 +312,93 @@ NU_MATVEC_ROWS_ALL(q6_k)
 NU_MATVEC_ROWS_ALL(iq4_xs)
 NU_MATVEC_ROWS_ALL(iq2_xxs)
 
+// Specialized dense F32 and BF16 multi-row matvec: one SIMD group per output
+// row, reading each weight float4/ushort4 once across compile-time-bound
+// `TOKENS` (2..8) so accumulators stay in registers with zero spills.
+template <bool IS_BF16, uint TOKENS>
+inline void nu_matvec_rows_dense_t(device const uchar * weights, device const float * input, device float * output, MatvecRowsParams p, uint row, uint lane) {
+    device const uchar * wrow = weights + ulong(row) * p.stride;
+    float acc[TOKENS];
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) acc[t] = 0.0f;
+    for (uint c = lane * 4u; c < p.columns; c += 128u) {
+        const float4 w = IS_BF16
+            ? nu_bf16_f32x4(*(device const ushort4 *)(wrow + c * 2u))
+            : *(device const float4 *)(wrow + c * 4u);
+#pragma unroll
+        for (uint t = 0; t < TOKENS; ++t) {
+            acc[t] = nu_dot(w, *(device const float4 *)(input + ulong(t) * p.in_stride + c), acc[t]);
+        }
+    }
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) {
+        const float total = simd_sum(acc[t]);
+        if (lane == 0u) output[ulong(t) * p.out_stride + row] = total;
+    }
+}
+template <bool IS_BF16>
+inline void nu_matvec_rows_dense_dispatch(device const uchar * weights, device const float * input, device float * output, MatvecRowsParams p, uint row, uint lane) {
+    if (row >= p.rows) return;
+    switch (p.tokens) {
+        case 2u: nu_matvec_rows_dense_t<IS_BF16, 2u>(weights, input, output, p, row, lane); return;
+        case 3u: nu_matvec_rows_dense_t<IS_BF16, 3u>(weights, input, output, p, row, lane); return;
+        case 4u: nu_matvec_rows_dense_t<IS_BF16, 4u>(weights, input, output, p, row, lane); return;
+        case 5u: nu_matvec_rows_dense_t<IS_BF16, 5u>(weights, input, output, p, row, lane); return;
+        case 6u: nu_matvec_rows_dense_t<IS_BF16, 6u>(weights, input, output, p, row, lane); return;
+        case 7u: nu_matvec_rows_dense_t<IS_BF16, 7u>(weights, input, output, p, row, lane); return;
+        default: nu_matvec_rows_dense_t<IS_BF16, 8u>(weights, input, output, p, row, lane); return;
+    }
+}
+kernel void nu_matvec_rows_f32(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
+                               constant MatvecRowsParams & p [[buffer(7)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    nu_matvec_rows_dense_dispatch<false>(weights, input, output, p, row, lane);
+}
+kernel void nu_matvec_rows_bf16(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
+                                constant MatvecRowsParams & p [[buffer(7)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    nu_matvec_rows_dense_dispatch<true>(weights, input, output, p, row, lane);
+}
+
+// Specialized Q8_0 multi-row matvec: 4 SIMD groups/TG, 1 row/SG (4 rows/TG),
+// decoding each 8-value Q8_0 unit once across compile-time `TOKENS` (2..8).
+template <uint TOKENS>
+inline void nu_matvec_rows_q8_0_t(device const uchar * weights, device const float * input, device float * output, MatvecRowsParams p, uint row, uint lane) {
+    device const uchar * wrow = weights + ulong(row) * p.stride;
+    float acc[TOKENS];
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) acc[t] = 0.0f;
+    const uint units = p.columns / 8u;
+    for (uint u = lane; u < units; u += 32u) {
+        device const uchar * b = wrow + (u >> 2) * 34u;
+        const float d = float(as_type<half>(*(device const ushort *)b));
+        const packed_ushort4 l = *(device const packed_ushort4 *)(b + 2u + 8u * (u & 3u));
+        const float4 w0 = nu_signed_bytes(nu_word(l, 0)), w1 = nu_signed_bytes(nu_word(l, 1));
+#pragma unroll
+        for (uint t = 0; t < TOKENS; ++t) {
+            device const float4 * xv = (device const float4 *)(input + ulong(t) * p.in_stride + u * 8u);
+            acc[t] = fma(d, nu_dot(w0, xv[0], nu_dot(w1, xv[1], 0.0f)), acc[t]);
+        }
+    }
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) {
+        const float total = simd_sum(acc[t]);
+        if (lane == 0u) output[ulong(t) * p.out_stride + row] = total;
+    }
+}
+kernel void nu_matvec_rows_q8_0(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
+                                constant MatvecRowsParams & p [[buffer(7)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * NU_MATVEC_SIMDGROUPS + sg;
+    if (row >= p.rows) return;
+    switch (p.tokens) {
+        case 2u: nu_matvec_rows_q8_0_t<2u>(weights, input, output, p, row, lane); return;
+        case 3u: nu_matvec_rows_q8_0_t<3u>(weights, input, output, p, row, lane); return;
+        case 4u: nu_matvec_rows_q8_0_t<4u>(weights, input, output, p, row, lane); return;
+        case 5u: nu_matvec_rows_q8_0_t<5u>(weights, input, output, p, row, lane); return;
+        case 6u: nu_matvec_rows_q8_0_t<6u>(weights, input, output, p, row, lane); return;
+        case 7u: nu_matvec_rows_q8_0_t<7u>(weights, input, output, p, row, lane); return;
+        default: nu_matvec_rows_q8_0_t<8u>(weights, input, output, p, row, lane); return;
+    }
+}
+

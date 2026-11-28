@@ -2329,3 +2329,63 @@ M4 Pro 48 GB, `ReleaseSafe`, Metal, working tree on `fc3a590`.
   `nuclis bench --kernel-stats` confirms `MAX THREADS = 1024` across every
   pipeline in the library. End-to-end Inkling 2 numbers are in
   [inkling2.md § Prefill expert tiles, relative bias fusion, and chunk attention](inkling2.md#prefill-expert-tiles-relative-bias-fusion-and-chunk-attention-2026-11-28).
+
+## Decode attention, distinct-expert verify, and DSpark chain (2026-11-28)
+
+16-core Apple M4 Pro, 48 GB, AC power; `ReleaseSafe`, Metal, working tree on
+`8973d55`.
+
+- **Decode and causal row-folded verify attention (`attention.metal`).** Added
+  `GROUP = 3` (`hd = 128`) instantiations (`nu_attention_heads_{f32,f16,q8}_128_g3{,_biased,_rel}`)
+  and `GROUP = 1` `_rel` instantiations with `BIAS_MODE = 2` (fusing
+  `l2_clip(Q/R)`, per-row log scale, and length-16 `r · B[d]` dot directly
+  inside the attention pass while preserving exact strided-by-32 `q_clip`
+  summation order for Q8_0 KV exactness), out-of-extent bias skip
+  (`seen - end >= p.bias_extent`), explicit `fma` in F32/F16 `nu_heads_row`
+  (Q8_0 untouched), trimmed threadgroup memory (`6,400 B` for `GROUP = 3, CH = 4`
+  for 5 threadgroups/core), 1-barrier parallel lane merge, and causal
+  row-folded `attentionVerify` (reading each KV row once across all `R` verify
+  rows). Extended `nu_attention_merge_t<SINK, GATE>` with `nu_attention_merge_sink_gate`
+  (128 threads for `value_width <= 128`, threadgroup-cached `sw[64]`, fused
+  `sigmoid_gate`). Eliminated `Plan.bias_table` and 48 `clip_relative_bias` +
+  48 `l2_clip` + 48 `sigmoid_gate` dispatches per decode step.
+- **Per-distinct-expert verify and parallel `nu_expert_lists` (`experts.metal`).**
+  Added `nu_matvec_experts_q8_0_16` (16 lanes/row, 32 rows/TG for
+  `columns < 2048`) and four distinct-expert verify kernels reading
+  `nu_expert_lists`'s 32-row tiles in `C = 1..4` chunks (single-`x`-load fast
+  path at `C == 1`, zero live `slots[]` inside the K-loop, 1-`float4`-at-a-time
+  NVFP4 decode avoiding register spill):
+  `nu_matvec_experts_distinct_{nvfp4,q8_0}_situ` (2 pairs/SG NVFP4, 1 pair/SG
+  Q8_0), `nu_matvec_experts_distinct_nvfp4_8` (32 rows/TG), and
+  `nu_matvec_experts_distinct_q8_0_16` (8 rows/TG). An earlier `C = 1..8`
+  variant holding 4 decoded `float4` weight vectors and `slots[8]` live across
+  the K-loop spilled registers and regressed `512 verify R=8` by −2.67 %;
+  narrowing to `C = 1..4` and 2 pairs/SG brought all nine verify cells to
+  +3.4 to +23.9 %. Parallelized `nu_expert_lists` with a 256-thread
+  `simd_prefix_exclusive_sum` across 8 SIMD groups (0.81 → 0.21 ms per verify).
+- **Merged multi-projection matvecs, fused depth/control, and taped convolutions.**
+  Guarded `nu_iq4_table` in `nu_matvec_segments` to `encoding == 23u`; added
+  `nu_matvec_multi` (merges all 6 sliding or 8 global attention-input projections
+  over one wrapped `AttnSpan` into `qgrs` + `kv_proj_1` in 1 dispatch, −76
+  dispatches/decode) and `nu_matvec_multi_rows` (2 rows/SG, `tokens = 2..5`;
+  `tokens >= 6` routes to `matmul_q8_0_f2` on hardware half-MMA); added
+  `nu_matvec_rows_{f32,bf16,q8_0}` (`w_output` uses `_q8_0` at `count == 2`,
+  `_f2` above); vectorized `nu_depth_mix` (`float4`) and added
+  `nu_depth_mix_cur_join` (fusing `depth_mix_cur` + `control_join{,3}`, −48
+  dispatches on decode and verify); extended `nu_short_convolution*` with
+  `tape_stride` (`shortConvolutionTaped`, eliminating 192 `gather_rows`
+  dispatches/verify) and added 2-D `nu_convolution_history_batch` (48 replay
+  dispatches → 1).
+- **Fused DSpark Markov head and single-CB recovery (`sampling.metal`, `dspark_metal.zig`).**
+  Added `nu_dspark_head_bf16` + `nu_dspark_head_final` (64 TGs × 8 SGs, holding
+  the 256-element Markov vector in lane registers for one pass over BF16 `w2` +
+  `logits` + `w2_bias` + `softcap(30)` + argmax + online `expsum`: 235 GB/s,
+  0.45 ms/draft position); pre-resolved all drafter weights at `Draft.init`;
+  moved `joint_in` zeroing and `carried` copy to GPU; skipped the 3.7 MiB host
+  recurrent checkpoint copy before taped verify (`checkpointPositionOnly`);
+  deferred `recover` past stop/budget/force cut in `engine.runLoop`; and merged
+  `replayRows + dspark.recordCommitRows + dspark.recordBlock` into one command
+  buffer (`recoverCommitPropose`, collapsing host-timed recover and commit to
+  0.0 ms). Every pipeline reports `MAX THREADS = 1024` under
+  `nuclis bench --kernel-stats`. End-to-end Inkling 2 numbers are in
+  [inkling2.md § Decode attention, distinct-expert verify, and DSpark chain](inkling2.md#decode-attention-distinct-expert-verify-and-dspark-chain-2026-11-28).

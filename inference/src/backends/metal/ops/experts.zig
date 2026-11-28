@@ -58,10 +58,10 @@ pub fn matvecExpertsGrouped(self: *Backend, weights: Buffer, tensor: cpu.ExpertM
     const specialized = !self.generic_only and specializedMatvec(tensor.encoding, weights.offset, stride, input.offset) != null;
     const kernel: Kernel = if (specialized) switch (tensor.encoding) {
         40 => if (tensor.columns < 2048) .matvec_experts_nvfp4_8 else .matvec_experts_nvfp4,
-        8 => .matvec_experts_q8_0,
+        8 => if (tensor.columns < 2048) .matvec_experts_q8_0_16 else .matvec_experts_q8_0,
         else => .matvec_experts,
     } else .matvec_experts;
-    const rows_per_group: usize = if (kernel == .matvec_experts_nvfp4_8) 32 else 16;
+    const rows_per_group: usize = if (kernel == .matvec_experts_nvfp4_8 or kernel == .matvec_experts_q8_0_16) 32 else 16;
     const row_groups = @divCeil(tensor.rows, rows_per_group);
     const p: ExpertMatvecParams = .{
         .columns = @intCast(tensor.columns),
@@ -118,6 +118,105 @@ pub fn matvecExpertsSitu(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatr
     const kernel: Kernel = if (tensor.encoding == 40) .matvec_experts_nvfp4_situ else .matvec_experts_q8_0_situ;
     const shape: Shape = .{ .encoding = tensor.encoding, .rows = std.math.lossyCast(u32, tensor.rows * slots), .columns = @intCast(tensor.columns), .bytes = @as(u64, per_expert) * slots };
     try self.dispatch(kernel, &.{ weights, input, output, indices, scales orelse input }, p, @intCast(slots * row_groups), 32 * simdgroups_per_matvec_group, shape);
+    return true;
+}
+
+pub const ExpertDistinctParams = extern struct {
+    columns: u32,
+    stride: u32,
+    rows: u32,
+    experts: u32,
+    in_stride: u32,
+    out_stride: u32,
+    row_groups: u32,
+    in_group: u32,
+    flags: u32,
+    tiles_at: u32,
+    rows_at: u32,
+    beta: f32,
+    linear_beta: f32,
+};
+/// Per-distinct-expert fused gate-up + optional per-expert scale + SITU over
+/// `lists` built by `expertLists` for NVFP4 (40) and Q8_0 (8) expert tensors.
+/// Reads each active expert's weights once across all tokens sharing it.
+/// Returns `false` (nothing recorded) when `generic_only` or encoding/alignment
+/// requires the unfused path.
+pub fn matvecExpertsDistinctSitu(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, scales: ?Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize, beta: f32, linear_beta: f32) !bool {
+    if (self.generic_only or (tensor.encoding != 40 and tensor.encoding != 8)) return false;
+    if (rows == 0 or k == 0 or in_group == 0 or tensor.rows == 0 or tensor.rows % 2 != 0) return error.InvalidShape;
+    const slots = std.math.mul(usize, rows, k) catch return error.InvalidShape;
+    if (in_group > slots) return error.InvalidShape;
+    const per_expert = tensor.expertBytes() catch return error.InvalidShape;
+    const stride = per_expert / tensor.rows;
+    if (specializedMatvec(tensor.encoding, weights.offset, stride, input.offset) == null) return false;
+    const ff = tensor.rows / 2;
+    if (tensor.columns % 16 != 0 or tensor.rows > std.math.maxInt(u32) / 4 or tensor.experts > route_max_experts) return error.InvalidShape;
+    if (out_stride < ff or in_stride < tensor.columns or in_stride % 4 != 0) return error.InvalidShape;
+    if (!std.math.isFinite(beta) or beta <= 0 or !std.math.isFinite(linear_beta) or linear_beta <= 0) return error.InvalidShape;
+    const layout = expertListsLayout(slots, tensor.experts);
+    if (weights.len < tensor.bytes.len or lists.len < layout.words * 4 or lists.offset % 4 != 0) return error.InvalidShape;
+    if (input.len < ((slots - 1) / in_group * in_stride + tensor.columns) * 4 or output.len < ((slots - 1) * out_stride + ff) * 4 or output.offset % 4 != 0) return error.InvalidShape;
+    if (scales) |sc| if (sc.len < tensor.experts * 4 or sc.offset % 4 != 0) return error.InvalidShape;
+    const row_groups = @divCeil(ff, if (tensor.encoding == 40) @as(usize, 8) else 4);
+    const max_tiles = @min(slots, expertTileBound(slots, tensor.experts));
+    const p: ExpertDistinctParams = .{
+        .columns = @intCast(tensor.columns),
+        .stride = std.math.cast(u32, stride) orelse return error.InvalidShape,
+        .rows = @intCast(ff),
+        .experts = @intCast(tensor.experts),
+        .in_stride = @intCast(in_stride),
+        .out_stride = std.math.cast(u32, out_stride) orelse return error.InvalidShape,
+        .row_groups = @intCast(row_groups),
+        .in_group = @intCast(in_group),
+        .flags = if (scales != null) 1 else 0,
+        .tiles_at = @intCast(layout.tiles_at),
+        .rows_at = @intCast(layout.rows_at),
+        .beta = beta,
+        .linear_beta = linear_beta,
+    };
+    const kernel: Kernel = if (tensor.encoding == 40) .matvec_experts_distinct_nvfp4_situ else .matvec_experts_distinct_q8_0_situ;
+    const shape: Shape = .{ .encoding = tensor.encoding, .rows = std.math.lossyCast(u32, tensor.rows * max_tiles), .columns = @intCast(tensor.columns), .bytes = @as(u64, per_expert) * max_tiles };
+    try self.dispatch(kernel, &.{ weights, input, output, lists, scales orelse input }, p, @intCast(max_tiles * row_groups), 32 * simdgroups_per_matvec_group, shape);
+    return true;
+}
+
+/// Per-distinct-expert projection over `lists` built by `expertLists` for NVFP4
+/// (40) and Q8_0 (8) expert tensors (8 lanes/row NVFP4, 16 lanes/row Q8_0).
+/// Returns `false` when `generic_only` or encoding/alignment requires fallback.
+pub fn matvecExpertsDistinct(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize) !bool {
+    if (self.generic_only or (tensor.encoding != 40 and tensor.encoding != 8)) return false;
+    if (rows == 0 or k == 0 or in_group == 0) return error.InvalidShape;
+    const slots = std.math.mul(usize, rows, k) catch return error.InvalidShape;
+    if (in_group > slots) return error.InvalidShape;
+    const per_expert = tensor.expertBytes() catch return error.InvalidShape;
+    const stride = per_expert / tensor.rows;
+    if (specializedMatvec(tensor.encoding, weights.offset, stride, input.offset) == null) return false;
+    if (tensor.columns % 16 != 0 or tensor.rows > std.math.maxInt(u32) / 4 or tensor.experts > route_max_experts) return error.InvalidShape;
+    if (out_stride < tensor.rows or in_stride < tensor.columns or in_stride % 4 != 0) return error.InvalidShape;
+    const layout = expertListsLayout(slots, tensor.experts);
+    if (weights.len < tensor.bytes.len or lists.len < layout.words * 4 or lists.offset % 4 != 0) return error.InvalidShape;
+    if (input.len < ((slots - 1) / in_group * in_stride + tensor.columns) * 4 or output.len < ((slots - 1) * out_stride + tensor.rows) * 4 or output.offset % 4 != 0) return error.InvalidShape;
+    const rows_per_group: usize = if (tensor.encoding == 40) 32 else 8;
+    const row_groups = @divCeil(tensor.rows, rows_per_group);
+    const max_tiles = @min(slots, expertTileBound(slots, tensor.experts));
+    const p: ExpertDistinctParams = .{
+        .columns = @intCast(tensor.columns),
+        .stride = std.math.cast(u32, stride) orelse return error.InvalidShape,
+        .rows = @intCast(tensor.rows),
+        .experts = @intCast(tensor.experts),
+        .in_stride = @intCast(in_stride),
+        .out_stride = std.math.cast(u32, out_stride) orelse return error.InvalidShape,
+        .row_groups = @intCast(row_groups),
+        .in_group = @intCast(in_group),
+        .flags = 0,
+        .tiles_at = @intCast(layout.tiles_at),
+        .rows_at = @intCast(layout.rows_at),
+        .beta = 1,
+        .linear_beta = 1,
+    };
+    const kernel: Kernel = if (tensor.encoding == 40) .matvec_experts_distinct_nvfp4_8 else .matvec_experts_distinct_q8_0_16;
+    const shape: Shape = .{ .encoding = tensor.encoding, .rows = std.math.lossyCast(u32, tensor.rows * max_tiles), .columns = @intCast(tensor.columns), .bytes = @as(u64, per_expert) * max_tiles };
+    try self.dispatch(kernel, &.{ weights, input, output, lists }, p, @intCast(max_tiles * row_groups), 32 * simdgroups_per_matvec_group, shape);
     return true;
 }
 

@@ -163,12 +163,111 @@ pub fn matvecRows(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Bu
     if (input.offset % 16 != 0 or in_stride % 4 != 0 or output.offset % 4 != 0) return error.InvalidShape;
     const shape: Shape = .{ .encoding = matrix.encoding, .rows = @intCast(matrix.rows), .columns = @intCast(matrix.columns), .bytes = matrix.bytes.len };
     const p: MatvecRowsParams = .{ .columns = @intCast(matrix.columns), .encoding = matrix.encoding, .stride = @intCast(stride), .rows = @intCast(matrix.rows), .tokens = @intCast(tokens), .in_stride = @intCast(in_stride), .out_stride = @intCast(out_stride) };
+    if (!self.generic_only and (matrix.encoding == 0 or matrix.encoding == 30) and blockAligned(matrix.encoding, weights.offset, stride)) {
+        const kernel: Kernel = if (matrix.encoding == 0) .matvec_rows_f32 else .matvec_rows_bf16;
+        try self.dispatch(kernel, &.{ weights, input, output }, p, @intCast(matrix.rows), 32, shape);
+        return;
+    }
+    if (!self.generic_only and matrix.encoding == 8 and blockAligned(8, weights.offset, stride)) {
+        try self.dispatch(.matvec_rows_q8_0, &.{ weights, input, output }, p, @intCast(@divCeil(matrix.rows, simdgroups_per_matvec_group)), 32 * simdgroups_per_matvec_group, shape);
+        return;
+    }
     if (!self.generic_only) if (specializedMatvecRows(matrix.encoding, tokens, weights.offset, stride, input.offset)) |kernel| {
         const rows_per_group = matvec_rows_per_simdgroup * simdgroups_per_matvec_group;
         try self.dispatch(kernel, &.{ weights, input, output }, p, @intCast(@divCeil(matrix.rows, rows_per_group)), 32 * simdgroups_per_matvec_group, shape);
         return;
     };
     try self.dispatch(.matvec_rows, &.{ weights, input, output }, p, @intCast(matrix.rows), 32, shape);
+}
+
+pub const MultiMatvecSeg = extern struct { rows: u32, weight_off: u32, encoding: u32, stride: u32, in_off: u32, out_buf: u32, out_off: u32 };
+pub const MultiMatvecParams = extern struct { columns: u32, count: u32, segs: [8]MultiMatvecSeg };
+/// Descriptor of one Q8_0 or BF16 projection inside a `matvecMulti` span.
+pub const MultiSegment = struct {
+    rows: usize,
+    weight_off: usize,
+    encoding: u32,
+    stride: usize,
+    in_off: usize,
+    out_buf: u32,
+    out_off: usize,
+};
+/// Records up to eight Q8_0 / BF16 projections from one wrapped weight span and
+/// one input buffer (with per-segment float offsets) into two output buffers
+/// in a single zero-TG-memory dispatch.
+pub fn matvecMulti(self: *Backend, weights: Buffer, input: Buffer, out0: Buffer, out1: Buffer, columns: usize, segments: []const MultiSegment) !void {
+    if (self.generic_only) return error.InvalidShape;
+    if (segments.len == 0 or segments.len > 8 or columns == 0 or columns % 16 != 0) return error.InvalidShape;
+    if (input.offset % 16 != 0 or out0.offset % 4 != 0 or out1.offset % 4 != 0) return error.InvalidShape;
+    var p: MultiMatvecParams = std.mem.zeroes(MultiMatvecParams);
+    p.columns = @intCast(columns);
+    p.count = @intCast(segments.len);
+    var total_rows: u32 = 0;
+    var total_groups: u32 = 0;
+    var bytes: u64 = 0;
+    for (segments, 0..) |s, i| {
+        if (s.rows == 0 or s.rows > std.math.maxInt(u32) / 4 or (s.encoding != 8 and s.encoding != 30) or s.out_buf > 1) return error.InvalidShape;
+        try quant.validateRow(s.encoding, s.stride, columns);
+        if (!blockAligned(s.encoding, weights.offset + s.weight_off, s.stride)) return error.InvalidShape;
+        if (s.in_off % 4 != 0 or (s.in_off + columns) * 4 > input.len) return error.InvalidShape;
+        const w_bytes = s.rows * s.stride;
+        if (s.weight_off + w_bytes > weights.len) return error.InvalidShape;
+        const dst = if (s.out_buf == 0) out0 else out1;
+        if ((s.out_off + s.rows) * 4 > dst.len) return error.InvalidShape;
+        p.segs[i] = .{
+            .rows = @intCast(s.rows),
+            .weight_off = std.math.cast(u32, s.weight_off) orelse return error.InvalidShape,
+            .encoding = s.encoding,
+            .stride = std.math.cast(u32, s.stride) orelse return error.InvalidShape,
+            .in_off = std.math.cast(u32, s.in_off) orelse return error.InvalidShape,
+            .out_buf = s.out_buf,
+            .out_off = std.math.cast(u32, s.out_off) orelse return error.InvalidShape,
+        };
+        total_rows = std.math.add(u32, total_rows, @intCast(s.rows)) catch return error.InvalidShape;
+        total_groups = std.math.add(u32, total_groups, @intCast(@divCeil(s.rows, 16))) catch return error.InvalidShape;
+        bytes = std.math.add(u64, bytes, w_bytes) catch return error.InvalidShape;
+    }
+    try self.dispatch(.matvec_multi, &.{ weights, input, out0, out1 }, p, total_groups, 128, .{ .rows = total_rows, .columns = @intCast(columns), .bytes = bytes });
+}
+
+pub const MultiMatvecRowsParams = extern struct { columns: u32, count: u32, tokens: u32, segs: [8]MultiMatvecSeg };
+/// Multi-row sibling of `matvecMulti` for 2..8 contiguous activation rows:
+/// input row `t` of segment `s` sits at `s.in_off + t * columns`, and output
+/// row `t` at `s.out_off + t * s.rows` inside `out0` or `out1`.
+pub fn matvecMultiRows(self: *Backend, weights: Buffer, input: Buffer, out0: Buffer, out1: Buffer, columns: usize, tokens: usize, segments: []const MultiSegment) !void {
+    if (self.generic_only) return error.InvalidShape;
+    if (segments.len == 0 or segments.len > 8 or columns == 0 or columns % 16 != 0 or tokens < 2 or tokens > 5) return error.InvalidShape;
+    if (input.offset % 16 != 0 or out0.offset % 4 != 0 or out1.offset % 4 != 0) return error.InvalidShape;
+    var p: MultiMatvecRowsParams = std.mem.zeroes(MultiMatvecRowsParams);
+    p.columns = @intCast(columns);
+    p.count = @intCast(segments.len);
+    p.tokens = @intCast(tokens);
+    var total_rows: u32 = 0;
+    var total_groups: u32 = 0;
+    var bytes: u64 = 0;
+    for (segments, 0..) |s, i| {
+        if (s.rows == 0 or s.rows > std.math.maxInt(u32) / 4 or (s.encoding != 8 and s.encoding != 30) or s.out_buf > 1) return error.InvalidShape;
+        try quant.validateRow(s.encoding, s.stride, columns);
+        if (!blockAligned(s.encoding, weights.offset + s.weight_off, s.stride)) return error.InvalidShape;
+        if (s.in_off % 4 != 0 or (s.in_off + tokens * columns) * 4 > input.len) return error.InvalidShape;
+        const w_bytes = s.rows * s.stride;
+        if (s.weight_off + w_bytes > weights.len) return error.InvalidShape;
+        const dst = if (s.out_buf == 0) out0 else out1;
+        if ((s.out_off + tokens * s.rows) * 4 > dst.len) return error.InvalidShape;
+        p.segs[i] = .{
+            .rows = @intCast(s.rows),
+            .weight_off = std.math.cast(u32, s.weight_off) orelse return error.InvalidShape,
+            .encoding = s.encoding,
+            .stride = std.math.cast(u32, s.stride) orelse return error.InvalidShape,
+            .in_off = std.math.cast(u32, s.in_off) orelse return error.InvalidShape,
+            .out_buf = s.out_buf,
+            .out_off = std.math.cast(u32, s.out_off) orelse return error.InvalidShape,
+        };
+        total_rows = std.math.add(u32, total_rows, @intCast(s.rows)) catch return error.InvalidShape;
+        total_groups = std.math.add(u32, total_groups, @intCast(@divCeil(s.rows, 2 * simdgroups_per_matvec_group))) catch return error.InvalidShape;
+        bytes = std.math.add(u64, bytes, w_bytes) catch return error.InvalidShape;
+    }
+    try self.dispatch(.matvec_multi_rows, &.{ weights, input, out0, out1 }, p, total_groups, 128, .{ .rows = total_rows, .columns = @intCast(columns), .bytes = bytes });
 }
 /// The multi-row bodies that exist (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS: see
 /// the switch), one per token count 2..8; every other encoding takes the

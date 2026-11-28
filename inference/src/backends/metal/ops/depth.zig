@@ -10,7 +10,7 @@ const perElement = Backend.perElement;
 
 /// The most states one `depthMix` row reads (the kernel's `NU_DEPTH_MAX`).
 pub const depth_max_states = 32;
-pub const DepthMixParams = extern struct { width: u32, count: u32, queries: u32, state_stride: u32, out_stride: u32, eps: f32 };
+pub const DepthMixParams = extern struct { width: u32, count: u32, queries: u32, state_stride: u32, out_stride: u32, eps: f32, flags: u32 };
 /// `cpu.depth.mix` for each of `tokens` tokens: its `count` states are rows
 /// of `width` from `states + token · state_stride`, the `queries` rows of
 /// `queries_buffer` are shared, and its outputs are `queries` rows of
@@ -23,7 +23,8 @@ pub fn depthMix(self: *Backend, states: Buffer, queries_buffer: Buffer, output: 
     const out_len = ((tokens - 1) * out_stride + queries * width) * 4;
     if (states.len < states_len or queries_buffer.len < queries * width * 4 or output.len < out_len) return error.InvalidShape;
     if (Buffer.overlaps(output, out_len, states, states_len) or Buffer.overlaps(output, out_len, queries_buffer, queries * width * 4)) return error.InvalidShape;
-    const p: DepthMixParams = .{ .width = @intCast(width), .count = @intCast(count), .queries = @intCast(queries), .state_stride = @intCast(state_stride), .out_stride = @intCast(out_stride), .eps = eps };
+    const vec4 = !self.generic_only and width % 4 == 0 and state_stride % 4 == 0 and out_stride % 4 == 0 and states.offset % 16 == 0 and queries_buffer.offset % 16 == 0 and output.offset % 16 == 0;
+    const p: DepthMixParams = .{ .width = @intCast(width), .count = @intCast(count), .queries = @intCast(queries), .state_stride = @intCast(state_stride), .out_stride = @intCast(out_stride), .eps = eps, .flags = if (vec4) 1 else 0 };
     try self.dispatch(.depth_mix, &.{ states, queries_buffer, output }, p, @intCast(tokens * queries), 256, .{});
 }
 
@@ -60,6 +61,74 @@ pub fn depthMixCurNorm(self: *Backend, states: Buffer, cur: Buffer, queries_buff
     if ((closed > 0 and Buffer.overlaps(output, out_len, states, states_len)) or Buffer.overlaps(output, out_len, cur, cur_len) or Buffer.overlaps(output, out_len, queries_buffer, queries * width * 4) or Buffer.overlaps(output, out_len, norm_weights, norm_len)) return error.InvalidShape;
     const p: DepthMixCurNormParams = .{ .width = @intCast(width), .closed = @intCast(closed), .queries = @intCast(queries), .state_stride = @intCast(state_stride), .cur_stride = @intCast(cur_stride), .out_row_stride = @intCast(out_row_stride), .out_query_stride = @intCast(out_query_stride), .norm_query_stride = @intCast(norm_query_stride), .eps = eps };
     try self.dispatch(.depth_mix_cur_norm, &.{ states, cur, queries_buffer, norm_weights, output }, p, @intCast(tokens * queries), 256, .{});
+}
+
+pub const DepthMixCurJoinParams = extern struct {
+    width: u32,
+    closed: u32,
+    queries: u32,
+    modules: u32,
+    rows: u32,
+    state_stride: u32,
+    cur_stride: u32,
+    out_stride: u32,
+    out_mod_stride: u32,
+    msg_stride: u32,
+    joined_stride: u32,
+    eps: f32,
+};
+/// Fused `depthMixCur` + `controlJoin` / `controlJoin3` (`width <= 4096`,
+/// float4-aligned): computes the mixed vector for each `(token, module)`,
+/// stores it into `mixed_out` (deduplicated when `out_mod_stride == 0`), and
+/// writes `[rms(mixed); rms(message)]` into `joined[(m*rows+token)*joined_stride]`.
+pub fn depthMixCurJoin(
+    self: *Backend,
+    states: Buffer,
+    cur: Buffer,
+    queries_buffer: Buffer,
+    message: Buffer,
+    mixed_out: Buffer,
+    joined: Buffer,
+    width: usize,
+    closed: usize,
+    queries: usize,
+    modules: usize,
+    tokens: usize,
+    state_stride: usize,
+    cur_stride: usize,
+    out_stride: usize,
+    out_mod_stride: usize,
+    msg_stride: usize,
+    joined_stride: usize,
+    eps: f32,
+) !void {
+    if (width == 0 or width > 4096 or width % 4 != 0 or closed + 1 > depth_max_states or tokens == 0 or modules == 0 or !(eps > 0) or !std.math.isFinite(eps)) return error.InvalidShape;
+    if (queries != 1 and queries != modules) return error.InvalidShape;
+    if (state_stride % 4 != 0 or cur_stride % 4 != 0 or out_stride % 4 != 0 or out_mod_stride % 4 != 0 or msg_stride % 4 != 0 or joined_stride % 4 != 0) return error.InvalidShape;
+    if (states.offset % 16 != 0 or cur.offset % 16 != 0 or queries_buffer.offset % 16 != 0 or message.offset % 16 != 0 or mixed_out.offset % 16 != 0 or joined.offset % 16 != 0) return error.InvalidShape;
+    if ((closed > 0 and state_stride < closed * width) or cur_stride < width or out_stride < (modules - 1) * out_mod_stride + width or msg_stride < modules * width or joined_stride < 2 * width) return error.InvalidShape;
+    const states_len = if (closed == 0) 0 else ((tokens - 1) * state_stride + closed * width) * 4;
+    const cur_len = ((tokens - 1) * cur_stride + width) * 4;
+    const msg_len = ((tokens - 1) * msg_stride + modules * width) * 4;
+    const out_len = ((tokens - 1) * out_stride + (modules - 1) * out_mod_stride + width) * 4;
+    const join_len = ((modules * tokens - 1) * joined_stride + 2 * width) * 4;
+    if (states.len < states_len or cur.len < cur_len or queries_buffer.len < queries * width * 4 or message.len < msg_len or mixed_out.len < out_len or joined.len < join_len) return error.InvalidShape;
+    if (Buffer.overlaps(mixed_out, out_len, joined, join_len)) return error.InvalidShape;
+    const p: DepthMixCurJoinParams = .{
+        .width = @intCast(width),
+        .closed = @intCast(closed),
+        .queries = @intCast(queries),
+        .modules = @intCast(modules),
+        .rows = @intCast(tokens),
+        .state_stride = @intCast(state_stride),
+        .cur_stride = @intCast(cur_stride),
+        .out_stride = @intCast(out_stride),
+        .out_mod_stride = @intCast(out_mod_stride),
+        .msg_stride = @intCast(msg_stride),
+        .joined_stride = @intCast(joined_stride),
+        .eps = eps,
+    };
+    try self.dispatch(.depth_mix_cur_join, &.{ states, cur, queries_buffer, message, mixed_out, joined }, p, @intCast(tokens * modules), 256, .{});
 }
 
 pub const ControlJoinParams = extern struct { width: u32, rows: u32, current_stride: u32, message_stride: u32, joined_stride: u32, eps: f32 };

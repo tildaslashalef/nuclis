@@ -59,9 +59,6 @@ const max_bank = model.core_blocks / model.residual_span;
 /// Floats of one row's states: the closed blocks, then `cur` while a mix
 /// reads it.
 const state_stride = (max_blocks + 1) * E;
-/// The widest bias table: the window on a sliding application, the extent
-/// on a global one.
-const max_extent = @max(model.relative_extent, model.window);
 const eps = model.rms_epsilon;
 /// Floats of one application's convolution channels, K, V, attention out,
 /// FFN out, as its history orders them; one tape row of an application.
@@ -83,12 +80,27 @@ const LoopWeights = struct {
     span: ?LoopSpan,
 };
 
+/// A stored block's 6 (sliding) or 8 (global) attention-input projection
+/// matrices wrapped as one span for single-dispatch `matvecMulti` decode.
+const AttnSpan = struct {
+    buffer: Buffer,
+    count: usize,
+    /// Order: q, gate, relative, sink, key, value [, key_conv_proj, value_conv_proj].
+    weight_off: [8]usize,
+    encoding: [8]u32,
+    stride: [8]usize,
+    rows: [8]usize,
+};
+
 /// A stored block's small F32 tensors and pre-resolved weight handles.
 const Constants = struct {
     /// Sliding: `[attn_norm]`; global: the q, k, and v input norms.
     norms: [3]?Buffer,
     /// Contiguous `[q_norm; k_norm; v_norm]` on global blocks, or `norms[0]` on sliding.
     norms_packed: Buffer,
+    /// Contiguous `[query_clip; relative_clip]` (`qw + heads * rl` floats) for
+    /// fused decode/verify attention clipping.
+    qr_clip: Buffer,
     query_clip: Buffer,
     relative_clip: Buffer,
     /// Contiguous `[key_conv; value_conv]` (`2 * kw * taps` floats) for fused
@@ -120,12 +132,18 @@ const Constants = struct {
     w_router: Weight,
     w_gate_up: ExpertWeight,
     w_down: ExpertWeight,
+    attn_span: ?AttnSpan,
 };
 
 const Weight = struct { buffer: Buffer, matrix: cpu.Matrix };
 const ExpertWeight = struct { buffer: Buffer, tensor: cpu.ExpertMatrix };
 
 pub const Plan = struct {
+    /// Every `verify` / `verifyGreedy` records its convolution inputs onto the
+    /// tape without mutating the recurrent histories, so the engine can skip
+    /// copying the 3.7 MB recurrent state before verify.
+    pub const verify_uses_tape = true;
+
     alloc: std.mem.Allocator,
     backend: *metal.Backend,
     view: weights.View,
@@ -165,6 +183,12 @@ pub const Plan = struct {
     /// `capturing`; a float without the drafter.
     capture: Buffer, // n × dspark.hidden_width
     capturing: bool,
+    /// Rows currently valid in `self.capture` from the last taped verify.
+    capture_rows: usize,
+    /// Uniform float stride between consecutive applications' recurrent
+    /// histories in `state_buffer` for 1-dispatch `convolutionHistoryBatch`,
+    /// or 0 if non-uniform.
+    history_layer_stride: usize,
 
     // A batch's activations, row-major (F32 counts in comments).
     cur: Buffer, // n × E
@@ -186,9 +210,14 @@ pub const Plan = struct {
     rank: Buffer, // n × gate_rank
     gains: Buffer, // n × E
     forgets: Buffer, // n × E
+    /// Backing buffer for `q`, `gate`, `relative`, `sinks` (for `matvecMulti`).
+    qgrs: Buffer,
     q: Buffer, // n × query_width (slice of packed qgrs buffer)
     gate: Buffer, // n × query_width (slice of packed qgrs buffer)
     mixed_out: Buffer, // n × query_width
+    /// Backing buffer for `projected_k`, `projected_v`, `dynamic_k`, `dynamic_v`
+    /// (for multi-row `matvecMultiRows` on verify batches).
+    kv_proj: Buffer,
     projected_k: Buffer, // n × kv_width
     projected_v: Buffer, // n × kv_width
     /// Single-token contiguous `[k; v; dynamic_k; dynamic_v]` for merged
@@ -200,7 +229,6 @@ pub const Plan = struct {
     v: Buffer, // n × kv_width
     relative: Buffer, // n × heads × rl (slice of packed qgrs buffer)
     sinks: Buffer, // n × heads (slice of packed qgrs buffer)
-    bias_table: Buffer, // n × heads × max_extent
     dynamic_k: Buffer, // n × kv_heads × taps
     dynamic_v: Buffer, // n × kv_heads × taps
     partials: Buffer,
@@ -269,6 +297,8 @@ pub const Plan = struct {
         self.spark = null;
         self.taping = false;
         self.capturing = false;
+        self.capture_rows = 0;
+        self.history_layer_stride = 0;
         self.expert_tap = null;
         self.tapping = false;
         self.image_rows = null;
@@ -280,6 +310,24 @@ pub const Plan = struct {
         errdefer created.releaseAll();
         self.state_buffer = try backend.wrap(state.memory);
         errdefer backend.unwrap(state.memory);
+        // Verify uniform stride across the 48 applications' recurrent histories
+        // so `replayRows` can advance all 48 in one 2-D dispatch.
+        if (model.block_count > 1) {
+            const base_off = state.offsetOf(std.mem.sliceAsBytes(state.layers[model.block_count].recurrent.history));
+            const next_off = state.offsetOf(std.mem.sliceAsBytes(state.layers[model.block_count + 1].recurrent.history));
+            if (next_off > base_off and (next_off - base_off) % 4 == 0) {
+                const step_bytes = next_off - base_off;
+                var uniform = true;
+                for (0..model.block_count) |il| {
+                    const off = state.offsetOf(std.mem.sliceAsBytes(state.layers[model.block_count + il].recurrent.history));
+                    if (off != base_off + il * step_bytes) {
+                        uniform = false;
+                        break;
+                    }
+                }
+                if (uniform) self.history_layer_stride = step_bytes / 4;
+            }
+        }
         for (&binding.blocks, constants) |*block, *c| {
             const query = block.attention_residual_query;
             const kv_conv = try created.create(2 * kw * taps * 4);
@@ -305,11 +353,16 @@ pub const Plan = struct {
                     };
                 },
             }
+            const qr_clip = try created.create((qw + model.heads * rl) * 4);
+            try self.copyConstantInto(block.query_clip, qr_clip.floats()[0..qw]);
+            try self.copyConstantInto(block.relative_clip, qr_clip.floats()[qw..][0 .. model.heads * rl]);
+            const attn_w = try self.initAttnWeights(block);
             c.* = .{
                 .norms = norms,
                 .norms_packed = norms_packed,
-                .query_clip = try self.constant(&created, block.query_clip),
-                .relative_clip = try self.constant(&created, block.relative_clip),
+                .qr_clip = qr_clip,
+                .query_clip = qr_clip.slice(0, qw * 4),
+                .relative_clip = qr_clip.slice(qw * 4, model.heads * rl * 4),
                 .kv_conv = kv_conv,
                 .key_conv = kv_conv.slice(0, kw * taps * 4),
                 .value_conv = kv_conv.slice(kw * taps * 4, kw * taps * 4),
@@ -323,13 +376,13 @@ pub const Plan = struct {
                 .gate_up_scale = if (block.gate_up_scale) |t| try self.constant(&created, t) else null,
                 .down_scale = if (block.down_scale) |t| try self.constant(&created, t) else null,
                 .loop_weights = if (block.loop) |loop| try self.initLoopWeights(loop) else null,
-                .w_query = try self.weight(block.query),
-                .w_key = try self.weight(block.key),
-                .w_value = try self.weight(block.value),
-                .w_gate = try self.weight(block.gate),
+                .w_query = attn_w.query,
+                .w_key = attn_w.key,
+                .w_value = attn_w.value,
+                .w_gate = attn_w.gate,
                 .w_output = try self.weight(block.output),
-                .w_relative = try self.weight(block.relative),
-                .w_sink = try self.weight(block.sink_projection),
+                .w_relative = attn_w.relative,
+                .w_sink = attn_w.sink,
                 .w_relative_bias = blk: {
                     var w = try self.weight(block.relative_bias);
                     if (w.buffer.offset % 16 != 0) {
@@ -339,17 +392,12 @@ pub const Plan = struct {
                     }
                     break :blk w;
                 },
-                .w_key_conv_proj = switch (block.input) {
-                    .sliding => null,
-                    .global => |g| try self.weight(g.key_conv_projection),
-                },
-                .w_value_conv_proj = switch (block.input) {
-                    .sliding => null,
-                    .global => |g| try self.weight(g.value_conv_projection),
-                },
+                .w_key_conv_proj = attn_w.key_conv_proj,
+                .w_value_conv_proj = attn_w.value_conv_proj,
                 .w_router = try self.weight(block.router),
                 .w_gate_up = try self.expertWeight(block.gate_up_experts),
                 .w_down = try self.expertWeight(block.down_experts),
+                .attn_span = attn_w.span,
             };
             if (query != null and c.attention_queries * E != query.?.elements) return error.InvalidShape;
         }
@@ -384,17 +432,23 @@ pub const Plan = struct {
         const rel_bytes = n * model.heads * rl * 4;
         const sink_bytes = n * model.heads * 4;
         const qgrs = try created.create(2 * q_bytes + rel_bytes + sink_bytes);
+        self.qgrs = qgrs;
         self.q = qgrs.slice(0, q_bytes);
         self.gate = qgrs.slice(q_bytes, q_bytes);
         self.relative = qgrs.slice(2 * q_bytes, rel_bytes);
         self.sinks = qgrs.slice(2 * q_bytes + rel_bytes, sink_bytes);
         self.mixed_out = try created.create(n * qw * 4);
-        inline for (.{ "projected_k", "projected_v", "k", "v" }) |f| @field(self, f) = try created.create(n * kw * 4);
+        const kv_bytes = n * kw * 4;
+        const dyn_bytes = n * model.kv_heads * taps * 4;
+        const kv_proj = try created.create(2 * kv_bytes + 2 * dyn_bytes);
+        self.kv_proj = kv_proj;
+        self.projected_k = kv_proj.slice(0, kv_bytes);
+        self.projected_v = kv_proj.slice(kv_bytes, kv_bytes);
+        self.dynamic_k = kv_proj.slice(2 * kv_bytes, dyn_bytes);
+        self.dynamic_v = kv_proj.slice(2 * kv_bytes + dyn_bytes, dyn_bytes);
+        self.k = try created.create(kv_bytes);
+        self.v = try created.create(kv_bytes);
         self.kv_proj_1 = try created.create((2 * kw + 2 * model.kv_heads * taps) * 4);
-        const bias_rows: usize = @min(n, max_verify_rows);
-        self.bias_table = try created.create(bias_rows * model.heads * max_extent * 4);
-        self.dynamic_k = try created.create(n * model.kv_heads * taps * 4);
-        self.dynamic_v = try created.create(n * model.kv_heads * taps * 4);
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hd) * 4);
         const materialized = chunk > metal.Backend.verify_max_rows;
         self.strips = if (materialized) try created.create(metal.Backend.attentionStripScratch(model.heads, chunk, capacity)) else null;
@@ -426,6 +480,7 @@ pub const Plan = struct {
     }
 
     pub fn reset(self: *Plan) void {
+        self.capture_rows = 0;
         self.state.reset();
         if (self.spark) |*d| d.reset();
     }
@@ -509,6 +564,101 @@ pub const Plan = struct {
         return out;
     }
 
+    const AttnWeights = struct {
+        query: Weight,
+        gate: Weight,
+        relative: Weight,
+        sink: Weight,
+        key: Weight,
+        value: Weight,
+        key_conv_proj: ?Weight,
+        value_conv_proj: ?Weight,
+        span: ?AttnSpan,
+    };
+
+    /// Wraps a block's 6 (sliding) or 8 (global) attention-input projection
+    /// matrices as one span when every matrix is Q8_0 or BF16, block-aligned,
+    /// and within 128 MiB so decode runs all of them in one `matvecMulti` and
+    /// individual projections slice that same wrapped buffer without re-wrapping.
+    fn initAttnWeights(self: *Plan, block: *const model.Block) !AttnWeights {
+        var mats: [8]cpu.Matrix = undefined;
+        var count: usize = 6;
+        mats[0] = try self.view.matrix(block.query);
+        mats[1] = try self.view.matrix(block.gate);
+        mats[2] = try self.view.matrix(block.relative);
+        mats[3] = try self.view.matrix(block.sink_projection);
+        mats[4] = try self.view.matrix(block.key);
+        mats[5] = try self.view.matrix(block.value);
+        switch (block.input) {
+            .sliding => {},
+            .global => |g| {
+                mats[6] = try self.view.matrix(g.key_conv_projection);
+                mats[7] = try self.view.matrix(g.value_conv_projection);
+                count = 8;
+            },
+        }
+        var min_addr: usize = std.math.maxInt(usize);
+        var max_end: usize = 0;
+        var can_span = true;
+        for (mats[0..count]) |mat| {
+            if ((mat.encoding != 8 and mat.encoding != 30) or mat.rows == 0 or mat.columns != E or mat.bytes.len % mat.rows != 0) {
+                can_span = false;
+                break;
+            }
+            const start = @intFromPtr(mat.bytes.ptr);
+            const stride = mat.bytes.len / mat.rows;
+            if (metal.Backend.specializedMatvec(mat.encoding, start, stride, 0) == null) {
+                can_span = false;
+                break;
+            }
+            min_addr = @min(min_addr, start);
+            max_end = @max(max_end, start + mat.bytes.len);
+        }
+        if (can_span and max_end > min_addr and max_end - min_addr <= 128 * 1024 * 1024) {
+            const span_bytes = @as([*]const u8, @ptrFromInt(min_addr))[0 .. max_end - min_addr];
+            const span_buf = try self.backend.wrap(span_bytes);
+            var span: AttnSpan = .{
+                .buffer = span_buf,
+                .count = count,
+                .weight_off = @splat(0),
+                .encoding = @splat(0),
+                .stride = @splat(0),
+                .rows = @splat(0),
+            };
+            var ws: [8]Weight = undefined;
+            for (mats[0..count], 0..) |mat, i| {
+                const off = @intFromPtr(mat.bytes.ptr) - min_addr;
+                span.weight_off[i] = off;
+                span.encoding[i] = mat.encoding;
+                span.stride[i] = mat.bytes.len / mat.rows;
+                span.rows[i] = mat.rows;
+                ws[i] = .{ .buffer = span_buf.slice(off, mat.bytes.len), .matrix = mat };
+            }
+            return .{
+                .query = ws[0],
+                .gate = ws[1],
+                .relative = ws[2],
+                .sink = ws[3],
+                .key = ws[4],
+                .value = ws[5],
+                .key_conv_proj = if (count == 8) ws[6] else null,
+                .value_conv_proj = if (count == 8) ws[7] else null,
+                .span = span,
+            };
+        }
+        return .{
+            .query = .{ .buffer = try self.backend.wrap(mats[0].bytes), .matrix = mats[0] },
+            .gate = .{ .buffer = try self.backend.wrap(mats[1].bytes), .matrix = mats[1] },
+            .relative = .{ .buffer = try self.backend.wrap(mats[2].bytes), .matrix = mats[2] },
+            .sink = .{ .buffer = try self.backend.wrap(mats[3].bytes), .matrix = mats[3] },
+            .key = .{ .buffer = try self.backend.wrap(mats[4].bytes), .matrix = mats[4] },
+            .value = .{ .buffer = try self.backend.wrap(mats[5].bytes), .matrix = mats[5] },
+            .key_conv_proj = if (count == 8) .{ .buffer = try self.backend.wrap(mats[6].bytes), .matrix = mats[6] } else null,
+            .value_conv_proj = if (count == 8) .{ .buffer = try self.backend.wrap(mats[7].bytes), .matrix = mats[7] } else null,
+            .span = null,
+        };
+    }
+
     /// A projection of `count` rows from a pre-resolved `Weight`.
     fn mmRowsWeight(self: *Plan, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
         const m = w.matrix;
@@ -564,14 +714,31 @@ pub const Plan = struct {
     /// A taped batch copies the inputs to the tape and leaves the history.
     fn convolve(self: *Plan, il: usize, first: usize, channels: usize, in: Buffer, w: Buffer, dynamic: ?metal.Backend.DynamicTaps, output: Buffer, count: usize) !void {
         const h = self.history(il, first, channels);
-        try self.backend.shortConvolution(h, in, w, dynamic, output, channels, taps, count, channels, channels);
         if (self.taping) {
-            try self.copyRows(from(self.tapeOf(il), first), conv_channels, in, channels, channels, count);
-        } else try self.backend.convolutionHistory(h, in, channels, taps, count, channels);
+            try self.backend.shortConvolutionTaped(h, in, w, dynamic, output, from(self.tapeOf(il), first), channels, taps, count, channels, channels, conv_channels);
+        } else {
+            try self.backend.shortConvolution(h, in, w, dynamic, output, channels, taps, count, channels, channels);
+            try self.backend.convolutionHistory(h, in, channels, taps, count, channels);
+        }
     }
     /// Application `il`'s tape: `tape_rows` rows of `conv_channels`.
     fn tapeOf(self: *Plan, il: usize) Buffer {
         return self.tape.slice(il * tape_rows * conv_channels * 4, tape_rows * conv_channels * 4);
+    }
+
+    /// Records the tape replay for `kept` rows into an already-open command
+    /// buffer: 1 dispatch via `convolutionHistoryBatch` when history stride is
+    /// uniform, else per-application fallback.
+    fn recordReplayRows(self: *Plan, kept: usize) !void {
+        const b = self.backend;
+        if (!b.generic_only and self.history_layer_stride > 0) {
+            const base_off = self.state.offsetOf(std.mem.sliceAsBytes(self.state.layers[model.block_count].recurrent.history));
+            const total_hist_bytes = ((model.block_count - 1) * self.history_layer_stride + conv_channels * (taps - 1)) * 4;
+            const hist_all = self.state_buffer.slice(base_off, total_hist_bytes);
+            try b.convolutionHistoryBatch(hist_all, self.tape, conv_channels, taps, kept, conv_channels, model.block_count, self.history_layer_stride, tape_rows * conv_channels);
+            return;
+        }
+        for (0..model.block_count) |il| try b.convolutionHistory(self.history(il, 0, conv_channels), self.tapeOf(il), conv_channels, taps, kept, conv_channels);
     }
 
     /// Applies the first `kept` rows of the last verify's tape to every
@@ -586,10 +753,40 @@ pub const Plan = struct {
             const b = self.backend;
             try b.begin();
             errdefer b.discard();
-            for (0..model.block_count) |il| try b.convolutionHistory(self.history(il, 0, conv_channels), self.tapeOf(il), conv_channels, taps, kept, conv_channels);
+            try self.recordReplayRows(kept);
             try b.commit();
         }
         try self.state.settleRows(kept);
+    }
+
+    /// Fused inter-batch transition in a single command buffer: replays `kept`
+    /// taped convolution rows, commits the `kept` GPU-resident `capture` rows
+    /// to DSpark without a host round trip, and proposes up to `out.len` next
+    /// drafts from `seed`.
+    pub fn recoverCommitPropose(self: *Plan, kept: usize, seed: u32, out: []u32, stop: DraftStop) !usize {
+        const d = &(self.spark orelse return error.NoDraftBlock);
+        if (seed >= vocabulary) return error.InvalidTokenId;
+        if (!stop.valid()) return error.InvalidShape;
+        if (self.state.pending_rows == 0 or kept == 0 or kept > self.state.pending_rows) return error.InvalidShape;
+        if (self.capture_rows < kept) return error.InvalidShape;
+        const start = self.state.position - self.state.pending_rows;
+        const new_pos = start + kept;
+        const target = try self.sparkTarget();
+        const count: usize = if (new_pos + dspark.block_size <= self.state.capacity) @min(out.len, dspark.max_proposals) else 0;
+        if (count > 0) d.setAnchor(seed);
+        errdefer self.state.fail();
+        const b = self.backend;
+        try b.begin();
+        errdefer b.discard();
+        try self.recordReplayRows(kept);
+        try d.recordCommitRows(target, self.capture, kept, start, true);
+        if (count > 0) try d.recordBlock(target, seed, new_pos, count, stop.active(), false, false);
+        try b.commit();
+        try self.state.settleRows(kept);
+        self.capture_rows = 0;
+        d.markCommitted(new_pos);
+        if (count == 0) return 0;
+        return d.finishPropose(out, count, stop);
     }
     /// Replays every pending row: what a forward needs before it reads or
     /// extends the state, when no `recover` chose a shorter prefix.
@@ -808,6 +1005,7 @@ pub const Plan = struct {
         var shared_loop_input = false;
         var cur_direct = false;
         var normed_done = false;
+        var ctrl_done = false;
         // Which normed plane feeds q, k, and v.
         var source: [3]usize = .{ 0, 1, 2 };
         if (c.attention_query) |query| {
@@ -818,6 +1016,19 @@ pub const Plan = struct {
                 try b.depthMixCurNorm(self.states, self.cur, query, c.norms[0].?, self.plane(0), E, closed, 1, count, state_stride, E, E, 0, 0, eps);
                 normed_done = true;
                 source = .{ 0, 0, 0 };
+            } else if (looped and count <= max_verify_rows and 3 * count <= self.capacity_rows and !b.generic_only and c.loop_weights != null and c.loop_weights.?.span != null) {
+                const lw = c.loop_weights.?;
+                const span = lw.span.?;
+                shared_loop_input = c.attention_queries == 1;
+                const cur_in = if (shared_loop_input) self.mixed else self.inputs;
+                const cur_stride: usize = if (shared_loop_input) E else 3 * E;
+                const cur_mod_stride: usize = if (shared_loop_input) 0 else E;
+                try b.depthMixCurJoin(self.states, self.cur, query, self.messages, cur_in, self.joined, E, closed, c.attention_queries, 3, count, state_stride, E, cur_stride, cur_mod_stride, 4 * E, 2 * E, eps);
+                try b.controlDown3(span.buffer, span.down_off, self.joined, self.rank, 2 * E, model.gate_rank, count, 2 * E, model.gate_rank);
+                try b.controlApply3(cur_in, self.messages, self.rank, span.buffer, self.inputs, span.gain_off, span.forget_off, E, model.gate_rank, count, cur_stride, cur_mod_stride, 4 * E, model.gate_rank, 3 * E);
+                ctrl_done = true;
+                try b.rmsNorm3(self.inputs, c.norms_packed, self.normed, E, count, 3 * E, E, if (global) E else 0, self.capacity_rows * E, E, eps);
+                normed_done = true;
             } else if (c.attention_queries == 3) {
                 try self.mixCur(closed, query, 3, self.inputs, 3 * E, count);
             } else if (looped) {
@@ -833,7 +1044,7 @@ pub const Plan = struct {
         } else {
             cur_direct = true;
         }
-        if (looped) {
+        if (looped and !ctrl_done) {
             const lw = c.loop_weights orelse return error.InvalidShape;
             try self.controlAttention(lw, shared_loop_input, count);
         }
@@ -866,33 +1077,82 @@ pub const Plan = struct {
         var dynamic_k: ?metal.Backend.DynamicTaps = null;
         var dynamic_v: ?metal.Backend.DynamicTaps = null;
         if (fast_decode) {
-            try self.mergeOrSplit(&.{
-                .{ .weights = c.w_query.buffer, .matrix = c.w_query.matrix, .output = self.q.slice(0, qw * 4) },
-                .{ .weights = c.w_gate.buffer, .matrix = c.w_gate.matrix, .output = self.gate.slice(0, qw * 4) },
-                .{ .weights = c.w_relative.buffer, .matrix = c.w_relative.matrix, .output = self.relative.slice(0, heads * rl * 4) },
-                .{ .weights = c.w_sink.buffer, .matrix = c.w_sink.matrix, .output = self.sinks.slice(0, heads * 4) },
-            }, in_q.slice(0, E * 4));
-            if (global) {
-                const wk = c.w_key_conv_proj orelse return error.InvalidShape;
-                const wv = c.w_value_conv_proj orelse return error.InvalidShape;
-                try self.mergeOrSplit(&.{
-                    .{ .weights = c.w_key.buffer, .matrix = c.w_key.matrix, .output = pk1 },
-                    .{ .weights = wk.buffer, .matrix = wk.matrix, .output = dk1 },
-                }, in_k.slice(0, E * 4));
-                try self.mergeOrSplit(&.{
-                    .{ .weights = c.w_value.buffer, .matrix = c.w_value.matrix, .output = pv1 },
-                    .{ .weights = wv.buffer, .matrix = wv.matrix, .output = dv1 },
-                }, in_v.slice(0, E * 4));
-                dynamic_k = .{ .taps = dk1, .heads = model.kv_heads, .stride = dyn_w };
-                dynamic_v = .{ .taps = dv1, .heads = model.kv_heads, .stride = dyn_w };
-            } else if (source[1] == source[2]) {
-                try self.mergeOrSplit(&.{
-                    .{ .weights = c.w_key.buffer, .matrix = c.w_key.matrix, .output = pk1 },
-                    .{ .weights = c.w_value.buffer, .matrix = c.w_value.matrix, .output = pv1 },
-                }, in_k.slice(0, E * 4));
+            if (c.attn_span) |span| {
+                const plane_stride = self.capacity_rows * E;
+                const q_in = source[0] * plane_stride;
+                const k_in = source[1] * plane_stride;
+                const v_in = source[2] * plane_stride;
+                const q_floats = self.capacity_rows * qw;
+                const rel_floats = self.capacity_rows * heads * rl;
+                const segs = [8]metal.Backend.MultiSegment{
+                    .{ .rows = span.rows[0], .weight_off = span.weight_off[0], .encoding = span.encoding[0], .stride = span.stride[0], .in_off = q_in, .out_buf = 0, .out_off = 0 },
+                    .{ .rows = span.rows[1], .weight_off = span.weight_off[1], .encoding = span.encoding[1], .stride = span.stride[1], .in_off = q_in, .out_buf = 0, .out_off = q_floats },
+                    .{ .rows = span.rows[2], .weight_off = span.weight_off[2], .encoding = span.encoding[2], .stride = span.stride[2], .in_off = q_in, .out_buf = 0, .out_off = 2 * q_floats },
+                    .{ .rows = span.rows[3], .weight_off = span.weight_off[3], .encoding = span.encoding[3], .stride = span.stride[3], .in_off = q_in, .out_buf = 0, .out_off = 2 * q_floats + rel_floats },
+                    .{ .rows = span.rows[4], .weight_off = span.weight_off[4], .encoding = span.encoding[4], .stride = span.stride[4], .in_off = k_in, .out_buf = 1, .out_off = 0 },
+                    .{ .rows = span.rows[5], .weight_off = span.weight_off[5], .encoding = span.encoding[5], .stride = span.stride[5], .in_off = v_in, .out_buf = 1, .out_off = kw },
+                    .{ .rows = span.rows[6], .weight_off = span.weight_off[6], .encoding = span.encoding[6], .stride = span.stride[6], .in_off = k_in, .out_buf = 1, .out_off = 2 * kw },
+                    .{ .rows = span.rows[7], .weight_off = span.weight_off[7], .encoding = span.encoding[7], .stride = span.stride[7], .in_off = v_in, .out_buf = 1, .out_off = 2 * kw + dyn_w },
+                };
+                try b.matvecMulti(span.buffer, self.normed, self.qgrs, self.kv_proj_1, E, segs[0..span.count]);
+                if (global) {
+                    dynamic_k = .{ .taps = dk1, .heads = model.kv_heads, .stride = dyn_w };
+                    dynamic_v = .{ .taps = dv1, .heads = model.kv_heads, .stride = dyn_w };
+                }
             } else {
-                try self.mmRowsWeight(c.w_key, in_k, E, pk1, kw, 1);
-                try self.mmRowsWeight(c.w_value, in_v, E, pv1, kw, 1);
+                try self.mergeOrSplit(&.{
+                    .{ .weights = c.w_query.buffer, .matrix = c.w_query.matrix, .output = self.q.slice(0, qw * 4) },
+                    .{ .weights = c.w_gate.buffer, .matrix = c.w_gate.matrix, .output = self.gate.slice(0, qw * 4) },
+                    .{ .weights = c.w_relative.buffer, .matrix = c.w_relative.matrix, .output = self.relative.slice(0, heads * rl * 4) },
+                    .{ .weights = c.w_sink.buffer, .matrix = c.w_sink.matrix, .output = self.sinks.slice(0, heads * 4) },
+                }, in_q.slice(0, E * 4));
+                if (global) {
+                    const wk = c.w_key_conv_proj orelse return error.InvalidShape;
+                    const wv = c.w_value_conv_proj orelse return error.InvalidShape;
+                    try self.mergeOrSplit(&.{
+                        .{ .weights = c.w_key.buffer, .matrix = c.w_key.matrix, .output = pk1 },
+                        .{ .weights = wk.buffer, .matrix = wk.matrix, .output = dk1 },
+                    }, in_k.slice(0, E * 4));
+                    try self.mergeOrSplit(&.{
+                        .{ .weights = c.w_value.buffer, .matrix = c.w_value.matrix, .output = pv1 },
+                        .{ .weights = wv.buffer, .matrix = wv.matrix, .output = dv1 },
+                    }, in_v.slice(0, E * 4));
+                    dynamic_k = .{ .taps = dk1, .heads = model.kv_heads, .stride = dyn_w };
+                    dynamic_v = .{ .taps = dv1, .heads = model.kv_heads, .stride = dyn_w };
+                } else if (source[1] == source[2]) {
+                    try self.mergeOrSplit(&.{
+                        .{ .weights = c.w_key.buffer, .matrix = c.w_key.matrix, .output = pk1 },
+                        .{ .weights = c.w_value.buffer, .matrix = c.w_value.matrix, .output = pv1 },
+                    }, in_k.slice(0, E * 4));
+                } else {
+                    try self.mmRowsWeight(c.w_key, in_k, E, pk1, kw, 1);
+                    try self.mmRowsWeight(c.w_value, in_v, E, pv1, kw, 1);
+                }
+            }
+        } else if (count >= 2 and count <= 5 and !b.generic_only and c.attn_span != null) {
+            const span = c.attn_span.?;
+            const plane_stride = self.capacity_rows * E;
+            const q_in = source[0] * plane_stride;
+            const k_in = source[1] * plane_stride;
+            const v_in = source[2] * plane_stride;
+            const q_floats = self.capacity_rows * qw;
+            const rel_floats = self.capacity_rows * heads * rl;
+            const kv_floats = self.capacity_rows * kw;
+            const dyn_floats = self.capacity_rows * dyn_w;
+            const segs = [8]metal.Backend.MultiSegment{
+                .{ .rows = span.rows[0], .weight_off = span.weight_off[0], .encoding = span.encoding[0], .stride = span.stride[0], .in_off = q_in, .out_buf = 0, .out_off = 0 },
+                .{ .rows = span.rows[1], .weight_off = span.weight_off[1], .encoding = span.encoding[1], .stride = span.stride[1], .in_off = q_in, .out_buf = 0, .out_off = q_floats },
+                .{ .rows = span.rows[2], .weight_off = span.weight_off[2], .encoding = span.encoding[2], .stride = span.stride[2], .in_off = q_in, .out_buf = 0, .out_off = 2 * q_floats },
+                .{ .rows = span.rows[3], .weight_off = span.weight_off[3], .encoding = span.encoding[3], .stride = span.stride[3], .in_off = q_in, .out_buf = 0, .out_off = 2 * q_floats + rel_floats },
+                .{ .rows = span.rows[4], .weight_off = span.weight_off[4], .encoding = span.encoding[4], .stride = span.stride[4], .in_off = k_in, .out_buf = 1, .out_off = 0 },
+                .{ .rows = span.rows[5], .weight_off = span.weight_off[5], .encoding = span.encoding[5], .stride = span.stride[5], .in_off = v_in, .out_buf = 1, .out_off = kv_floats },
+                .{ .rows = span.rows[6], .weight_off = span.weight_off[6], .encoding = span.encoding[6], .stride = span.stride[6], .in_off = k_in, .out_buf = 1, .out_off = 2 * kv_floats },
+                .{ .rows = span.rows[7], .weight_off = span.weight_off[7], .encoding = span.encoding[7], .stride = span.stride[7], .in_off = v_in, .out_buf = 1, .out_off = 2 * kv_floats + dyn_floats },
+            };
+            try b.matvecMultiRows(span.buffer, self.normed, self.qgrs, self.kv_proj, E, count, segs[0..span.count]);
+            if (global) {
+                dynamic_k = .{ .taps = self.dynamic_k, .heads = model.kv_heads, .stride = dyn_w };
+                dynamic_v = .{ .taps = self.dynamic_v, .heads = model.kv_heads, .stride = dyn_w };
             }
         } else {
             try self.mmRowsWeight(c.w_query, in_q, E, self.q, qw, count);
@@ -914,19 +1174,13 @@ pub const Plan = struct {
         const k_slot = self.stateSlice(cache.keys.range(position, count));
         const v_slot = self.stateSlice(cache.values.range(position, count));
         const log_scale: ?metal.Backend.LogScale = if (global) .{ .position = position, .floor = model.log_scale_floor, .alpha = model.log_scale_alpha } else null;
-        try b.l2ClipRows(self.q, c.query_clip, model.qk_clip, log_scale, heads, hd, count, qw);
         const few = count <= metal.Backend.verify_max_rows;
         const extent: usize = if (global) model.relative_extent else model.window;
         const bias = c.w_relative_bias;
         if (bias.matrix.rows != extent or bias.matrix.columns != rl) return error.InvalidShape;
-        if (few) {
-            if (!b.generic_only and bias.buffer.offset % 16 == 0) {
-                try b.clipRelativeBias(self.relative, c.relative_clip, bias.buffer, bias.matrix, self.bias_table, model.relative_clip, log_scale, heads, count, heads * rl);
-            } else {
-                try b.l2ClipRows(self.relative, c.relative_clip, model.relative_clip, log_scale, heads, rl, count, heads * rl);
-                try b.relativeBias(self.relative, bias.buffer, bias.matrix, self.bias_table, count * heads);
-            }
-        } else {
+        const fused_attn = few and !b.generic_only;
+        if (!fused_attn) {
+            try b.l2ClipRows(self.q, c.query_clip, model.qk_clip, log_scale, heads, hd, count, qw);
             try b.l2ClipRows(self.relative, c.relative_clip, model.relative_clip, log_scale, heads, rl, count, heads * rl);
         }
         if (fast_decode and !self.taping and (precision == .f32 or precision == .f16)) {
@@ -942,7 +1196,7 @@ pub const Plan = struct {
             try self.convolve(il, 0, kw, k_in, c.key_conv, dynamic_k, k_rows, count);
             try self.convolve(il, kw, kw, v_in, c.value_conv, dynamic_v, v_rows, count);
             try b.l2ClipRows(k_rows, null, model.qk_clip, null, model.kv_heads, hd, count, kw);
-            if (!b.generic_only and !few and hd <= 128) {
+            if (!b.generic_only and hd <= 128) {
                 try b.rmsNormUnweighted(v_rows, count * model.kv_heads, hd, hd, eps);
             } else {
                 try b.rmsNorm(v_rows, self.ones, v_rows, .{ .rows = count * model.kv_heads, .width = hd, .in_stride = hd, .out_stride = hd });
@@ -958,8 +1212,9 @@ pub const Plan = struct {
         const total = position + count - first;
         var keys = self.stateSlice(cache.keys.range(first, total));
         var values = self.stateSlice(cache.values.range(first, total));
+        const fused_clip: ?metal.Backend.FusedClip = if (fused_attn) .{ .qr_clip = c.qr_clip, .q_threshold = model.qk_clip, .rel_threshold = model.relative_clip, .log_scale = log_scale } else null;
         if (count == 1) {
-            const table: metal.Backend.Bias = .{ .table = self.bias_table.slice(0, heads * extent * 4), .extent = extent };
+            const rel_bias: metal.Backend.RelativeBias = .{ .relative = self.relative.slice(0, heads * rl * 4), .weights = bias.buffer, .extent = extent, .rel_stride = heads * rl };
             try b.attentionDecode(keys, values, self.q.slice(0, qw * 4), self.partials, self.mixed_out.slice(0, qw * 4), .{
                 .query_heads = heads,
                 .kv_heads = model.kv_heads,
@@ -968,12 +1223,30 @@ pub const Plan = struct {
                 .visible = total,
                 .scale = scale,
                 .precision = precision,
-                .bias = table,
+                .rel_bias = rel_bias,
+                .clip = fused_clip,
                 .sinks = self.sinks.slice(0, heads * 4),
+                .gate = if (fused_attn) self.gate.slice(0, qw * 4) else null,
             });
         } else if (few) {
-            const table: metal.Backend.Bias = .{ .table = self.bias_table.slice(0, count * heads * extent * 4), .extent = extent };
-            const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = model.kv_heads, .key_width = hd, .value_width = hd, .position = position - first, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = precision, .window = window, .bias = table, .sinks = self.sinks };
+            const rel_bias: metal.Backend.RelativeBias = .{ .relative = self.relative, .weights = bias.buffer, .extent = extent, .rel_stride = heads * rl };
+            const shape: metal.Backend.AttentionChunkShape = .{
+                .query_heads = heads,
+                .kv_heads = model.kv_heads,
+                .key_width = hd,
+                .value_width = hd,
+                .position = position - first,
+                .count = count,
+                .q_stride = qw,
+                .out_stride = qw,
+                .scale = scale,
+                .precision = precision,
+                .window = window,
+                .rel_bias = rel_bias,
+                .clip = fused_clip,
+                .sinks = self.sinks,
+                .gate = if (fused_attn) self.gate else null,
+            };
             try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, shape);
         } else {
             var operands = precision;
@@ -993,8 +1266,12 @@ pub const Plan = struct {
             const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = model.kv_heads, .key_width = hd, .value_width = hd, .position = position - first, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = operands, .window = window, .rel_bias = rel_bias, .sinks = self.sinks };
             try b.attentionChunkMaterialized(keys, values, self.q, self.mixed_out, self.strips orelse return error.InvalidShape, shape);
         }
-        try b.sigmoidGate(self.mixed_out, self.gate, count, qw, qw, 0);
-        try self.mmRowsWeight(c.w_output, self.mixed_out, qw, self.convolved, E, count);
+        if (!fused_attn) try b.sigmoidGate(self.mixed_out, self.gate, count, qw, qw, 0);
+        if (count == 2 and !b.generic_only and c.w_output.matrix.encoding == 8) {
+            try b.matvecRows(c.w_output.buffer, c.w_output.matrix, self.mixed_out, qw, self.convolved, E, count);
+        } else {
+            try self.mmRowsWeight(c.w_output, self.mixed_out, qw, self.convolved, E, count);
+        }
         if (fast_decode and !self.taping) {
             const slot: ?Buffer = if (save_state) from(self.states, closed * E) else null;
             try b.shortConvStepRes(self.history(il, 2 * kw, E), self.convolved, c.attention_post_conv, self.cur, slot, E, taps);
@@ -1017,6 +1294,19 @@ pub const Plan = struct {
         const f = self.mixed;
         if (!looped and !b.generic_only) {
             try b.depthMixCurNorm(self.states, self.cur, c.ffn_query, c.ffn_norm, f, E, closed, 1, count, state_stride, E, E, 0, 0, eps);
+        } else if (looped and count <= max_verify_rows and !b.generic_only) {
+            const lw = c.loop_weights orelse return error.InvalidShape;
+            const message = from(self.messages, 3 * E);
+            try b.depthMixCurJoin(self.states, self.cur, c.ffn_query, message, f, self.joined, E, closed, 1, 1, count, state_stride, E, E, 0, 4 * E, 2 * E, eps);
+            try self.mmRowsWeight(lw.down[3], self.joined, 2 * E, self.rank, model.gate_rank, count);
+            if (lw.gain[3].buffer.offset % 16 == 0 and lw.forget[3].buffer.offset % 16 == 0) {
+                try b.controlApply(f, message, self.rank, lw.gain[3].buffer, lw.forget[3].buffer, f, E, model.gate_rank, count, E, 4 * E, model.gate_rank, E);
+            } else {
+                try self.mmRowsWeight(lw.gain[3], self.rank, model.gate_rank, self.gains, E, count);
+                try self.mmRowsWeight(lw.forget[3], self.rank, model.gate_rank, self.forgets, E, count);
+                try b.controlBlend(f, message, self.gains, self.forgets, f, E, count, E, 4 * E, E, E);
+            }
+            try b.rmsNorm(f, c.ffn_norm, f, .{ .rows = count, .width = E, .in_stride = E, .out_stride = E, .vec4 = true });
         } else {
             try self.mixCur(closed, c.ffn_query, 1, f, E, count);
             if (looped) try self.control(c.loop_weights orelse return error.InvalidShape, 3, f, E, count);
@@ -1042,6 +1332,36 @@ pub const Plan = struct {
             const scaled: ?metal.Backend.RowScales = if (c.gate_up_scale) |s| .{ .indices = pos_experts, .scales = s, .experts = model.experts } else null;
             try b.situMulRowsHalf(self.gate_up, from(self.gate_up, ff), self.hidden, ff, slots, 2 * ff, 2 * ff, ff, model.situ_beta, model.situ_linear_beta, scaled);
             try b.matmulExpertsMode(down.buffer, down.tensor, self.lists, count, k_used, self.hidden, ff, 1, self.down, E, .{ .half_contiguous_in = true });
+        } else if (count >= 2 and !tiles and !b.generic_only and
+            (gate_up.tensor.encoding == 40 or gate_up.tensor.encoding == 8) and
+            (down.tensor.encoding == 40 or down.tensor.encoding == 8))
+        {
+            // Small multi-row batch (verify): group slots by expert and read each
+            // active expert's weights once across all tokens sharing it.
+            try b.expertLists(indices, count, k_used, model.experts, self.lists);
+            const fused_situ = try b.matvecExpertsDistinctSitu(
+                gate_up.buffer,
+                gate_up.tensor,
+                self.lists,
+                c.gate_up_scale,
+                count,
+                k_used,
+                f,
+                E,
+                k_used,
+                self.hidden,
+                ff,
+                model.situ_beta,
+                model.situ_linear_beta,
+            );
+            if (!fused_situ) {
+                try b.matvecExpertsGrouped(gate_up.buffer, gate_up.tensor, indices, slots, f, E, k_used, self.gate_up, 2 * ff);
+                const scaled: ?metal.Backend.RowScales = if (c.gate_up_scale) |s| .{ .indices = indices, .scales = s, .experts = model.experts } else null;
+                try b.situMulRows(self.gate_up, from(self.gate_up, ff), self.hidden, ff, slots, 2 * ff, 2 * ff, ff, model.situ_beta, model.situ_linear_beta, scaled);
+            }
+            if (!try b.matvecExpertsDistinct(down.buffer, down.tensor, self.lists, count, k_used, self.hidden, ff, 1, self.down, E)) {
+                try b.matvecExperts(down.buffer, down.tensor, indices, slots, self.hidden, ff, self.down, E);
+            }
         } else {
             const fused_situ = !tiles and try b.matvecExpertsSitu(
                 gate_up.buffer,
@@ -1241,7 +1561,12 @@ pub const Plan = struct {
     /// Ends a verify batch: its rows are committed to the attention caches
     /// and pending on the tape for the recurrent histories.
     fn endVerify(self: *Plan, count: usize, h_rows: ?[]f32) !void {
-        if (h_rows) |h| self.readCapture(count, h);
+        if (h_rows) |h| {
+            self.readCapture(count, h);
+            self.capture_rows = count;
+        } else {
+            self.capture_rows = 0;
+        }
         try self.state.commitChunk(count);
         try self.state.deferRows(count);
     }
