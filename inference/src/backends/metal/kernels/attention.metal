@@ -826,7 +826,7 @@ template [[host_name("nu_attention_chunk_reuse_h")]] kernel void nu_attention_ch
 // `BIAS` scores add `nu_distance_bias` (`[chunk row][query head][bias_extent]`)
 // to each visible key; `SINK` statistics add `exp(sinks[chunk row][head])`
 // to each row's sum, a key that carries no value.
-struct ChunkStripParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint position; uint count; uint q_stride; uint out_stride; float scale; uint tile0; uint tiles; uint row_stride; uint window; uint bias_extent; };
+struct ChunkStripParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint position; uint count; uint q_stride; uint out_stride; float scale; uint tile0; uint tiles; uint row_stride; uint window; uint bias_extent; uint rel_stride; };
 struct ChunkTile { uint first; uint rows; uint base; uint span; uint total; };
 inline ChunkTile nu_chunk_tile(constant ChunkStripParams & p, uint index) {
     ChunkTile t;
@@ -840,72 +840,253 @@ inline ChunkTile nu_chunk_tile(constant ChunkStripParams & p, uint index) {
 }
 template <typename T>
 inline float4 nu_load4(device const T * x) { return float4(*(device const vec<T, 4> *)x); }
+inline float4 nu_load4_t(device const float * x) { return float4(*(device const packed_float4 *)x); }
+inline half4 nu_load4_t(device const half * x) { return half4(*(device const packed_half4 *)x); }
 
-// Scores: one threadgroup per (tile, head × 32-key block), as
-// `nu_segments_scores`; invisible keys are written −∞, key rows past the
-// chunk's end stage as zeros.
-template <typename T, bool BIAS>
+// Scores (32×32 F32 MMA by default; F16 cache + fused relative bias
+// `nu_chunk_scores_h_rel` uses 32×128 half-MMA tiles with DK=32):
+// one threadgroup per (tile, head × KTILE-key block).
+// `nu_chunk_scores_h_rel` (`KTILE = 128`) stages `qs[32][32]` (2 KB) +
+// row-major `ks[128][32]` (8 KB, coalesced half4 stores + hardware transpose)
+// = 10 KB (3 TGs/core), with each of the 4 SIMD groups accumulating 32×32
+// (`acc[4][4]` = 2.0 MMAs/load). Fully visible, unbiased tiles (94%+ of 32K
+// global tiles) fold `p.scale` into `qs` and `simdgroup_store` straight to
+// `scores`, skipping TG staging and masking; diagonal/windowed/biased tiles
+// reuse the same 10 KB in four 32×32 passes (`result[32][32]` 4 KB +
+// `s_rel[32][16]` 2 KB + `s_B[64][16]` 4 KB).
+template <typename T, uint BIAS_MODE>
 kernel void nu_chunk_scores_t(device const float * queries [[buffer(0)]],
                               device const T * keys [[buffer(1)]],
                               device float * scores [[buffer(2)]],
                               device const float * bias [[buffer(3)]],
+                              device const float * bias_w [[buffer(4)]],
                               constant ChunkStripParams & p [[buffer(7)]],
                               uint2 group [[threadgroup_position_in_grid]],
                               uint2 local [[thread_position_in_threadgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]]) {
     const uint tid = local.x;
-    threadgroup float qs[32 * 64]; // [row][d]; reused for the 32 × 32 result
-    threadgroup float kt[64 * 32]; // [d][key]
     const ChunkTile t = nu_chunk_tile(p, group.x);
     const uint head = group.y % p.query_heads, block = group.y / p.query_heads;
-    const uint key0 = t.base + block * 32;
-    if (key0 >= t.span) return; // uniform over the threadgroup
     const uint kv = head / (p.query_heads / p.kv_heads);
-    const uint r = tid >> 2, seg = tid & 3;
-    const bool q_ok = r < t.rows, k_ok = key0 + r < t.total;
+    const ulong kstride = ulong(p.kv_heads) * p.key_width;
+    device const T * kbase = keys + ulong(kv) * p.key_width;
+
+    if constexpr (sizeof(T) == 2 && BIAS_MODE == 2u) {
+        constexpr uint KTILE = 128u;
+        const uint key0 = t.base + block * KTILE;
+        if (key0 >= t.span) return;
+        const uint strip_cols = min(KTILE, p.row_stride - block * KTILE);
+        const uint q_first_hi = min(p.position + t.first + 1u, t.total);
+        const uint q_last_hi = min(p.position + t.first + t.rows, t.total);
+        const uint max_lo = (p.window != 0u && q_last_hi > p.window) ? (q_last_hi - p.window) : 0u;
+        const bool all_visible = (t.rows == 32u) && (strip_cols == KTILE) && (key0 + KTILE <= q_first_hi) && (key0 >= max_lo);
+        const uint real_rows = min(t.rows, p.count - t.first);
+        const uint d_min_all = (p.position + t.first > key0 + KTILE - 1u) ? (p.position + t.first - (key0 + KTILE - 1u)) : 0u;
+        const bool has_bias_any = (BIAS_MODE == 1u) || ((BIAS_MODE == 2u) && (p.position + t.first + real_rows > key0) && (d_min_all < p.bias_extent));
+        const bool fast_path = all_visible && !has_bias_any;
+        const float q_scale = fast_path ? p.scale : 1.0f;
+        threadgroup float4 smem[640u]; // 10,240 B: qs[32][32] (2 KB) + ks[128][32] (8 KB)
+        threadgroup half * qs = (threadgroup half *)smem;
+        threadgroup half * ks = qs + 32u * 32u;
+        const uint r = tid >> 2, col = (tid & 3u) * 8u;
+        const bool q_ok = r < t.rows;
+        device const float * qrow = queries + ulong(t.first + r) * p.q_stride + ulong(head) * p.key_width;
+        const uint sub_key = sg * 32u;
+        simdgroup_float8x8 acc[4][4];
+        for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+        for (uint d0 = 0; d0 < p.key_width; d0 += 32u) {
+            const uint dn = min(32u, p.key_width - d0);
+            for (uint c = 0; c < 2u; ++c) {
+                const bool d_ok = col + 4u * c < dn;
+                ((threadgroup half4 *)(qs + r * 32u + col))[c] = q_ok && d_ok ? half4(((device const float4 *)(qrow + d0 + col))[c] * q_scale) : half4(0.0h);
+            }
+            for (uint kb = 0; kb < KTILE; kb += 32u) {
+                const uint kr = kb + r;
+                const bool k_ok = key0 + kr < t.total;
+                device const half * krow = kbase + ulong(key0 + kr) * kstride + d0 + col;
+                threadgroup half4 * dst = (threadgroup half4 *)(ks + kr * 32u + col);
+                for (uint c = 0; c < 2u; ++c) {
+                    const bool d_ok = col + 4u * c < dn;
+                    dst[c] = k_ok && d_ok ? half4(*(device const packed_half4 *)(krow + 4u * c)) : half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint k8 = 0; k8 < 32u; k8 += 8u) {
+                simdgroup_matrix<half, 8, 8> a[4];
+                for (uint i = 0; i < 4u; ++i) simdgroup_load(a[i], qs + (8u * i) * 32u + k8, 32u);
+                for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_matrix<half, 8, 8> b;
+                    simdgroup_load(b, ks + (sub_key + 8u * j) * 32u + k8, 32u, ulong2(0, 0), true);
+                    for (uint i = 0; i < 4u; ++i) simdgroup_multiply_accumulate(acc[i][j], a[i], b, acc[i][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device float * strip = scores + ulong(head) * p.tiles * 32u * p.row_stride + ulong(group.x) * 32u * p.row_stride + block * KTILE;
+        if (fast_path) {
+            for (uint i = 0; i < 4u; ++i)
+                for (uint j = 0; j < 4u; ++j)
+                    simdgroup_store(acc[i][j], strip + ulong(8u * i) * p.row_stride + sub_key + 8u * j, p.row_stride);
+            return;
+        }
+        threadgroup float * result = (threadgroup float *)smem; // [32][32], 4 KB (256 float4s)
+        threadgroup float4 * s_rel = smem + 256u;             // [32][4], 2 KB (128 float4s)
+        threadgroup float4 * s_B = smem + 384u;               // [64][4], 4 KB (256 float4s)
+        if constexpr (BIAS_MODE == 2u) {
+            if (has_bias_any) {
+                const uint rr = tid >> 2, c4 = tid & 3u;
+                if (rr < real_rows)
+                    s_rel[tid] = ((device const float4 *)(bias + ulong(t.first + rr) * p.rel_stride + ulong(head) * 16u))[c4];
+            }
+        }
+        for (uint pass = 0; pass < 4u; ++pass) {
+            const uint pcol0 = pass * 32u;
+            if (pcol0 >= strip_cols) break;
+            const uint pkey0 = key0 + pcol0;
+            if (sg == pass) {
+                for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j)
+                    simdgroup_store(acc[i][j], result + (8u * i) * 32u + 8u * j, 32u);
+            }
+            uint pd_min = 0;
+            bool pass_bias = false;
+            if constexpr (BIAS_MODE == 2u) {
+                if (has_bias_any) {
+                    pd_min = (p.position + t.first > pkey0 + 31u) ? (p.position + t.first - (pkey0 + 31u)) : 0u;
+                    pass_bias = (p.position + t.first + real_rows > pkey0) && (pd_min < p.bias_extent);
+                    if (pass_bias) {
+                        const uint pd_hi = min(p.position + t.first + real_rows - 1u - pkey0, p.bias_extent - 1u);
+                        const uint b_rows = pd_hi - pd_min + 1u;
+                        for (uint i = tid; i < b_rows * 4u; i += 128u) {
+                            const uint br = i >> 2, bc = i & 3u;
+                            s_B[i] = ((device const float4 *)(bias_w + ulong(pd_min + br) * 16u))[bc];
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint pcols = min(32u, strip_cols - pcol0);
+            for (uint e = tid; e < t.rows * 32u; e += 128u) {
+                const uint row = e >> 5, col = e & 31u;
+                if (col >= pcols) continue;
+                const uint hi = min(p.position + t.first + row + 1u, t.total);
+                const uint lo = p.window != 0u && hi > p.window ? hi - p.window : 0u;
+                const uint key = pkey0 + col;
+                const bool visible = key < hi && key >= lo;
+                float x = result[e] * p.scale;
+                if constexpr (BIAS_MODE == 1u) {
+                    if (visible && t.first + row < p.count) x += nu_distance_bias(bias, p.bias_extent, p.query_heads, t.first + row, head, hi - 1u - key);
+                } else if constexpr (BIAS_MODE == 2u) {
+                    if (pass_bias && visible && row < real_rows) {
+                        const uint d = hi - 1u - key;
+                        if (d < p.bias_extent) {
+                            const uint bidx = d - pd_min;
+                            x += nu_dot(s_rel[row * 4u + 0u], s_B[bidx * 4u + 0u],
+                                 nu_dot(s_rel[row * 4u + 1u], s_B[bidx * 4u + 1u],
+                                 nu_dot(s_rel[row * 4u + 2u], s_B[bidx * 4u + 2u],
+                                 nu_dot(s_rel[row * 4u + 3u], s_B[bidx * 4u + 3u], 0.0f))));
+                        }
+                    }
+                }
+                strip[ulong(row) * p.row_stride + pcol0 + col] = visible ? x : -INFINITY;
+            }
+            if (pass < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    constexpr uint KTILE = 32u;
+    const uint key0 = t.base + block * KTILE;
+    if (key0 >= t.span) return; // uniform over the threadgroup
+    threadgroup float4 smem[1024u];
+    threadgroup float * qs = (threadgroup float *)smem; // [32][64]
+    threadgroup float * kt = qs + 32u * 64u;            // [64][32]
+    const uint r = tid >> 2, seg = tid & 3u;
+    const bool q_ok = r < t.rows;
     device const float * qrow = queries + ulong(t.first + r) * p.q_stride + ulong(head) * p.key_width;
-    device const T * krow = keys + ulong(key0 + r) * (ulong(p.kv_heads) * p.key_width) + ulong(kv) * p.key_width;
-    const uint sub_row = (sg & 1) * 16, sub_key = (sg >> 1) * 16;
+    const uint sub_row = (sg & 1u) * 16u, sub_key = (sg >> 1) * 16u;
     simdgroup_float8x8 acc[2][2];
-    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-    for (uint d0 = 0; d0 < p.key_width; d0 += 64) {
+    for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+    for (uint d0 = 0; d0 < p.key_width; d0 += 64u) {
         const uint dn = min(64u, p.key_width - d0); // a multiple of 8, uniform
-        for (uint c = 0; c < 4; ++c) {
-            const bool d_ok = seg * 16 + 4 * c < dn;
-            const float4 x = q_ok && d_ok ? ((device const float4 *)(qrow + d0 + seg * 16))[c] : float4(0.0f);
-            ((threadgroup float4 *)(qs + r * 64 + seg * 16))[c] = x;
-            const float4 y = k_ok && d_ok ? nu_load4(krow + d0 + seg * 16 + 4 * c) : float4(0.0f);
-            threadgroup float * column = kt + (seg * 16 + 4 * c) * 32 + r;
-            column[0] = y.x; column[32] = y.y; column[64] = y.z; column[96] = y.w;
+        for (uint c = 0; c < 4u; ++c) {
+            const bool d_ok = seg * 16u + 4u * c < dn;
+            const float4 x = q_ok && d_ok ? ((device const float4 *)(qrow + d0 + seg * 16u))[c] : float4(0.0f);
+            ((threadgroup float4 *)(qs + r * 64u + seg * 16u))[c] = x;
+        }
+        const bool k_ok = key0 + r < t.total;
+        device const T * krow = kbase + ulong(key0 + r) * kstride + d0 + seg * 16u;
+        for (uint c = 0; c < 4u; ++c) {
+            const bool d_ok = seg * 16u + 4u * c < dn;
+            const float4 y = k_ok && d_ok ? nu_load4(krow + 4u * c) : float4(0.0f);
+            threadgroup float * column = kt + (seg * 16u + 4u * c) * KTILE + r;
+            column[0] = y.x; column[KTILE] = y.y; column[2u * KTILE] = y.z; column[3u * KTILE] = y.w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k8 = 0; k8 < dn; k8 += 8) {
+        for (uint k8 = 0; k8 < dn; k8 += 8u) {
             simdgroup_float8x8 a[2], b[2];
-            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], qs + (sub_row + 8 * i) * 64 + k8, 64);
-            for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], kt + k8 * 32 + sub_key + 8 * j, 32);
-            for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            for (uint i = 0; i < 2u; ++i) simdgroup_load(a[i], qs + (sub_row + 8u * i) * 64u + k8, 64u);
+            for (uint j = 0; j < 2u; ++j) simdgroup_load(b[j], kt + k8 * KTILE + sub_key + 8u * j, KTILE);
+            for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup float * result = qs; // [row][key], free after the last barrier
-    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j)
-        simdgroup_store(acc[i][j], result + (sub_row + 8 * i) * 32 + sub_key + 8 * j, 32);
+    threadgroup float * result = (threadgroup float *)smem; // [32][32]
+    for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j)
+        simdgroup_store(acc[i][j], result + (sub_row + 8u * i) * KTILE + sub_key + 8u * j, KTILE);
+    threadgroup float4 * s_rel = smem + 256u; // [32][4], 2 KB
+    threadgroup float4 * s_B = smem + 384u;   // [64][4], 4 KB
+    uint real_rows = 0, d_min = 0;
+    bool has_bias = false;
+    if constexpr (BIAS_MODE == 2u) {
+        real_rows = min(t.rows, p.count - t.first);
+        d_min = (p.position + t.first > key0 + KTILE - 1u) ? (p.position + t.first - (key0 + KTILE - 1u)) : 0u;
+        has_bias = (p.position + t.first + real_rows > key0) && (d_min < p.bias_extent);
+        if (has_bias) {
+            const uint rr = tid >> 2, c4 = tid & 3u;
+            if (rr < real_rows)
+                s_rel[tid] = ((device const float4 *)(bias + ulong(t.first + rr) * p.rel_stride + ulong(head) * 16u))[c4];
+            const uint d_hi = min(p.position + t.first + real_rows - 1u - key0, p.bias_extent - 1u);
+            const uint b_rows = d_hi - d_min + 1u;
+            for (uint i = tid; i < b_rows * 4u; i += 128u) {
+                const uint br = i >> 2, bc = i & 3u;
+                s_B[i] = ((device const float4 *)(bias_w + ulong(d_min + br) * 16u))[bc];
+            }
+        }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float * strip = scores + ulong(head) * p.tiles * 32 * p.row_stride + ulong(group.x) * 32 * p.row_stride + block * 32;
-    for (uint e = tid; e < t.rows * 32; e += 128) {
-        const uint row = e >> 5, col = e & 31;
+    const uint strip_cols = min(KTILE, p.row_stride - block * KTILE);
+    device float * strip = scores + ulong(head) * p.tiles * 32 * p.row_stride + ulong(group.x) * 32 * p.row_stride + block * KTILE;
+    for (uint e = tid; e < t.rows * KTILE; e += 128u) {
+        const uint row = e / KTILE, col = e % KTILE;
+        if (col >= strip_cols) continue;
         const uint hi = min(p.position + t.first + row + 1, t.total); // exclusive
         const uint lo = p.window != 0 && hi > p.window ? hi - p.window : 0;
         const uint key = key0 + col;
         const bool visible = key < hi && key >= lo;
         float x = result[e] * p.scale;
-        if constexpr (BIAS) if (visible && t.first + row < p.count) x += nu_distance_bias(bias, p.bias_extent, p.query_heads, t.first + row, head, hi - 1 - key);
+        if constexpr (BIAS_MODE == 1u) {
+            if (visible && t.first + row < p.count) x += nu_distance_bias(bias, p.bias_extent, p.query_heads, t.first + row, head, hi - 1 - key);
+        } else if constexpr (BIAS_MODE == 2u) {
+            if (has_bias && visible && row < real_rows) {
+                const uint d = hi - 1u - key;
+                if (d < p.bias_extent) {
+                    const uint bidx = d - d_min;
+                    x += nu_dot(s_rel[row * 4u + 0u], s_B[bidx * 4u + 0u],
+                         nu_dot(s_rel[row * 4u + 1u], s_B[bidx * 4u + 1u],
+                         nu_dot(s_rel[row * 4u + 2u], s_B[bidx * 4u + 2u],
+                         nu_dot(s_rel[row * 4u + 3u], s_B[bidx * 4u + 3u], 0.0f))));
+                }
+            }
+        }
         strip[ulong(row) * p.row_stride + col] = visible ? x : -INFINITY;
     }
 }
-#define NU_CHUNK_SCORES(NAME, T, BIAS) \
-    template [[host_name("nu_chunk_scores" NAME)]] kernel void nu_chunk_scores_t<T, BIAS>(device const float *, device const T *, device float *, device const float *, constant ChunkStripParams &, uint2, uint2, uint);
-NU_CHUNK_SCORES("", float, false) NU_CHUNK_SCORES("_h", half, false) NU_CHUNK_SCORES("_biased", float, true) NU_CHUNK_SCORES("_h_biased", half, true)
+#define NU_CHUNK_SCORES(NAME, T, MODE) \
+    template [[host_name("nu_chunk_scores" NAME)]] kernel void nu_chunk_scores_t<T, MODE>(device const float *, device const T *, device float *, device const float *, device const float *, constant ChunkStripParams &, uint2, uint2, uint);
+NU_CHUNK_SCORES("", float, 0u) NU_CHUNK_SCORES("_h", half, 0u)
+NU_CHUNK_SCORES("_biased", float, 1u) NU_CHUNK_SCORES("_h_biased", half, 1u)
+NU_CHUNK_SCORES("_rel", float, 2u) NU_CHUNK_SCORES("_h_rel", half, 2u)
 
 // Statistics: one threadgroup per (tile, head), one SIMD group per strip
 // row, as `nu_segments_stats`. Every row sees at least its own key.
@@ -920,14 +1101,30 @@ kernel void nu_chunk_stats_t(device float * scores [[buffer(0)]],
     const ulong head_stride = ulong(p.tiles) * 32 * p.row_stride;
     device const float * strip = scores + group.y * head_stride + ulong(group.x) * 32 * p.row_stride;
     device float2 * stats = (device float2 *)(scores + p.query_heads * head_stride) + group.y * p.tiles * 32 + group.x * 32;
+    const uint len = t.span - t.base;
+    const uint len4 = len >> 2;
     for (uint row = sg; row < t.rows; row += 8) {
-        device const float * x = strip + ulong(row) * p.row_stride;
         float m = -INFINITY, sum = 0.0f;
-        for (uint i = lane; i < t.span - t.base; i += 32) {
-            const float v = x[i];
-            if (v == -INFINITY) continue;
-            if (v > m) { sum = sum * exp(m - v) + 1.0f; m = v; }
-            else sum += exp(v - m);
+        if (len >= 256u) {
+            device const float4 * x4 = (device const float4 *)(strip + ulong(row) * p.row_stride);
+            for (uint i = lane; i < len4; i += 32u) {
+                const float4 v = x4[i];
+                const float bmax = max(max(v.x, v.y), max(v.z, v.w));
+                if (bmax == -INFINITY) continue;
+                if (bmax > m) {
+                    sum = (m == -INFINITY) ? 0.0f : (sum * exp(m - bmax));
+                    m = bmax;
+                }
+                sum += exp(v.x - m) + exp(v.y - m) + exp(v.z - m) + exp(v.w - m);
+            }
+        } else {
+            device const float * x = strip + ulong(row) * p.row_stride;
+            for (uint i = lane; i < len; i += 32u) {
+                const float v = x[i];
+                if (v == -INFINITY) continue;
+                if (v > m) { sum = sum * exp(m - v) + 1.0f; m = v; }
+                else sum += exp(v - m);
+            }
         }
         float mx = simd_max(m), sink = -INFINITY;
         if constexpr (SINK) if (t.first + row < p.count) { sink = sinks[ulong(t.first + row) * p.query_heads + group.y]; mx = max(mx, sink); }
@@ -939,8 +1136,8 @@ kernel void nu_chunk_stats_t(device float * scores [[buffer(0)]],
 template [[host_name("nu_chunk_stats")]] kernel void nu_chunk_stats_t<false>(device float *, device const float *, constant ChunkStripParams &, uint2, uint, uint);
 template [[host_name("nu_chunk_stats_sink")]] kernel void nu_chunk_stats_t<true>(device float *, device const float *, constant ChunkStripParams &, uint2, uint, uint);
 
-// Values: one threadgroup per (tile, head × 32 value columns), as
-// `nu_segments_values`; key rows past the chunk's end stage as zeros.
+// Values (F32/F16 cache, F32 MMA): one threadgroup per (tile, head × 32 value
+// columns), as `nu_segments_values`; key rows past the chunk's end stage as zeros.
 template <typename T>
 kernel void nu_chunk_values_t(device const float * scores [[buffer(0)]],
                               device const T * values [[buffer(1)]],
@@ -993,3 +1190,69 @@ kernel void nu_chunk_values_t(device const float * scores [[buffer(0)]],
 }
 template [[host_name("nu_chunk_values")]] kernel void nu_chunk_values_t<float>(device const float *, device const float *, device float *, constant ChunkStripParams &, uint2, uint2, uint);
 template [[host_name("nu_chunk_values_h")]] kernel void nu_chunk_values_t<half>(device const float *, device const half *, device float *, constant ChunkStripParams &, uint2, uint2, uint);
+
+// Values (F16 cache, 128-col half MMA): one threadgroup covers 32 query rows ×
+// 128 value columns (4 SIMD groups × 32 cols, `acc[4][4]` = 2.0 MMAs/load,
+// 10 KB TG memory). Reads `scores` and evaluates `exp()` once per 128 value
+// columns instead of 4×.
+kernel void nu_chunk_values_h_128(device const float * scores [[buffer(0)]],
+                              device const half * values [[buffer(1)]],
+                              device float * output [[buffer(2)]],
+                              constant ChunkStripParams & p [[buffer(7)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint2 local [[thread_position_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint tid = local.x;
+    threadgroup half ps[32 * 32];  // [row][key], 2 KB
+    threadgroup half vs[32 * 128]; // [key][col], 8 KB
+    const ChunkTile t = nu_chunk_tile(p, group.x);
+    const uint head = group.y % p.query_heads, cb = group.y / p.query_heads;
+    const uint kv = head / (p.query_heads / p.kv_heads);
+    const uint c0 = cb * 128u;
+    const uint cn = min(128u, p.value_width - c0); // multiple of 8, uniform
+    const uint r = tid >> 2, part = (tid & 3u) * 8u;
+    const bool p_ok = r < t.rows;
+    const ulong head_stride = ulong(p.tiles) * 32 * p.row_stride;
+    device const float * prow = scores + head * head_stride + (ulong(group.x) * 32 + r) * p.row_stride + part;
+    device const float2 * stats = (device const float2 *)(scores + p.query_heads * head_stride) + head * p.tiles * 32 + group.x * 32;
+    const float2 st = p_ok ? stats[r] : float2(0.0f);
+    const ulong vrow = ulong(p.kv_heads) * p.value_width;
+    device const half * vbase = values + ulong(kv) * p.value_width + c0;
+    const uint vr0 = tid >> 4, vc = (tid & 15u) * 8u;
+    const bool vc_ok = vc < cn;
+    const uint sub_col = sg * 32u;
+    simdgroup_float8x8 acc[4][4];
+    for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+    for (uint k0 = 0; k0 < t.span - t.base; k0 += 32u) {
+        for (uint c = 0; c < 2u; ++c) {
+            ((threadgroup half4 *)(ps + r * 32u + part))[c] = p_ok ? half4(exp(((device const float4 *)(prow + k0))[c] - st.x) * st.y) : half4(0.0h);
+        }
+        for (uint sr = 0; sr < 32u; sr += 8u) {
+            const uint kr = vr0 + sr;
+            const uint key = t.base + k0 + kr;
+            threadgroup half4 * dst = (threadgroup half4 *)(vs + kr * 128u + vc);
+            if (key < t.total && vc_ok) {
+                device const half * vp = vbase + ulong(key) * vrow + vc;
+                dst[0] = half4(*(device const packed_half4 *)vp);
+                dst[1] = half4(*(device const packed_half4 *)(vp + 4u));
+            } else {
+                dst[0] = half4(0.0h);
+                dst[1] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k8 = 0; k8 < 32u; k8 += 8u) {
+            simdgroup_matrix<half, 8, 8> a[4], b[4];
+            for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], ps + (8u * i) * 32u + k8, 32u);
+            for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], vs + k8 * 128u + sub_col + 8u * j, 128u);
+            for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float * out = output + ulong(t.first) * p.out_stride + ulong(head) * p.value_width + c0;
+    for (uint i = 0; i < 4; ++i) {
+        if (8u * i >= t.rows) continue;
+        for (uint j = 0; j < 4; ++j)
+            if (sub_col + 8u * j < cn) simdgroup_store(acc[i][j], out + ulong(8u * i) * p.out_stride + sub_col + 8u * j, p.out_stride);
+    }
+}

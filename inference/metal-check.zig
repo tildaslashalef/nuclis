@@ -3574,14 +3574,15 @@ fn checkChunkAttentionMaterialized(alloc: std.mem.Allocator, b: *Backend) !void 
             for (expected, outs[0].floats()[t * qw ..][0..qw]) |e, a| {
                 const d = @abs(a - e);
                 if (case.half) worst_f16.observe(d) else worst_f32.observe(d);
-                expectClose("materialized chunk attention", a, e, 1e-5 * @max(1, @abs(e))) catch |err| {
+                const tol: f32 = if (case.half) 2e-3 else 1e-5 * @max(1, @abs(e));
+                expectClose("materialized chunk attention", a, e, tol) catch |err| {
                     std.debug.print("  geometry {d}/{d}/{d}, position {d}, count {d}, half {}, window {d}, row {d}\n", .{ g.qh, g.kvh, g.hd, case.position, case.count, case.half, case.window, t });
                     return err;
                 };
             }
         }
     }
-    std.debug.print("Materialized chunk attention vs CPU F64 per row, future rows poisoned: F32 max abs {e:.3} (bound 1e-5, relative past 1), F16 cache over its rounded rows {e:.3} (bound 1e-5; the products are F32); one tile per group equals the whole chunk in one, bit for bit\n", .{ worst_f32.shown(), worst_f16.shown() });
+    std.debug.print("Materialized chunk attention vs CPU F64 per row, future rows poisoned: F32 max abs {e:.3} (bound 1e-5, relative past 1), F16 cache (half MMA) {e:.3} (bound 2e-3); one tile per group equals the whole chunk in one, bit for bit\n", .{ worst_f32.shown(), worst_f16.shown() });
     // Contract: a span, a Q8_0 cache, and a scratch smaller than one tile
     // are refused.
     const any = try b.create(1 << 20);

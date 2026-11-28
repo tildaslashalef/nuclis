@@ -375,6 +375,21 @@ fn checkSitu(alloc: std.mem.Allocator, b: *Backend, random: std.Random) !f64 {
         want[s * ff + i] = cpu.situ(gate_up[s * 2 * ff + i] * f, gate_up[s * 2 * ff + ff + i] * f, 4, 25);
     };
     worst = @max(worst, try expectNear("SITU, scaled", out.floats()[0 .. slots * ff], want, 2e-5));
+    // Half output (unscaled & scaled) must match F32 output rounded to f16.
+    const out_h = try b.create(slots * ff * 2);
+    defer b.release(out_h) catch {};
+    try b.begin();
+    try b.situMulRowsHalf(buffer, buffer.slice(ff * 4, buffer.len - ff * 4), out_h, ff, slots, 2 * ff, 2 * ff, ff, 4, 25, .{ .indices = ids_buffer, .scales = factors_buffer, .experts = experts });
+    try b.commit();
+    const got_h = @as([*]const f16, @ptrCast(@alignCast(out_h.host)))[0 .. slots * ff];
+    for (got_h, want, 0..) |g, w, i| {
+        const ref: f32 = @floatCast(@as(f16, @floatCast(w)));
+        const d = @abs(@as(f32, g) - ref) / @max(1.0, @abs(ref));
+        if (!(d <= 2e-3)) {
+            std.debug.print("SITU half scaled: element {d} got {d} want {d}\n", .{ i, @as(f32, g), ref });
+            return error.MetalMismatch;
+        }
+    }
     return worst;
 }
 

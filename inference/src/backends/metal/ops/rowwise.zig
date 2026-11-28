@@ -53,6 +53,16 @@ pub fn rmsNorm(self: *Backend, input: Buffer, weight: Buffer, output: Buffer, sp
     const p: NormParams = .{ .width = @intCast(spec.width), .in_stride = @intCast(spec.in_stride), .out_stride = @intCast(spec.out_stride), .mult_stride = @intCast(mult_stride), .eps = spec.eps, .flags = flags };
     try self.dispatch(.rmsnorm, &.{ input, weight, output, mult }, p, @intCast(spec.rows), 256, .{});
 }
+pub const NormUnweightedParams = extern struct { width: u32, stride: u32, rows: u32, eps: f32 };
+/// Unweighted in-place RMSNorm over `rows` rows of `width` (stride `stride`),
+/// one SIMD group per row (8 packed per threadgroup when `rows >= 256`).
+pub fn rmsNormUnweighted(self: *Backend, data: Buffer, rows: usize, width: usize, stride: usize, eps: f32) !void {
+    if (rows == 0 or width == 0 or stride < width or !(eps > 0) or !std.math.isFinite(eps)) return error.InvalidShape;
+    if (data.len < ((rows - 1) * stride + width) * 4 or data.offset % 4 != 0) return error.InvalidShape;
+    const p: NormUnweightedParams = .{ .width = @intCast(width), .stride = @intCast(stride), .rows = @intCast(rows), .eps = eps };
+    const simdgroups: usize = if (rows >= 256) 8 else 1;
+    try self.dispatch(.rmsnorm_unweighted, &.{data}, p, @intCast(@divCeil(rows, simdgroups)), @intCast(simdgroups * 32), .{});
+}
 pub const Norm3Params = extern struct { width: u32, in_row_stride: u32, in_mod_stride: u32, weight_mod_stride: u32, out_plane_stride: u32, out_row_stride: u32, eps: f32 };
 /// Batched 3-plane RMSNorm over `(mod = 0..2, row = 0..rows-1)`, writing
 /// contiguous planes into `output + mod * out_plane_stride + row * out_row_stride`.
@@ -143,7 +153,7 @@ pub fn hadamard(self: *Backend, data: Buffer, signs: Buffer, width: usize, rows:
     const p: HadamardParams = .{ .width = @intCast(width), .stride = @intCast(stride), .rows = @intCast(rows), .blocks = @intCast(blocks), .inverse = @intFromBool(inverse) };
     try self.dispatch(.hadamard, &.{ data, signs }, p, @intCast(rows * blocks), 256, .{});
 }
-pub const GatherParams = extern struct { width: u32, groups: u32, rows: u32, in_stride: u32, out_stride: u32 };
+pub const GatherParams = extern struct { width: u32, groups: u32, rows: u32, in_stride: u32, out_stride: u32, flags: u32 };
 /// dst[r][g][0..width] = src[r][map[g]][0..width] over `rows` rows of
 /// `groups` vectors: a fixed permutation of the vectors inside every row.
 /// `map` holds `groups` u32 indices below `groups` (a bijection is the
@@ -155,8 +165,10 @@ pub fn gatherRows(self: *Backend, dst: Buffer, src: Buffer, map: Buffer, width: 
     const src_len = ((rows - 1) * in_stride + groups * width) * 4;
     const dst_len = ((rows - 1) * out_stride + groups * width) * 4;
     if (src.len < src_len or dst.len < dst_len or Buffer.overlaps(dst, dst_len, src, src_len)) return error.InvalidShape;
-    const p: GatherParams = .{ .width = @intCast(width), .groups = @intCast(groups), .rows = @intCast(rows), .in_stride = @intCast(in_stride), .out_stride = @intCast(out_stride) };
-    try self.dispatch(.gather_rows, &.{ dst, src, map }, p, perElement(count), 256, .{});
+    const vec4 = width % 4 == 0 and in_stride % 4 == 0 and out_stride % 4 == 0 and dst.offset % 16 == 0 and src.offset % 16 == 0;
+    const units = groups * (if (vec4) width / 4 else width);
+    const p: GatherParams = .{ .width = @intCast(width), .groups = @intCast(groups), .rows = @intCast(rows), .in_stride = @intCast(in_stride), .out_stride = @intCast(out_stride), .flags = if (vec4) 1 else 0 };
+    try self.dispatch2(.gather_rows, &.{ dst, src, map }, p, perElement(units), @intCast(rows), 256);
 }
 pub const L2Params = extern struct { width: u32, stride: u32, eps: f32, rows: u32, heads: u32, row_stride: u32 };
 pub fn l2Norm(self: *Backend, data: Buffer, rows: usize, width: usize, stride: usize, eps: f32) !void {
@@ -323,11 +335,13 @@ pub fn deltaGatesRows(self: *Backend, alpha: Buffer, beta: Buffer, a: Buffer, bi
     if (heads == 0 or rows == 0 or alpha.len < count * 4 or beta.len < count * 4 or a.len < heads * 4 or bias.len < heads * 4) return error.InvalidShape;
     try self.dispatch(.delta_gates, &.{ alpha, beta, a, bias }, DeltaGatesParams{ .count = @intCast(count), .heads = @intCast(heads) }, perElement(count), 256, .{});
 }
-pub const GateParams = extern struct { heads: u32, width: u32, gate_stride: u32, gate_offset: u32 };
+pub const GateParams = extern struct { heads: u32, width: u32, gate_stride: u32, gate_offset: u32, flags: u32 };
 pub fn sigmoidGate(self: *Backend, out: Buffer, gates: Buffer, heads: usize, width: usize, gate_stride: usize, gate_offset: usize) !void {
     if (heads == 0 or width == 0 or out.len < heads * width * 4 or gate_stride < gate_offset + width or gates.len < ((heads - 1) * gate_stride + gate_offset + width) * 4) return error.InvalidShape;
-    const p: GateParams = .{ .heads = @intCast(heads), .width = @intCast(width), .gate_stride = @intCast(gate_stride), .gate_offset = @intCast(gate_offset) };
-    try self.dispatch(.sigmoid_gate, &.{ out, gates }, p, perElement(heads * width), 256, .{});
+    const vec4 = width % 4 == 0 and gate_stride % 4 == 0 and gate_offset % 4 == 0 and out.offset % 16 == 0 and gates.offset % 16 == 0;
+    const units = if (vec4) width / 4 else width;
+    const p: GateParams = .{ .heads = @intCast(heads), .width = @intCast(width), .gate_stride = @intCast(gate_stride), .gate_offset = @intCast(gate_offset), .flags = if (vec4) 1 else 0 };
+    try self.dispatch2(.sigmoid_gate, &.{ out, gates }, p, perElement(units), @intCast(heads), 256);
 }
 pub const RelativeBiasParams = extern struct { length: u32, extent: u32, rows: u32 };
 /// Inkling 2's bias table: `output[n][d] = Σ_r relative[n][r] · w[d][r]`
@@ -364,7 +378,9 @@ pub fn l2ClipRows(self: *Backend, data: Buffer, gains: ?Buffer, threshold: f32, 
         p.alpha = l.alpha;
         p.flags |= 2;
     }
-    try self.dispatch(.l2_clip_rows, &.{ data, gains orelse data }, p, @intCast(rows * heads), 32, .{});
+    const total = rows * heads;
+    const sgs: usize = if (total >= 256) 8 else 1;
+    try self.dispatch(.l2_clip_rows, &.{ data, gains orelse data }, p, @intCast(@divCeil(total, sgs)), @intCast(sgs * 32), .{});
 }
 pub const ClipRelBiasParams = extern struct { heads: u32, extent: u32, rows: u32, rel_stride: u32, threshold: f32, position: u32, floor: u32, alpha: f32, flags: u32 };
 /// Fused `l2ClipRows` (width 16, `heads <= 32`) + `relativeBias` without

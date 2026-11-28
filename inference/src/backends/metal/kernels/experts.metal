@@ -308,6 +308,7 @@ kernel void nu_route(device const float * logits [[buffer(0)]],
 
 // Weighted sum of the slots' projections: out[row][c] = Σ_s w[row][s] ·
 // scale[e_s] · y[row·slots + s][c], the per-expert scale only with flag 1.
+// 2-D grid `(ceil(units / 256), rows)`; flag 2 selects `float4` loads/stores.
 struct CombineParams { uint columns, slots, rows, in_stride, out_stride, experts, flags; };
 kernel void nu_combine_experts(device const float * values [[buffer(0)]],
                                device const float * weights [[buffer(1)]],
@@ -315,17 +316,33 @@ kernel void nu_combine_experts(device const float * values [[buffer(0)]],
                                device const float * scales [[buffer(3)]],
                                device float * output [[buffer(4)]],
                                constant CombineParams & p [[buffer(7)]],
-                               uint id [[thread_position_in_grid]]) {
-    if (id >= p.columns * p.rows) return;
-    uint row = id / p.columns, c = id % p.columns;
+                               uint2 gid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = gid.y;
+    if (row >= p.rows) return;
+    const uint col = gid.x * 256u + tid;
+    if ((p.flags & 2u) != 0u) {
+        if (col >= (p.columns >> 2)) return;
+        float4 acc = float4(0.0f);
+        for (uint s = 0; s < p.slots; ++s) {
+            const uint slot = row * p.slots + s;
+            float w = weights[slot];
+            if ((p.flags & 1u) != 0u) w *= scales[min(indices[slot], p.experts - 1u)];
+            const float4 v = ((device const float4 *)(values + ulong(slot) * p.in_stride))[col];
+            acc = fma(w, v, acc);
+        }
+        ((device float4 *)(output + ulong(row) * p.out_stride))[col] = acc;
+        return;
+    }
+    if (col >= p.columns) return;
     float acc = 0.0f;
     for (uint s = 0; s < p.slots; ++s) {
-        uint slot = row * p.slots + s;
+        const uint slot = row * p.slots + s;
         float w = weights[slot];
-        if (p.flags & 1) w *= scales[min(indices[slot], p.experts - 1)];
-        acc = fma(w, values[ulong(slot) * p.in_stride + c], acc);
+        if ((p.flags & 1u) != 0u) w *= scales[min(indices[slot], p.experts - 1u)];
+        acc = fma(w, values[ulong(slot) * p.in_stride + col], acc);
     }
-    output[ulong(row) * p.out_stride + c] = acc;
+    output[ulong(row) * p.out_stride + col] = acc;
 }
 
 // A gated shared expert's add, one 256-thread group per row:
@@ -372,19 +389,18 @@ kernel void nu_gelu_mul_rows(device const float * gate [[buffer(0)]],
 // Row lists for the prefill path: one 256-thread group turns the routing of
 // a chunk (`n` = tokens · k slot rows, `indices[i]` the expert of slot row
 // i) into the `lists` buffer of u32 words the gathered matmul reads:
-//   [0] tile count, [1] n,
+//   [0] tile32 count, [1] n,
 //   [2 .. 2 + experts] exclusive prefix sum of the per-expert counts,
 //   [experts + 3 ..) `max_tiles` tiles of (expert, first, count): the 32-row
-//       tiles of each expert's rows, `first` an index into the row list,
-//   [experts + 3 + 3 · max_tiles ..) the row list: the slot rows grouped by
-//       expert (count[e] of them from offset[e]).
-// Sum of ceil(count/32) is at most n/32 + experts, which is how the host
-// bounds the matmul grid before the counts exist; tiles past the count exit.
-// The order of rows within an expert comes from atomics and is not
-// deterministic, but every row's result is computed independently, so the
-// output is. Indices are clamped so a corrupt routing buffer stays in bounds.
+//       tiles of each expert's rows (used by the generic F32 fallback),
+//   [rows_at ..) `n` slot indices grouped by expert,
+//   [pos_experts_at ..) `n` expert ids in the same expert-grouped order,
+//   [counts_at .. counts_at + 3) tile counts for the specialized 64 / 32 / 16
+//       buckets (rem >= 49 -> 64, 17..48 -> 32 + optional 16, 1..16 -> 16),
+//       followed by their (expert, first, count) tile tables.
+// Indices are clamped so a corrupt routing buffer stays in bounds.
 #define NU_LISTS_MAX_EXPERTS 256
-struct ExpertListsParams { uint experts, n, max_tiles; };
+struct ExpertListsParams { uint experts, n, max_tiles, rows_at, pos_experts_at, counts_at, tiles64_at, max_tiles64, tiles32s_at, max_tiles32s, tiles16s_at, max_tiles16s; };
 kernel void nu_expert_lists(device const uint * indices [[buffer(0)]],
                             device uint * lists [[buffer(1)]],
                             constant ExpertListsParams & p [[buffer(7)]],
@@ -397,7 +413,10 @@ kernel void nu_expert_lists(device const uint * indices [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         device uint * tile = lists + p.experts + 3;
-        uint start = 0, tiles = 0;
+        device uint * t64 = lists + p.tiles64_at;
+        device uint * t32 = lists + p.tiles32s_at;
+        device uint * t16 = lists + p.tiles16s_at;
+        uint start = 0, tiles = 0, n64 = 0, n32 = 0, n16 = 0;
         for (uint e = 0; e < p.experts; ++e) {
             uint count = atomic_load_explicit(&cursor[e], memory_order_relaxed);
             offset[e] = start;
@@ -405,19 +424,40 @@ kernel void nu_expert_lists(device const uint * indices [[buffer(0)]],
             for (uint t = 0; t < count && tiles < p.max_tiles; t += 32, ++tiles) {
                 tile[3 * tiles] = e; tile[3 * tiles + 1] = start + t; tile[3 * tiles + 2] = min(32u, count - t);
             }
+            uint rem = count, off = start;
+            while (rem >= 49u && n64 < p.max_tiles64) {
+                const uint take = min(64u, rem);
+                t64[3 * n64] = e; t64[3 * n64 + 1] = off; t64[3 * n64 + 2] = take;
+                ++n64; off += take; rem -= take;
+            }
+            if (rem >= 17u && n32 < p.max_tiles32s) {
+                const uint take = min(32u, rem);
+                t32[3 * n32] = e; t32[3 * n32 + 1] = off; t32[3 * n32 + 2] = take;
+                ++n32; off += take; rem -= take;
+            }
+            if (rem > 0u && n16 < p.max_tiles16s) {
+                t16[3 * n16] = e; t16[3 * n16 + 1] = off; t16[3 * n16 + 2] = rem;
+                ++n16;
+            }
             start += count;
         }
         lists[2 + p.experts] = start;
         lists[0] = tiles;
         lists[1] = start;
+        lists[p.counts_at] = n64;
+        lists[p.counts_at + 1] = n32;
+        lists[p.counts_at + 2] = n16;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < p.experts; e += 256) atomic_store_explicit(&cursor[e], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device uint * rows = lists + p.experts + 3 + 3 * p.max_tiles;
+    device uint * rows = lists + p.rows_at;
+    device uint * pos_experts = lists + p.pos_experts_at;
     for (uint i = tid; i < p.n; i += 256) {
         uint e = min(indices[i], p.experts - 1);
-        rows[offset[e] + atomic_fetch_add_explicit(&cursor[e], 1u, memory_order_relaxed)] = i;
+        uint pos = offset[e] + atomic_fetch_add_explicit(&cursor[e], 1u, memory_order_relaxed);
+        rows[pos] = i;
+        pos_experts[pos] = e;
     }
 }
 
@@ -447,6 +487,36 @@ kernel void nu_situ_mul_rows_t(device const float * gate [[buffer(0)]],
 }
 template [[host_name("nu_situ_mul_rows")]] kernel void nu_situ_mul_rows_t<false>(device const float *, device const float *, device float *, device const uint *, device const float *, constant SituRowsParams &, uint);
 template [[host_name("nu_situ_mul_rows_scaled")]] kernel void nu_situ_mul_rows_t<true>(device const float *, device const float *, device float *, device const uint *, device const float *, constant SituRowsParams &, uint);
+
+// Vectorized F32 -> F16 SITU over strided rows (width, strides multiples of 4,
+// 16-byte-aligned gate/up, 8-byte-aligned half output): 2-D grid (col4, row)
+// avoids integer div/mod and halves `hidden` memory traffic for expert down.
+template <bool SCALED>
+kernel void nu_situ_mul_rows_h_t(device const float * gate [[buffer(0)]],
+                                 device const float * up [[buffer(1)]],
+                                 device half * output [[buffer(2)]],
+                                 device const uint * indices [[buffer(3)]],
+                                 device const float * scales [[buffer(4)]],
+                                 constant SituRowsParams & p [[buffer(7)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    const uint c4 = gid.x, row = gid.y;
+    if (c4 * 4u >= p.width || row >= p.rows) return;
+    float4 g = ((device const float4 *)(gate + ulong(row) * p.gate_stride))[c4];
+    float4 u = ((device const float4 *)(up + ulong(row) * p.up_stride))[c4];
+    if (SCALED) {
+        const float s = scales[min(indices[row], p.experts - 1u)];
+        g *= s;
+        u *= s;
+    }
+    const float4 res = float4(
+        nu_situ_eval(g.x, u.x, p.beta, p.linear_beta),
+        nu_situ_eval(g.y, u.y, p.beta, p.linear_beta),
+        nu_situ_eval(g.z, u.z, p.beta, p.linear_beta),
+        nu_situ_eval(g.w, u.w, p.beta, p.linear_beta));
+    ((device half4 *)(output + ulong(row) * p.out_stride))[c4] = half4(res);
+}
+template [[host_name("nu_situ_mul_rows_h")]] kernel void nu_situ_mul_rows_h_t<false>(device const float *, device const float *, device half *, device const uint *, device const float *, constant SituRowsParams &, uint2);
+template [[host_name("nu_situ_mul_rows_h_scaled")]] kernel void nu_situ_mul_rows_h_t<true>(device const float *, device const float *, device half *, device const uint *, device const float *, constant SituRowsParams &, uint2);
 
 // The biased sigmoid router (`cpu.experts.routeBiased`): one 256-thread
 // group per row selects `k` experts by (σ(logit) + bias desc, index asc);

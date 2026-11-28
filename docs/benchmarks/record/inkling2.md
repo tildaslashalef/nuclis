@@ -595,3 +595,80 @@ batches, prefixes restored from `.zig-cache/speed/prefix`.
   regressed 245.8 → 219.3 GB/s); double-buffered `nu_embed` (unneeded with
   host gap already at 0.48 ms). Every new and touched pipeline reports
   `MAX THREADS = 1024` under `nuclis bench --kernel-stats`.
+
+## Prefill expert tiles, relative bias fusion, and chunk attention (2026-11-28)
+
+16-core Apple M4 Pro, 48 GB, AC power; `ReleaseSafe`, Metal, F16 cache,
+context 32,768 (65,536 for 65,407), no drafter, greedy; interleaved A/B pairs
+against saved base `a2342f6` (`prompt-{512,4096,16384,32639,65407}.json` from
+`tests/fixtures/run-2026-11-27-inkling2/`, `--max-tokens 1`, 5 pairs at
+512/4,096, 3 at 16,384, 2 at 32,639, 1 pair at 65,407):
+
+| Prompt | 2026-11-27 baseline | `a2342f6` | After | vs `a2342f6` | Pairs |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 512 | 282.43 tok/s | 323.11 tok/s | **385.32 tok/s** | +19.25 % | +18.46 to +19.96 % |
+| 4,096 | 325.98 tok/s | 385.44 tok/s | **451.13 tok/s** | +17.04 % | +17.01 to +17.06 % |
+| 16,384 | 274.39 tok/s | 357.52 tok/s | **425.28 tok/s** | +18.95 % | +18.93 to +18.96 % |
+| 32,639 | 281.95 tok/s | 321.86 tok/s | **389.08 tok/s** | +20.89 % | +20.88 to +20.89 % |
+| 65,407 (64K ctx) | 232.03 tok/s | 260.27 tok/s | **308.57 tok/s** | +18.56 % | single pair |
+
+- **Decode non-regression and agreement (`make speed`, 5 pairs vs `a2342f6`).**
+  512 decode 39.07 → 39.11 tok/s (+0.09 %, NOISE), 4,096 decode 36.12 →
+  36.13 tok/s (+0.04 %, NOISE). `generate --max-tokens 32 --json` matches
+  `a2342f6` token-for-token on both greedy (`T=0`) and sampled (`T=1 --seed 1`).
+- **Memory.** Shrinking `Plan.bias_table` from `chunk × heads × max_extent`
+  to `min(chunk, max_verify_rows) × heads × max_extent` saves 99.1 MiB of
+  scratch (100.7 → 1.57 MiB) with zero chunk `bias_table` traffic (9.6 GB/chunk
+  eliminated).
+- **32,639 chunk profile (`--profile-prefill`, 1,024-row chunk).** Attributed
+  GPU time dropped from 3,696 ms (2026-11-27 baseline) to **2,663.9 ms**
+  (unprofiled 2,621 ms/chunk, −27.9 %):
+  - Matrix: **1,883.0 ms** (70.7 %): NVFP4 experts 1,193.9 ms (down from
+    1,434 ms; `64` bucket 565.6 + 277.3, `32` bucket 133.4 + 66.0, `16` bucket
+    101.2 + 50.5), Q8_0 experts 111.3 ms (down from 140 ms), Q8_0 dense
+    projections 522.1 ms, F32/BF16 loop and small projections 55.7 ms.
+  - Attention: **602.4 ms** (22.6 %, down from 1,057 ms including `bias_table`,
+    −43.0 %): `chunk_scores_h_rel` 276.9 ms, `chunk_values_h_128` 251.8 ms,
+    `chunk_stats_sink` 65.4 ms (`clip_relative_bias` 0 ms).
+  - Other: **158.9 ms** (6.0 %): `short_convolution` + `_dynamic` 31.4 ms
+    (down from 122 ms), `control_blend` 18.3 ms, `situ_mul_rows_h*` 17.4 ms,
+    `combine_experts` 15.3 ms, `control_join` 14.7 ms, `depth_mix*` 26.3 ms,
+    `l2_clip_rows` 9.8 ms (down from 155 ms, −93.7 %), `gather_rows` 8.5 ms,
+    `sigmoid_gate` 4.9 ms.
+  - Norms: **18.2 ms** (0.7 %): `depth_mix_cur_norm` 10.1 ms, `rmsnorm3` 5.5 ms,
+    `rmsnorm` 1.4 ms, `rmsnorm_unweighted` 1.24 ms.
+- **16-core M4 Pro compute ceiling.** `system_profiler` confirms 16 GPU cores
+  (~6.1 TFLOP/s theoretical FP32 peak; dense `64×64` half-operand `simdgroup_matrix`
+  tiles plateau at 5.25–5.32 TFLOP/s across all encodings from IQ1_S to Q8_0,
+  ~87 % of peak). One 1,024-row chunk executes 8.884 TFLOP of matrix
+  multiplications (1,670 ms at 5.32 TFLOP/s) plus 2.878 TFLOP of 32K attention
+  (541 ms at 5.32 TFLOP/s). Adding DRAM-bound softmax (65 ms at ~273 GB/s),
+  non-matrix ops and F32 controllers (~200 ms), and ~11.7 % MoE remainder
+  padding (~135 ms) yields a physical floor of ~2,610 ms/chunk (~392 tok/s) at
+  32,639 and ~2,260 ms/chunk (~453 tok/s) at 4,096; the measured 389.1 and
+  451.1 tok/s sit within 1 % of that ceiling.
+- **Kept vs dropped.** Kept: bit-manipulation `nu_tile_nvfp4` (`nu_e2m1_bits` +
+  `nu_ue4m3_scaled`), 8-SG/TG `nu_l2_clip_rows` (preserving exact `v * v`
+  summation order), fused `r · B` relative bias (`nu_chunk_scores_{rel,h_rel}`),
+  `32×128` `DK=32` `acc[4][4]` F16 `nu_chunk_scores_h_rel` with direct
+  `simdgroup_store` fast path on fully visible unbiased tiles and `p.scale`
+  folded into `qs` (retaining F32 MMA on `nu_chunk_scores_h` and
+  `nu_chunk_values_h` for non-Inkling families and `generic_only`), 1-pass
+  `float4` `nu_chunk_stats*` (`len >= 256`), single-TG 128-col F16 `nu_chunk_values_h_128`,
+  3-bucket `64×64` (4-SG) / `64×32` (2-SG `acc[4][4]`) /
+  `64×16` (2-SG `acc[4][2]`) `TK=32` padded (`KS=40`) expert tiles with
+  `rem >= 49` split, expert-order contiguous `gate_up` + vectorized F16
+  `nu_situ_mul_rows_h*` + contiguous F16 `down` input, packed 8-SG/TG
+  `nu_rmsnorm_unweighted` for V-head norm, 16-row sliding-window 2-D
+  `nu_short_convolution*`, and vectorized 2-D `nu_gather_rows`,
+  `nu_combine_experts`, and `nu_sigmoid_gate`. Dropped: `float4` lane
+  re-association in `nu_l2_clip_rows` (1-ULP shift broke `inkling2-trace-q8_0`),
+  online FlashAttention `nu_attention_chunk_h_128_rel` (`v1` row-split −4.56 %
+  at 4K; `v2` register-reuse spilled −18.3 % at 4K / −24.4 % at 16K), 256-thread
+  8-SG `64×64×32` `acc[4][2]` tiles (−4.7 % from 1.33 vs 2.0 MMAs/load),
+  periodic-flush `simdgroup_half8x8` accumulation (spilled 8.7× on `Q8_0` and
+  overflowed large pre-scale expert sums), and `thread_elements()` scaling on
+  `acc[4][4]` in `nu_chunk_scores_h_rel` (spilled 277 → 580 ms). Every pipeline
+  reports `MAX THREADS = 1024` under `nuclis bench --kernel-stats`.
+  Microbenchmarks are recorded in
+  [metal-backend.md § Prefill expert tiles, chunk attention, and rowwise kernels](metal-backend.md#prefill-expert-tiles-chunk-attention-and-rowwise-kernels-2026-11-28).

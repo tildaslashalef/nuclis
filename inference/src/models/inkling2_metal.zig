@@ -330,7 +330,15 @@ pub const Plan = struct {
                 .w_output = try self.weight(block.output),
                 .w_relative = try self.weight(block.relative),
                 .w_sink = try self.weight(block.sink_projection),
-                .w_relative_bias = try self.weight(block.relative_bias),
+                .w_relative_bias = blk: {
+                    var w = try self.weight(block.relative_bias);
+                    if (w.buffer.offset % 16 != 0) {
+                        const aligned = try created.create(w.matrix.bytes.len);
+                        @memcpy(aligned.host[0..w.matrix.bytes.len], w.matrix.bytes);
+                        w.buffer = aligned;
+                    }
+                    break :blk w;
+                },
                 .w_key_conv_proj = switch (block.input) {
                     .sliding => null,
                     .global => |g| try self.weight(g.key_conv_projection),
@@ -383,7 +391,8 @@ pub const Plan = struct {
         self.mixed_out = try created.create(n * qw * 4);
         inline for (.{ "projected_k", "projected_v", "k", "v" }) |f| @field(self, f) = try created.create(n * kw * 4);
         self.kv_proj_1 = try created.create((2 * kw + 2 * model.kv_heads * taps) * 4);
-        self.bias_table = try created.create(n * model.heads * max_extent * 4);
+        const bias_rows: usize = @min(n, max_verify_rows);
+        self.bias_table = try created.create(bias_rows * model.heads * max_extent * 4);
         self.dynamic_k = try created.create(n * model.kv_heads * taps * 4);
         self.dynamic_v = try created.create(n * model.kv_heads * taps * 4);
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hd) * 4);
@@ -906,16 +915,19 @@ pub const Plan = struct {
         const v_slot = self.stateSlice(cache.values.range(position, count));
         const log_scale: ?metal.Backend.LogScale = if (global) .{ .position = position, .floor = model.log_scale_floor, .alpha = model.log_scale_alpha } else null;
         try b.l2ClipRows(self.q, c.query_clip, model.qk_clip, log_scale, heads, hd, count, qw);
-        // The bias table's columns: the window on a sliding application
-        // (the binder holds the tensor to it), the extent on a global one.
+        const few = count <= metal.Backend.verify_max_rows;
         const extent: usize = if (global) model.relative_extent else model.window;
         const bias = c.w_relative_bias;
         if (bias.matrix.rows != extent or bias.matrix.columns != rl) return error.InvalidShape;
-        if (!b.generic_only and bias.buffer.offset % 16 == 0) {
-            try b.clipRelativeBias(self.relative, c.relative_clip, bias.buffer, bias.matrix, self.bias_table, model.relative_clip, log_scale, heads, count, heads * rl);
+        if (few) {
+            if (!b.generic_only and bias.buffer.offset % 16 == 0) {
+                try b.clipRelativeBias(self.relative, c.relative_clip, bias.buffer, bias.matrix, self.bias_table, model.relative_clip, log_scale, heads, count, heads * rl);
+            } else {
+                try b.l2ClipRows(self.relative, c.relative_clip, model.relative_clip, log_scale, heads, rl, count, heads * rl);
+                try b.relativeBias(self.relative, bias.buffer, bias.matrix, self.bias_table, count * heads);
+            }
         } else {
             try b.l2ClipRows(self.relative, c.relative_clip, model.relative_clip, log_scale, heads, rl, count, heads * rl);
-            try b.relativeBias(self.relative, bias.buffer, bias.matrix, self.bias_table, count * heads);
         }
         if (fast_decode and !self.taping and (precision == .f32 or precision == .f16)) {
             const dyn_buf: ?Buffer = if (global) self.kv_proj_1.slice(2 * kw * 4, 2 * dyn_w * 4) else null;
@@ -930,10 +942,13 @@ pub const Plan = struct {
             try self.convolve(il, 0, kw, k_in, c.key_conv, dynamic_k, k_rows, count);
             try self.convolve(il, kw, kw, v_in, c.value_conv, dynamic_v, v_rows, count);
             try b.l2ClipRows(k_rows, null, model.qk_clip, null, model.kv_heads, hd, count, kw);
-            try b.rmsNorm(v_rows, self.ones, v_rows, .{ .rows = count * model.kv_heads, .width = hd, .in_stride = hd, .out_stride = hd });
+            if (!b.generic_only and !few and hd <= 128) {
+                try b.rmsNormUnweighted(v_rows, count * model.kv_heads, hd, hd, eps);
+            } else {
+                try b.rmsNorm(v_rows, self.ones, v_rows, .{ .rows = count * model.kv_heads, .width = hd, .in_stride = hd, .out_stride = hd });
+            }
             if (precision != .f32) try b.storeRows(&.{ .{ .dst = k_slot, .src = k_rows, .count = count * kw }, .{ .dst = v_slot, .src = v_rows, .count = count * kw } }, precision);
         }
-        const table: metal.Backend.Bias = .{ .table = self.bias_table.slice(0, count * heads * extent * 4), .extent = extent };
         const scale = 1.0 / @sqrt(@as(f32, hd));
         // A sliding application's row sees the last `window` rows, its own
         // included: the cache is sliced at the first row's earliest key and
@@ -944,6 +959,7 @@ pub const Plan = struct {
         var keys = self.stateSlice(cache.keys.range(first, total));
         var values = self.stateSlice(cache.values.range(first, total));
         if (count == 1) {
+            const table: metal.Backend.Bias = .{ .table = self.bias_table.slice(0, heads * extent * 4), .extent = extent };
             try b.attentionDecode(keys, values, self.q.slice(0, qw * 4), self.partials, self.mixed_out.slice(0, qw * 4), .{
                 .query_heads = heads,
                 .kv_heads = model.kv_heads,
@@ -955,10 +971,13 @@ pub const Plan = struct {
                 .bias = table,
                 .sinks = self.sinks.slice(0, heads * 4),
             });
+        } else if (few) {
+            const table: metal.Backend.Bias = .{ .table = self.bias_table.slice(0, count * heads * extent * 4), .extent = extent };
+            const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = model.kv_heads, .key_width = hd, .value_width = hd, .position = position - first, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = precision, .window = window, .bias = table, .sinks = self.sinks };
+            try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, shape);
         } else {
-            const few = count <= metal.Backend.verify_max_rows;
             var operands = precision;
-            if (!few and precision == .q8_0) {
+            if (precision == .q8_0) {
                 // The materialized body reads half rows: a Q8_0 cache's are
                 // expanded first.
                 const stage = self.kv_stage orelse return error.InvalidShape;
@@ -970,10 +989,9 @@ pub const Plan = struct {
                 values = half_values;
                 operands = .f16;
             }
-            const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = model.kv_heads, .key_width = hd, .value_width = hd, .position = position - first, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = operands, .window = window, .bias = table, .sinks = self.sinks };
-            if (few) {
-                try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, shape);
-            } else try b.attentionChunkMaterialized(keys, values, self.q, self.mixed_out, self.strips orelse return error.InvalidShape, shape);
+            const rel_bias: metal.Backend.RelativeBias = .{ .relative = self.relative, .weights = bias.buffer, .extent = extent, .rel_stride = heads * rl };
+            const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = model.kv_heads, .key_width = hd, .value_width = hd, .position = position - first, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = operands, .window = window, .rel_bias = rel_bias, .sinks = self.sinks };
+            try b.attentionChunkMaterialized(keys, values, self.q, self.mixed_out, self.strips orelse return error.InvalidShape, shape);
         }
         try b.sigmoidGate(self.mixed_out, self.gate, count, qw, qw, 0);
         try self.mmRowsWeight(c.w_output, self.mixed_out, qw, self.convolved, E, count);
@@ -1012,38 +1030,52 @@ pub const Plan = struct {
         if (gate_up.tensor.experts != model.experts or down.tensor.experts != model.experts or gate_up.tensor.rows != 2 * ff or down.tensor.columns != ff) return error.InvalidShape;
         const slots = count * k_used;
         const tiles = count > matvec_expert_rows;
-        const fused_situ = !tiles and try b.matvecExpertsSitu(
-            gate_up.buffer,
-            gate_up.tensor,
-            indices,
-            c.gate_up_scale,
-            slots,
-            f,
-            if (count == 1) 0 else E,
-            if (count == 1) 1 else k_used,
-            self.hidden,
-            ff,
-            model.situ_beta,
-            model.situ_linear_beta,
-        );
-        if (!fused_situ) {
-            if (count == 1) {
-                try b.matvecExperts(gate_up.buffer, gate_up.tensor, indices, k_used, f, 0, self.gate_up, 2 * ff);
-            } else if (!tiles) {
-                // A few rows spread over nearly k experts each: the gathered
-                // tiles would run one- or two-row lists, so each slot takes the
-                // decode step's gathered matvec, its row shared by its k slots.
-                try b.matvecExpertsGrouped(gate_up.buffer, gate_up.tensor, indices, slots, f, E, k_used, self.gate_up, 2 * ff);
-            } else {
-                try b.expertLists(indices, count, k_used, model.experts, self.lists);
-                try b.matmulExperts(gate_up.buffer, gate_up.tensor, self.lists, count, k_used, f, E, k_used, self.gate_up, 2 * ff);
+        const fast_expert_chunk = tiles and
+            b.matmulExpertsSpecialized(gate_up.buffer, gate_up.tensor) and
+            b.matmulExpertsSpecialized(down.buffer, down.tensor) and
+            ff % 4 == 0 and self.gate_up.offset % 16 == 0 and self.hidden.offset % 8 == 0;
+        if (fast_expert_chunk) {
+            try b.expertLists(indices, count, k_used, model.experts, self.lists);
+            try b.matmulExpertsMode(gate_up.buffer, gate_up.tensor, self.lists, count, k_used, f, E, k_used, self.gate_up, 2 * ff, .{ .contiguous_out = true });
+            const layout = metal.Backend.expertListsLayout(slots, model.experts);
+            const pos_experts = self.lists.slice(layout.pos_experts_at * 4, slots * 4);
+            const scaled: ?metal.Backend.RowScales = if (c.gate_up_scale) |s| .{ .indices = pos_experts, .scales = s, .experts = model.experts } else null;
+            try b.situMulRowsHalf(self.gate_up, from(self.gate_up, ff), self.hidden, ff, slots, 2 * ff, 2 * ff, ff, model.situ_beta, model.situ_linear_beta, scaled);
+            try b.matmulExpertsMode(down.buffer, down.tensor, self.lists, count, k_used, self.hidden, ff, 1, self.down, E, .{ .half_contiguous_in = true });
+        } else {
+            const fused_situ = !tiles and try b.matvecExpertsSitu(
+                gate_up.buffer,
+                gate_up.tensor,
+                indices,
+                c.gate_up_scale,
+                slots,
+                f,
+                if (count == 1) 0 else E,
+                if (count == 1) 1 else k_used,
+                self.hidden,
+                ff,
+                model.situ_beta,
+                model.situ_linear_beta,
+            );
+            if (!fused_situ) {
+                if (count == 1) {
+                    try b.matvecExperts(gate_up.buffer, gate_up.tensor, indices, k_used, f, 0, self.gate_up, 2 * ff);
+                } else if (!tiles) {
+                    // A few rows spread over nearly k experts each: the gathered
+                    // tiles would run one- or two-row lists, so each slot takes the
+                    // decode step's gathered matvec, its row shared by its k slots.
+                    try b.matvecExpertsGrouped(gate_up.buffer, gate_up.tensor, indices, slots, f, E, k_used, self.gate_up, 2 * ff);
+                } else {
+                    try b.expertLists(indices, count, k_used, model.experts, self.lists);
+                    try b.matmulExperts(gate_up.buffer, gate_up.tensor, self.lists, count, k_used, f, E, k_used, self.gate_up, 2 * ff);
+                }
+                const scaled: ?metal.Backend.RowScales = if (c.gate_up_scale) |s| .{ .indices = indices, .scales = s, .experts = model.experts } else null;
+                try b.situMulRows(self.gate_up, from(self.gate_up, ff), self.hidden, ff, slots, 2 * ff, 2 * ff, ff, model.situ_beta, model.situ_linear_beta, scaled);
             }
-            const scaled: ?metal.Backend.RowScales = if (c.gate_up_scale) |s| .{ .indices = indices, .scales = s, .experts = model.experts } else null;
-            try b.situMulRows(self.gate_up, from(self.gate_up, ff), self.hidden, ff, slots, 2 * ff, 2 * ff, ff, model.situ_beta, model.situ_linear_beta, scaled);
+            if (tiles) {
+                try b.matmulExperts(down.buffer, down.tensor, self.lists, count, k_used, self.hidden, ff, 1, self.down, E);
+            } else try b.matvecExperts(down.buffer, down.tensor, indices, slots, self.hidden, ff, self.down, E);
         }
-        if (tiles) {
-            try b.matmulExperts(down.buffer, down.tensor, self.lists, count, k_used, self.hidden, ff, 1, self.down, E);
-        } else try b.matvecExperts(down.buffer, down.tensor, indices, slots, self.hidden, ff, self.down, E);
         if (count == 1 and !self.taping and !b.generic_only) {
             try b.combineConvAdd(self.down, self.route_weights, indices, c.down_scale, self.history(il, 2 * kw + E, E), c.ffn_post_conv, self.cur, E, k_used, E, model.experts, taps);
             return;

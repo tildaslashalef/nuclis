@@ -152,8 +152,11 @@ pub fn combineExperts(self: *Backend, values: Buffer, weights: Buffer, indices: 
     if (values.len < ((slot_rows - 1) * s.in_stride + s.columns) * 4 or weights.len < slot_rows * 4 or indices.len < slot_rows * 4 or indices.offset % 4 != 0) return error.InvalidShape;
     if (output.len < ((s.rows - 1) * s.out_stride + s.columns) * 4) return error.InvalidShape;
     if (scales) |sc| if (sc.len < s.experts * 4) return error.InvalidShape;
-    const p: CombineParams = .{ .columns = @intCast(s.columns), .slots = @intCast(s.slots), .rows = @intCast(s.rows), .in_stride = @intCast(s.in_stride), .out_stride = @intCast(s.out_stride), .experts = @intCast(s.experts), .flags = if (scales != null) 1 else 0 };
-    try self.dispatch(.combine_experts, &.{ values, weights, indices, scales orelse weights, output }, p, perElement(s.columns * s.rows), 256, .{});
+    const vec4 = s.columns % 4 == 0 and s.in_stride % 4 == 0 and s.out_stride % 4 == 0 and values.offset % 16 == 0 and output.offset % 16 == 0;
+    const flags: u32 = (if (scales != null) @as(u32, 1) else 0) | (if (vec4) @as(u32, 2) else 0);
+    const units = if (vec4) s.columns / 4 else s.columns;
+    const p: CombineParams = .{ .columns = @intCast(s.columns), .slots = @intCast(s.slots), .rows = @intCast(s.rows), .in_stride = @intCast(s.in_stride), .out_stride = @intCast(s.out_stride), .experts = @intCast(s.experts), .flags = flags };
+    try self.dispatch2(.combine_experts, &.{ values, weights, indices, scales orelse weights, output }, p, perElement(units), @intCast(s.rows), 256);
 }
 
 pub const SharedExpertParams = extern struct { width: u32, rows: u32, in_stride: u32, stride: u32 };
@@ -183,23 +186,69 @@ pub fn geluMulRows(self: *Backend, gate: Buffer, up: Buffer, output: Buffer, wid
 
 // Prefill: the chunk's slot rows grouped by expert, then gathered tiles.
 
-pub const ExpertListsParams = extern struct { experts: u32, n: u32, max_tiles: u32 };
-/// Slot rows per gathered tile; the tile bound below counts them.
+pub const ExpertListsParams = extern struct {
+    experts: u32,
+    n: u32,
+    max_tiles: u32,
+    rows_at: u32,
+    pos_experts_at: u32,
+    counts_at: u32,
+    tiles64_at: u32,
+    max_tiles64: u32,
+    tiles32s_at: u32,
+    max_tiles32s: u32,
+    tiles16s_at: u32,
+    max_tiles16s: u32,
+};
+/// Slot rows per generic gathered tile; the tile bound below counts them.
 pub const expert_tile = 32;
-/// Tiles the lists of `n` slot rows over `experts` can hold at most:
-/// Σ ceil(count/32) ≤ n/32 + experts. This bounds the gathered matmul
-/// grid before the counts are known.
+/// Tiles the generic 32-row list of `n` slot rows over `experts` can hold at
+/// most: Σ ceil(count/32) ≤ n/32 + experts.
 pub fn expertTileBound(n: usize, experts: usize) usize {
     return @divCeil(n, expert_tile) + experts;
 }
-/// Words of the lists buffer, in order: the tile count, `n`, the
-/// `experts + 1` exclusive prefix offsets, `expertTileBound` tiles of
-/// (expert, first, count), and the `n` row list.
-pub const ExpertListsLayout = struct { tiles_at: usize, rows_at: usize, words: usize };
+/// Words of the lists buffer: [0] tile32 count, [1] n, [2..2+experts] prefix
+/// offsets, [tiles_at..) generic 32-row tiles, [rows_at..) grouped slot ids,
+/// [pos_experts_at..) expert id per grouped position, [counts_at..+3) tile
+/// counts for the specialized 64 / 32 / 16 buckets, and their tile tables.
+pub const ExpertListsLayout = struct {
+    tiles_at: usize,
+    rows_at: usize,
+    pos_experts_at: usize,
+    counts_at: usize,
+    tiles64_at: usize,
+    max_tiles64: usize,
+    tiles32s_at: usize,
+    max_tiles32s: usize,
+    tiles16s_at: usize,
+    max_tiles16s: usize,
+    words: usize,
+};
 pub fn expertListsLayout(n: usize, experts: usize) ExpertListsLayout {
     const tiles_at = experts + 3;
     const rows_at = tiles_at + 3 * expertTileBound(n, experts);
-    return .{ .tiles_at = tiles_at, .rows_at = rows_at, .words = rows_at + n };
+    const pos_experts_at = rows_at + n;
+    const counts_at = pos_experts_at + n;
+    const max_tiles64 = n / 49;
+    const max_tiles32s = @min(experts, n / 17);
+    const max_tiles16s = @min(experts, n);
+    const tiles64_at = counts_at + 3;
+    const tiles32s_at = tiles64_at + 3 * max_tiles64;
+    const tiles16s_at = tiles32s_at + 3 * max_tiles32s;
+    const words = tiles16s_at + 3 * max_tiles16s;
+    return .{
+        .tiles_at = tiles_at,
+        .rows_at = rows_at,
+        .pos_experts_at = pos_experts_at,
+        .counts_at = counts_at,
+        .tiles64_at = tiles64_at,
+        .max_tiles64 = max_tiles64,
+        .tiles32s_at = tiles32s_at,
+        .max_tiles32s = max_tiles32s,
+        .tiles16s_at = tiles16s_at,
+        .max_tiles16s = max_tiles16s,
+        .words = words,
+    };
 }
 /// Groups the `rows · k` slot rows of `indices` (`[row][k]`, as `route`
 /// writes them) by expert into `lists` (`expertListsLayout(rows · k,
@@ -211,23 +260,54 @@ pub fn expertLists(self: *Backend, indices: Buffer, rows: usize, k: usize, exper
     if (n > std.math.maxInt(u32) / 4) return error.InvalidShape;
     const layout = expertListsLayout(n, experts);
     if (indices.len < n * 4 or indices.offset % 4 != 0 or lists.len < layout.words * 4 or lists.offset % 4 != 0) return error.InvalidShape;
-    const p: ExpertListsParams = .{ .experts = @intCast(experts), .n = @intCast(n), .max_tiles = @intCast(expertTileBound(n, experts)) };
+    const p: ExpertListsParams = .{
+        .experts = @intCast(experts),
+        .n = @intCast(n),
+        .max_tiles = @intCast(expertTileBound(n, experts)),
+        .rows_at = @intCast(layout.rows_at),
+        .pos_experts_at = @intCast(layout.pos_experts_at),
+        .counts_at = @intCast(layout.counts_at),
+        .tiles64_at = @intCast(layout.tiles64_at),
+        .max_tiles64 = @intCast(layout.max_tiles64),
+        .tiles32s_at = @intCast(layout.tiles32s_at),
+        .max_tiles32s = @intCast(layout.max_tiles32s),
+        .tiles16s_at = @intCast(layout.tiles16s_at),
+        .max_tiles16s = @intCast(layout.max_tiles16s),
+    };
     try self.dispatch(.expert_lists, &.{ indices, lists }, p, 1, 256, .{});
 }
 
-pub const MatmulExpertsParams = extern struct { columns: u32, encoding: u32, stride: u32, rows: u32, in_stride: u32, out_stride: u32, row_tiles: u32, experts: u32, in_group: u32, tiles_at: u32, rows_at: u32 };
+pub const MatmulExpertsParams = extern struct { columns: u32, encoding: u32, stride: u32, rows: u32, in_stride: u32, out_stride: u32, row_tiles: u32, experts: u32, in_group: u32, count_at: u32, tiles_at: u32, rows_at: u32, flags: u32 };
+/// Expert-order layout flags for `matmulExpertsMode`.
+pub const ExpertMatmulMode = struct {
+    /// Write outputs contiguously in expert-list order (`first + j`) instead of
+    /// scattering to `row_list[j]`.
+    contiguous_out: bool = false,
+    /// Read inputs contiguously in expert-list order (`first + r`) as F16
+    /// (`half`) instead of gathering F32 via `row_list[r] / in_group`.
+    half_contiguous_in: bool = false,
+};
+/// Whether `tensor` at `weights` qualifies for the specialized half expert
+/// tiles (64×64 / 64×32 / 64×16).
+pub fn matmulExpertsSpecialized(self: *const Backend, weights: Buffer, tensor: cpu.ExpertMatrix) bool {
+    if (self.generic_only) return false;
+    const per_expert = tensor.expertBytes() catch return false;
+    const stride = per_expert / tensor.rows;
+    const has_tile = switch (tensor.encoding) {
+        2, 6, 7, 8, 40 => true,
+        else => false,
+    };
+    return has_tile and blockAligned(tensor.encoding, weights.offset, stride);
+}
 /// Gathered projection over the row lists: for each slot row `s` of the
 /// chunk (`rows · k` of them, expert `e_s` per the lists),
 /// `output[s·out_stride + r] = W[e_s][r] · input[(s / in_group)·in_stride]`.
-/// `in_group` = k shares a token's input across its slots (gate-up);
-/// 1 reads one input row per slot (down). Weights are read once per
-/// 32-row tile of an expert's slot rows; no padding rows are written,
-/// so `output` holds exactly `rows · k` rows. Same shape rules as
-/// `matmul` (columns % 64, rows % 8, float4-aligned input). Q4_0, Q5_0,
-/// Q5_1, Q8_0, and NVFP4 take the half tile under the matvec alignment rules, everything else the
-/// generic F32 tile. The profile attributes no bytes: the volume read
-/// depends on the routing.
 pub fn matmulExperts(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize) !void {
+    return self.matmulExpertsMode(weights, tensor, lists, rows, k, input, in_stride, in_group, output, out_stride, .{});
+}
+/// `matmulExperts` with optional expert-order contiguous output and/or F16
+/// contiguous input (specialized half tiles only).
+pub fn matmulExpertsMode(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize, mode: ExpertMatmulMode) !void {
     const per_expert = tensor.expertBytes() catch return error.InvalidShape;
     const stride = per_expert / tensor.rows;
     if (tensor.rows % 8 != 0 or tensor.columns % 64 != 0 or tensor.rows > std.math.maxInt(u32) / 4 or tensor.experts > route_max_experts) return error.InvalidShape;
@@ -235,23 +315,28 @@ pub fn matmulExperts(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, 
     const n = std.math.mul(usize, rows, k) catch return error.InvalidShape;
     if (n > std.math.maxInt(u32) / 4) return error.InvalidShape;
     const layout = expertListsLayout(n, tensor.experts);
-    const input_rows = @divCeil(n, in_group);
+    const input_rows = if (mode.half_contiguous_in) n else @divCeil(n, in_group);
+    const in_elem: usize = if (mode.half_contiguous_in) 2 else 4;
+    const in_align: usize = if (mode.half_contiguous_in) 8 else 16;
     if (weights.len < tensor.bytes.len or lists.len < layout.words * 4 or lists.offset % 4 != 0) return error.InvalidShape;
-    if (input.len < ((input_rows - 1) * in_stride + tensor.columns) * 4 or input.offset % 16 != 0 or in_stride % 4 != 0) return error.InvalidShape;
+    if (input.len < ((input_rows - 1) * in_stride + tensor.columns) * in_elem or input.offset % in_align != 0 or in_stride % 4 != 0) return error.InvalidShape;
     if (output.len < ((n - 1) * out_stride + tensor.rows) * 4 or output.offset % 4 != 0) return error.InvalidShape;
-    const half_tile: ?Kernel = switch (tensor.encoding) {
-        2 => .matmul_experts_q4_0,
-        6 => .matmul_experts_q5_0,
-        7 => .matmul_experts_q5_1,
-        8 => .matmul_experts_q8_0,
-        40 => .matmul_experts_nvfp4,
+    const Triple = struct { k64: Kernel, k32: Kernel, k16: Kernel };
+    const half_tiles: ?Triple = switch (tensor.encoding) {
+        2 => .{ .k64 = .matmul_experts_q4_0_64, .k32 = .matmul_experts_q4_0, .k16 = .matmul_experts_q4_0_16 },
+        6 => .{ .k64 = .matmul_experts_q5_0_64, .k32 = .matmul_experts_q5_0, .k16 = .matmul_experts_q5_0_16 },
+        7 => .{ .k64 = .matmul_experts_q5_1_64, .k32 = .matmul_experts_q5_1, .k16 = .matmul_experts_q5_1_16 },
+        8 => .{ .k64 = .matmul_experts_q8_0_64, .k32 = .matmul_experts_q8_0, .k16 = .matmul_experts_q8_0_16 },
+        40 => .{ .k64 = .matmul_experts_nvfp4_64, .k32 = .matmul_experts_nvfp4, .k16 = .matmul_experts_nvfp4_16 },
         else => null,
     };
-    const specialized = !self.generic_only and half_tile != null and blockAligned(tensor.encoding, weights.offset, stride);
-    const kernel: Kernel = if (specialized) half_tile.? else .matmul_experts;
+    const specialized = !self.generic_only and half_tiles != null and blockAligned(tensor.encoding, weights.offset, stride);
+    if (!specialized and (mode.contiguous_out or mode.half_contiguous_in)) return error.InvalidShape;
+    const out_vec4: u32 = if (output.offset % 16 == 0 and out_stride % 4 == 0) 4 else 0;
+    const flags: u32 = (if (mode.contiguous_out) @as(u32, 1) else 0) | (if (mode.half_contiguous_in) @as(u32, 2) else 0) | out_vec4;
     const tile_rows: usize = if (specialized) 64 else 32;
     const row_tiles = @divCeil(tensor.rows, tile_rows);
-    const p: MatmulExpertsParams = .{
+    var p: MatmulExpertsParams = .{
         .columns = @intCast(tensor.columns),
         .encoding = tensor.encoding,
         .stride = std.math.cast(u32, stride) orelse return error.InvalidShape,
@@ -261,11 +346,35 @@ pub fn matmulExperts(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, 
         .row_tiles = @intCast(row_tiles),
         .experts = @intCast(tensor.experts),
         .in_group = std.math.cast(u32, in_group) orelse return error.InvalidShape,
+        .count_at = 0,
         .tiles_at = @intCast(layout.tiles_at),
         .rows_at = @intCast(layout.rows_at),
+        .flags = flags,
     };
-    const groups = std.math.cast(u32, row_tiles * expertTileBound(n, tensor.experts)) orelse return error.InvalidShape;
-    try self.dispatch(kernel, &.{ weights, input, output, lists }, p, groups, 128, .{ .encoding = tensor.encoding, .rows = @intCast(tensor.rows), .columns = @intCast(tensor.columns) });
+    const shape: Shape = .{ .encoding = tensor.encoding, .rows = @intCast(tensor.rows), .columns = @intCast(tensor.columns) };
+    if (!specialized) {
+        const groups = std.math.cast(u32, row_tiles * expertTileBound(n, tensor.experts)) orelse return error.InvalidShape;
+        return self.dispatch(.matmul_experts, &.{ weights, input, output, lists }, p, groups, 128, shape);
+    }
+    const kt = half_tiles.?;
+    if (layout.max_tiles64 > 0) {
+        p.count_at = @intCast(layout.counts_at);
+        p.tiles_at = @intCast(layout.tiles64_at);
+        const groups = std.math.cast(u32, row_tiles * layout.max_tiles64) orelse return error.InvalidShape;
+        try self.dispatch(kt.k64, &.{ weights, input, output, lists }, p, groups, 128, shape);
+    }
+    if (layout.max_tiles32s > 0) {
+        p.count_at = @intCast(layout.counts_at + 1);
+        p.tiles_at = @intCast(layout.tiles32s_at);
+        const groups = std.math.cast(u32, row_tiles * layout.max_tiles32s) orelse return error.InvalidShape;
+        try self.dispatch(kt.k32, &.{ weights, input, output, lists }, p, groups, 64, shape);
+    }
+    if (layout.max_tiles16s > 0) {
+        p.count_at = @intCast(layout.counts_at + 2);
+        p.tiles_at = @intCast(layout.tiles16s_at);
+        const groups = std.math.cast(u32, row_tiles * layout.max_tiles16s) orelse return error.InvalidShape;
+        try self.dispatch(kt.k16, &.{ weights, input, output, lists }, p, groups, 64, shape);
+    }
 }
 
 pub const SituRowsParams = extern struct { width: u32, rows: u32, gate_stride: u32, up_stride: u32, out_stride: u32, beta: f32, linear_beta: f32, experts: u32 = 0 };
@@ -288,6 +397,25 @@ pub fn situMulRows(self: *Backend, gate: Buffer, up: Buffer, output: Buffer, wid
         p.experts = @intCast(s.experts);
         try self.dispatch(.situ_mul_rows_scaled, &.{ gate, up, output, s.indices, s.scales }, p, perElement(width * rows), 256, .{});
     } else try self.dispatch(.situ_mul_rows, &.{ gate, up, output }, p, perElement(width * rows), 256, .{});
+}
+/// Vectorized F32 -> F16 `situMulRows` writing `half` into `output` (width and
+/// strides multiples of 4, 16-byte-aligned gate/up, 8-byte-aligned output).
+pub fn situMulRowsHalf(self: *Backend, gate: Buffer, up: Buffer, output: Buffer, width: usize, rows: usize, gate_stride: usize, up_stride: usize, out_stride: usize, beta: f32, linear_beta: f32, scaled: ?RowScales) !void {
+    if (width == 0 or width % 4 != 0 or rows == 0 or gate_stride < width or up_stride < width or out_stride < width) return error.InvalidShape;
+    if (gate_stride % 4 != 0 or up_stride % 4 != 0 or out_stride % 4 != 0) return error.InvalidShape;
+    if (gate.offset % 16 != 0 or up.offset % 16 != 0 or output.offset % 8 != 0) return error.InvalidShape;
+    if (!std.math.isFinite(beta) or beta <= 0 or !std.math.isFinite(linear_beta) or linear_beta <= 0) return error.InvalidShape;
+    if (gate.len < ((rows - 1) * gate_stride + width) * 4 or up.len < ((rows - 1) * up_stride + width) * 4 or output.len < ((rows - 1) * out_stride + width) * 2) return error.InvalidShape;
+    const out_len = ((rows - 1) * out_stride + width) * 2;
+    if (Buffer.overlaps(output, out_len, gate, ((rows - 1) * gate_stride + width) * 4) or Buffer.overlaps(output, out_len, up, ((rows - 1) * up_stride + width) * 4)) return error.InvalidShape;
+    var p: SituRowsParams = .{ .width = @intCast(width), .rows = @intCast(rows), .gate_stride = @intCast(gate_stride), .up_stride = @intCast(up_stride), .out_stride = @intCast(out_stride), .beta = beta, .linear_beta = linear_beta };
+    const gx: u32 = @intCast(@divCeil(width / 4, 128));
+    if (scaled) |s| {
+        if (s.experts == 0 or s.experts > std.math.maxInt(u32) or s.indices.len < rows * 4 or s.indices.offset % 4 != 0 or s.scales.len < s.experts * 4 or s.scales.offset % 4 != 0) return error.InvalidShape;
+        if (Buffer.overlaps(output, out_len, s.indices, rows * 4) or Buffer.overlaps(output, out_len, s.scales, s.experts * 4)) return error.InvalidShape;
+        p.experts = @intCast(s.experts);
+        try self.dispatch2(.situ_mul_rows_h_scaled, &.{ gate, up, output, s.indices, s.scales }, p, gx, @intCast(rows), 128);
+    } else try self.dispatch2(.situ_mul_rows_h, &.{ gate, up, output }, p, gx, @intCast(rows), 128);
 }
 
 pub const RouteBiasedParams = extern struct { experts: u32, k: u32, rows: u32, in_stride: u32, scale: f32 };

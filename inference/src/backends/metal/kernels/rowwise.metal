@@ -52,17 +52,31 @@ kernel void nu_hadamard(device float * data [[buffer(0)]],
 }
 
 // A fixed permutation of the `groups` vectors of `width` inside every row:
-// dst[r][g] = src[r][map[g]]. One thread per element.
-struct GatherParams { uint width; uint groups; uint rows; uint in_stride; uint out_stride; };
+// dst[r][g] = src[r][map[g]]. 2-D grid `(ceil(units / 256), rows)`; bit 0 of
+// `flags` selects coalesced `float4` loads/stores (width & strides multiples of 4).
+struct GatherParams { uint width; uint groups; uint rows; uint in_stride; uint out_stride; uint flags; };
 kernel void nu_gather_rows(device float * dst [[buffer(0)]],
                            device const float * src [[buffer(1)]],
                            device const uint * map [[buffer(2)]],
                            constant GatherParams & p [[buffer(7)]],
-                           uint i [[thread_position_in_grid]]) {
-    const uint per_row = p.groups * p.width;
-    const uint row = i / per_row, rest = i % per_row;
+                           uint2 gid [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = gid.y;
     if (row >= p.rows) return;
-    const uint g = rest / p.width, j = rest % p.width;
+    const uint col = gid.x * 256u + tid;
+    if ((p.flags & 1u) != 0u) {
+        const uint w4 = p.width >> 2;
+        if (col >= p.groups * w4) return;
+        const uint g = p.groups == 1u ? 0u : (col / w4);
+        const uint j = p.groups == 1u ? col : (col % w4);
+        device float4 * d4 = (device float4 *)(dst + ulong(row) * p.out_stride);
+        device const float4 * s4 = (device const float4 *)(src + ulong(row) * p.in_stride);
+        d4[g * w4 + j] = s4[map[g] * w4 + j];
+        return;
+    }
+    if (col >= p.groups * p.width) return;
+    const uint g = p.groups == 1u ? 0u : (col / p.width);
+    const uint j = p.groups == 1u ? col : (col % p.width);
     dst[ulong(row) * p.out_stride + g * p.width + j] = src[ulong(row) * p.in_stride + map[g] * p.width + j];
 }
 
@@ -121,6 +135,43 @@ kernel void nu_rmsnorm(device const float * input [[buffer(0)]],
         if (p.flags & 1) v *= nu_silu(z[i]);
         y[i] = v;
     }
+}
+
+// Unweighted in-place RMSNorm over `rows` rows of `width` (stride `stride`),
+// one SIMD group per row (`simdgroups` packed per threadgroup, zero barriers).
+// Used for per-head value normalization (`width <= 128`) where 1-row/256-thread
+// `nu_rmsnorm` leaves half the group idle.
+struct NormUnweightedParams { uint width; uint stride; uint rows; float eps; };
+kernel void nu_rmsnorm_unweighted(device float * data [[buffer(0)]],
+                                  constant NormUnweightedParams & p [[buffer(7)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint simdgroups [[simdgroups_per_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * simdgroups + sg;
+    if (row >= p.rows) return;
+    device float * x = data + ulong(row) * p.stride;
+    if (p.width <= 128u) {
+        float vals[4];
+        float sum = 0.0f;
+        uint n = 0;
+        for (uint i = lane; i < p.width; i += 32u) {
+            const float v = x[i];
+            vals[n++] = v;
+            sum += v * v;
+        }
+        const float scale = rsqrt(simd_sum(sum) / float(p.width) + p.eps);
+        n = 0;
+        for (uint i = lane; i < p.width; i += 32u) x[i] = vals[n++] * scale;
+        return;
+    }
+    float sum = 0.0f;
+    for (uint i = lane; i < p.width; i += 32u) {
+        const float v = x[i];
+        sum += v * v;
+    }
+    const float scale = rsqrt(simd_sum(sum) / float(p.width) + p.eps);
+    for (uint i = lane; i < p.width; i += 32u) x[i] *= scale;
 }
 
 // Batched 3-plane RMSNorm for Inkling 2's (q, k, v) inputs: grid `(3, rows)`,
@@ -437,12 +488,26 @@ kernel void nu_delta_gates(device float * alpha [[buffer(0)]], device float * be
     beta[h] = nu_sigmoid(beta[h]);
 }
 // Attention output gate: out[h*width+i] *= sigmoid(gates[h*gate_stride + gate_offset + i]).
-struct GateParams { uint heads; uint width; uint gate_stride; uint gate_offset; };
+// 2-D grid `(ceil(units / 256), heads)`; bit 0 of `flags` selects `float4`.
+struct GateParams { uint heads; uint width; uint gate_stride; uint gate_offset; uint flags; };
 kernel void nu_sigmoid_gate(device float * out [[buffer(0)]], device const float * gates [[buffer(1)]],
-                            constant GateParams & p [[buffer(7)]], uint index [[thread_position_in_grid]]) {
-    if (index >= p.heads * p.width) return;
-    uint h = index / p.width, i = index % p.width;
-    out[index] *= nu_sigmoid(gates[h * p.gate_stride + p.gate_offset + i]);
+                            constant GateParams & p [[buffer(7)]],
+                            uint2 gid [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    const uint h = gid.y;
+    if (h >= p.heads) return;
+    const uint col = gid.x * 256u + tid;
+    if ((p.flags & 1u) != 0u) {
+        const uint w4 = p.width >> 2;
+        if (col >= w4) return;
+        device float4 * o4 = (device float4 *)(out + ulong(h) * p.width);
+        device const float4 * g4 = (device const float4 *)(gates + ulong(h) * p.gate_stride + p.gate_offset);
+        const float4 gv = g4[col];
+        o4[col] *= float4(nu_sigmoid(gv.x), nu_sigmoid(gv.y), nu_sigmoid(gv.z), nu_sigmoid(gv.w));
+        return;
+    }
+    if (col >= p.width) return;
+    out[ulong(h) * p.width + col] *= nu_sigmoid(gates[ulong(h) * p.gate_stride + p.gate_offset + col]);
 }
 
 
@@ -465,16 +530,20 @@ kernel void nu_relative_bias(device const float * rel [[buffer(0)]], device cons
 // (flag 1; `scale[head][width]`), shortened to `threshold` when longer
 // (‖v‖ + 1e-6 in the ratio), then (flag 2) times the log position scale
 // `1 + alpha · ln(max(1, (position + row + 1) / floor))` of the row's
-// position. One SIMD group per segment.
+// position. One SIMD group per segment (`simdgroups` packed per threadgroup).
 struct ClipParams { uint heads; uint width; uint rows; uint row_stride; float threshold; uint position; uint floor; float alpha; uint flags; };
 kernel void nu_l2_clip_rows(device float * data [[buffer(0)]],
                             device const float * scale [[buffer(1)]],
                             constant ClipParams & p [[buffer(7)]],
                             uint group [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint simdgroups [[simdgroups_per_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-    const uint row = group / p.heads, h = group % p.heads;
+    const uint seg = group * simdgroups + sg;
+    if (seg >= p.rows * p.heads) return;
+    const uint row = seg / p.heads, h = seg % p.heads;
     device float * x = data + ulong(row) * p.row_stride + h * p.width;
-    const bool scaled = (p.flags & 1) != 0;
+    const bool scaled = (p.flags & 1u) != 0u;
     if (p.width <= 128u) {
         float vals[4];
         float squares = 0.0f;
@@ -485,7 +554,7 @@ kernel void nu_l2_clip_rows(device float * data [[buffer(0)]],
             squares += v * v;
         }
         float factor = min(1.0f, p.threshold / (sqrt(simd_sum(squares)) + 1e-6f));
-        if ((p.flags & 2) != 0) factor *= 1.0f + p.alpha * log(max(1.0f, float(p.position + row + 1) / float(p.floor)));
+        if ((p.flags & 2u) != 0u) factor *= 1.0f + p.alpha * log(max(1.0f, float(p.position + row + 1u) / float(p.floor)));
         n = 0;
         for (uint i = lane; i < p.width; i += 32u) x[i] = vals[n++] * factor;
         return;

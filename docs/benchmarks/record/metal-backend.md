@@ -2266,3 +2266,66 @@ M4 Pro 48 GB, `ReleaseSafe`, Metal, working tree on `fc3a590`.
   Every new and touched pipeline reports `MAX THREADS = 1024` under
   `nuclis bench --kernel-stats`. Inkling 2 decode summary is in
   [inkling2.md § Decode kernel, top-k, controller, and dispatch pass](inkling2.md#decode-kernel-top-k-controller-and-dispatch-pass-2026-11-28).
+
+## Prefill expert tiles, chunk attention, and rowwise kernels (2026-11-28)
+
+16-core Apple M4 Pro, 48 GB, AC power; `ReleaseSafe`, Metal, working tree on
+`a2342f6`.
+
+- **Specialized 3-bucket expert tiles and expert-order F16 `hidden`.** Replaced
+  the `nu_e2m1_values` table lookup in `nu_tile_nvfp4` with `nu_e2m1_bits` +
+  `nu_ue4m3_scaled`; moved specialized `nu_matmul_experts_t` to `TK = 32` with
+  row-major `xt` (`KS = 40` half stride, coalesced `half4` staging, hardware
+  `simdgroup_load` transpose, streaming B loads) while leaving dense
+  `nu_matmul_t` unchanged (`TK = 32` was speed-neutral on dense `64×64` and
+  shifted `clef-metal`'s pinned logits by 1.24e-3); added `_64` (128 threads, 4 SGs, `acc[4][4]` = 2.0 MMAs/load, 10,240 B
+  TG mem via 2-pass epilogue), `_32` (64 threads, 2 SGs, `acc[4][4]` = 2.0
+  MMAs/load, 8,192 B), and `_16` (64 threads, 2 SGs, `acc[4][2]` = 1.33
+  MMAs/load, 6,400 B) instantiations for Q4_0, Q5_0, Q5_1, Q8_0, and NVFP4.
+  `nu_expert_lists` emits `pos_experts` and partitions remainders as
+  `rem >= 49 → 64`, `17..48 → 32` (+ optional `16`), `1..16 → 16` (+1.4 % over
+  `rem >= 33` on 4K A/B by cutting padded-zero rows from 18.0 % to 11.7 % and
+  `max_tiles64` by 33 %). Added contiguous expert-order output / F16 input flags
+  (`matmulExpertsMode`) and vectorized F32→F16 `nu_situ_mul_rows_h{,_scaled}`.
+  `make bench-experts ARGS=1024` (best µs per 1,024-row chunk and GB/s of
+  selected expert bytes, 5 rounds):
+
+  | Case | Before (`a2342f6`) | After | Change |
+  | --- | ---: | ---: | ---: |
+  | NVFP4 prefill gate-up tiles | 28,616 µs (32.9 GB/s) | **18,424 µs** (51.1 GB/s) | −35.6 % |
+  | NVFP4 prefill down tiles | 14,347 µs (32.8 GB/s) | **9,277 µs** (50.7 GB/s) | −35.3 % |
+  | NVFP4 prefill chain | 46,326 µs (30.5 GB/s) | **28,522 µs** (49.5 GB/s) | −38.4 % |
+  | Q8_0 prefill gate-up tiles | 26,406 µs (67.3 GB/s) | **18,759 µs** (94.7 GB/s) | −29.0 % |
+  | Q8_0 prefill down tiles | 12,793 µs (69.4 GB/s) | **9,497 µs** (93.5 GB/s) | −25.8 % |
+  | Q8_0 prefill chain | 40,775 µs (65.4 GB/s) | **29,094 µs** (91.6 GB/s) | −28.6 % |
+
+  `make bench-matmul ARGS=1024` confirms the 16-core M4 Pro dense `64×64`
+  `simdgroup_matrix` (`half × half → float`) ceiling at 5.10–5.32 TFLOP/s across
+  all encodings (Q8_0 `3072×2304` 2.76 ms / 5,253 GFLOP/s, Q4_0 2.78 ms /
+  5,207 GFLOP/s, IQ1_S 2.77 ms / 5,230 GFLOP/s).
+- **F16 MMA materialized chunk attention with fused `r · B` relative bias.**
+  Added `32×128` half-MMA (`DK = 32`, 10,240 B TG mem, `acc[4][4]` = 2.0
+  MMAs/load, `p.scale` folded into `qs`) on `nu_chunk_scores_h_rel`
+  (`BIAS_MODE = 2`), with a direct `simdgroup_store` fast path on fully visible
+  unbiased tiles (94 %+ of 32K global tiles) and fused length-16 `r · B` bias in
+  a 4-pass `32×32` epilogue for biased/diagonal tiles; added single-TG `32×128`
+  half-MMA `nu_chunk_values_h_128` (`acc[4][4]`, 10,240 B, 4× fewer `scores`
+  reads and `exp()` calls, dispatched for F16 `value_width == 128` when
+  `!generic_only`), while retaining F32 MMA on `nu_chunk_scores_h` and
+  `nu_chunk_values_h` for non-Inkling families and `generic_only`; vectorized
+  `nu_chunk_stats{,_sink}` to 1-pass `float4` for strips `>= 256` keys
+  (83.3 → 65.4 ms at 32K, keeping scalar reduction order on short strips). Online FlashAttention (`nu_attention_chunk_h_128_rel`)
+  was A/B tested in row-split (`v1`, −4.56 % at 4K) and register-reuse (`v2`,
+  −18.3 % at 4K / −24.4 % at 16K from register spill) forms and dropped in favor
+  of the `32×128` materialized F16 path (total 32K attention + bias 1,057 →
+  602.4 ms, −43.0 %).
+- **Rowwise and recurrent chunk kernels.** Packed 8 SIMD groups/TG into
+  `nu_l2_clip_rows` when `rows × heads >= 256` (exact `v * v` order preserved;
+  155 → 9.8 ms at 32K); added 8-SG/TG `nu_rmsnorm_unweighted` for Inkling 2's
+  per-head value norm (1.24 ms at 32K); rewrote `nu_short_convolution{,_dynamic}`
+  as a 16-row/thread sliding-window 2-D kernel holding the 4 static weights and
+  3-tap window in registers (122 → 31.4 ms at 32K); vectorized `nu_gather_rows`,
+  `nu_combine_experts`, and `nu_sigmoid_gate` to 2-D `float4` grids.
+  `nuclis bench --kernel-stats` confirms `MAX THREADS = 1024` across every
+  pipeline in the library. End-to-end Inkling 2 numbers are in
+  [inkling2.md § Prefill expert tiles, relative bias fusion, and chunk attention](inkling2.md#prefill-expert-tiles-relative-bias-fusion-and-chunk-attention-2026-11-28).

@@ -160,8 +160,11 @@ kernel void nu_convolution_history(device float * history [[buffer(0)]],
 // `dynamic[row][head][lag]` over the same window (lag 0 the current input;
 // a channel's head is c / (channels / heads)), and `root` = √(taps + 1), or
 // √(2·taps + 1) with dynamic taps. Reads `history` as the pre-chunk inputs
-// and leaves it: `nu_convolution_history` advances it. One thread per
-// (row, channel).
+// and leaves it: `nu_convolution_history` advances it. 2-D grid
+// `(ceil(channels / 256), ceil(rows / 16))`: each thread owns one channel
+// across up to 16 consecutive rows, holding the 4 static weights and 3-tap
+// sliding window in registers when `taps == 4` (4× fewer input loads, 16×
+// fewer weight loads, bit-identical summation order).
 struct ShortConvParams { uint channels; uint taps; uint rows; uint stride; uint out_stride; uint heads; uint dyn_stride; float root; };
 template <bool DYN>
 kernel void nu_short_convolution_t(device const float * history [[buffer(0)]],
@@ -170,23 +173,59 @@ kernel void nu_short_convolution_t(device const float * history [[buffer(0)]],
                                    device float * output [[buffer(3)]],
                                    device const float * dynamic [[buffer(4)]],
                                    constant ShortConvParams & p [[buffer(7)]],
-                                   uint index [[thread_position_in_grid]]) {
-    if (index >= p.rows * p.channels) return;
-    const uint t = index / p.channels, c = index % p.channels, taps = p.taps;
-    const float x = input[ulong(t) * p.stride + c];
-    float conv = x * weights[c * taps + taps - 1];
-    for (uint tap = 0; tap + 1 < taps; ++tap) conv += nu_conv_input(history, input, c, int(t) - int(taps - 1) + int(tap), taps, p.stride) * weights[c * taps + tap];
-    float sum = x + conv;
-    if constexpr (DYN) {
-        device const float * d = dynamic + ulong(t) * p.dyn_stride + (c / (p.channels / p.heads)) * taps;
-        float extra = x * d[0];
-        for (uint lag = 1; lag < taps; ++lag) extra += nu_conv_input(history, input, c, int(t) - int(lag), taps, p.stride) * d[lag];
-        sum += extra;
+                                   uint2 gid [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    const uint c = gid.x * 256u + tid;
+    if (c >= p.channels) return;
+    const uint t0 = gid.y * 16u;
+    const uint t_end = min(t0 + 16u, p.rows);
+    const uint taps = p.taps;
+    if (taps == 4u) {
+        device const float * wc = weights + ulong(c) * 4u;
+        const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+        float h0 = nu_conv_input(history, input, c, int(t0) - 3, 4u, p.stride);
+        float h1 = nu_conv_input(history, input, c, int(t0) - 2, 4u, p.stride);
+        float h2 = nu_conv_input(history, input, c, int(t0) - 1, 4u, p.stride);
+        const uint head_off = DYN ? (c / (p.channels / p.heads)) * 4u : 0u;
+        for (uint t = t0; t < t_end; ++t) {
+            const float x = input[ulong(t) * p.stride + c];
+            float conv = x * w3;
+            conv += h0 * w0;
+            conv += h1 * w1;
+            conv += h2 * w2;
+            float sum = x + conv;
+            if constexpr (DYN) {
+                device const float * d = dynamic + ulong(t) * p.dyn_stride + head_off;
+                float extra = x * d[0];
+                extra += h2 * d[1];
+                extra += h1 * d[2];
+                extra += h0 * d[3];
+                sum += extra;
+            }
+            output[ulong(t) * p.out_stride + c] = sum / p.root;
+            h0 = h1;
+            h1 = h2;
+            h2 = x;
+        }
+        return;
     }
-    output[ulong(t) * p.out_stride + c] = sum / p.root;
+    const uint head_off = DYN ? (c / (p.channels / p.heads)) * taps : 0u;
+    for (uint t = t0; t < t_end; ++t) {
+        const float x = input[ulong(t) * p.stride + c];
+        float conv = x * weights[ulong(c) * taps + taps - 1u];
+        for (uint tap = 0; tap + 1u < taps; ++tap) conv += nu_conv_input(history, input, c, int(t) - int(taps - 1u) + int(tap), taps, p.stride) * weights[ulong(c) * taps + tap];
+        float sum = x + conv;
+        if constexpr (DYN) {
+            device const float * d = dynamic + ulong(t) * p.dyn_stride + head_off;
+            float extra = x * d[0];
+            for (uint lag = 1u; lag < taps; ++lag) extra += nu_conv_input(history, input, c, int(t) - int(lag), taps, p.stride) * d[lag];
+            sum += extra;
+        }
+        output[ulong(t) * p.out_stride + c] = sum / p.root;
+    }
 }
-template [[host_name("nu_short_convolution")]] kernel void nu_short_convolution_t<false>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint);
-template [[host_name("nu_short_convolution_dynamic")]] kernel void nu_short_convolution_t<true>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint);
+template [[host_name("nu_short_convolution")]] kernel void nu_short_convolution_t<false>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint2, uint);
+template [[host_name("nu_short_convolution_dynamic")]] kernel void nu_short_convolution_t<true>(device const float *, device const float *, device const float *, device float *, device const float *, constant ShortConvParams &, uint2, uint);
 
 // Single-token fused K/V post-projection: shortConvolution + in-place history
 // shift + l2Clip (K) / unweighted rmsNorm (V) + direct store to F32 or F16

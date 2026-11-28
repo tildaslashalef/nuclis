@@ -161,18 +161,19 @@ inline void nu_tile_iq4_nl(device const uchar * b, uint first, thread float4 * q
     else { q[0] = nu_iq4_low(w0); q[1] = nu_iq4_low(w1); q[2] = nu_iq4_low(w2); q[3] = nu_iq4_low(w3); }
     for (uint i = 0; i < 4; ++i) q[i] = d * q[i];
 }
-// NVFP4 segment: sub-block first/16, its scale byte and two code words, in
-// the generic decoder's expression. A product has at most six significant
-// bits and is at least 2⁻¹⁰, so the half tile holds it exactly.
+// NVFP4 segment: sub-block first/16, its scale byte and two code words, using
+// `nu_e2m1_bits` + `nu_ue4m3_scaled` (exact match with `nu_dequant_nvfp4`
+// before half rounding, no table lookups). A product has at most six
+// significant bits and is at least 2⁻¹⁰, so the half tile holds it exactly.
 inline void nu_tile_nvfp4(device const uchar * b, uint first, thread float4 * q) {
     uint s = first / 16;
-    float d = nu_ue4m3(b[s]);
+    float d = nu_ue4m3_scaled(b[s]);
     device const uint * words = (device const uint *)(b + 4 + 8 * s);
     uint2 w = uint2(words[0], words[1]);
-    for (uint i = 0; i < 4; ++i) {
-        uchar4 n = as_type<uchar4>(i < 2 ? (w[i] & 0x0f0f0f0fu) : ((w[i - 2] >> 4) & 0x0f0f0f0fu));
-        q[i] = float4(nu_e2m1_values[n.x] * d, nu_e2m1_values[n.y] * d, nu_e2m1_values[n.z] * d, nu_e2m1_values[n.w] * d);
-    }
+    q[0] = nu_e2m1_bits(w.x) * d;
+    q[1] = nu_e2m1_bits(w.y) * d;
+    q[2] = nu_e2m1_bits(w.x >> 4) * d;
+    q[3] = nu_e2m1_bits(w.y >> 4) * d;
 }
 // PQ2_0 segment: four bytes at 2 + first/4 (two-byte aligned), each four
 // consecutive codes; PTQ1_0 segment: digit first/16 of the 16-byte run for
@@ -560,28 +561,242 @@ kernel void nu_matmul_frag_t(device const uchar * weights [[buffer(0)]],
     nu_matmul_frag_body<ENC, RB, TA, TB>(weights, input, output, p, row0, token0, partials, tid, sg);
 }
 // Gathered expert matmul over the row lists of `nu_expert_lists`: threadgroup
-// `group` serves tile `group / row_tiles` of the list (exiting past the tile
-// count) and row tile `group % row_tiles` of that tile's expert, whose bytes
-// start at expert · rows · stride.
-struct MatmulExpertsParams { uint columns, encoding, stride, rows, in_stride, out_stride, row_tiles, experts, in_group, tiles_at, rows_at; };
-template <uint ENC, uint TR, typename TW, typename TX>
+// `group` serves tile `group / row_tiles` of the tile table at `tiles_at`
+// (exiting past `lists[count_at]`) and row tile `group % row_tiles` of that
+// tile's expert, whose bytes start at expert · rows · stride.
+// Specialized half tiles use `TK = 32` with row-major `xt[TT][32]` (`half4`
+// coalesced staging + hardware transpose on `simdgroup_load`), cutting TG
+// memory to 8 KB for 64×64 / 64×32 (4 TGs/core) and 5 KB for 64×16; the
+// generic F32 32×32 tile uses `TK = 64`.
+// `flags`:
+//   bit 0: contiguous expert-order output at `first + j` (direct simdgroup_store
+//          when `valid == TT && row0 + TR <= rows`, else staged coalesced store).
+//   bit 1: contiguous expert-order F16 (`half`) input at `first + r` (no gather).
+//   bit 2: output buffer & out_stride are 16-byte aligned for float4 stores.
+struct MatmulExpertsParams { uint columns, encoding, stride, rows, in_stride, out_stride, row_tiles, experts, in_group, count_at, tiles_at, rows_at, flags; };
+template <uint ENC, uint TR, uint TT, uint TK, typename TW, typename TX>
 kernel void nu_matmul_experts_t(device const uchar * weights [[buffer(0)]],
-                                device const float * input [[buffer(1)]],
+                                device const uchar * input_raw [[buffer(1)]],
                                 device float * output [[buffer(2)]],
                                 device const uint * lists [[buffer(3)]],
                                 constant MatmulExpertsParams & p [[buffer(7)]],
                                 uint group [[threadgroup_position_in_grid]],
                                 uint tid [[thread_position_in_threadgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup TW tile[TR * 64];
-    threadgroup TX xt[64 * 32];
+    constexpr uint KS = (TK == 32u) ? 40u : TK;
+    constexpr uint TILE_BYTES = TR * KS * sizeof(TW);
+    constexpr uint XT_BYTES = TT * KS * sizeof(TX);
+    constexpr uint STAGE_ROWS = (TT > 32u) ? 32u : TT;
+    constexpr uint EPILOGUE_BYTES = STAGE_ROWS * TR * sizeof(float);
+    constexpr uint SMEM_BYTES = (TILE_BYTES + XT_BYTES) >= EPILOGUE_BYTES ? (TILE_BYTES + XT_BYTES) : EPILOGUE_BYTES;
+    threadgroup float4 smem[SMEM_BYTES / 16u];
+    threadgroup TW * tile = (threadgroup TW *)smem;
+    threadgroup TX * xt = (threadgroup TX *)((threadgroup uchar *)smem + TILE_BYTES);
     const uint index = group / p.row_tiles;
-    if (index >= lists[0]) return;
-    device const uint * tile_entry = lists + p.tiles_at + 3 * index;
-    const uint expert = min(tile_entry[0], p.experts - 1);
-    MatmulParams shape = { p.columns, p.encoding, p.stride, p.rows, 32, p.in_stride, p.out_stride, p.row_tiles };
-    nu_matmul_body<ENC, TR, 32, TW, TX, true, true>(weights + ulong(expert) * ulong(p.rows) * ulong(p.stride), input, output, shape,
-                                                    (group % p.row_tiles) * TR, 0, lists + p.rows_at + tile_entry[1], tile_entry[2], p.in_group, tile, xt, tid, sg);
+    if (index >= lists[p.count_at]) return;
+    device const uint * tile_entry = lists + p.tiles_at + 3u * index;
+    const uint expert = min(tile_entry[0], p.experts - 1u);
+    const uint first = tile_entry[1];
+    const uint valid = tile_entry[2];
+    const uint row0 = (group % p.row_tiles) * TR;
+    device const uchar * wbase = weights + ulong(expert) * ulong(p.rows) * ulong(p.stride);
+    device const uint * row_list = lists + p.rows_at + first;
+    const bool contiguous_out = (p.flags & 1u) != 0u;
+    const bool half_in = (p.flags & 2u) != 0u;
+    const bool out_vec4 = (p.flags & 4u) != 0u && (row0 + TR <= p.rows);
+
+    constexpr bool TWO_SG = (TK == 32u && TT <= 32u);
+    constexpr uint RI = TR / 16u, RJ = TWO_SG ? (TT / 8u) : (TT / 16u);
+    const uint sub_row = TWO_SG ? (sg * (TR / 2u)) : ((sg & 1u) * (TR / 2u));
+    const uint sub_token = TWO_SG ? 0u : ((sg >> 1) * (TT / 2u));
+    simdgroup_float8x8 acc[RI][RJ];
+    for (uint i = 0; i < RI; ++i) for (uint j = 0; j < RJ; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+    device const float * input_f = (device const float *)input_raw;
+    device const half * input_h = (device const half *)input_raw;
+
+    if constexpr (TK == 32u && TT == 64u) {
+        // TR == 64, TT == 64, 128 threads (4 SGs): 1 weight segment/thread, 1 activation row/thread.
+        const uint wr = tid >> 1, wseg = tid & 1u;
+        device const uchar * wrow = wbase + ulong(min(row0 + wr, p.rows - 1u)) * p.stride;
+        const bool st_ok = wr < valid;
+        const uint st_src = st_ok ? (half_in ? (first + wr) : (row_list[wr] / p.in_group)) : 0u;
+        for (uint k0 = 0; k0 < p.columns; k0 += 32u) {
+            float4 q[4];
+            nu_tile_segment<ENC>(wrow, p.encoding, (k0 >> 4) + wseg, q);
+            threadgroup vec<TW, 4> * slot = (threadgroup vec<TW, 4> *)(tile + wr * KS + wseg * 16u);
+            slot[0] = vec<TW, 4>(q[0]); slot[1] = vec<TW, 4>(q[1]); slot[2] = vec<TW, 4>(q[2]); slot[3] = vec<TW, 4>(q[3]);
+            threadgroup vec<TX, 4> * dst_x = (threadgroup vec<TX, 4> *)(xt + wr * KS + wseg * 16u);
+            if (half_in) {
+                device const half4 * xh = (device const half4 *)(input_h + ulong(st_src) * p.in_stride + k0 + wseg * 16u);
+                for (uint c = 0; c < 4u; ++c) dst_x[c] = st_ok ? vec<TX, 4>(xh[c]) : vec<TX, 4>(0.0f);
+            } else {
+                device const float4 * xf = (device const float4 *)(input_f + ulong(st_src) * p.in_stride + k0 + wseg * 16u);
+                for (uint c = 0; c < 4u; ++c) dst_x[c] = st_ok ? vec<TX, 4>(xf[c]) : vec<TX, 4>(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint k8 = 0; k8 < 32u; k8 += 8u) {
+                simdgroup_matrix<TW, 8, 8> a[RI];
+                for (uint i = 0; i < RI; ++i) simdgroup_load(a[i], tile + (sub_row + 8u * i) * KS + k8, KS);
+                for (uint j = 0; j < RJ; ++j) {
+                    simdgroup_matrix<TX, 8, 8> b;
+                    simdgroup_load(b, xt + (sub_token + 8u * j) * KS + k8, KS, ulong2(0, 0), true);
+                    for (uint i = 0; i < RI; ++i) simdgroup_multiply_accumulate(acc[i][j], a[i], b, acc[i][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if constexpr (TK == 32u) {
+        // TR == 64, TT == 32 or 16, 64 threads (2 SGs): each SG covers all TT
+        // tokens (acc[4][4] = 2.0 MMAs/load for TT=32, acc[4][2] = 1.33 for TT=16).
+        const uint wr0 = tid >> 1, wseg = tid & 1u;
+        device const uchar * wrow0 = wbase + ulong(min(row0 + wr0, p.rows - 1u)) * p.stride;
+        device const uchar * wrow1 = wbase + ulong(min(row0 + wr0 + 32u, p.rows - 1u)) * p.stride;
+        const uint st_r = (TT == 32u) ? (tid >> 1) : (tid >> 2);
+        const uint st_col = (TT == 32u) ? ((tid & 1u) * 16u) : ((tid & 3u) * 8u);
+        constexpr uint ST_VECS = (TT == 32u) ? 4u : 2u;
+        const bool st_ok = st_r < valid;
+        const uint st_src = st_ok ? (half_in ? (first + st_r) : (row_list[st_r] / p.in_group)) : 0u;
+        for (uint k0 = 0; k0 < p.columns; k0 += 32u) {
+            float4 q0[4], q1[4];
+            nu_tile_segment<ENC>(wrow0, p.encoding, (k0 >> 4) + wseg, q0);
+            nu_tile_segment<ENC>(wrow1, p.encoding, (k0 >> 4) + wseg, q1);
+            threadgroup vec<TW, 4> * slot0 = (threadgroup vec<TW, 4> *)(tile + wr0 * KS + wseg * 16u);
+            threadgroup vec<TW, 4> * slot1 = (threadgroup vec<TW, 4> *)(tile + (wr0 + 32u) * KS + wseg * 16u);
+            slot0[0] = vec<TW, 4>(q0[0]); slot0[1] = vec<TW, 4>(q0[1]); slot0[2] = vec<TW, 4>(q0[2]); slot0[3] = vec<TW, 4>(q0[3]);
+            slot1[0] = vec<TW, 4>(q1[0]); slot1[1] = vec<TW, 4>(q1[1]); slot1[2] = vec<TW, 4>(q1[2]); slot1[3] = vec<TW, 4>(q1[3]);
+            threadgroup vec<TX, 4> * dst_x = (threadgroup vec<TX, 4> *)(xt + st_r * KS + st_col);
+            if (half_in) {
+                device const half4 * xh = (device const half4 *)(input_h + ulong(st_src) * p.in_stride + k0 + st_col);
+                for (uint c = 0; c < ST_VECS; ++c) dst_x[c] = st_ok ? vec<TX, 4>(xh[c]) : vec<TX, 4>(0.0f);
+            } else {
+                device const float4 * xf = (device const float4 *)(input_f + ulong(st_src) * p.in_stride + k0 + st_col);
+                for (uint c = 0; c < ST_VECS; ++c) dst_x[c] = st_ok ? vec<TX, 4>(xf[c]) : vec<TX, 4>(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint k8 = 0; k8 < 32u; k8 += 8u) {
+                simdgroup_matrix<TW, 8, 8> a[RI];
+                for (uint i = 0; i < RI; ++i) simdgroup_load(a[i], tile + (sub_row + 8u * i) * KS + k8, KS);
+                for (uint j = 0; j < RJ; ++j) {
+                    simdgroup_matrix<TX, 8, 8> b;
+                    simdgroup_load(b, xt + (8u * j) * KS + k8, KS, ulong2(0, 0), true);
+                    for (uint i = 0; i < RI; ++i) simdgroup_multiply_accumulate(acc[i][j], a[i], b, acc[i][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        // Generic F32 32×32 tile with TK = 64.
+        const uint r = tid >> 2, seg = tid & 3u;
+        device const uchar * wrow = wbase + ulong(min(row0 + r, p.rows - 1u)) * p.stride;
+        const bool st_ok = r < valid;
+        const uint st_src = st_ok ? (row_list[r] / p.in_group) : 0u;
+        for (uint k0 = 0; k0 < p.columns; k0 += 64u) {
+            float4 q[4];
+            nu_tile_segment<ENC>(wrow, p.encoding, (k0 >> 4) + seg, q);
+            threadgroup vec<TW, 4> * slot = (threadgroup vec<TW, 4> *)(tile + r * 64u + seg * 16u);
+            for (uint c = 0; c < 4u; ++c) slot[c] = vec<TW, 4>(q[c]);
+            device const float4 * xf = (device const float4 *)(input_f + ulong(st_src) * p.in_stride + k0 + seg * 16u);
+            threadgroup vec<TX, 4> * dst_x = (threadgroup vec<TX, 4> *)(xt + r * 64u + seg * 16u);
+            for (uint c = 0; c < 4u; ++c) dst_x[c] = st_ok ? vec<TX, 4>(xf[c]) : vec<TX, 4>(0.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k8 = 0; k8 < 64u; k8 += 8u) {
+                simdgroup_matrix<TW, 8, 8> a[RI];
+                simdgroup_matrix<TX, 8, 8> b[RJ];
+                for (uint i = 0; i < RI; ++i) simdgroup_load(a[i], tile + (sub_row + 8u * i) * 64u + k8, 64u);
+                for (uint j = 0; j < RJ; ++j) simdgroup_load(b[j], xt + (sub_token + 8u * j) * 64u + k8, 64u, ulong2(0, 0), true);
+                for (uint i = 0; i < RI; ++i) for (uint j = 0; j < RJ; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (contiguous_out && valid == TT && row0 + TR <= p.rows) {
+        for (uint i = 0; i < RI; ++i)
+            for (uint j = 0; j < RJ; ++j)
+                simdgroup_store(acc[i][j], output + ulong(first + sub_token + 8u * j) * p.out_stride + row0 + sub_row + 8u * i, p.out_stride, ulong2(0, 0), true);
+        return;
+    }
+
+    threadgroup float * staged = (threadgroup float *)smem; // [STAGE_ROWS][TR]
+    if constexpr (TT == 64u) {
+        const uint r = tid >> 2, c0 = (tid & 3u) * (TR / 4u);
+        for (uint pass = 0; pass < 2u; ++pass) {
+            const uint tbase = pass * 32u;
+            if (tbase >= valid) break;
+            if ((sg >> 1) == pass) {
+                for (uint i = 0; i < RI; ++i) for (uint j = 0; j < RJ; ++j)
+                    simdgroup_store(acc[i][j], staged + (8u * j) * TR + sub_row + 8u * i, TR, ulong2(0, 0), true);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint j = tbase + r;
+            if (j < valid) {
+                const uint dst_row = contiguous_out ? (first + j) : row_list[j];
+                device float * out = output + ulong(dst_row) * p.out_stride + row0 + c0;
+                threadgroup const float * src = staged + r * TR + c0;
+                if (out_vec4) {
+                    device float4 * o4 = (device float4 *)out;
+                    threadgroup const float4 * s4 = (threadgroup const float4 *)src;
+                    for (uint k = 0; k < TR / 16u; ++k) o4[k] = s4[k];
+                } else {
+                    for (uint c = 0; c < TR / 4u; ++c) if (row0 + c0 + c < p.rows) out[c] = src[c];
+                }
+            }
+            if (pass == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    for (uint i = 0; i < RI; ++i) for (uint j = 0; j < RJ; ++j)
+        simdgroup_store(acc[i][j], staged + (sub_token + 8u * j) * TR + sub_row + 8u * i, TR, ulong2(0, 0), true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if constexpr (TWO_SG && TT == 32u) {
+        const uint j = tid >> 1, c0 = (tid & 1u) * (TR / 2u);
+        if (j < valid) {
+            const uint dst_row = contiguous_out ? (first + j) : row_list[j];
+            device float * out = output + ulong(dst_row) * p.out_stride + row0 + c0;
+            threadgroup const float * src = staged + j * TR + c0;
+            if (out_vec4) {
+                device float4 * o4 = (device float4 *)out;
+                threadgroup const float4 * s4 = (threadgroup const float4 *)src;
+                for (uint k = 0; k < TR / 8u; ++k) o4[k] = s4[k];
+            } else {
+                for (uint c = 0; c < TR / 2u; ++c) if (row0 + c0 + c < p.rows) out[c] = src[c];
+            }
+        }
+    } else if constexpr (TT == 32u) {
+        const uint j = tid >> 2, c0 = (tid & 3u) * (TR / 4u);
+        if (j < valid) {
+            const uint dst_row = contiguous_out ? (first + j) : row_list[j];
+            device float * out = output + ulong(dst_row) * p.out_stride + row0 + c0;
+            threadgroup const float * src = staged + j * TR + c0;
+            if (out_vec4) {
+                device float4 * o4 = (device float4 *)out;
+                threadgroup const float4 * s4 = (threadgroup const float4 *)src;
+                for (uint k = 0; k < TR / 16u; ++k) o4[k] = s4[k];
+            } else {
+                for (uint c = 0; c < TR / 4u; ++c) if (row0 + c0 + c < p.rows) out[c] = src[c];
+            }
+        }
+    } else {
+        // TWO_SG && TT == 16 (64 threads): 4 threads per row, TR/4 floats each.
+        const uint j = tid >> 2, c0 = (tid & 3u) * (TR / 4u);
+        if (j < valid) {
+            const uint dst_row = contiguous_out ? (first + j) : row_list[j];
+            device float * out = output + ulong(dst_row) * p.out_stride + row0 + c0;
+            threadgroup const float * src = staged + j * TR + c0;
+            if (out_vec4) {
+                device float4 * o4 = (device float4 *)out;
+                threadgroup const float4 * s4 = (threadgroup const float4 *)src;
+                for (uint k = 0; k < TR / 16u; ++k) o4[k] = s4[k];
+            } else {
+                for (uint c = 0; c < TR / 4u; ++c) if (row0 + c0 + c < p.rows) out[c] = src[c];
+            }
+        }
+    }
 }
 // Host-visible instantiations; names must match `Kernel` (kernels.zig) and
 // tile shapes `matmulGeometry` (ops/matmul.zig). The generic tile keeps F32 operands
@@ -673,15 +888,24 @@ template [[host_name("nu_matmul_iq2_s_f2")]] kernel void nu_matmul_frag_t<22, 2,
 template [[host_name("nu_matmul_iq1_m_f2")]] kernel void nu_matmul_frag_t<29, 2, half, float>(NU_MATMUL_ARGS);
 // Q8_0's tile is called by name (the DFlash2 drafter), never routed by `matmul`.
 template [[host_name("nu_matmul_q8_0_f2")]] kernel void nu_matmul_frag_t<8, 2, half, float>(NU_MATMUL_ARGS);
-// Gathered expert tiles: 64 rows × 32 slot rows with half operands for Q4_0,
-// Q5_0, Q5_1, Q8_0, and NVFP4 (an expert averages k · chunk / experts slot rows per chunk,
-// 16 on the 26B-A4B at 256 tokens, so one token tile covers most experts), and
-// the generic F32 32 × 32 tile for every other encoding or alignment.
-#define NU_MATMUL_EXPERTS_ARGS device const uchar *, device const float *, device float *, device const uint *, constant MatmulExpertsParams &, uint, uint, uint
-template [[host_name("nu_matmul_experts")]] kernel void nu_matmul_experts_t<NU_TILE_GENERIC, 32, float, float>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q4_0")]] kernel void nu_matmul_experts_t<2, 64, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_0")]] kernel void nu_matmul_experts_t<6, 64, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_1")]] kernel void nu_matmul_experts_t<7, 64, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_nvfp4")]] kernel void nu_matmul_experts_t<40, 64, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q8_0")]] kernel void nu_matmul_experts_t<8, 64, half, half>(NU_MATMUL_EXPERTS_ARGS);
+// Gathered expert tiles: 64×64, 64×32, and 64×16 half tiles for Q4_0, Q5_0,
+// Q5_1, Q8_0, and NVFP4, plus the generic F32 32×32 tile for every other
+// encoding or alignment.
+#define NU_MATMUL_EXPERTS_ARGS device const uchar *, device const uchar *, device float *, device const uint *, constant MatmulExpertsParams &, uint, uint, uint
+template [[host_name("nu_matmul_experts")]] kernel void nu_matmul_experts_t<NU_TILE_GENERIC, 32, 32, 64, float, float>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q4_0")]] kernel void nu_matmul_experts_t<2, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_0")]] kernel void nu_matmul_experts_t<6, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_1")]] kernel void nu_matmul_experts_t<7, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_nvfp4")]] kernel void nu_matmul_experts_t<40, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q8_0")]] kernel void nu_matmul_experts_t<8, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q4_0_64")]] kernel void nu_matmul_experts_t<2, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_0_64")]] kernel void nu_matmul_experts_t<6, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_1_64")]] kernel void nu_matmul_experts_t<7, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_nvfp4_64")]] kernel void nu_matmul_experts_t<40, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q8_0_64")]] kernel void nu_matmul_experts_t<8, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q4_0_16")]] kernel void nu_matmul_experts_t<2, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_0_16")]] kernel void nu_matmul_experts_t<6, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_1_16")]] kernel void nu_matmul_experts_t<7, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_nvfp4_16")]] kernel void nu_matmul_experts_t<40, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q8_0_16")]] kernel void nu_matmul_experts_t<8, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 

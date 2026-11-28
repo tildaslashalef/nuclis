@@ -19,6 +19,10 @@ pub const AttentionParams = extern struct { query_heads: u32, kv_heads: u32, key
 /// the scaled score of the key `d` rows before the row's own; keys `extent`
 /// or more rows back take none.
 pub const Bias = struct { table: Buffer, extent: usize };
+/// Fused distance bias from per-(row, head) relative vectors `relative`
+/// (`[row][query head][16]` F32, rows `rel_stride` floats apart) dotted with
+/// `weights` (`[extent][16]` F32): avoids materializing `[row][head][extent]`.
+pub const RelativeBias = struct { relative: Buffer, weights: Buffer, extent: usize, rel_stride: usize };
 /// `precision` is how `keys`/`values` are stored; queries, scores,
 /// and the output are always F32. This three-pass path reads F32 or
 /// F16; `attentionDecode` also reads Q8_0. `bias` and `sinks` (F32
@@ -156,7 +160,7 @@ pub fn attentionVerifyPartials(rows: usize, query_heads: usize, value_width: usi
 /// A window as in `attentionChunk`; no span. The bias and sinks as in
 /// `attentionDecode`, one table row per query row.
 pub fn attentionVerify(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, partials: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.count > verify_max_rows or s.span.end != 0 or s.key_width > 512) return error.InvalidShape;
+    if (s.count > verify_max_rows or s.span.end != 0 or s.key_width > 512 or s.rel_bias != null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, 4);
     const visible = s.position + s.count;
     const splits = attentionDecodeSplits(visible);
@@ -270,7 +274,7 @@ pub const Span = struct { begin: usize = 0, end: usize = 0 };
 /// no `q8_0` cache: the caller expands it to F16 first (`unpackQ8`).
 /// `bias` and `sinks` as in `AttentionShape`, one row per chunk row; the
 /// register-reuse body takes neither.
-pub const AttentionChunkShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, position: usize, count: usize, q_stride: usize, out_stride: usize, scale: f32, precision: Precision = .f32, window: usize = 0, span: Span = .{}, bias: ?Bias = null, sinks: ?Buffer = null };
+pub const AttentionChunkShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, position: usize, count: usize, q_stride: usize, out_stride: usize, scale: f32, precision: Precision = .f32, window: usize = 0, span: Span = .{}, bias: ?Bias = null, rel_bias: ?RelativeBias = null, sinks: ?Buffer = null };
 /// The most rows one chunk dispatch covers: a projector's whole patch
 /// set (10,080 for Gemma 4's largest image) runs as one span.
 pub const max_chunk_rows = 16384;
@@ -285,7 +289,7 @@ pub fn attentionChunkRows(count: usize) usize {
 /// (up to 512) take one threadgroup per 256 columns. Counts at or below
 /// `attention_reuse_max_rows` take the register-reuse body instead.
 pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.rel_bias != null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
     const p = attentionChunkParams(s);
     const tiles = @divCeil(s.count, 32);
@@ -311,7 +315,7 @@ pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buf
 pub fn attentionChunkReuse(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
     if (s.precision == .q8_0) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
-    if (s.span.end != 0 or s.bias != null or s.sinks != null) return error.InvalidShape;
+    if (s.span.end != 0 or s.bias != null or s.rel_bias != null or s.sinks != null) return error.InvalidShape;
     const p = attentionChunkParams(s);
     const tiles = @divCeil(s.count, 32);
     const value_splits = (s.value_width + 255) / 256;
@@ -329,7 +333,7 @@ fn chunkProfile(s: AttentionChunkShape) Shape {
 /// (docs/benchmarks/record/metal-backend.md § Gemma 4's global-layer
 /// chunk attention, measured).
 pub const materialized_min_rows = 16;
-pub const ChunkStripParams = extern struct { query_heads: u32, kv_heads: u32, key_width: u32, value_width: u32, position: u32, count: u32, q_stride: u32, out_stride: u32, scale: f32, tile0: u32, tiles: u32, row_stride: u32, window: u32, bias_extent: u32 = 0 };
+pub const ChunkStripParams = extern struct { query_heads: u32, kv_heads: u32, key_width: u32, value_width: u32, position: u32, count: u32, q_stride: u32, out_stride: u32, scale: f32, tile0: u32, tiles: u32, row_stride: u32, window: u32, bias_extent: u32 = 0, rel_stride: u32 = 0 };
 /// Floats of scratch `attentionChunkMaterialized` needs to run `tiles`
 /// 32-row tiles at once whose rows see at most `keys` keys: the strips and
 /// one (max, 1 / sum) pair per strip row.
@@ -374,10 +378,29 @@ pub fn attentionChunkMaterialized(self: *Backend, keys: Buffer, values: Buffer, 
         var tiles: usize = 1;
         while (tile0 + tiles < tile_count and attentionChunkStripFloats(s.query_heads, tiles + 1, stripKeys(s, tile0 + tiles + 1)) <= capacity) tiles += 1;
         const row_stride = std.mem.alignForward(usize, stripKeys(s, tile0 + tiles), 32);
-        const p: ChunkStripParams = .{ .query_heads = @intCast(s.query_heads), .kv_heads = @intCast(s.kv_heads), .key_width = @intCast(s.key_width), .value_width = @intCast(s.value_width), .position = @intCast(s.position), .count = @intCast(s.count), .q_stride = @intCast(s.q_stride), .out_stride = @intCast(s.out_stride), .scale = s.scale, .tile0 = @intCast(tile0), .tiles = @intCast(tiles), .row_stride = @intCast(row_stride), .window = @intCast(s.window), .bias_extent = biasExtent(s.bias) };
+        const p: ChunkStripParams = .{
+            .query_heads = @intCast(s.query_heads),
+            .kv_heads = @intCast(s.kv_heads),
+            .key_width = @intCast(s.key_width),
+            .value_width = @intCast(s.value_width),
+            .position = @intCast(s.position),
+            .count = @intCast(s.count),
+            .q_stride = @intCast(s.q_stride),
+            .out_stride = @intCast(s.out_stride),
+            .scale = s.scale,
+            .tile0 = @intCast(tile0),
+            .tiles = @intCast(tiles),
+            .row_stride = @intCast(row_stride),
+            .window = @intCast(s.window),
+            .bias_extent = if (s.rel_bias) |r| @intCast(r.extent) else biasExtent(s.bias),
+            .rel_stride = if (s.rel_bias) |r| @intCast(r.rel_stride) else 0,
+        };
         const n: u32 = @intCast(tiles);
-        const blocks: u32 = @intCast(s.query_heads * row_stride / 32);
-        if (s.bias) |x|
+        const k_tile: usize = if (half and s.rel_bias != null) 128 else 32;
+        const blocks: u32 = @intCast(s.query_heads * @divCeil(row_stride, k_tile));
+        if (s.rel_bias) |r|
+            try self.dispatch2(if (half) .chunk_scores_h_rel else .chunk_scores_rel, &.{ queries, keys, scratch, r.relative, r.weights }, p, n, blocks, 128)
+        else if (s.bias) |x|
             try self.dispatch2(if (half) .chunk_scores_h_biased else .chunk_scores_biased, &.{ queries, keys, scratch, x.table }, p, n, blocks, 128)
         else
             try self.dispatch2(if (half) .chunk_scores_h else .chunk_scores, &.{ queries, keys, scratch }, p, n, blocks, 128);
@@ -385,7 +408,9 @@ pub fn attentionChunkMaterialized(self: *Backend, keys: Buffer, values: Buffer, 
             try self.dispatch2(.chunk_stats_sink, &.{ scratch, x }, p, n, @intCast(s.query_heads), 256)
         else
             try self.dispatch2(.chunk_stats, &.{scratch}, p, n, @intCast(s.query_heads), 256);
-        try self.dispatch2(if (half) .chunk_values_h else .chunk_values, &.{ scratch, values, output }, p, n, @intCast(s.query_heads * @divCeil(s.value_width, 32)), 128);
+        const v_fast = half and s.value_width == 128 and !self.generic_only;
+        const v_cols: usize = if (v_fast) 128 else 32;
+        try self.dispatch2(if (v_fast) .chunk_values_h_128 else if (half) .chunk_values_h else .chunk_values, &.{ scratch, values, output }, p, n, @intCast(s.query_heads * @divCeil(s.value_width, v_cols)), 128);
         tile0 += tiles;
     }
 }
@@ -411,8 +436,14 @@ fn checkAttentionChunk(s: AttentionChunkShape, keys: Buffer, values: Buffer, que
     if (s.count == 0 or s.count > max_chunk_rows or s.position > max_capacity - s.count) return error.InvalidShape;
     if (s.span.begin > s.span.end or s.span.end > s.count) return error.InvalidShape;
     if (s.q_stride < s.query_heads * s.key_width or s.out_stride < s.query_heads * s.value_width) return error.InvalidShape;
-    if ((s.bias != null or s.sinks != null) and s.span.end != 0) return error.InvalidShape;
+    if ((s.bias != null or s.rel_bias != null or s.sinks != null) and s.span.end != 0) return error.InvalidShape;
+    if (s.bias != null and s.rel_bias != null) return error.InvalidShape;
     try checkModes(s.bias, s.sinks, s.count, s.query_heads);
+    if (s.rel_bias) |r| {
+        if (r.extent == 0 or r.extent > max_capacity or r.rel_stride < s.query_heads * 16 or r.rel_stride % 4 != 0) return error.InvalidShape;
+        if (r.relative.offset % 16 != 0 or r.weights.offset % 16 != 0) return error.InvalidShape;
+        if (r.relative.len < ((s.count - 1) * r.rel_stride + s.query_heads * 16) * 4 or r.weights.len < r.extent * 16 * 4) return error.InvalidShape;
+    }
     const total = s.position + s.count;
     const rows = attentionChunkRows(s.count);
     try checkCache(s.precision, keys, values, total * s.kv_heads, s.key_width, s.value_width);

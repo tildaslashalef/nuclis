@@ -188,8 +188,8 @@ fn dispatch(b: *Backend, case: Case, cache: Cache, queries: Buffer, out: Buffer,
 }
 
 fn bound(case: Case, cache: Cache, expected: f32) f32 {
-    // The row-split body multiplies half queries and probabilities.
-    if (case.body == .chunk and cache.precision == .f16) return 2e-3;
+    // The half chunk and materialized bodies multiply half operands.
+    if ((case.body == .chunk or case.body == .materialized) and cache.precision == .f16) return 2e-3;
     return 2e-5 * @max(1, @abs(expected));
 }
 
@@ -268,6 +268,39 @@ fn runCase(alloc: std.mem.Allocator, b: *Backend, random: std.Random, case: Case
             worst[@backingInt(case.body)].observe(@abs(a - e));
             if (!(@abs(a - e) <= bound(case, cache, e))) {
                 std.debug.print("attention modes, {s} {s}: got {d} want {d} (geometry {d}/{d}/{d}, total {d}, count {d}, window {d}, extent {d}, bias {}, sink {}, prescaled {}, row {d})\n", .{ @tagName(case.body), @tagName(case.precision), a, e, g.qh, g.kvh, g.hd, case.total, case.count, case.window, case.extent, case.modes.bias, case.modes.sink, case.modes.prescaled, r });
+                return error.MetalMismatch;
+            }
+        }
+    }
+
+    // Fused relative bias (rel · B) in materialized chunk attention vs precomputed table.
+    if (case.body == .materialized and case.modes.bias and case.g.hd == inkling.hd) {
+        const rel = try b.create(rows * g.qh * 16 * 4);
+        defer b.release(rel) catch {};
+        const rel_w = try b.create(case.extent * 16 * 4);
+        defer b.release(rel_w) catch {};
+        for (rel.floats()) |*x| x.* = random.floatNorm(f32) * 0.4;
+        for (rel_w.floats()) |*x| x.* = random.floatNorm(f32) * 0.4;
+        const mat: inference.cpu.Matrix = .{ .encoding = 0, .rows = case.extent, .columns = 16, .bytes = rel_w.host[0 .. case.extent * 16 * 4] };
+        const ref_out = try b.create(rows * qw * 4);
+        defer b.release(ref_out) catch {};
+        const rel_out = try b.create(rows * qw * 4);
+        defer b.release(rel_out) catch {};
+        @memset(ref_out.floats(), std.math.nan(f32));
+        @memset(rel_out.floats(), std.math.nan(f32));
+        const base_shape: Backend.AttentionChunkShape = .{ .query_heads = g.qh, .kv_heads = g.kvh, .key_width = g.hd, .value_width = g.hd, .position = position, .count = case.count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = cache.precision, .window = case.window, .sinks = sinks };
+        var table_shape = base_shape;
+        table_shape.bias = .{ .table = table, .extent = case.extent };
+        var rel_shape = base_shape;
+        rel_shape.rel_bias = .{ .relative = rel, .weights = rel_w, .extent = case.extent, .rel_stride = g.qh * 16 };
+        try b.begin();
+        try b.relativeBias(rel, rel_w, mat, table, case.count * g.qh);
+        try b.attentionChunkMaterialized(cache.keys, cache.values, queries, ref_out, scratch, table_shape);
+        try b.attentionChunkMaterialized(cache.keys, cache.values, queries, rel_out, scratch, rel_shape);
+        try b.commit();
+        for (ref_out.floats()[0 .. case.count * qw], rel_out.floats()[0 .. case.count * qw]) |e, a| {
+            if (!(@abs(a - e) <= bound(case, cache, e))) {
+                std.debug.print("attention modes, materialized rel_bias vs table ({s}, window {d}): got {d} want {d}\n", .{ @tagName(cache.precision), case.window, a, e });
                 return error.MetalMismatch;
             }
         }

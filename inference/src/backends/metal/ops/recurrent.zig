@@ -127,14 +127,16 @@ pub fn shortConvolution(self: *Backend, history: Buffer, input: Buffer, weights:
     if (history.len < channels * (taps - 1) * 4 or input.len < in_len or weights.len < channels * taps * 4 or output.len < out_len) return error.InvalidShape;
     if (Buffer.overlaps(output, out_len, input, in_len) or Buffer.overlaps(output, out_len, history, channels * (taps - 1) * 4) or Buffer.overlaps(output, out_len, weights, channels * taps * 4)) return error.InvalidShape;
     var p: ShortConvParams = .{ .channels = @intCast(channels), .taps = @intCast(taps), .rows = @intCast(rows), .stride = @intCast(stride), .out_stride = @intCast(out_stride), .heads = 1, .dyn_stride = 0, .root = @floatCast(@sqrt(@as(f64, @floatFromInt(taps + 1)))) };
+    const gx = perElement(channels);
+    const gy: u32 = @intCast(@divCeil(rows, 16));
     if (dynamic) |d| {
         const taps_len = ((rows - 1) * d.stride + d.heads * taps) * 4;
         if (d.heads == 0 or channels % d.heads != 0 or d.stride < d.heads * taps or d.taps.len < taps_len or d.taps.offset % 4 != 0 or Buffer.overlaps(output, out_len, d.taps, taps_len)) return error.InvalidShape;
         p.heads = @intCast(d.heads);
         p.dyn_stride = @intCast(d.stride);
         p.root = @floatCast(@sqrt(@as(f64, @floatFromInt(2 * taps + 1))));
-        try self.dispatch(.short_convolution_dynamic, &.{ history, input, weights, output, d.taps }, p, perElement(rows * channels), 256, .{});
-    } else try self.dispatch(.short_convolution, &.{ history, input, weights, output }, p, perElement(rows * channels), 256, .{});
+        try self.dispatch2(.short_convolution_dynamic, &.{ history, input, weights, output, d.taps }, p, gx, gy, 256);
+    } else try self.dispatch2(.short_convolution, &.{ history, input, weights, output }, p, gx, gy, 256);
 }
 
 pub const KvConvNormParams = extern struct { kv_heads: u32, head_size: u32, taps: u32, root: f32, qk_clip: f32, eps: f32 };
