@@ -37,7 +37,7 @@ tag, and checkouts keep `persist-credentials` off.
 
 | Job | Runs | What |
 | --- | --- | --- |
-| `changes` | always (ubuntu) | whether anything outside `docs/`, `site/`, and Markdown changed |
+| `changes` | always (ubuntu) | whether anything outside `docs/`, `site/`, Markdown, and manifest `.version` bumps changed |
 | `docs` | always (ubuntu) | `make docs-check site-check workloads-validate`, standard-library Python |
 | `test` | code changed (macOS) | `zig fmt --check`, a semver check on the manifest's version, `make input-safety`, `zig build test` (the fuzz corpora included), `make gates-validate` |
 | `metal` | code changed (macOS) | a `-Dmetal=true -Doptimize=ReleaseSafe` build, `--version` and `--help` on it |

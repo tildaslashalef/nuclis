@@ -13,10 +13,11 @@
 # their evidence belongs in the pull request's description.
 #
 # Every push and pull request runs it, and it always reports: `changes`
-# decides whether anything outside `docs/`, `site/`, and Markdown changed,
-# and the build jobs run only then; `docs` (the documentation, the site, and
-# the gate manifests, standard library only) runs every time; `ok` passes
-# when every job passed or was skipped, and is the check `main` requires.
+# decides whether anything outside `docs/`, `site/`, Markdown, and manifest
+# `.version` bumps (`make version`) changed, and the build jobs run only then;
+# `docs` (the documentation, the site, and the gate manifests, standard library
+# only) runs every time; `ok` passes when every job passed or was skipped, and
+# is the check `main` requires.
 #
 # The compiler is installed by `.github/install-zig.sh`: the version comes from
 # `minimum_zig_version` in build.zig.zon and the SHA-256 from
@@ -57,9 +58,35 @@ jobs:
           if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          code=$(git diff --name-only "$BASE" HEAD | grep -vE '^(docs/|site/)|\.md$' | head -1)
-          echo "code changed: ${code:-nothing}"
-          echo "code=$([ -n "$code" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          manifests='^(inference/|huggingface/)?build\.zig\.zon$'
+          other=$(git diff --name-only "$BASE" HEAD | grep -vE "^(docs/|site/)|\.md$|${manifests}" | head -1 || true)
+          if [ -n "$other" ]; then
+            echo "code changed: $other"
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          manifest_files=$(git diff --name-only "$BASE" HEAD | grep -E "$manifests" || true)
+          if [ -z "$manifest_files" ]; then
+            echo "code changed: nothing"
+            echo "code=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # A pure `.version` bump (`make version`) skips the build matrix;
+          # any other manifest edit (compiler pin, dependency, mode) runs it.
+          summary=$(git diff --summary "$BASE" HEAD -- build.zig.zon inference/build.zig.zon huggingface/build.zig.zon)
+          non_version=$(git diff -U0 "$BASE" HEAD -- build.zig.zon inference/build.zig.zon huggingface/build.zig.zon \
+            | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' \
+            | grep -vE '^[+-]    \.version = "[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?",$' | head -1 || true)
+          if [ -n "$summary" ] || [ -n "$non_version" ]; then
+            echo "code changed: manifest (${summary:-$non_version})"
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          for f in build.zig.zon inference/build.zig.zon huggingface/build.zig.zon; do
+            if ! grep -qE '^    \.version = "[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?",$' "$f"; then
+              echo "code changed: manifest missing valid .version ($f)"
+              echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          done
+          echo "code changed: version bump only"
+          echo "code=false" >> "$GITHUB_OUTPUT"
 
   docs:
     runs-on: ubuntu-latest
