@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nuclis: a local inference engine for Apple Silicon, right first, then fast</title>
-  <meta name="description" content="nuclis runs open-weight models on your Mac: an inference engine written from scratch in Zig and Metal, built around Qwen3.8-27B, with a coding agent on top.">
+  <meta name="description" content="nuclis runs open-weight models locally on Apple Silicon: a Zig and Metal inference engine with Inkling 2 Mini, Qwen3.8-27B, Gemma 4 E4B, speech, and a coding agent.">
   <link rel="canonical" href="https://engine.nuclis.dev/">
   <meta name="theme-color" content="#F7FAFA">
   <meta name="color-scheme" content="light">
@@ -13,14 +13,14 @@
   <meta property="og:site_name" content="nuclis">
   <meta property="og:url" content="https://engine.nuclis.dev/">
   <meta property="og:title" content="nuclis: right first, then fast">
-  <meta property="og:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal, with a small coding agent on top.">
+  <meta property="og:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen3.8-27B, Gemma 4 E4B, embeddings, speech, and a coding agent offline.">
   <meta property="og:image" content="https://engine.nuclis.dev/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="nuclis: right first, then fast. The nuclis mark beside 64 layers of Qwen3.8.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="nuclis: right first, then fast">
-  <meta name="twitter:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal, with a small coding agent on top.">
+  <meta name="twitter:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen3.8-27B, Gemma 4 E4B, embeddings, speech, and a coding agent offline.">
   <meta name="twitter:image" content="https://engine.nuclis.dev/og.png">
 
   <link rel="icon" href="/icons/nuclis.svg" type="image/svg+xml">
@@ -34,7 +34,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "nuclis",
-    "description": "A local inference engine for open-weight models on Apple Silicon, written in Zig with a Metal backend and built around Qwen3.8-27B, with Gemma 4 E4B as its small model, a small coding agent, typed decision models, multimodal embeddings, speech in and out, and an OpenAI-compatible API on top.",
+    "description": "A local inference engine for open-weight models on Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen3.8-27B, and Gemma 4 E4B alongside a bounded coding agent with opt-in Holocron web tools, typed decision models, multimodal embeddings, speech in and out, and an OpenAI-compatible API.",
     "url": "https://engine.nuclis.dev/",
     "image": "https://engine.nuclis.dev/og.png",
     "applicationCategory": "DeveloperApplication",
@@ -100,7 +100,7 @@
   <div class="wrap">
     <h1>Right first. <span>Then fast.</span></h1>
     <div class="hero-sub">
-      <p class="lede">nuclis is an inference engine for Apple Silicon, written from scratch in Zig and Metal and built around Qwen3.8-27B, a dense 27B that writes code at about 25 tokens a second with its drafter. Hand it a failing test suite and watch it find the bug on your laptop, offline. Every kernel is checked against nuclis's own CPU reference before it is tuned.</p>
+      <p class="lede">nuclis is a local inference engine for Apple Silicon, written from scratch in Zig and Metal. Its headline model, Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes up to 45 tokens a second plain and 60 on code with its DSpark drafter, running beside Qwen3.8-27B and Gemma 4 E4B with a coding agent on top. Every kernel is proven against nuclis's own CPU reference before it is tuned.</p>
       <div class="hero-cta">
         <div class="hero-actions">
           <a class="btn btn-primary" href="https://github.com/tildaslashalef/nuclis/releases/download/v0.13.0/nuclis-v0.13.0-aarch64-macos.tar.gz" data-release-asset>
@@ -134,7 +134,7 @@
       </div>
     </div>
     <figcaption>
-      <span>An earlier session, retyped: Qwen3.8-27B, the flagship and the first model nuclis ran, on an M4 Pro with speculative decoding on. The long pauses are trimmed; the rest runs at the speed it was recorded.</span>
+      <span>Where nuclis started: an earlier session, retyped, on Qwen3.8-27B — the first model the engine ran — fixing a failing test on an M4 Pro with speculative decoding on. Long pauses are trimmed; the rest runs at recorded speed.</span>
       <button class="link-btn" id="replay-again" type="button"><svg><use href="#i-replay"/></svg>Replay</button>
     </figcaption>
     <noscript><p class="noscript">The replay needs JavaScript. In words: asked to fix a failing test suite, the agent listed the project, read the Makefile, the README and <code>src/shapes/rect.py</code>, ran the tests, changed <code>return width + height</code> to <code>return 2 * (width + height)</code>, ran the tests again, and reported the fix: seven steps, 36 seconds.</p></noscript>
@@ -145,7 +145,7 @@
 <section class="sec" id="inside">
   <div class="wrap">
     <h2>Every layer, cross-examined.</h2>
-    <p class="sec-lede">A token's trip through Qwen3.8, the first model nuclis ran, crosses 64 layers. Each one is written first as a plain CPU reference, and the GPU's version runs beside it on the same input until their answers agree. nuclis is its own witness: a pinned llama.cpp played that part while the project bootstrapped, and nothing was copied from it.</p>
+    <p class="sec-lede">nuclis started with Qwen3.8-27B, where a token crosses 64 layers, and grew from there to looped mixtures of experts, vision projectors, embeddings, and speech. Every family is written first as a plain CPU reference, and the Metal kernels run beside it on the same input until their answers agree. nuclis is its own witness: a pinned llama.cpp played that role only while the project bootstrapped.</p>
 
     <div class="engine" id="engine">
       <div class="engine-head">
@@ -184,7 +184,7 @@
 <section class="sec" id="numbers">
   <div class="wrap">
     <h2>Honest numbers, one machine.</h2>
-    <p class="sec-lede">An M4 Pro with 48 GB, measured on 2026-11-19, 2026-11-20, and 2026-11-28. Qwen3.8-27B is the capable one, a dense 27B that decodes 8 to 11 tokens a second on its own and passes every task on the agent's list; Inkling 2 Mini, a looped mixture of experts, decodes 32 to 45 and passes 34 of 36 runs in half the time; Gemma 4 E4B is the small brain, 53 a second on a short prompt and still 33 at a 64K one. Every record is measured against nuclis's own previous one, never against another engine.</p>
+    <p class="sec-lede">An M4 Pro with 48 GB, measured on 2026-11-19, 2026-11-20, and 2026-11-28. Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes 32 to 45 tokens a second from a 64K prompt down to 512, prefills up to 459 a second, and passes 34 of 36 agent runs in half Qwen's time. Qwen3.8-27B is the dense 27B coder (8 to 11 alone, 18/18 on the agent list); Gemma 4 E4B is the compact 4.2 GB model (33 to 53 a second). Every record is measured against nuclis's own previous one, never against another engine.</p>
 
     <div class="chart-card">
       <div class="chart-head">
@@ -228,7 +228,7 @@
           <span><i class="dot dot-n"></i>on</span>
         </div>
         <div class="chart" id="chart-spec"></div>
-        <p class="chart-note">In an agent session building a small web app, Qwen3.8-27B's DFlash2 drafter landed 84% of its guesses: 18,345 tokens at 25.69 a second, more than twice its pace alone.</p>
+        <p class="chart-note">In an agent session building a web app, Qwen3.8-27B's DFlash2 drafter landed 84% of its guesses: 18,345 tokens at 25.69 a second. Inkling 2 Mini's opt-in DSpark drafter (<code>--speculative on</code>) reaches 51.35 tok/s at 512 and 60.30 tok/s (1.34&times;) on greedy code.</p>
       </div>
     </div>
   </div>
@@ -237,26 +237,36 @@
 <section class="sec" id="models">
   <div class="wrap">
     <h2>Pinned to the byte.</h2>
-    <p class="sec-lede">One model per job, each pinned to a repository, a commit and a SHA-256. You get the exact bytes that were measured, or you get an error. Every chat model reads images; Qwen3.8 and Gemma 4 bring their own drafter.</p>
+    <p class="sec-lede">Each model is pinned to a repository, a commit, and a SHA-256: you get the exact bytes that were measured, or you get an error. Every chat model reads images, and each brings its own drafter.</p>
     <div class="shelf">
       <article>
+        <h3>Inkling 2 Mini</h3>
+        <p>The headline model: Thinking Machines' looped mixture of experts — 24 stored blocks run as 48 applications with NVFP4 experts, 45 tok/s decode, 459 tok/s prefill, and an opt-in DSpark drafter.</p>
+        <footer><code>inkling-2-mini</code><span>17.6 GB</span></footer>
+      </article>
+      <article>
         <h3>Qwen3.8 27B</h3>
-        <p>The flagship and the default. Dense, three DeltaNet layers for every attention layer, and the agent's coder. Where the kernels were first tuned.</p>
+        <p>Where nuclis started, and the default coder: dense 27B with three DeltaNet layers per attention layer, 18/18 on the agent list, and a DFlash2 drafter.</p>
         <footer><code>qwen3.8-27b</code><span>16.6 GB</span></footer>
       </article>
       <article>
         <h3>Gemma 4 E4B QAT</h3>
-        <p>The small, efficient brain: per-layer embeddings and layers that share a cache. It hears, too, and runs on the Linux build.</p>
+        <p>The compact brain: per-layer embeddings, shared caches, and native audio understanding. Fast on Metal and light enough for the CPU-only Linux build.</p>
         <footer><code>gemma-4-e4b-qat</code><span>4.2 GB</span></footer>
       </article>
       <article>
-        <h3>The rest of the set</h3>
-        <p>Inkling 2 Mini, a looped mixture of experts, for chat; Laya and clef-flash for typed answers, EmbeddingGemma 2 for vectors, Qwen3-TTS and VoiceTut-TTS for a voice, Nemotron ASR for ears.</p>
+        <h3>Decisions &amp; embeddings</h3>
+        <p>Laya and clef-flash answer typed questions in a single pass; EmbeddingGemma 2 maps text, images, and audio into one 768-float vector space.</p>
+        <footer><code>laya · clef-flash · embeddinggemma-2</code></footer>
+      </article>
+      <article>
+        <h3>Voice &amp; ears</h3>
+        <p>Qwen3-TTS and VoiceTut-TTS (Egyptian Arabic with code-switching) speak aloud; NVIDIA's Nemotron ASR transcribes live streams or whole recordings.</p>
         <footer><code>nuclis model ls --available</code></footer>
       </article>
       <article class="shelf-more">
         <h3>Something else?</h3>
-        <p>If its architecture has an adapter, it runs: finetunes, other quantizations, even a ternary Bonsai. <code>nuclis model inspect</code> tells you before you download 16&nbsp;GB.</p>
+        <p>Any file whose architecture has an adapter runs — finetunes, other quantizations, even ternary Bonsai. <code>nuclis model inspect</code> checks layout and memory before you download 17&nbsp;GB.</p>
       </article>
     </div>
   </div>
@@ -265,7 +275,7 @@
 <section class="sec" id="agent">
   <div class="wrap">
     <h2>An agent that knows its limits.</h2>
-    <p class="sec-lede"><code>nuclis agent</code> works in the folder you start it in, with six tools, and three for the web only when you switch them on. The host sets every limit: steps, output, results. When something is cut short it says so, and when a command fails the model reads the failure and tries again.</p>
+    <p class="sec-lede"><code>nuclis agent</code> works inside the folder you start it in, with six local tools and hard host limits on steps, output, and results. When something is cut short it says so, and when a command fails the model reads the failure and tries again. It stays strictly offline by default — enable <code>agent.web</code> (or <code>serve.web</code>) and point <code>web.url</code> at a search gateway such as <a href="https://github.com/tildaslashalef/holocron">Holocron</a> to add opt-in web tools.</p>
     <ul class="tools">
       <li><code>bash</code><span>runs a command, on a leash</span></li>
       <li><code>read_file</code><span>pages through a file</span></li>
@@ -274,13 +284,19 @@
       <li><code>edit_file</code><span>changes lines, shows the diff</span></li>
       <li><code>write_file</code><span>starts a new file</span></li>
     </ul>
+    <ul class="tools trio">
+      <li><code>web_search</code><span>opt-in search via your gateway</span></li>
+      <li><code>web_fetch</code><span>reads a public page as Markdown</span></li>
+      <li><code>web_context</code><span>condensed passages when supported</span></li>
+    </ul>
+    <p class="aside">Web tools are off until configured (<a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/configuration.md">configuration guide</a>, <a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/api-chat.md#hosted-web-tools">hosted web tools</a>), so nuclis never calls out to the network on its own.</p>
   </div>
 </section>
 
 <section class="sec" id="api">
   <div class="wrap">
     <h2>Bring your own agent.</h2>
-    <p class="sec-lede"><code>nuclis serve</code> speaks OpenAI's Chat Completions, so an agent or a program written for an OpenAI-compatible server changes only its base URL. Tools, images and the reasoning effort map onto the model's own template, replies stream, and the server keeps what a conversation has already sent: an outside coding agent's fifth request reused 10,419 of its 10,591 prompt tokens.</p>
+    <p class="sec-lede"><code>nuclis serve</code> speaks OpenAI's Chat Completions, so an agent or app written for an OpenAI-compatible server changes only its base URL. Tools, images, reasoning effort, and optional <a href="https://github.com/tildaslashalef/holocron">Holocron</a> web search map onto the model's own template, replies stream, and prefix caching reuses what a conversation already sent: an outside coding agent's fifth request reused 10,419 of its 10,591 prompt tokens.</p>
     <ul class="tools routes">
       <li><code>chat/completions</code><span>tools, images, streamed</span></li>
       <li><code>embeddings</code><span>vectors, batched on the GPU</span></li>

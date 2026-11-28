@@ -3,36 +3,42 @@
 
 # NUCLIS Engine
 
-A local inference engine for open-weight models, written in Zig with a Metal
-backend for Apple Silicon, and a small coding agent on top of it. On an M4 Pro
-with 48 GB it is built around **Qwen3.8-27B**, the flagship: a dense hybrid of
-16 attention and 48 Gated DeltaNet layers, the model its kernels were first
-written for and the one its agent codes with. Beside it, **Gemma 4 E4B** is
-the small, efficient brain: 4.2 GB, about 50 tokens/s, and it hears audio.
+A local inference engine for open-weight models on Apple Silicon, written from
+scratch in Zig and Metal, with a bounded coding agent, typed decision models,
+multimodal embeddings, speech in and out, and an OpenAI-compatible server on
+top. **Right first, then fast**: every model family starts as a plain Zig CPU
+reference, the Metal kernels are checked against it layer by layer, tiny
+generated models exercise every weight encoding (`make test-tiny`), and
+per-model gates run from `make check` to the release tiers
+([docs/development.md § Gates](docs/development.md#gates)).
 
-Decoding reads every weight a token uses once per token, so on 273 GB/s of
-memory bandwidth a dense 27B decodes about 11 tokens/s by itself. Its DFlash2
-drafter proposes up to seven tokens and Qwen checks them in one batch,
-keeping exactly what it would have written: building a to-do app in `nuclis
-agent`, Qwen3.8-27B wrote 18,345 tokens at **25.69 tokens/s**, 84 % of its
-drafts accepted
-([2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20)).
-
-How it is verified: every model runs first on a plain CPU reference, the
-Metal kernels are checked against it, tiny generated models exercise every
-weight encoding (`make test-tiny`), and per-model gates run from `make check`
-to the release tiers ([docs/development.md § Gates](docs/development.md#gates)).
+On an Apple M4 Pro with 48 GB of unified memory, the headline model is
+**Inkling 2 Mini** — Thinking Machines' looped mixture of experts (24 stored
+blocks run as 48 applications, NVFP4 experts) — decoding up to **44.95
+tokens/s** plain (`31.76` at a 64K prompt) and **60.30 tokens/s** on greedy
+code with its opt-in DSpark drafter, while passing 34 of 36 agent runs in half
+Qwen's time. Beside it sit **Qwen3.8-27B** — where nuclis started, a dense
+27B hybrid of 16 attention and 48 Gated DeltaNet layers that writes code at
+**25.69 tokens/s** in `nuclis agent` with its DFlash2 drafter (84 % of drafts
+accepted over 18,345 tokens,
+[2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20))
+— and **Gemma 4 E4B QAT**, the compact 4.2 GB model that hits 53 tokens/s and
+hears audio natively.
 
 ![nuclis agent with Qwen3.8-27B finding and fixing a failing test](docs/media/agent.gif)
 
-*An earlier run, on Qwen3.8-27B's first pinned file: `nuclis agent` on an M4
-Pro fixing a broken function in a small Python project, speculative decoding
-on, pauses over 1.5 s shortened (`scripts/app/agent-demo.py`).
+*Where nuclis started: an earlier run on Qwen3.8-27B's first pinned file —
+`nuclis agent` on an M4 Pro fixing a broken function in a small Python project,
+speculative decoding on, pauses over 1.5 s shortened (`scripts/app/agent-demo.py`).
 [engine.nuclis.dev](https://engine.nuclis.dev) replays it.*
 
-**Status**: an experimental project, built in my free time to learn how an
-inference stack works, and to learn Zig. It runs on one machine, the version
-is 0.x, and breaking changes arrive without notice.
+**Why another local engine?** nuclis is an experimental project built in my
+free time to understand how an inference stack actually works — from GGUF
+bytes on disk and custom Metal quantization kernels to speculative decoding,
+prefix caching, and a real coding agent — and to learn Zig deeply along the
+way. Every number in the repository was measured on one machine against
+nuclis's own previous record, never estimated. The version is 0.x, and
+breaking changes arrive without notice.
 
 ## Quick start
 
@@ -127,9 +133,14 @@ Inkling [2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptanc
 | Gemma 4 E4B QAT | 585.95 | 551.42 | 500.96 | 437.29 | 337.20 |
 
 **Speculative decoding**, the drafter loaded, off → on: greedy, the entry's
-draft length, the median of three pairs; Qwen's DFlash2 also reaches 11.73 →
-19.30 (1.71×) on a short code prompt with thinking sampling and 9.23 →
-11.13 (1.25×) at 65,407 ([2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20)):
+draft length, the median of three pairs (models whose drafter is on by default).
+Qwen's DFlash2 also reaches 11.73 → 19.30 (1.71×) on a short code prompt with
+thinking sampling and 9.23 → 11.13 (1.25×) at 65,407
+([2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20));
+Inkling 2 Mini's opt-in DSpark drafter (`--speculative on`) reaches 44.71 →
+51.35 (1.15×) at 512, 43.04 → 52.01 (1.21×, draft 2) at 4,096, and 44.92 →
+60.30 (1.34×) on greedy code
+([2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)):
 
 | Model | Draft | 512 | 32,639 |
 | --- | ---: | ---: | ---: |
@@ -140,6 +151,16 @@ draft length, the median of three pairs; Qwen's DFlash2 also reaches 11.73 →
 
 [docs/README.md](docs/README.md) lists every document; start with
 [architecture.md](docs/architecture.md) and [llm-guide.md](docs/llm-guide.md). Every change is a [merged pull request](https://github.com/tildaslashalef/nuclis/pulls?q=is%3Apr+is%3Amerged) with its evidence.
+
+**Coding agent & opt-in web tools.** `nuclis agent` runs inside the working
+directory with six local tools (`bash`, `read_file`, `grep`, `glob`,
+`edit_file`, `write_file`) and host-enforced limits on steps, output, and
+results. It stays strictly offline by default; enabling `agent.web` (or
+`serve.web` for the HTTP API) and pointing `web.url` at an external search
+gateway such as [Holocron](https://github.com/tildaslashalef/holocron) adds
+opt-in `web_search`, `web_fetch`, and `web_context`
+([configuration.md](docs/guide/configuration.md),
+[api-chat.md § Hosted web tools](docs/guide/api-chat.md#hosted-web-tools)).
 
 **Decisions.** `nuclis decide` asks Laya or clef-flash a typed question
 (yes/no, a choice, a level) and gets the answer in one pass: Laya judges a
