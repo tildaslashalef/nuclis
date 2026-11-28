@@ -56,6 +56,7 @@ same `--logits`/`--trace-dir` oracle as the CPU backend ([sampling.md](sampling.
 | `models/gemma4_metal.zig` | `Plan`: the Gemma 4 schedules on the same encoders; sliding-window slices, two RoPE tables, the wide global-layer attention ([gemma4.md § Metal plan](../benchmarks/record/gemma4.md#metal-plan-2026-09-11)). |
 | `models/chat_plan.zig` | `Readout`: the output readout the Qwen and Gemma chat plans embed: the logits, the argmax and top-k selections, the penalty upload, their readbacks, and the verify batch's per-row readbacks. The head and every schedule stay with the family. |
 | `models/muse_glimmer_metal.zig` | `Plan`: the Muse Glimmer 30B schedule on the same encoders; adjacent-pair RoPE on sliding layers only, the sigmoid attention gate, the untied scaled head ([muse-glimmer.md § Metal plan](../benchmarks/record/muse-glimmer.md#metal-plan-2026-09-19)). |
+| `models/inkling2_metal.zig`, `models/dspark_metal.zig` | `Plan` and DSpark drafter: Inkling 2 Mini's 48-application looped MoE schedule (fused attention bias/clip/gate, batched 3-module loop controller, 3-bucket NVFP4/Q8_0 expert tiles, distinct-expert verify, taped convolution recovery) and fused BF16 Markov chain ([inkling2.md § Metal](../models/inkling2.md#metal)). |
 | `models/qwen3_tts_metal.zig` | `Plan`: Qwen3-TTS's talker and code predictor over the BF16 matrices wrapped in place; a frame's 15 groups sampled on the device and checked by the host sampler ([qwen3-tts.md § On Metal](../benchmarks/record/qwen3-tts.md#on-metal-2026-10-27)). |
 | `models/drama3_metal.zig`, `laya_metal.zig`, `embeddinggemma_metal.zig` | The other families' plans on the same encoders (their cards in [models](../models/README.md)). |
 | `audio/*_metal.zig`, `vision/*_metal.zig` | The codec decoders (Qwen3-TTS's `Decoder` and `Stream`, streamed with their carried state on the device, bit for bit the same for any piece size), the ASR and audio encoders, and the vision encoders ([vision.md](vision.md)). |
@@ -167,13 +168,18 @@ commit, and a recovery replay are 2–16 rows, which the prefill path's
 choices fit badly. Each part routes by row count instead:
 
 - **Products.** `Backend.matmul` sends 2–3 rows to the multi-row matvec and
-  up to `small_chunk_tokens` (24) to the register-fragment tile
+  up to `small_chunk_tokens` (24) to the register-fragment tile; Inkling 2
+  merges its 6–8 attention-input projections into one `nu_matvec_multi_rows`
+  dispatch for 2–5 rows and reads each distinct active expert once per verify
+  batch via `nu_matvec_experts_distinct_*`
   ([metal-kernels.md § Batched products](metal-kernels.md#batched-products)).
-- **Attention.** Chunks of at most `verify_max_rows` (16) rows run the
-  decode split pass with a row dimension
+- **Attention.** Chunks of at most `verify_max_rows` (16) rows run causal
+  row-folded `attentionVerify`, reading each KV row once across all rows
   ([metal-attention.md § Few-query verify attention](metal-attention.md#few-query-verify-attention)).
-- **DeltaNet.** A verify batch runs per-token steps with a replay tape
-  rather than the 32-token WY form
+- **Recurrent state.** Qwen3.8's DeltaNet runs per-token steps with a replay
+  tape; Inkling 2's taped short convolutions (`shortConvolutionTaped`) shift
+  all 48 layers' histories on recovery in one 2-D dispatch
+  (`nu_convolution_history_batch`)
   ([speculative-decoding.md](speculative-decoding.md)).
 
 The `*-verify-depth-*` gates (`generation-check --verify-depth`), for

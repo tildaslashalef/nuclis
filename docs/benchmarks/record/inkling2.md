@@ -737,3 +737,68 @@ tokens, 3 interleaved off/on pairs per cell, `draft = 3`, `chain_min = 0.4`,
   `MAX THREADS = 1024` under `nuclis bench --kernel-stats`.
   Kernel details are recorded in
   [metal-backend.md § Decode attention, distinct-expert verify, and DSpark chain](metal-backend.md#decode-attention-distinct-expert-verify-and-dspark-chain-2026-11-28).
+
+## Combined-stack acceptance (2026-11-28)
+
+16-core Apple M4 Pro, 48 GB, AC power, idle GPU (`WindowServer` 1.2 % GPU);
+nuclis at `ec8fd6c`, `ReleaseSafe`, Metal, F16 cache, no drafter, greedy;
+`make workload NAME='inkling2/*'` on the `tests/fixtures/run-2026-11-27-inkling2/`
+arrays, 128 generated tokens, context 32,768 (65,536 for the last column),
+mean of three runs to 32,639 and one at 65,407
+([nuclis-2026-11-28-inkling2.json](../nuclis-2026-11-28-inkling2.json),
+[-64k](../nuclis-2026-11-28-inkling2-64k.json)):
+
+| Prompt tokens | 512 | 4,096 | 16,384 | 32,639 | 65,407 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decode tok/s (2026-11-27) | 25.63 | 26.40 | 21.37 | 21.10 | 18.51 |
+| **Decode tok/s (2026-11-28)** | **44.95** | **43.07** | **40.08** | **36.79** | **31.76** |
+| Decode gain | 1.75× | 1.63× | 1.88× | 1.74× | 1.72× |
+| Prefill tok/s (2026-11-27) | 282.43 | 325.98 | 274.39 | 281.95 | 232.03 |
+| **Prefill tok/s (2026-11-28)** | **442.57** | **459.41** | **427.71** | **384.18** | **298.90** |
+| Prefill gain | 1.57× | 1.41× | 1.56× | 1.36× | 1.29× |
+
+- **Variance and shapes.** Sample standard deviations across the three repeats
+  are 0.03–0.11 tok/s on decode and 0.07–0.14 tok/s on prefill through 16,384
+  (6.24 at 32,639). The 64K run's 32,639 read 36.77 decode and 372.12 prefill.
+  Shape workloads: `prose512` 44.99 decode / 441.50 prefill (was 27.87 /
+  277.77); `prose4096` 43.20 / 460.05 (was 27.35 / 339.87); `code` 45.21
+  decode, 126.1 ms first token (was 31.06, 143 ms).
+- **Memory.** Session size stays 2,630 MiB at 32,768 and 3,654 MiB at 65,536;
+  peak process RSS dropped 95 MiB from 3.49 GiB to **3.40 GiB** at 32,768
+  (4.40 GiB at 65,536) after eliminating `Plan.bias_table`.
+- **Sampled `T=1` parity.** Plain decode under Inkling 2's profile
+  (`T=1, top_k=0, top_p=1`) reads 44.52 tok/s at 512 and 42.94 at 4,096
+  (within 0.4 % of greedy's 44.71 / 43.04, zero readback fallbacks).
+
+**Final `spec-matrix`** (`make spec-matrix ARGS='--model inkling2_dspark_pair
+--contexts 512,4096,16384,code --sampling greedy --drafts 2-4 --p-min 0
+--chain-min 0.4 --repeat 5 --fresh'`, then `--contexts 512,4096,code
+--sampling instruct`, 128 tokens, 5 interleaved off/on pairs per cell):
+
+| Context | Sampling | Draft 2 (off → on, ratio) | Draft 3 (off → on, ratio) | Draft 4 (off → on, ratio) |
+| --- | --- | --- | --- | --- |
+| 512 | greedy | 44.71 → 48.76 (**1.104×**, 1.03–1.11) | 44.71 → **51.35** (**1.148×**, 1.15–1.15) | 44.74 → 49.11 (**1.097×**, 1.10–1.10) |
+| 4,096 | greedy | 43.04 → **52.01** (**1.209×**, 1.21–1.21) | 43.04 → 50.77 (**1.180×**, 1.18–1.18) | 42.99 → 50.16 (**1.167×**, 1.16–1.17) |
+| 16,384 | greedy | 40.07 → **45.85** (**1.144×**, 1.14–1.15) | 40.15 → 42.65 (**1.063×**, 1.06–1.06) | 40.15 → 41.34 (**1.030×**, 1.03–1.03) |
+| code | greedy | 44.89 → 59.47 (**1.325×**, 1.32–1.33) | 44.92 → **60.30** (**1.343×**, 1.34–1.34) | 44.90 → 58.18 (**1.296×**, 1.29–1.30) |
+| 512 | instruct (`T=1`) | 44.52 → **48.26** (1.071×, 1.00–1.18) | 44.51 → 42.81 (0.992×, 0.84–1.02) | 44.50 → 41.92 (0.946×, 0.83–1.02) |
+| 4,096 | instruct (`T=1`) | 42.94 → **44.82** (1.050×, 0.93–1.11) | 42.86 → 42.77 (1.002×, 0.95–1.04) | 42.87 → 40.57 (0.951×, 0.86–1.00) |
+| code | instruct (`T=1`) | 44.29 → 43.56 (0.921×, 0.89–1.10) | 44.34 → 42.36 (0.950×, 0.85–1.07) | 44.28 → 40.66 (0.867×, 0.81–1.05) |
+
+Host-timed recovery and commit stay 0.0 ms across every cell (propose
+5.2–7.3 ms, verify 30.1–45.8 ms).
+
+**Milestone goals scorecard:**
+- **Plain decode (PASS):** 512 greedy 44.95 tok/s (goal ≥ 44), 512 sampled
+  `T=1` 44.52 tok/s (goal ≥ 43, within 0.4 % of greedy), 4,096 greedy 43.07
+  tok/s (goal ≥ 41), 32K 36.79 tok/s (goal ≥ 29), 64K 31.76 tok/s (goal ≥ 25).
+- **Prefill (at 16-core ceiling):** 442.6 / 459.4 / 427.7 / 384.2 / 298.9
+  tok/s across 512–65,407 (within 1 % of the 16-core M4 Pro 5.32 TFLOP/s
+  half-MMA compute ceiling).
+- **Speculative decode:** Greedy reaches 51.35 tok/s at 512 (`d=3`), 52.01 at
+  4,096 (`d=2`), 45.85 at 16,384 (`d=2`), and **60.30 tok/s** (`1.343×`) on
+  code (`d=3`) — bounded by the 16-core MoE distinct-expert DRAM floor (~16
+  distinct experts/application at `R ≈ 2.7`) over the much faster 44.9 tok/s
+  plain decode. Sampled `--raw` drafting stays at 0.87–1.07×, so the catalogue
+  entry keeps `speculative = false` (re-measuring templated chat/agent `T=1`
+  drafting on `make agent-eval` is a separate follow-up).

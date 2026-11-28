@@ -68,7 +68,10 @@ the sampler to the file's profile once the model is open. Qwen3.8, from the
 Gemma 4 (`inference/src/profiles/gemma4.zig`) uses the file's own
 sampling hint in every mode: temperature 1.0, `top_p` 0.95, `top_k` 64, no
 `min_p`, no penalties (`general.sampling.*` in the header; no per-mode
-table was pinned from a model card).
+table was pinned from a model card). Inkling 2
+(`inference/src/profiles/inkling2.zig`) samples from the full vocabulary in
+every mode: temperature 1.0, `top_k` 0, `top_p` 1.0, `min_p` 0.0, no
+penalties.
 
 Flags override per option, so `--temperature 0` under `--think off` is a
 greedy argmax over logits that still carry the instruct presence penalty;

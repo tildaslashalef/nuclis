@@ -112,18 +112,18 @@ Inkling 2 Mini 34 of 36 over two at medium effort, in half Qwen's time a
 run ([2026-11-27](docs/benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)).
 Tokens per second by prompt length, no drafter, 128 greedy tokens, the mean
 of three runs to 16,384 and one at 32,639 and 65,407 ([2026-11-19](docs/benchmarks/record/gemma4.md#sliding-layers-on-the-materialized-body-2026-11-19);
-Inkling [2026-11-27](docs/benchmarks/record/inkling2.md#the-baseline-2026-11-27)):
+Inkling [2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)):
 
 | Decode | 512 | 4,096 | 16,384 | 32,639 | 65,407 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Qwen3.8-27B | 11.16 | 9.23 | 9.02 | 9.17 | 8.41 |
-| Inkling 2 Mini | 25.63 | 26.40 | 21.37 | 21.10 | 18.51 |
+| Inkling 2 Mini | 44.95 | 43.07 | 40.08 | 36.79 | 31.76 |
 | Gemma 4 E4B QAT | 53.19 | 50.13 | 47.22 | 41.90 | 33.03 |
 
 | Prefill | 512 | 4,096 | 16,384 | 32,639 | 65,407 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Qwen3.8-27B | 93.16 | 84.02 | 77.48 | 73.17 | 61.19 |
-| Inkling 2 Mini | 282.43 | 325.98 | 274.39 | 281.95 | 232.03 |
+| Inkling 2 Mini | 442.57 | 459.41 | 427.71 | 384.18 | 298.90 |
 | Gemma 4 E4B QAT | 585.95 | 551.42 | 500.96 | 437.29 | 337.20 |
 
 **Speculative decoding**, the drafter loaded, off → on: greedy, the entry's
@@ -184,9 +184,8 @@ every number in the documentation was measured, never estimated.
 None of it would exist without [llama.cpp](https://github.com/ggml-org/llama.cpp)
 and GGML: the GGUF format is theirs, and while nuclis bootstrapped, a pinned
 llama.cpp build was the oracle its first families were checked against. The
-Metal bridge follows antirez's [ds4](https://github.com/antirez/ds4), which
-also set the example of saying the AI part plainly. nuclis copies no code
-from them; third-party material is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Metal bridge follows antirez's [ds4](https://github.com/antirez/ds4).
+Third-party material is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Name and licence
 

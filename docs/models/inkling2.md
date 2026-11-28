@@ -173,23 +173,11 @@ token `<|content_model_end_sampling|>` (200006).
 
 ## Metal
 
-[inkling2_metal.zig](../../inference/src/models/inkling2_metal.zig) runs a
-step, a chunk (1,024 rows) and verify rows through one body, the CPU
-reference's stages; attention verifies to 16 rows, experts take the matvec
-to 32 ([record](../benchmarks/record/inkling2.md#the-chunked-plan-2026-11-27)).
-F32 trace 7.6e-5 / 8.7e-7 from the reference's; a chunk on the F32 tiles
-1.8e-5 from stepping. F16 and Q8_0 caches meet the reference rounded alike
-(`--kv` on the CPU), 3.0e-3 / 8.8e-5 and 0.14 / 2.5e-3; `make test-tiny` alone holds the window.
+[inkling2_metal.zig](../../inference/src/models/inkling2_metal.zig) runs a step (805 dispatches), 1,024-row chunk, and verify batch via fused `GROUP = 3` decode/row-folded verify attention (inline `l2_clip`, log scale, `r · B[d]` bias, gated sink merge; no `bias_table`), merged projections (`nu_matvec_multi{,_rows}`), batched loop controllers, NVFP4/Q8_0 decode and distinct-expert verify kernels, 3-bucket `64×64`/`64×32`/`64×16` expert tiles, and `32×128` half-MMA chunk attention ([record](../benchmarks/record/inkling2.md#decode-attention-distinct-expert-verify-and-dspark-chain-2026-11-28)). Traces vs CPU: F32 4.6e-5 / 7.0e-7, F16 3.0e-3 / 1.3e-4, Q8_0 6.3e-2 / 2.6e-3.
 
 ## Numbers
 
-The CPU reference meets the format's definition to 5 % relative RMS at
-every application; its trace is pinned. WikiText-2, 8 × 512, Metal, F16:
-perplexity 7.6582 ± 0.43, the CPU 0.137 % below; 16 rows route to 42–44
-experts ([record](../benchmarks/record/inkling2.md#the-pinned-main-file-2026-11-27)).
-Decode 25.6 to 18.5 tokens/s, prefill 232 to 326, from 512 to 65,407
-tokens; 21.4 GB at 32K ([baseline](../benchmarks/record/inkling2.md#the-baseline-2026-11-27));
-the agent's tasks 34 of 36 at medium ([record](../benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)).
+CPU reference meets the format's definition to 5 % relative RMS. WikiText-2, 8 × 512, Metal, F16: perplexity 7.6582 ± 0.43, CPU 0.137 % below ([record](../benchmarks/record/inkling2.md#the-pinned-main-file-2026-11-27)). Decode 44.95–31.76 tok/s (`T=1` within 0.4 %), prefill 459.41–298.90 (512–65,407 tokens), 3.40 GiB peak RSS at 32K ([acceptance](../benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)); agent tasks 34/36 at medium ([record](../benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)).
 
 <!-- gen:gates-for:inkling2 -->
 | Gate | Tier | Model | Evidence |
@@ -215,4 +203,4 @@ the agent's tasks 34 of 36 at medium ([record](../benchmarks/record/agent.md#ink
 ## Known limits
 
 - Only `inkling2_loop` binds; the Hub's first encoding (`inkling2`, 48 applications in the header) is refused.
-- The entry does not draft: its DSpark drafter ([speculative-decoding.md](../engine/speculative-decoding.md#inkling-2s-dspark-drafter)) speeds greedy decode 1.22× at 512 and 4,096 with its verdict's stop (3 drafts, chain product 0.4), but the profile's sampling 0.90 to 1.10× from run to run ([record](../benchmarks/record/inkling2.md#the-drafters-policy-and-verdict-2026-11-27)); `--speculative on` uses that stop.
+- The entry does not draft by default: its DSpark drafter ([speculative-decoding.md](../engine/speculative-decoding.md#inkling-2s-dspark-drafter)) speeds greedy decode to 51.35 tok/s at 512 (1.15×), 52.01 at 4,096 (1.21× at draft 2), and 60.30 on code (1.34×) with its verdict stop (3 drafts, chain product 0.4), while sampled `--raw` benchmarks span 0.87 to 1.07× ([record](../benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)); `--speculative on` uses that stop.

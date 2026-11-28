@@ -88,14 +88,18 @@ and divides by the merged sum; empty splits (`m = −∞`, `l = 0`) drop out.
 Two kernels share that partial layout:
 
 - `nu_attention_heads_t<KV, GROUP, CH>` takes keys and values of one width
-  `32 × CH` (128, 256, 512): SIMD group `s` owns GROUP query heads and
+  `32 × CH` (128, 256, 512): SIMD group `s` owns GROUP query heads (including
+  `GROUP = 3` at `hd = 128`, 6,400 B threadgroup memory for 5 groups/core) and
   walks every RL-th row, the head groups reading each row together; lane
   `l` owns `CH` consecutive channels read as packed `float4`/`half4`
   without guards. Q8_0 rows run in three phases (every head's dot, the
   softmax, the V accumulation) with the block scale outside the per-code
-  products. `Backend.decodePlan` picks GROUP and RL per cache type and
-  width by measured optimum, halving row lanes until the threadgroup fits
-  1,024 threads and its merge the 4,096-float stage.
+  products. `BIAS_MODE = 2` (`_rel`) fuses `l2_clip(Q/R)`, per-row log scale,
+  and length-16 `r · B[d]` relative bias directly into the pass, skipping bias
+  reads when `seen − end >= bias_extent`. `nu_attention_merge_sink_gate`
+  fuses Inkling 2's `sigmoid_gate` into the sink merge. `Backend.decodePlan`
+  picks GROUP and RL per cache type and width by measured optimum, halving row
+  lanes until the threadgroup fits 1,024 threads and its merge the stage.
 - `nu_attention_decode_t` takes every other shape, templated on the cache
   type, query heads per threadgroup, and channels per lane (8 × 8 up to 256
   wide, 4 × 16 up to 512); a KV head with more query heads than an
@@ -112,17 +116,14 @@ in the library as `test-metal`'s oracle. Why the head split:
 
 `Backend.attentionVerify` runs a batch of at most `verify_max_rows` (16)
 query rows (a verify batch, a drafter's batched commit, a prefill's short
-tail) through the decode split pass with a row dimension: the grid is (KV
-head, head group, split, row) and the merge runs over (row, head). Row r of
-`rows` sees the first `visible − (rows − 1 − r)` cache rows (and, with a
-window, only its last `window`); the split boundaries are the last row's,
-so a split past a row's end stays empty and the merge skips it. Queries are
-F32 over every cache precision; decode is the rows = 1 case. Rows share
-nothing but the dispatch: each re-reads its prefix. The models route every
-chunk of at most 16 rows here (Gemma only without an image span); the
-partial buffers are sized for 16 rows. Its cost is linear in rows and bound
-by the per-(row, head) arithmetic, not the bus
-([record](../benchmarks/record/metal-backend.md#few-query-verify-attention-2026-09-30)).
+tail) through the decode split pass with causal row folding: each threadgroup
+walks the visible cache rows once and updates every query row whose causal
+window includes that key (row r of `rows` sees `visible − (rows − 1 − r)`
+cache rows, or its last `window`), writing one partial per `(row, head, split)`
+for the batched merge. Queries are F32 over every cache precision; decode is
+the `rows = 1` case. The models route every chunk of at most 16 rows here
+(Gemma only without an image span); the partial buffers are sized for 16 rows
+([record](../benchmarks/record/metal-backend.md#decode-attention-distinct-expert-verify-and-dspark-chain-2026-11-28)).
 
 ## Prefill: chunk attention
 
@@ -174,10 +175,15 @@ than one tile at the capacity); a chunk whose strips do not fit runs in
 several groups, and the result does not depend on the grouping. Routed for
 chunks above `materialized_min_rows` (16) rows: Gemma 4's global and
 sliding layers and Qwen3.8's attention layers. The online bodies keep the
-image spans and the other callers. Gemma 4's global
-dispatch at 32,768 visible takes 198 ms in this structure against 984 in
-the online F16 body
+image spans and the other callers. Gemma 4's global dispatch at 32,768 visible takes 198 ms in this structure
+against 984 in the online F16 body
 ([record](../benchmarks/record/metal-backend.md#gemma-4s-global-layer-chunk-attention-measured-2026-11-18)).
+For F16 `value_width == 128` with fused relative bias (`!generic_only`,
+Inkling 2), `nu_chunk_scores_h_rel` and `nu_chunk_values_h_128` run `32×128`
+half-MMA tiles (`acc[4][4]`, direct `simdgroup_store` on unbiased tiles, fused
+length-16 `r · B[d]` bias on biased tiles), and `nu_chunk_stats*` uses a
+1-pass `float4` reduction on strips `>= 256` keys
+([record](../benchmarks/record/metal-backend.md#prefill-expert-tiles-chunk-attention-and-rowwise-kernels-2026-11-28)).
 
 ## Score bias and sinks
 

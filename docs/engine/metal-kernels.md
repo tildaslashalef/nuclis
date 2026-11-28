@@ -287,28 +287,26 @@ per layer:
   `Backend.routeBiased` is Inkling 2's sigmoid router
   (`cpu.experts.routeBiased`) in the same group.
 - `Backend.matvecExperts`: threadgroup `g` serves slot `g / row_groups` and
-  16-row block `g % row_groups` of that slot's expert, through the segment
-  bodies, so a selected expert costs the bytes of a dense matrix of its size.
-  `in_stride` 0 shares one input across the slots (gate-up). Expert indices
+  16-row block `g % row_groups` of that slot's expert; dedicated NVFP4/Q8_0
+  decode kernels (`_8` / `_16` for `columns < 2048`, `_situ` fused gate-up)
+  avoid segment-dispatch overhead, and verify batches read each distinct
+  active expert once per 32-row tile via `nu_matvec_experts_distinct_*`
+  (`C = 1..4` chunking, single-`x`-load `C == 1` fast path). Expert indices
   are clamped to the tensor, so a corrupt routing buffer cannot read past it.
 - `Backend.geluMulRows`: `gelu(gate[r][i]) · up[r][i]` over strided rows;
   `Backend.situMulRows` is Inkling 2's SITU in the same layout, each row's expert factor first.
 - `Backend.combineExperts`: `out[row][c] = Σ_s w[row][s] · scale[e_s] ·
   y[row·k + s][c]`, the per-expert down scale optional.
 
-Prefill reads each expert's weights once per 32 of its rows.
+Prefill reads each expert's weights once per 64/32/16-row bucket.
 `Backend.expertLists` turns the chunk's routing into a row list grouped by
-expert and a tile list of (expert, first, count) entries per 32 rows, in
-one threadgroup (histogram by atomics, prefix sum, scatter); the bound
-`expertTileBound` lets the host size the grid before the counts exist.
-`Backend.matmulExperts` is the dense tile's body with a `GATHER` flag: it
-reads a tile's activation rows through the row list (input row `slot_row /
-in_group`, `in_group` = k on gate-up) and scatters each valid result to
-its slot row. Q4_0, Q5_0, Q5_1, Q8_0, and NVFP4 have a half 64×32 tile,
-the rest the generic F32 tile. The chain per layer is `route` →
-`expertLists` → `matmulExperts` → `geluMulRows` → `matmulExperts` → `combineExperts`. Qwen3.5-MoE's gated shared expert adds
-`Backend.sharedExpertAdd`: `x[r] += sigmoid(g · x[r]) · y[r]` in one dispatch
-per row. Measurements and the adapter's routing sensitivity:
+expert and 3-bucket tile lists (parallel 8-SG prefix sum); `expertTileBound`
+sizes the grid before counts exist. `Backend.matmulExperts` uses `TK = 32`
+padded half tiles (`_64`, `_32`, `_16` for Q4_0, Q5_0, Q5_1, Q8_0, NVFP4;
+generic F32 for others) with optional expert-order F16 `hidden` between
+`gate_up` and `down`. The chain per layer is `route` → `expertLists` →
+`matmulExperts` → `geluMulRows`/`situMulRows` → `matmulExperts` →
+`combineExperts`. Qwen3.5-MoE adds `Backend.sharedExpertAdd`. Measurements:
 [record](../benchmarks/record/metal-backend.md#gathered-expert-kernels-2026-09-18).
 
 ## Row-wise kernels and epilogues
@@ -325,11 +323,12 @@ per row. Measurements and the adapter's routing sensitivity:
   `nu_add_scale` (x = (x + y)·s, one rounding after the add), `nu_softcap`
   (cap·tanh(x/cap)). Their `tanh` is `nu_tanh`, clamped at ±20 (Metal's
   returns NaN past ±44; F32 tanh is ±1 from ±20).
-- Inkling 2's: `nu_l2_clip_rows` (`cpu.l2Clip` per head, with gains and
-  the log position scale), `nu_depth_mix` (`cpu.depth.mix`, at most 32
-  states), the controller's `nu_control_join` and `nu_control_blend`
-  around three `matvec`s, and `nu_relative_bias` (a chunk's bias table
-  through the F32 `[1024][16]` tensor, a shape the tiles refuse).
+- Inkling 2's: `nu_l2_clip_rows` (8-SG/TG), `nu_rmsnorm_unweighted`,
+  `nu_rmsnorm3`, `nu_depth_mix` (`float4`), `nu_depth_mix_cur{,_norm,_join}`,
+  batched 3-module `nu_control_{join,down,apply}3` over `LoopSpan`,
+  `nu_matvec_multi{,_rows}` (6–8 attention projections over `AttnSpan`),
+  `nu_kv_conv_norm_store*`, `nu_combine_conv_add`, `nu_short_conv_step_res`,
+  and `nu_convolution_history_batch` (relative bias is fused into attention).
 - `nu_pack_half`, `nu_pack_q8_0`, and `nu_unpack_q8_0` write and expand
   the cache rows ([metal-attention.md § The KV
   cache](metal-attention.md#the-kv-cache)).

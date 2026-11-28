@@ -1,0 +1,646 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-28",
+  "label": "warm",
+  "purged_before_first_run": false,
+  "started_at": "2026-11-28T20:53:04+00:00",
+  "finished_at": "2026-11-28T21:02:54+00:00",
+  "methodology": "See README.md#acceptance-runs. Each run feeds the run's token array (tests/fixtures) through `bench --prompt-tokens`; every sample is greedy with a fixed output budget and starts from an empty session; warmups are excluded from the means; peak resident memory is /usr/bin/time -l over the whole bench process (weights are memory-mapped, so it counts resident model pages).",
+  "nuclis_version": "nuclis 0.14.0-dev+ec8fd6c.dirty",
+  "git_revision": "ec8fd6c07253dcd2175b5150a3066d964fdcc465",
+  "git_dirty": true,
+  "build_mode": "safe",
+  "zig_version": "0.17.1",
+  "hardware": {
+    "cpu": "Apple M4 Pro",
+    "memory_bytes": 51539607552,
+    "cpu_cores": 12,
+    "gpu": "Graphics/Displays:\n\n    Apple M4 Pro:\n\n      Chipset Model: Apple M4 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 16\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 4\n      Displays:\n        Studio Display:\n          Display Type: Retina LCD\n          Resolution: 5120 x 2880 Retina\n          Display Serial Number: CPYT6CY65X\n          Display Firmware Version: Version 26.4 (Build 23E246)\n          Main Display: Yes\n          Mirror: Off\n          Online: Yes\n          Automatically Adjust Brightness: Yes"
+  },
+  "os": "ProductName:\t\tmacOS\nProductVersion:\t\t27.2.1\nBuildVersion:\t\t26B131",
+  "power": "Now drawing from 'AC Power'\n -InternalBattery-0 (id=22806627)\t100%; charged; 0:00 remaining present: true",
+  "model_path": "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+  "model_sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+  "backend": "metal",
+  "kv_precision": "f16",
+  "context": 32768,
+  "output_tokens": 128,
+  "warmup_runs": 1,
+  "repetitions": 3,
+  "boundary_repetitions": 3,
+  "prompts": [
+    {
+      "prompt_tokens": 512,
+      "corpus_tokens": 492,
+      "text_file": ".zig-cache/prompts/reference/prompt-512.txt",
+      "text_sha256": "2c2e3d5f5f0b6bd371b38f38c8583e97d24b6927e6f7b020daa4291664a6da13",
+      "text_bytes": 1390,
+      "text_tokens": 512,
+      "text_ids_equal_reference": true,
+      "reference_fixture": "tests/fixtures/run-2026-11-27-inkling2/prompt-512.json",
+      "reference_fixture_sha256": "4ff579ef137d76a5617075c168ee4e710098e79348b3e77a4ab74bb887b3a174"
+    },
+    {
+      "prompt_tokens": 4096,
+      "corpus_tokens": 4076,
+      "text_file": ".zig-cache/prompts/reference/prompt-4096.txt",
+      "text_sha256": "d45ccda42b11d0e618e68bfb44740d2867f1c9746b0ed7ae67e3ee9ad40ffa0e",
+      "text_bytes": 10050,
+      "text_tokens": 4096,
+      "text_ids_equal_reference": true,
+      "reference_fixture": "tests/fixtures/run-2026-11-27-inkling2/prompt-4096.json",
+      "reference_fixture_sha256": "ae6709836572bcc7a9b18defc88917367805810714b8db5f7e8f62d029879413"
+    },
+    {
+      "prompt_tokens": 16384,
+      "corpus_tokens": 16364,
+      "text_file": ".zig-cache/prompts/reference/prompt-16384.txt",
+      "text_sha256": "d43ecf9f857271dbd0150f530605bcd052b8bda75345404ab37db07f0e13b98d",
+      "text_bytes": 39739,
+      "text_tokens": 16384,
+      "text_ids_equal_reference": true,
+      "reference_fixture": "tests/fixtures/run-2026-11-27-inkling2/prompt-16384.json",
+      "reference_fixture_sha256": "26dfd14575ef966509d3dd7db4dc78da62c0f6bc1fc8ad88ac6aaa9b429606ae"
+    },
+    {
+      "prompt_tokens": 32639,
+      "corpus_tokens": 32619,
+      "text_file": ".zig-cache/prompts/reference/prompt-32639.txt",
+      "text_sha256": "897c55f32ad99b5e2662f768995a6cb33848de61a3ab00afd8d3caacbea0675e",
+      "text_bytes": 79014,
+      "text_tokens": 32638,
+      "text_ids_equal_reference": false,
+      "reference_fixture": "tests/fixtures/run-2026-11-27-inkling2/prompt-32639.json",
+      "reference_fixture_sha256": "5afcc4e175b1dfb74ef4e100973fd5e15ce95cc7d490e9af49a08957dffb963e"
+    }
+  ],
+  "summary": [
+    {
+      "prompt_tokens": 512,
+      "samples": 3,
+      "prefill_tokens_per_second": {
+        "mean": 442.56958228189984,
+        "sample_stdev": 0.13892230727664562
+      },
+      "decode_tokens_per_second": {
+        "mean": 44.95078682989336,
+        "sample_stdev": 0.03109968444328724
+      },
+      "first_token_milliseconds": {
+        "mean": 1156.8805833333333,
+        "sample_stdev": 0.3628677983746853
+      },
+      "session_bytes": 2757935104,
+      "peak_resident_bytes": 3650387968
+    },
+    {
+      "prompt_tokens": 4096,
+      "samples": 3,
+      "prefill_tokens_per_second": {
+        "mean": 459.4052281458656,
+        "sample_stdev": 0.07198074638390298
+      },
+      "decode_tokens_per_second": {
+        "mean": 43.071943267862785,
+        "sample_stdev": 0.04904620849353576
+      },
+      "first_token_milliseconds": {
+        "mean": 8915.876152666666,
+        "sample_stdev": 1.397020400010714
+      },
+      "session_bytes": 2757935104,
+      "peak_resident_bytes": 3650633728
+    },
+    {
+      "prompt_tokens": 16384,
+      "samples": 3,
+      "prefill_tokens_per_second": {
+        "mean": 427.7146130841553,
+        "sample_stdev": 0.13855380647661
+      },
+      "decode_tokens_per_second": {
+        "mean": 40.07991057814021,
+        "sample_stdev": 0.11309304290885165
+      },
+      "first_token_milliseconds": {
+        "mean": 38305.91898633333,
+        "sample_stdev": 12.40646873703693
+      },
+      "session_bytes": 2757935104,
+      "peak_resident_bytes": 3650830336
+    },
+    {
+      "prompt_tokens": 32639,
+      "samples": 3,
+      "prefill_tokens_per_second": {
+        "mean": 384.1835192403656,
+        "sample_stdev": 6.2447962462129345
+      },
+      "decode_tokens_per_second": {
+        "mean": 36.79174854948311,
+        "sample_stdev": 0.03821647611500568
+      },
+      "first_token_milliseconds": {
+        "mean": 84971.827597,
+        "sample_stdev": 1387.360215913742
+      },
+      "session_bytes": 2757935104,
+      "peak_resident_bytes": 3651026944
+    }
+  ],
+  "family": "inkling2",
+  "run": "run-2026-11-27-inkling2",
+  "previous": {
+    "record": "nuclis-2026-11-27-inkling2.json",
+    "git_revision": "0c6a67b8f6a3423c1d5ef5272eadb348d50c8f31",
+    "rows": [
+      {
+        "prompt_tokens": 512,
+        "prefill_tokens_per_second": 282.42713769927195,
+        "decode_tokens_per_second": 25.63051630904442
+      },
+      {
+        "prompt_tokens": 4096,
+        "prefill_tokens_per_second": 325.98328746835875,
+        "decode_tokens_per_second": 26.401929474024556
+      },
+      {
+        "prompt_tokens": 16384,
+        "prefill_tokens_per_second": 274.3877754671073,
+        "decode_tokens_per_second": 21.368545186379226
+      },
+      {
+        "prompt_tokens": 32639,
+        "prefill_tokens_per_second": 281.9472590423815,
+        "decode_tokens_per_second": 21.095660724947223
+      }
+    ]
+  },
+  "reference": null,
+  "runs": [
+    {
+      "prompt_tokens": 512,
+      "command": [
+        "./zig-out/bin/nuclis",
+        "bench",
+        "--model",
+        "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "--backend",
+        "metal",
+        "--prompt-tokens",
+        "/Users/alef/Code/nuclis/tests/fixtures/run-2026-11-27-inkling2/prompt-512.json",
+        "--max-tokens",
+        "128",
+        "--ctx-size",
+        "32768",
+        "--kv",
+        "f16",
+        "--repeat",
+        "3",
+        "--warmup",
+        "1",
+        "--json"
+      ],
+      "peak_resident_bytes": 3650387968,
+      "peak_footprint_bytes": 3698053968,
+      "memory_before": {
+        "timestamp": "2026-11-28T20:53:04+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "memory_after": {
+        "timestamp": "2026-11-28T20:53:20+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "report": {
+        "schema_version": 1,
+        "backend": "metal",
+        "model_path": "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "config": "/Users/alef/.nuclis/nuclis.json",
+        "prompt_source": "tokens",
+        "build_mode": "safe",
+        "context": 32768,
+        "kv_precision": "f16",
+        "session_bytes": 2757935104,
+        "max_tokens": 128,
+        "sampling": "greedy",
+        "sampling_options": {
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1
+        },
+        "seed": 0,
+        "warmup_runs": 1,
+        "measured_runs": 3,
+        "load_milliseconds": 243.144792,
+        "samples": [
+          {
+            "warmup": true,
+            "prompt_tokens": 512,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 1309.961542,
+            "first_token_milliseconds": 1309.964959,
+            "decode_milliseconds": 2813.650083,
+            "prefill_tokens_per_second": 390.8511689727148,
+            "decode_tokens_per_second": 45.13709816559304,
+            "gpu_busy_milliseconds": 3920.469333333415,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 512,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 1156.482458,
+            "first_token_milliseconds": 1156.483042,
+            "decode_milliseconds": 2825.794333,
+            "prefill_tokens_per_second": 442.72180391343215,
+            "decode_tokens_per_second": 44.94311511523581,
+            "gpu_busy_milliseconds": 3923.4826249996217,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 512,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 1156.964625,
+            "first_token_milliseconds": 1156.964708,
+            "decode_milliseconds": 2823.163,
+            "prefill_tokens_per_second": 442.5372988391931,
+            "decode_tokens_per_second": 44.985004408176216,
+            "gpu_busy_milliseconds": 3921.4677499996924,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 512,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 1157.193834,
+            "first_token_milliseconds": 1157.194,
+            "decode_milliseconds": 2826.981542,
+            "prefill_tokens_per_second": 442.4496440930742,
+            "decode_tokens_per_second": 44.924240966268044,
+            "gpu_busy_milliseconds": 3925.4174583338113,
+            "speculative": false
+          }
+        ],
+        "mean_prefill_tokens_per_second": 442.5695822818998,
+        "mean_decode_tokens_per_second": 44.95078682989335,
+        "mean_first_token_milliseconds": 1156.8805833333333
+      }
+    },
+    {
+      "prompt_tokens": 4096,
+      "command": [
+        "./zig-out/bin/nuclis",
+        "bench",
+        "--model",
+        "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "--backend",
+        "metal",
+        "--prompt-tokens",
+        "/Users/alef/Code/nuclis/tests/fixtures/run-2026-11-27-inkling2/prompt-4096.json",
+        "--max-tokens",
+        "128",
+        "--ctx-size",
+        "32768",
+        "--kv",
+        "f16",
+        "--repeat",
+        "3",
+        "--warmup",
+        "1",
+        "--json"
+      ],
+      "peak_resident_bytes": 3650633728,
+      "peak_footprint_bytes": 3719025536,
+      "memory_before": {
+        "timestamp": "2026-11-28T20:53:20+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "memory_after": {
+        "timestamp": "2026-11-28T20:54:08+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "report": {
+        "schema_version": 1,
+        "backend": "metal",
+        "model_path": "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "config": "/Users/alef/.nuclis/nuclis.json",
+        "prompt_source": "tokens",
+        "build_mode": "safe",
+        "context": 32768,
+        "kv_precision": "f16",
+        "session_bytes": 2757935104,
+        "max_tokens": 128,
+        "sampling": "greedy",
+        "sampling_options": {
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1
+        },
+        "seed": 0,
+        "warmup_runs": 1,
+        "measured_runs": 3,
+        "load_milliseconds": 244.060291,
+        "samples": [
+          {
+            "warmup": true,
+            "prompt_tokens": 4096,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 9056.967792,
+            "first_token_milliseconds": 9056.968083,
+            "decode_milliseconds": 2940.201334,
+            "prefill_tokens_per_second": 452.24848912656927,
+            "decode_tokens_per_second": 43.194320923330345,
+            "gpu_busy_milliseconds": 11787.782208333,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 4096,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 8914.966875,
+            "first_token_milliseconds": 8914.967083,
+            "decode_milliseconds": 2944.81775,
+            "prefill_tokens_per_second": 459.4520717161947,
+            "decode_tokens_per_second": 43.12660775017402,
+            "gpu_busy_milliseconds": 11789.078333333578,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 4096,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 8915.176542,
+            "first_token_milliseconds": 8915.176625,
+            "decode_milliseconds": 2949.548875,
+            "prefill_tokens_per_second": 459.4412663286551,
+            "decode_tokens_per_second": 43.05743196067568,
+            "gpu_busy_milliseconds": 11793.65375000043,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 4096,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 8917.484708,
+            "first_token_milliseconds": 8917.48475,
+            "decode_milliseconds": 2951.306458,
+            "prefill_tokens_per_second": 459.32234639274697,
+            "decode_tokens_per_second": 43.03179009273865,
+            "gpu_busy_milliseconds": 11798.01791666705,
+            "speculative": false
+          }
+        ],
+        "mean_prefill_tokens_per_second": 459.4052281458656,
+        "mean_decode_tokens_per_second": 43.071943267862785,
+        "mean_first_token_milliseconds": 8915.876152666666
+      }
+    },
+    {
+      "prompt_tokens": 16384,
+      "command": [
+        "./zig-out/bin/nuclis",
+        "bench",
+        "--model",
+        "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "--backend",
+        "metal",
+        "--prompt-tokens",
+        "/Users/alef/Code/nuclis/tests/fixtures/run-2026-11-27-inkling2/prompt-16384.json",
+        "--max-tokens",
+        "128",
+        "--ctx-size",
+        "32768",
+        "--kv",
+        "f16",
+        "--repeat",
+        "3",
+        "--warmup",
+        "1",
+        "--json"
+      ],
+      "peak_resident_bytes": 3650830336,
+      "peak_footprint_bytes": 3714372456,
+      "memory_before": {
+        "timestamp": "2026-11-28T20:54:08+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "memory_after": {
+        "timestamp": "2026-11-28T20:56:55+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "report": {
+        "schema_version": 1,
+        "backend": "metal",
+        "model_path": "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "config": "/Users/alef/.nuclis/nuclis.json",
+        "prompt_source": "tokens",
+        "build_mode": "safe",
+        "context": 32768,
+        "kv_precision": "f16",
+        "session_bytes": 2757935104,
+        "max_tokens": 128,
+        "sampling": "greedy",
+        "sampling_options": {
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1
+        },
+        "seed": 0,
+        "warmup_runs": 1,
+        "measured_runs": 3,
+        "load_milliseconds": 243.276834,
+        "samples": [
+          {
+            "warmup": true,
+            "prompt_tokens": 16384,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 38601.669291,
+            "first_token_milliseconds": 38601.669625,
+            "decode_milliseconds": 3165.274791,
+            "prefill_tokens_per_second": 424.43760337120807,
+            "decode_tokens_per_second": 40.122898764147145,
+            "gpu_busy_milliseconds": 41475.907291666656,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 16384,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 38311.723209,
+            "first_token_milliseconds": 38311.72375,
+            "decode_milliseconds": 3158.617917,
+            "prefill_tokens_per_second": 427.6497799543288,
+            "decode_tokens_per_second": 40.20745887512168,
+            "gpu_busy_milliseconds": 41333.466874999656,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 16384,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 38314.358834,
+            "first_token_milliseconds": 38314.358959,
+            "decode_milliseconds": 3171.796666,
+            "prefill_tokens_per_second": 427.62036214634264,
+            "decode_tokens_per_second": 40.04039772201463,
+            "gpu_busy_milliseconds": 41347.645875000584,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 16384,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 38291.673709,
+            "first_token_milliseconds": 38291.67425,
+            "decode_milliseconds": 3175.645042,
+            "prefill_tokens_per_second": 427.87369715179454,
+            "decode_tokens_per_second": 39.99187513728431,
+            "gpu_busy_milliseconds": 41326.99937499945,
+            "speculative": false
+          }
+        ],
+        "mean_prefill_tokens_per_second": 427.71461308415536,
+        "mean_decode_tokens_per_second": 40.07991057814021,
+        "mean_first_token_milliseconds": 38305.91898633333
+      }
+    },
+    {
+      "prompt_tokens": 32639,
+      "command": [
+        "./zig-out/bin/nuclis",
+        "bench",
+        "--model",
+        "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "--backend",
+        "metal",
+        "--prompt-tokens",
+        "/Users/alef/Code/nuclis/tests/fixtures/run-2026-11-27-inkling2/prompt-32639.json",
+        "--max-tokens",
+        "128",
+        "--ctx-size",
+        "32768",
+        "--kv",
+        "f16",
+        "--repeat",
+        "3",
+        "--warmup",
+        "1",
+        "--json"
+      ],
+      "peak_resident_bytes": 3651026944,
+      "peak_footprint_bytes": 3716977584,
+      "memory_before": {
+        "timestamp": "2026-11-28T20:56:55+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "memory_after": {
+        "timestamp": "2026-11-28T21:02:48+00:00",
+        "swap": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+      },
+      "report": {
+        "schema_version": 1,
+        "backend": "metal",
+        "model_path": "/Users/alef/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "config": "/Users/alef/.nuclis/nuclis.json",
+        "prompt_source": "tokens",
+        "build_mode": "safe",
+        "context": 32768,
+        "kv_precision": "f16",
+        "session_bytes": 2757935104,
+        "max_tokens": 128,
+        "sampling": "greedy",
+        "sampling_options": {
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1
+        },
+        "seed": 0,
+        "warmup_runs": 1,
+        "measured_runs": 3,
+        "load_milliseconds": 243.436208,
+        "samples": [
+          {
+            "warmup": true,
+            "prompt_tokens": 32639,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 83834.870958,
+            "first_token_milliseconds": 83834.871208,
+            "decode_milliseconds": 3450.277208,
+            "prefill_tokens_per_second": 389.32486717074624,
+            "decode_tokens_per_second": 36.80863662361126,
+            "gpu_busy_milliseconds": 86884.02891666636,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 32639,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 83738.557583,
+            "first_token_milliseconds": 83738.557625,
+            "decode_milliseconds": 3455.511375,
+            "prefill_tokens_per_second": 389.77265601510834,
+            "decode_tokens_per_second": 36.75288147474265,
+            "gpu_busy_milliseconds": 86933.16220833492,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 32639,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 84702.994958,
+            "first_token_milliseconds": 84702.995333,
+            "decode_milliseconds": 3451.735583,
+            "prefill_tokens_per_second": 385.3346627965641,
+            "decode_tokens_per_second": 36.79308479637967,
+            "gpu_busy_milliseconds": 87895.17795833388,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 32639,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 86473.929416,
+            "first_token_milliseconds": 86473.929833,
+            "decode_milliseconds": 3448.343333,
+            "prefill_tokens_per_second": 377.4432389094245,
+            "decode_tokens_per_second": 36.82927937732701,
+            "gpu_busy_milliseconds": 89659.82900000006,
+            "speculative": false
+          }
+        ],
+        "mean_prefill_tokens_per_second": 384.1835192403657,
+        "mean_decode_tokens_per_second": 36.79174854948311,
+        "mean_first_token_milliseconds": 84971.827597
+      }
+    }
+  ]
+}

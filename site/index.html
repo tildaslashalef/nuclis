@@ -184,7 +184,7 @@
 <section class="sec" id="numbers">
   <div class="wrap">
     <h2>Honest numbers, one machine.</h2>
-    <p class="sec-lede">An M4 Pro with 48 GB, measured on 2026-11-19, 2026-11-20, and 2026-11-27. Qwen3.8-27B is the capable one, a dense 27B that decodes 8 to 11 tokens a second on its own and passes every task on the agent's list; Inkling 2 Mini, a looped mixture of experts, decodes 18 to 26 and passes 34 of 36 runs in half the time; Gemma 4 E4B is the small brain, 53 a second on a short prompt and still 33 at a 64K one. Every record is measured against nuclis's own previous one, never against another engine.</p>
+    <p class="sec-lede">An M4 Pro with 48 GB, measured on 2026-11-19, 2026-11-20, and 2026-11-28. Qwen3.8-27B is the capable one, a dense 27B that decodes 8 to 11 tokens a second on its own and passes every task on the agent's list; Inkling 2 Mini, a looped mixture of experts, decodes 32 to 45 and passes 34 of 36 runs in half the time; Gemma 4 E4B is the small brain, 53 a second on a short prompt and still 33 at a 64K one. Every record is measured against nuclis's own previous one, never against another engine.</p>
 
     <div class="chart-card">
       <div class="chart-head">
@@ -420,7 +420,7 @@ cd nuclis &amp;&amp; make metal
   ],
   "today": [
     { "model": "Qwen3.8-27B", "decode": { "512": 11.16, "4096": 9.23, "16384": 9.02, "32639": 9.17, "65407": 8.41 }, "prefill": { "512": 93.16, "4096": 84.02, "16384": 77.48, "32639": 73.17, "65407": 61.19 } },
-    { "model": "Inkling 2 Mini", "decode": { "512": 25.63, "4096": 26.40, "16384": 21.37, "32639": 21.10, "65407": 18.51 }, "prefill": { "512": 282.43, "4096": 325.98, "16384": 274.39, "32639": 281.95, "65407": 232.03 } },
+    { "model": "Inkling 2 Mini", "decode": { "512": 44.95, "4096": 43.07, "16384": 40.08, "32639": 36.79, "65407": 31.76 }, "prefill": { "512": 442.57, "4096": 459.41, "16384": 427.71, "32639": 384.18, "65407": 298.90 } },
     { "model": "Gemma 4 E4B QAT", "decode": { "512": 53.19, "4096": 50.13, "16384": 47.22, "32639": 41.90, "65407": 33.03 }, "prefill": { "512": 585.95, "4096": 551.42, "16384": 500.96, "32639": 437.29, "65407": 337.20 } }
   ]
 }
