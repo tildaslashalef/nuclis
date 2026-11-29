@@ -1268,6 +1268,8 @@ pub const Agent = struct {
                 try tools.fail(self.alloc, "{s}", .{message})
             else if (try self.shellWriteRefusal(call)) |refusal|
                 refusal
+            else if (try self.shellDiscardRefusal(call)) |refusal|
+                refusal
             else
                 try self.runTool(call);
             defer result.deinit(self.alloc);
@@ -1379,6 +1381,17 @@ pub const Agent = struct {
         const target = tools.bash.authoredWrite(parsed.value.command, self.workspace.root) orelse return null;
         const named = if (target.len == 0) "a workspace file" else target;
         return try tools.fail(self.alloc, "bash: not run: this command writes {s} through the shell. Use edit_file to change a file (old_string copied from it, new_string; several changes as edits) and write_file to create one: they check the path and show the user the change. A scratch file under /tmp may still be written with bash.", .{named});
+    }
+
+    /// The answer to a `bash` call that would discard the user's work (a
+    /// checkout of paths, `git reset --hard`, a forced `git clean`, a stash
+    /// dropped) while git says there is work to lose: nothing runs
+    /// (`bash.discardRefusal`). Null for any other call.
+    fn shellDiscardRefusal(self: *Agent, call: Profile.ToolCall) !?tools.Result {
+        if (!std.mem.eql(u8, call.name, "bash")) return null;
+        const parsed = std.json.parseFromSlice(struct { command: []const u8 }, self.alloc, call.arguments, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        return tools.bash.discardRefusal(self.alloc, self.workspace, parsed.value.command);
     }
 
     /// The typed result of a call the user cancelled before it ran.
@@ -2783,6 +2796,31 @@ test "a bash heredoc into a workspace file is refused with the file tools named"
     const told = capture.results.items[0];
     try testing.expect(std.mem.indexOf(u8, told, "not run") != null and std.mem.indexOf(u8, told, "edit_file") != null);
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
+test "a bash command that would discard uncommitted work is refused, and the work stays" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const setup = std.process.run(alloc, testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "git init -q . && echo one > a.txt && git add a.txt && git -c user.email=t@example.com -c user.name=t commit -qm init && echo work > a.txt" },
+        .cwd = .{ .dir = fixture.tmp.dir },
+    }) catch return error.SkipZigTest;
+    defer alloc.free(setup.stdout);
+    defer alloc.free(setup.stderr);
+    if (setup.term != .exited or setup.term.exited != 0) return error.SkipZigTest;
+    const reset: Profile.ToolCall = .{ .id = 0, .name = "bash", .arguments = "{\"command\":\"git reset --hard\"}" };
+    var stub: Stub = .{ .answers = &.{ "", "ok" }, .calls = &.{&.{reset}} };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+    try testing.expectEqual(Stop.done, try agent.turn("throw away my changes", &.{}));
+    const told = capture.results.items[0];
+    try testing.expect(std.mem.indexOf(u8, told, "not run") != null and std.mem.indexOf(u8, told, "git stash") != null);
+    const kept = try fixture.tmp.dir.readFileAlloc(testing.io, "a.txt", alloc, .limited(16));
+    defer alloc.free(kept);
+    try testing.expectEqualStrings("work\n", kept);
 }
 
 test "the turn's answer is its final message, never an earlier turn's" {

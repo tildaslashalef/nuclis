@@ -89,7 +89,7 @@ parent's environment hands the model whatever secrets are in it; a command as
 innocent as `env` would print them into the conversation. nuclis forwards a
 short allowlist — `PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR` — and drops the
 rest, so the child is useful and the model still cannot read the host's
-tokens. `expand_arg0` is off for the same reason: `/bin/sh` is a path, not a
+tokens. A few values are fixed instead (`GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` `true`, `GIT_PAGER` and `PAGER` `cat`, `GIT_TERMINAL_PROMPT` `0`, `SSH_ASKPASS` `/usr/bin/false` with `SSH_ASKPASS_REQUIRE` `force`): the child's input is not a terminal, so an editor or a prompt would only wait out the timeout, and ssh, which asks a host key or a passphrase of `/dev/tty` itself, is sent to an askpass that answers nothing, so it fails at once. `expand_arg0` is off for the same reason: `/bin/sh` is a path, not a
 name resolved through anything the child can influence.
 
 Finally, the split between `grep` and `bash` is deliberate. `grep` is literal,

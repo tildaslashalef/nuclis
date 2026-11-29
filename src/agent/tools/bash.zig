@@ -17,8 +17,12 @@
 //! The child sees a **minimal environment**: only `PATH`, `HOME`, `LANG`,
 //! `TERM`, and `TMPDIR` are forwarded from the parent, so a secret sitting in
 //! the parent environment (an API token, credentials) is not reachable from
-//! the model's commands. `expand_arg0` is off: `/bin/sh` is an absolute path,
-//! never resolved through the child environment.
+//! the model's commands; fixed host values (`fixed_env`) turn off git's
+//! editor, pager, and credential prompt, and ssh's questions. `expand_arg0` is off: `/bin/sh` is
+//! an absolute path, never resolved through the child environment.
+//!
+//! A git command that would discard the user's work (`discardsWork`) is not
+//! run when git says there is work to lose; the refusal is a typed result.
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
@@ -52,6 +56,27 @@ const poll_ms: i64 = 100;
 const grace_ms: i64 = 2000;
 /// Only these names cross into the child; everything else is dropped.
 const forward_env = [_][]const u8{ "PATH", "HOME", "LANG", "TERM", "TMPDIR" };
+/// Set in the child whatever the parent has: no editor, pager, or credential
+/// prompt can wait on a terminal the command does not have. With
+/// `GIT_EDITOR=true` a `git commit` without `-m` aborts on the empty message.
+/// ssh opens `/dev/tty` itself for a host key or a passphrase, and the child
+/// shares the app's terminal from a background group, so it would stop on
+/// the read; `force` sends each question to `SSH_ASKPASS`, whose `false`
+/// answers none, and ssh fails at once whatever `core.sshCommand` says.
+const fixed_env = [_][2][]const u8{
+    .{ "GIT_EDITOR", "true" },
+    .{ "GIT_SEQUENCE_EDITOR", "true" },
+    .{ "GIT_PAGER", "cat" },
+    .{ "PAGER", "cat" },
+    .{ "GIT_TERMINAL_PROMPT", "0" },
+    .{ "SSH_ASKPASS", "/usr/bin/false" },
+    .{ "SSH_ASKPASS_REQUIRE", "force" },
+};
+/// The most of a git probe's answer (`git status --porcelain`, `git clean
+/// -n`, `git stash list`) read, and how long it may take; past the bound
+/// there is something to lose, past the time the command runs unchecked.
+const git_probe_max: usize = 256;
+const git_probe_timeout_ms: i64 = 5000;
 const fallback_path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 const Args = struct { command: []const u8 };
@@ -81,15 +106,8 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     if (command.len > max_command) return root.fail(alloc, "bash: command is too long ({d} bytes, max {d})", .{ command.len, max_command });
     if (std.mem.indexOfScalar(u8, command, 0) != null) return root.fail(alloc, "bash: command contains a NUL byte", .{});
 
-    var env = std.process.Environ.Map.init(alloc);
+    var env = try childEnv(alloc, workspace);
     defer env.deinit();
-    if (workspace.environ) |parent| {
-        for (forward_env) |key| {
-            if (parent.get(key)) |value| env.put(key, value) catch return error.OutOfMemory;
-        }
-    }
-    if (env.get("PATH") == null) env.put("PATH", fallback_path) catch return error.OutOfMemory;
-    if (env.get("LANG") == null) env.put("LANG", "C") catch return error.OutOfMemory;
 
     const script = try alloc.print("exec 2>&1\n{s}", .{command});
     defer alloc.free(script);
@@ -97,10 +115,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
 
     var child = std.process.spawn(workspace.io, .{
         .argv = &argv,
-        // The agent's workspace is the process's own directory (`Dir.cwd()`,
-        // `AT_FDCWD`), which Darwin's `posix_spawn_file_actions_addfchdir_np`
-        // refuses as a bad descriptor: the child inherits it instead.
-        .cwd = if (workspace.dir.handle == std.Io.Dir.cwd().handle) .inherit else .{ .dir = workspace.dir },
+        .cwd = childCwd(workspace),
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .pipe,
@@ -283,6 +298,42 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     return .{ .text = try text.toOwnedSlice(alloc), .truncated = outcome == .truncated, .is_error = is_error, .summary = owned_summary };
 }
 
+/// The child's environment: `forward_env` from the parent, `PATH` and
+/// `LANG` defaults, then `fixed_env`. The caller owns the map.
+fn childEnv(alloc: std.mem.Allocator, workspace: root.Workspace) std.mem.Allocator.Error!std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(alloc);
+    errdefer env.deinit();
+    if (workspace.environ) |parent| {
+        for (forward_env) |key| {
+            if (parent.get(key)) |value| try env.put(key, value);
+        }
+    }
+    if (env.get("PATH") == null) try env.put("PATH", fallback_path);
+    if (env.get("LANG") == null) try env.put("LANG", "C");
+    for (fixed_env) |pair| try env.put(pair[0], pair[1]);
+    return env;
+}
+
+/// The answer to a model's `bash` command that would discard the user's
+/// work (`discardsWork`) while git says there is work to lose: nothing
+/// runs, and the result names `git stash` and `git diff`. Null for any
+/// other command. The loop asks it; a command the user types (`!`) runs as
+/// typed.
+pub fn discardRefusal(alloc: std.mem.Allocator, workspace: root.Workspace, command: []const u8) std.mem.Allocator.Error!?root.Result {
+    // `run` refuses an oversized command itself; the classifier never reads one.
+    if (command.len > max_command) return null;
+    var env = try childEnv(alloc, workspace);
+    defer env.deinit();
+    const lookup: WorkspaceLookup = .{ .alloc = alloc, .workspace = workspace, .env = &env };
+    const found = discardsWork(command, workspace.root, lookup.lookup()) orelse return null;
+    if (!somethingToLose(alloc, workspace, &env, found)) return null;
+    return switch (found.loses) {
+        .changes => try root.fail(alloc, "bash: not run: `{s}` would throw away uncommitted changes in the workspace, which are the user's work. To run it with them kept: `git stash`, then the command, then `git stash pop` (one call may chain them with `&&`). `git diff` shows the changes.", .{found.command}),
+        .untracked => try root.fail(alloc, "bash: not run: `{s}` would delete untracked files in the workspace, which may be the user's work. `git clean -n` with the same flags lists them; remove the ones meant by name, or `git stash -u` first to keep them.", .{found.command}),
+        .stash => try root.fail(alloc, "bash: not run: `{s}` would delete stashed changes, which are the user's work. `git stash list` and `git stash show -p` show them.", .{found.command}),
+    };
+}
+
 /// Ends the command's process group: TERM to all of it, up to `grace_ms`
 /// for the shell to exit, KILL to whatever is left, then the shell's reap.
 fn stop(child: *std.process.Child, io: std.Io) void {
@@ -348,6 +399,81 @@ fn listening(alloc: std.mem.Allocator, io: std.Io, pgid: std.posix.pid_t, ports:
     }
     return found;
 }
+
+/// Where a child of the workspace starts. The agent's workspace is the
+/// process's own directory (`Dir.cwd()`, `AT_FDCWD`), which Darwin's
+/// `posix_spawn_file_actions_addfchdir_np` refuses as a bad descriptor: the
+/// child inherits it instead.
+fn childCwd(workspace: root.Workspace) std.process.Child.Cwd {
+    return if (workspace.dir.handle == std.Io.Dir.cwd().handle) .inherit else .{ .dir = workspace.dir };
+}
+
+/// Whether the workspace holds what `found` would lose, asked of git in
+/// the workspace (bounded in time and output): uncommitted changes to
+/// tracked files, a file `git clean`'s dry run with the same flags lists,
+/// or a stash entry. False when git cannot tell: not a repository, no git,
+/// or too slow to answer.
+fn somethingToLose(alloc: std.mem.Allocator, workspace: root.Workspace, env: *const std.process.Environ.Map, found: Discard) bool {
+    var clean_argv: [6][]const u8 = .{ "git", "clean", "-n", "", "", "" };
+    var clean_len: usize = 3;
+    inline for (.{ .{ "dirs", "-d" }, .{ "ignored", "-x" }, .{ "only_ignored", "-X" } }) |flag| {
+        if (@field(found.clean, flag[0])) {
+            clean_argv[clean_len] = flag[1];
+            clean_len += 1;
+        }
+    }
+    const argv: []const []const u8 = switch (found.loses) {
+        .changes => &.{ "git", "status", "--porcelain", "--untracked-files=no" },
+        .untracked => clean_argv[0..clean_len],
+        .stash => &.{ "git", "stash", "list" },
+    };
+    const result = gitProbe(alloc, workspace, env, argv) catch |err| return err == error.StreamTooLong;
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return false;
+    return std.mem.trim(u8, result.stdout, " \t\r\n").len > 0;
+}
+
+/// One bounded git question in the workspace (`git_probe_max`,
+/// `git_probe_timeout_ms`); the caller frees both outputs.
+fn gitProbe(alloc: std.mem.Allocator, workspace: root.Workspace, env: *const std.process.Environ.Map, argv: []const []const u8) std.process.RunError!std.process.RunResult {
+    return std.process.run(alloc, workspace.io, .{
+        .argv = argv,
+        .cwd = childCwd(workspace),
+        .environ_map = env,
+        .stdout_limit = .limited(git_probe_max),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = git_probe_timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
+    });
+}
+
+/// `discardsWork`'s view of the real workspace: a path exists when it can
+/// be reached from the workspace directory; a word names a commit when
+/// `git rev-parse` resolves it there. A failed question answers no.
+const WorkspaceLookup = struct {
+    alloc: std.mem.Allocator,
+    workspace: root.Workspace,
+    env: *const std.process.Environ.Map,
+
+    fn lookup(self: *const WorkspaceLookup) Lookup {
+        return .{ .context = self, .exists = exists, .names_commit = namesCommit };
+    }
+    fn exists(context: *const anyopaque, path: []const u8) bool {
+        const self: *const WorkspaceLookup = @ptrCast(@alignCast(context));
+        self.workspace.dir.access(self.workspace.io, path, .{}) catch return false;
+        return true;
+    }
+    fn namesCommit(context: *const anyopaque, dir: []const u8, word: []const u8) bool {
+        const self: *const WorkspaceLookup = @ptrCast(@alignCast(context));
+        const rev = std.fmt.allocPrint(self.alloc, "{s}^{{commit}}", .{word}) catch return false;
+        defer self.alloc.free(rev);
+        const argv = [_][]const u8{ "git", "-C", if (dir.len == 0) "." else dir, "rev-parse", "--verify", "--quiet", "--end-of-options", rev };
+        const result = gitProbe(self.alloc, self.workspace, self.env, &argv) catch return false;
+        defer self.alloc.free(result.stdout);
+        defer self.alloc.free(result.stderr);
+        return result.term == .exited and result.term.exited == 0;
+    }
+};
 
 extern "c" fn waitid(idtype: c_int, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
 
@@ -433,6 +559,409 @@ pub fn authoredWrite(command: []const u8, workspace_root: []const u8) ?[]const u
     }
     return null;
 }
+
+/// A git command that would throw away the user's work, and what it loses.
+pub const Discard = struct {
+    /// The command as written, for the refusal to quote.
+    command: []const u8,
+    loses: Loses,
+    /// For `.untracked`: the `git clean` flags that widen what it removes,
+    /// for the dry run that asks whether it would remove anything.
+    clean: CleanFlags = .{},
+
+    pub const Loses = enum {
+        /// Tracked files' uncommitted changes: refused when
+        /// `git status --porcelain --untracked-files=no` is non-empty.
+        changes,
+        /// Files `git clean` would delete: refused when its dry run lists one.
+        untracked,
+        /// Stashed changes: refused when `git stash list` is non-empty.
+        stash,
+    };
+    pub const CleanFlags = struct { dirs: bool = false, ignored: bool = false, only_ignored: bool = false };
+};
+
+/// What `discardsWork` asks of the workspace, the seam that keeps it free
+/// of I/O: whether a path exists (relative to the workspace root, or
+/// absolute), and whether a word names a commit in the repository at `dir`
+/// (relative to the root, empty for the root).
+pub const Lookup = struct {
+    context: *const anyopaque,
+    exists: *const fn (context: *const anyopaque, path: []const u8) bool,
+    names_commit: *const fn (context: *const anyopaque, dir: []const u8, word: []const u8) bool,
+};
+
+/// The first git command in `command` that would discard work:
+/// `git checkout` of paths (`--`, `.`, a word that exists, unless it is
+/// the only one and names a commit, as git reads it), or with `-f`; `git switch -f` or
+/// `--discard-changes`; `git restore` other than only `--staged`;
+/// `git reset --hard`; `git clean` forced and not a dry run;
+/// `git stash drop`/`clear`. Every command of every line is looked at,
+/// heredoc bodies and quoted text excepted, after `cd` or `git -C` into
+/// the workspace; one outside it is not checked, nor anything after a
+/// `git stash` or `git commit -a` that already kept the changes. Null
+/// otherwise. Pure: whether there is anything to lose is the caller's
+/// question. A heuristic, never a sandbox: a command inside `sh -c '…'` or
+/// a script is not seen.
+pub fn discardsWork(command: []const u8, workspace_root: []const u8, lookup: Lookup) ?Discard {
+    var place: Place = .{};
+    var kept: Kept = .{};
+    var commands: Commands = .{ .text = command };
+    while (commands.next()) |stage| {
+        const simple = std.mem.trim(u8, stage, " \t\r({})");
+        var words: Words = .{ .text = simple };
+        const first = commandWord(&words) orelse continue;
+        if (std.mem.eql(u8, first, "cd")) {
+            place.enter(words.next(), workspace_root);
+            continue;
+        }
+        if (!std.mem.eql(u8, first, "git") and !std.mem.endsWith(u8, first, "/git")) continue;
+        if (gitDiscards(&words, &place, &kept, workspace_root, lookup)) |found| {
+            var d = found;
+            d.command = simple;
+            return d;
+        }
+    }
+    return null;
+}
+
+/// What an earlier command of the same line already kept: a `git stash`
+/// takes the tracked changes (and the untracked files with `-u` or `-a`);
+/// a `git commit -a` commits the tracked ones.
+const Kept = struct { changes: bool = false, untracked: bool = false };
+
+/// Where a command runs, as far as the text tells: a directory beneath the
+/// workspace root (`sub`, "" for the root itself) or outside it. A target
+/// the text does not settle (`$VAR`) stays where it was, so its commands
+/// are still checked.
+const Place = struct {
+    buf: [std.fs.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+    outside: bool = false,
+
+    fn sub(self: *const Place) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    /// The place after `cd target` from here.
+    fn enter(self: *Place, target: ?[]const u8, workspace_root: []const u8) void {
+        const to = target orelse {
+            self.outside = true; // a bare `cd` goes home
+            return;
+        };
+        if (to.len == 0 or to[0] == '$') return;
+        if (to[0] == '~' or std.mem.eql(u8, to, "-")) {
+            self.outside = true;
+            return;
+        }
+        var rest = to;
+        if (std.fs.path.isAbsolute(to)) {
+            if (!root.within(workspace_root, to)) {
+                self.outside = true;
+                return;
+            }
+            self.len = 0;
+            self.outside = false;
+            rest = to[workspace_root.len..];
+        } else if (self.outside) return;
+        var parts = std.mem.splitScalar(u8, rest, '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+            if (std.mem.eql(u8, part, "..")) {
+                if (self.len == 0) {
+                    self.outside = true;
+                    return;
+                }
+                self.len = std.mem.lastIndexOfScalar(u8, self.sub(), '/') orelse 0;
+                continue;
+            }
+            const sep: usize = @intFromBool(self.len > 0);
+            if (self.len + sep + part.len > self.buf.len) return;
+            if (sep == 1) self.buf[self.len] = '/';
+            @memcpy(self.buf[self.len + sep ..][0..part.len], part);
+            self.len += sep + part.len;
+        }
+    }
+};
+
+/// What `git` with the rest of `words` would discard, or null; notes in
+/// `kept` what a stash or a commit kept for the commands after it. Global
+/// options are skipped; `-C dir` moves the command like a `cd`.
+fn gitDiscards(words: *Words, from: *const Place, kept: *Kept, workspace_root: []const u8, lookup: Lookup) ?Discard {
+    var place = from.*;
+    const sub = while (words.next()) |word| {
+        if (std.mem.eql(u8, word, "-C")) {
+            place.enter(words.next(), workspace_root);
+        } else if (std.mem.eql(u8, word, "-c") or std.mem.eql(u8, word, "--git-dir") or
+            std.mem.eql(u8, word, "--work-tree") or std.mem.eql(u8, word, "--namespace"))
+        {
+            _ = words.next();
+        } else if (word.len == 0 or word[0] != '-') break word;
+    } else return null;
+    if (place.outside) return null;
+    var args: GitArgs = .{ .words = words };
+    const changes: ?Discard = if (kept.changes) null else .{ .command = "", .loses = .changes };
+
+    if (std.mem.eql(u8, sub, "checkout")) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var after_dashes = false;
+        var force = false;
+        var creates = false;
+        var named: usize = 0;
+        // The first word when it exists: a path, unless it is the only
+        // word and names a commit, which git switches to and keeps the work.
+        var first_path: ?[]const u8 = null;
+        while (args.next()) |arg| {
+            if (after_dashes) return changes;
+            if (std.mem.eql(u8, arg, "--")) {
+                after_dashes = true;
+            } else if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "-B") or std.mem.eql(u8, arg, "--orphan")) {
+                // A new branch keeps the work tree; the word after is its name.
+                creates = true;
+                _ = args.next();
+            } else if (std.mem.eql(u8, arg, "--force") or shortFlag(arg, 'f', "bB")) {
+                force = true;
+            } else if (arg.len > 0 and arg[0] != '-' and !creates) {
+                if (std.mem.eql(u8, arg, ".") or arg[0] == ':') return changes;
+                named += 1;
+                const path = if (place.len == 0 or std.fs.path.isAbsolute(arg)) arg else std.fmt.bufPrint(&buf, "{s}/{s}", .{ place.sub(), arg }) catch arg;
+                if (lookup.exists(lookup.context, path)) {
+                    if (named > 1) return changes;
+                    first_path = arg;
+                }
+            }
+        }
+        if (first_path) |word| {
+            if (named > 1 or !lookup.names_commit(lookup.context, place.sub(), word)) return changes;
+        }
+        return if (force) changes else null;
+    }
+    if (std.mem.eql(u8, sub, "switch")) {
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "--discard-changes") or shortFlag(arg, 'f', "cC")) return changes;
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, sub, "restore")) {
+        var staged = false;
+        var worktree = false;
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--")) break;
+            if (std.mem.eql(u8, arg, "-s")) {
+                _ = args.next();
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--staged") or shortFlag(arg, 'S', "s")) staged = true;
+            if (std.mem.eql(u8, arg, "--worktree") or shortFlag(arg, 'W', "s")) worktree = true;
+        }
+        return if (staged and !worktree) null else changes;
+    }
+    if (std.mem.eql(u8, sub, "reset")) {
+        while (args.next()) |arg| if (std.mem.eql(u8, arg, "--hard")) return changes;
+        return null;
+    }
+    if (std.mem.eql(u8, sub, "clean")) {
+        var force = false;
+        var dry = false;
+        var flags: Discard.CleanFlags = .{};
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--")) break;
+            if (std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--exclude")) {
+                _ = args.next();
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--force") or shortFlag(arg, 'f', "e")) force = true;
+            if (std.mem.eql(u8, arg, "--dry-run") or shortFlag(arg, 'n', "e")) dry = true;
+            if (shortFlag(arg, 'd', "e")) flags.dirs = true;
+            if (shortFlag(arg, 'x', "e")) flags.ignored = true;
+            if (shortFlag(arg, 'X', "e")) flags.only_ignored = true;
+        }
+        if (!force or dry or kept.untracked) return null;
+        return .{ .command = "", .loses = .untracked, .clean = flags };
+    }
+    if (std.mem.eql(u8, sub, "stash")) {
+        var untracked = false;
+        var verb: ?[]const u8 = null;
+        while (args.next()) |arg| {
+            if (arg.len > 0 and arg[0] == '-') {
+                if (std.mem.eql(u8, arg, "--include-untracked") or std.mem.eql(u8, arg, "--all") or shortFlag(arg, 'u', "m") or shortFlag(arg, 'a', "m")) untracked = true;
+                if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--message")) _ = args.next();
+                continue;
+            }
+            // The first word is the verb; the rest are its message or paths.
+            if (verb != null) continue;
+            verb = arg;
+            if (std.mem.eql(u8, arg, "drop") or std.mem.eql(u8, arg, "clear")) return .{ .command = "", .loses = .stash };
+            if (!std.mem.eql(u8, arg, "push") and !std.mem.eql(u8, arg, "save")) return null;
+        }
+        // A stash that saved: what it took is kept for the commands after it.
+        kept.changes = true;
+        if (untracked) kept.untracked = true;
+        return null;
+    }
+    if (std.mem.eql(u8, sub, "commit")) {
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--all") or shortFlag(arg, 'a', "mFcCt")) kept.changes = true;
+            if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "-F") or std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "-C")) _ = args.next();
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Whether `arg` is a group of short flags (`-xfd`) holding `flag` before
+/// any of `valued`, the flags whose value the rest of the group is
+/// (`-sSTABLE` is `-s STABLE`, never `-S`).
+fn shortFlag(arg: []const u8, flag: u8, valued: []const u8) bool {
+    if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return false;
+    for (arg[1..]) |c| {
+        if (c == flag) return true;
+        if (std.mem.indexOfScalar(u8, valued, c) != null) return false;
+    }
+    return false;
+}
+
+/// The first word of a simple command that names what it runs: leading
+/// `VAR=value` assignments and `sudo`, `command`, `exec`, `env`, `nohup`,
+/// `time` are skipped.
+fn commandWord(words: *Words) ?[]const u8 {
+    const wrappers = [_][]const u8{ "sudo", "command", "exec", "env", "nohup", "time" };
+    outer: while (words.next()) |word| {
+        if (std.mem.indexOfScalar(u8, word, '=')) |eq| if (eq > 0 and (std.ascii.isAlphabetic(word[0]) or word[0] == '_')) continue;
+        for (wrappers) |wrapper| if (std.mem.eql(u8, word, wrapper)) continue :outer;
+        return word;
+    }
+    return null;
+}
+
+/// A command's arguments: its words without redirections (`> out`,
+/// `2>&1`, `<in`).
+const GitArgs = struct {
+    words: *Words,
+
+    fn next(self: *GitArgs) ?[]const u8 {
+        while (self.words.next()) |word| {
+            const op = std.mem.trimStart(u8, word, "0123456789&");
+            if (op.len == 0 or (op[0] != '>' and op[0] != '<')) return word;
+            // An operator alone takes the next word as its target.
+            if (std.mem.trim(u8, op, "<>&|").len == 0 and op[op.len - 1] != '&') _ = self.words.next();
+        }
+        return null;
+    }
+};
+
+/// The words of a simple command, split at blanks outside quotes and
+/// escapes; a word wholly inside one pair of quotes loses them, so
+/// `'a b.py'` is `a b.py`.
+const Words = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *Words) ?[]const u8 {
+        while (self.at < self.text.len and std.ascii.isWhitespace(self.text[self.at])) self.at += 1;
+        if (self.at >= self.text.len) return null;
+        const start = self.at;
+        var quote: u8 = 0;
+        while (self.at < self.text.len) : (self.at += 1) {
+            const c = self.text[self.at];
+            if (quote == '\'') {
+                if (c == '\'') quote = 0;
+            } else if (c == '\\') {
+                self.at = @min(self.at + 1, self.text.len - 1);
+            } else if (quote == '"') {
+                if (c == '"') quote = 0;
+            } else if (c == '\'' or c == '"') {
+                quote = c;
+            } else if (std.ascii.isWhitespace(c)) break;
+        }
+        const word = std.mem.trimEnd(u8, self.text[start..self.at], ")}");
+        if (word.len >= 2 and (word[0] == '\'' or word[0] == '"') and word[word.len - 1] == word[0] and
+            std.mem.indexOfScalar(u8, word[1 .. word.len - 1], word[0]) == null) return word[1 .. word.len - 1];
+        return word;
+    }
+};
+
+/// A command line's simple commands: split at newlines, `;`, `&&`, `||`,
+/// pipes, and a background `&`, all outside quotes and escapes, so a
+/// quoted message that spans lines stays one word; `>&`, `&>`, and `|&`
+/// stay with their redirection. A heredoc's body is skipped, so text fed
+/// to a command is never read as one.
+const Commands = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *Commands) ?[]const u8 {
+        const text = self.text;
+        if (self.at >= text.len) return null;
+        const start = self.at;
+        var quote: u8 = 0;
+        var heredoc: ?[]const u8 = null;
+        var i = start;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (quote == '\'') {
+                if (c == '\'') quote = 0;
+                continue;
+            }
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (quote == '"') {
+                if (c == '"') quote = 0;
+                continue;
+            }
+            switch (c) {
+                '\'', '"' => quote = c,
+                '<' => if (i + 1 < text.len and text[i + 1] == '<' and !(i + 2 < text.len and text[i + 2] == '<')) {
+                    if (heredocWord(text[i + 2 ..])) |word| {
+                        if (std.ascii.isAlphabetic(word[0]) or word[0] == '_') heredoc = word;
+                    }
+                    i += 1;
+                },
+                '\n', ';' => {
+                    self.at = i + 1;
+                    if (heredoc) |word| if (c == '\n') self.skipBody(word) else self.skipToBody(word);
+                    return text[start..i];
+                },
+                '&', '|' => {
+                    const before: u8 = if (i > start) text[i - 1] else ' ';
+                    const after: u8 = if (i + 1 < text.len) text[i + 1] else ' ';
+                    if (c == '&' and (before == '>' or before == '<' or after == '>')) continue;
+                    const pair = after == c or (c == '|' and after == '&');
+                    self.at = i + if (pair) @as(usize, 2) else 1;
+                    // A heredoc opened on this line still has its body after the newline.
+                    if (heredoc) |word| self.skipToBody(word);
+                    return text[start..i];
+                },
+                else => {},
+            }
+        }
+        self.at = text.len;
+        return text[start..];
+    }
+
+    /// Skips the rest of the line a heredoc opened on (its other commands
+    /// are rare and left unchecked), then the body.
+    fn skipToBody(self: *Commands, word: []const u8) void {
+        const nl = std.mem.indexOfScalarPos(u8, self.text, self.at, '\n') orelse {
+            self.at = self.text.len;
+            return;
+        };
+        self.at = nl + 1;
+        self.skipBody(word);
+    }
+
+    /// Skips lines up to and including the one that is `word` alone.
+    fn skipBody(self: *Commands, word: []const u8) void {
+        while (self.at < self.text.len) {
+            const end = std.mem.indexOfScalarPos(u8, self.text, self.at, '\n') orelse self.text.len;
+            const line = std.mem.trim(u8, self.text[self.at..end], " \t\r");
+            self.at = @min(end + 1, self.text.len);
+            if (std.mem.eql(u8, line, word)) return;
+        }
+    }
+};
 
 /// A line's commands, split at `;`, `&&`, and `||` outside quotes; a
 /// pipeline stays one segment.
@@ -906,4 +1435,361 @@ test "an authored workspace write is seen; output, temp files, and reads are not
     try testing.expect(seen("python3 -c \"open('/tmp/o','w')\"") == null);
     try testing.expect(seen("echo x > /w/proj2/x") == null);
     try testing.expect(seen("echo x > ../x") == null);
+}
+
+/// Paths and commits a test says exist, for `discardsWork`.
+const FakePaths = struct {
+    names: []const []const u8,
+    commits: []const []const u8 = &.{},
+
+    fn lookup(self: *const FakePaths) Lookup {
+        return .{ .context = self, .exists = exists, .names_commit = namesCommit };
+    }
+    fn exists(context: *const anyopaque, path: []const u8) bool {
+        const self: *const FakePaths = @ptrCast(@alignCast(context));
+        for (self.names) |name| if (std.mem.eql(u8, name, path)) return true;
+        return false;
+    }
+    fn namesCommit(context: *const anyopaque, dir: []const u8, word: []const u8) bool {
+        const self: *const FakePaths = @ptrCast(@alignCast(context));
+        _ = dir;
+        for (self.commits) |name| if (std.mem.eql(u8, name, word)) return true;
+        return false;
+    }
+};
+
+test "a git command that discards uncommitted work is seen, in any segment" {
+    const paths: FakePaths = .{
+        .names = &.{ "src/stats.py", "src/a b.py", "sub/x.txt", "/w/proj/abs.txt", "a/b/x", "a/y", "sub/deeper/z", "docs" },
+        .commits = &.{ "main", "HEAD~1", "docs" },
+    };
+    const loses = struct {
+        fn f(p: *const FakePaths, command: []const u8) ?Discard.Loses {
+            return if (discardsWork(command, "/w/proj", p.lookup())) |found| found.loses else null;
+        }
+    }.f;
+    const refused = [_][]const u8{
+        "git checkout -- src/stats.py",
+        "git checkout -- .",
+        "git checkout -- missing.py",
+        "git checkout .",
+        "git checkout src/stats.py",
+        "git checkout HEAD~1 src/stats.py",
+        "git checkout main -- src",
+        "git checkout :/",
+        "git checkout -f main",
+        "git checkout --force main",
+        "git switch -f main",
+        "git switch --discard-changes main",
+        "git restore src/stats.py",
+        "git restore .",
+        "git restore --worktree src/stats.py",
+        "git restore --staged --worktree src/stats.py",
+        "git restore -SW src/stats.py",
+        "git restore --source=HEAD~1 src/stats.py",
+        "git reset --hard",
+        "git reset --hard HEAD~1",
+        "git reset --hard origin/main > /dev/null 2>&1",
+        "git checkout -f -b x",
+        "git restore -sSTABLE src/stats.py",
+        // Compound commands, wrappers, and quoting.
+        "cd sub && git reset --hard",
+        "cd sub && git checkout x.txt",
+        "cd /w/proj/sub; git checkout x.txt",
+        "cd a && cd b && git checkout x",
+        "cd a/b && cd .. && git checkout y",
+        "cd sub && git -C deeper checkout z",
+        "make test || git checkout -- .",
+        "git status; git reset --hard",
+        "git stash list | git reset --hard",
+        "ls\ngit reset --hard",
+        "cat <<EOF\ngit reset --hard\nEOF\ngit reset --hard",
+        "git commit -m wip && git checkout -- .",
+        "FOO=1 git reset --hard",
+        "sudo git reset --hard",
+        "/usr/bin/git reset --hard",
+        "git -C sub reset --hard",
+        "git -c core.pager=cat reset --hard",
+        "git --no-pager checkout -- .",
+        "git checkout -- \"src/a b.py\"",
+        "git checkout 'src/stats.py'",
+        "git checkout /w/proj/abs.txt",
+        // A branch named like a path is a path when other words follow,
+        // or after `--`.
+        "git checkout docs src/stats.py",
+        "git checkout -- docs",
+        "git checkout main docs",
+        "cd \"$(git rev-parse --show-toplevel)\" && git reset --hard",
+    };
+    for (refused) |command| {
+        if (loses(&paths, command) != .changes) {
+            std.debug.print("not refused: {s}\n", .{command});
+            return error.TestUnexpectedResult;
+        }
+    }
+    const cleans = [_][]const u8{
+        "git clean -f",
+        "git clean -fd",
+        "git clean -xfd",
+        "git clean -d -x --force",
+        "git clean -fdenode_modules",
+        "cd /w/proj && git clean -fd",
+        "(cd sub; git clean -fd)",
+        "git stash && git clean -fd",
+    };
+    for (cleans) |command| {
+        if (loses(&paths, command) != .untracked) {
+            std.debug.print("not refused as a clean: {s}\n", .{command});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The dry run that asks asks with the same reach.
+    const wide = discardsWork("git clean -xfd", "/w/proj", paths.lookup()).?.clean;
+    try testing.expect(wide.dirs and wide.ignored and !wide.only_ignored);
+    try testing.expectEqual(Discard.Loses.stash, loses(&paths, "git stash drop").?);
+    try testing.expectEqual(Discard.Loses.stash, loses(&paths, "git stash drop stash@{1}").?);
+    try testing.expectEqual(Discard.Loses.stash, loses(&paths, "git stash clear").?);
+    // The refusal quotes the command it found.
+    try testing.expectEqualStrings("git reset --hard", discardsWork("cd sub && git reset --hard", "/w/proj", paths.lookup()).?.command);
+    try testing.expectEqualStrings("git clean -fd", discardsWork("(cd sub; git clean -fd)", "/w/proj", paths.lookup()).?.command);
+
+    const allowed = [_][]const u8{
+        "git checkout -b x",
+        "git checkout -b fix origin/main",
+        "git checkout -B fix",
+        "git checkout main",
+        "git checkout -q main",
+        // The only word, both a path and a commit: git switches branches.
+        "git checkout docs",
+        "git checkout --",
+        "git switch main",
+        "git switch -c new",
+        "git restore --staged src/stats.py",
+        "git restore -S .",
+        "git reset",
+        "git reset --soft HEAD~1",
+        "git reset HEAD src/stats.py",
+        "git reset --mixed",
+        "git stash",
+        "git stash pop",
+        "git stash push -m 'wip'",
+        "git stash list",
+        "git stash show -p",
+        "git clean -n",
+        "git clean -nd",
+        "git clean -fn",
+        "git clean -f --dry-run",
+        "git status --porcelain",
+        "git diff",
+        "git log --grep \"reset --hard\"",
+        "git commit -m \"git checkout -- .\"",
+        "echo git reset --hard",
+        "echo \"git reset --hard\"",
+        "grep -rn 'git reset --hard' docs",
+        "cd /elsewhere && git reset --hard",
+        "cd .. && git clean -fd",
+        "cd ~ && git reset --hard",
+        "cd sub && git checkout src/stats.py",
+        "git -C /elsewhere reset --hard",
+        "git -C .. checkout -- .",
+        "gitk --all",
+        "legit reset --hard",
+        // The refusal's own advice, and work already kept by a commit.
+        "git stash && git reset --hard origin/main && git stash pop",
+        "git stash push -m wip && git checkout -- .",
+        "git commit -am wip && git checkout -- .",
+        "git stash -u && git clean -fd",
+        // Text that is not a command: a heredoc's body, a quoted message.
+        "cat > /tmp/undo.sh <<'EOF'\ngit checkout -- .\nEOF",
+        "git commit -F - <<EOF\ngit restore src/stats.py\nEOF",
+        "cat <<EOF; echo hi\ngit reset --hard\nEOF",
+        "git commit -m \"Summary\ngit reset --hard was the cause\"",
+        "echo \"x \\\"; git checkout -- .\"",
+    };
+    for (allowed) |command| {
+        if (loses(&paths, command)) |l| {
+            std.debug.print("refused ({t}): {s}\n", .{ l, command });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// A git repository in the fixture with one committed file, or null when
+/// the machine has no git.
+fn gitFixture(alloc: std.mem.Allocator, fixture: *Fixture) !bool {
+    var made = try run(fixture.ws, alloc, "{\"command\":\"git init -q . && printf 'one\\\\n' > a.txt && git add a.txt && git -c user.email=t@example.com -c user.name=t commit -qm init\"}");
+    defer made.deinit(alloc);
+    return !made.is_error;
+}
+
+/// A command as the loop runs a model's: refused when it would discard
+/// work, run otherwise.
+fn asModel(ws: root.Workspace, alloc: std.mem.Allocator, command: []const u8) !root.Result {
+    if (try discardRefusal(alloc, ws, command)) |refusal| return refusal;
+    const arguments = try std.json.Stringify.valueAlloc(alloc, .{ .command = command }, .{});
+    defer alloc.free(arguments);
+    return run(ws, alloc, arguments);
+}
+
+test "bash refuses a discarding git command only when the workspace has uncommitted changes" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    // Not a repository: nothing to lose, so git runs and answers itself.
+    // The fixture sits inside this repository's cache, so this one is made
+    // under the system's temp directory.
+    {
+        const made = std.process.run(alloc, testing.io, .{ .argv = &.{ "mktemp", "-d" } }) catch return error.SkipZigTest;
+        defer alloc.free(made.stdout);
+        defer alloc.free(made.stderr);
+        const path = std.mem.trim(u8, made.stdout, " \n");
+        if (made.term != .exited or made.term.exited != 0 or !std.fs.path.isAbsolute(path)) return error.SkipZigTest;
+        var dir = try std.Io.Dir.openDirAbsolute(testing.io, path, .{});
+        defer {
+            dir.close(testing.io);
+            std.Io.Dir.cwd().deleteTree(testing.io, path) catch {};
+        }
+        try dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "x" });
+        var bare = try asModel(.{ .io = testing.io, .dir = dir, .root = path }, alloc, "git checkout -- a.txt");
+        defer bare.deinit(alloc);
+        try testing.expect(std.mem.indexOf(u8, bare.text, "not run") == null);
+    }
+
+    if (!try gitFixture(alloc, &fixture)) return error.SkipZigTest;
+    // A clean tree: the reset runs.
+    var clean = try asModel(fixture.ws, alloc, "git reset --hard");
+    defer clean.deinit(alloc);
+    try testing.expect(!clean.is_error);
+    try testing.expect(std.mem.indexOf(u8, clean.text, "not run") == null);
+
+    // An uncommitted change: refused, and the change is still there.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "the user's work\n" });
+    var refused = try asModel(fixture.ws, alloc, "git status --short && git checkout -- a.txt");
+    defer refused.deinit(alloc);
+    try testing.expect(refused.is_error);
+    try testing.expect(std.mem.startsWith(u8, refused.text, "bash: not run: `git checkout -- a.txt` would throw away uncommitted changes"));
+    try testing.expect(std.mem.indexOf(u8, refused.text, "`git stash`, then the command, then `git stash pop`") != null);
+    try testing.expect(std.mem.indexOf(u8, refused.text, "`git diff` shows the changes") != null);
+    const kept = try fixture.tmp.dir.readFileAlloc(testing.io, "a.txt", alloc, .limited(64));
+    defer alloc.free(kept);
+    try testing.expectEqualStrings("the user's work\n", kept);
+    // The bare path form is seen through the real workspace.
+    var by_path = try asModel(fixture.ws, alloc, "git checkout a.txt");
+    defer by_path.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, by_path.text, "bash: not run:"));
+    // A branch of the same name makes it a switch, which keeps the change.
+    var branch = try run(fixture.ws, alloc, "{\"command\":\"git branch a.txt\"}");
+    defer branch.deinit(alloc);
+    var switched = try asModel(fixture.ws, alloc, "git checkout a.txt");
+    defer switched.deinit(alloc);
+    try testing.expect(std.mem.indexOf(u8, switched.text, "not run") == null);
+    const carried = try fixture.tmp.dir.readFileAlloc(testing.io, "a.txt", alloc, .limited(64));
+    defer alloc.free(carried);
+    try testing.expectEqualStrings("the user's work\n", carried);
+    // What keeps the work still runs.
+    var staged = try asModel(fixture.ws, alloc, "git restore --staged a.txt");
+    defer staged.deinit(alloc);
+    try testing.expect(!staged.is_error);
+
+    // The tool itself runs what it is given: a command the user types (`!`)
+    // is the user's own call.
+    var typed = try run(fixture.ws, alloc, "{\"command\":\"git checkout -- a.txt && cat a.txt\"}");
+    defer typed.deinit(alloc);
+    try testing.expectEqualStrings("one\n", typed.text);
+}
+
+test "an untracked file is not tracked work, but a forced clean that would delete one is refused" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    if (!try gitFixture(alloc, &fixture)) return error.SkipZigTest;
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "mine\n" });
+    // A reset never touches an untracked file: it runs.
+    var reset = try asModel(fixture.ws, alloc, "git reset --hard");
+    defer reset.deinit(alloc);
+    try testing.expect(!reset.is_error);
+    // A clean would delete it.
+    var clean = try asModel(fixture.ws, alloc, "git clean -fd");
+    defer clean.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, clean.text, "bash: not run: `git clean -fd` would delete untracked files"));
+    // An ignored file is out of a plain clean's reach, within `-x`'s.
+    var ignore = try asModel(fixture.ws, alloc, "rm notes.txt && echo .env > .gitignore && git add .gitignore && git -c user.email=t@example.com -c user.name=t commit -qm ignore && echo secret > .env");
+    defer ignore.deinit(alloc);
+    try testing.expect(!ignore.is_error);
+    var plain = try asModel(fixture.ws, alloc, "git clean -f");
+    defer plain.deinit(alloc);
+    try testing.expect(!plain.is_error);
+    var wide = try asModel(fixture.ws, alloc, "git clean -fdx");
+    defer wide.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, wide.text, "bash: not run:"));
+    // The advice in one call: stash, the command, pop.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "work\n" });
+    var chained = try asModel(fixture.ws, alloc, "git -c user.email=t@example.com -c user.name=t stash -q && git reset -q --hard && git stash pop -q && cat a.txt");
+    defer chained.deinit(alloc);
+    try testing.expectEqualStrings("work\n", chained.text);
+}
+
+test "bash refuses dropping a stash only when there is one" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    if (!try gitFixture(alloc, &fixture)) return error.SkipZigTest;
+    // No stash: git answers for itself.
+    var none = try asModel(fixture.ws, alloc, "git stash drop");
+    defer none.deinit(alloc);
+    try testing.expect(std.mem.indexOf(u8, none.text, "not run") == null);
+
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "stashed\n" });
+    var stashed = try asModel(fixture.ws, alloc, "git -c user.email=t@example.com -c user.name=t stash -q");
+    defer stashed.deinit(alloc);
+    try testing.expect(!stashed.is_error);
+    // A clean tree, but the stash holds the work.
+    var drop = try asModel(fixture.ws, alloc, "git stash drop");
+    defer drop.deinit(alloc);
+    try testing.expect(drop.is_error);
+    try testing.expect(std.mem.startsWith(u8, drop.text, "bash: not run: `git stash drop` would delete stashed changes"));
+    var pop = try asModel(fixture.ws, alloc, "git stash pop -q && cat a.txt");
+    defer pop.deinit(alloc);
+    try testing.expectEqualStrings("stashed\n", pop.text);
+}
+
+test "the child runs with no editor, pager, credential prompt, or ssh question" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var result = try run(fixture.ws, alloc, "{\"command\":\"sh -c 'echo $GIT_PAGER'; echo $PAGER $GIT_EDITOR $GIT_SEQUENCE_EDITOR $GIT_TERMINAL_PROMPT $SSH_ASKPASS $SSH_ASKPASS_REQUIRE\"}");
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("cat\ncat true true 0 /usr/bin/false force\n", result.text);
+
+    // The parent's values never win over the host's.
+    var parent = std.process.Environ.Map.init(alloc);
+    defer parent.deinit();
+    try parent.put("PATH", fallback_path);
+    try parent.put("GIT_PAGER", "less");
+    try parent.put("GIT_EDITOR", "vim");
+    var ws = fixture.ws;
+    ws.environ = &parent;
+    var forced = try run(ws, alloc, "{\"command\":\"echo $GIT_PAGER $GIT_EDITOR\"}");
+    defer forced.deinit(alloc);
+    try testing.expectEqualStrings("cat true\n", forced.text);
+
+    // A commit without a message aborts at once instead of waiting on an editor.
+    // ssh's own questions go to askpass, which answers none: a key's
+    // passphrase fails at once (from a terminal, the read would stop).
+    var keygen = try run(fixture.ws, alloc, "{\"command\":\"ssh-keygen -q -t ed25519 -N secret -C t -f k && ssh-keygen -y -f k\"}");
+    defer keygen.deinit(alloc);
+    if (std.mem.indexOf(u8, keygen.text, "not found") == null) {
+        try testing.expect(keygen.is_error);
+        try testing.expect(std.mem.indexOf(u8, keygen.text, "passphrase") != null);
+    }
+
+    if (!try gitFixture(alloc, &fixture)) return error.SkipZigTest;
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "two\n" });
+    const started = std.Io.Clock.awake.now(testing.io);
+    var commit = try run(fixture.ws, alloc, "{\"command\":\"git -c user.email=t@example.com -c user.name=t commit -a\"}");
+    defer commit.deinit(alloc);
+    try testing.expect(started.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds < 20 * std.time.ns_per_s);
+    try testing.expect(commit.is_error);
+    try testing.expect(std.mem.indexOf(u8, commit.text, "empty commit message") != null);
 }

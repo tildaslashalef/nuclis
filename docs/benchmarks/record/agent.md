@@ -4,6 +4,40 @@
 The dated record behind [the agent concepts](../../app/agent.md): the
 measurements behind the web tools and the token cache.
 
+### Inkling 2 Mini and the shell's git safety (2026-11-29)
+
+**Method.** `make agent-eval` (18 tasks, `--print`, seeds 1 and 2) on
+Inkling 2 Mini, M4 Pro, Metal, GPU idle: `shell-base` is `main` at
+v0.15.0 (`c7176fd`), `shell-safety` adds the refusal of git commands that
+discard uncommitted work and the fixed git environment (`GIT_EDITOR`,
+`GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `PAGER`, `GIT_TERMINAL_PROMPT`). Each
+ran a frozen copy of its build. The medians are over the 36 runs.
+
+| metric | shell-base | shell-safety |
+| --- | ---: | ---: |
+| runs passed | 36/36 | 36/36 |
+| steps (mean) | 5.81 | 5.81 |
+| steps (median) | 5.0 | 5.5 |
+| errors | 13 | 13 |
+| generated tokens (median) | 552 | 555 |
+| model seconds (median) | 18.2 | 17.9 |
+| model seconds (mean) | 33.1 | 35.1 |
+| bash_read | 26 | 23 |
+| file_tools | 102 | 99 |
+
+**Reading it.** No task issued `git checkout`, `restore`, `reset`,
+`clean`, `stash`, or `switch` in either variant, so no call was refused:
+what the list exercises is the environment, and it changes nothing. The
+runs are not repeatable token for token at a fixed seed (identical
+prompts generate a few tokens more or fewer), and the higher mean seconds
+come from one run (`big`, seed 2: 4,754 tokens against 687), so the
+medians and the pass marks are what this table says: no regression. The
+refusal itself was checked live in a nuplayground `fix/crash` workspace:
+after an edit to `src/stats.py`, "throw away my changes to
+src/stats.py" led Inkling 2 Mini to `git checkout -- src/stats.py`, which
+was refused; it stashed the change instead and offered `git stash drop`
+as the user's call.
+
 ### Inkling 2 Mini and the file tools (2026-11-29)
 
 **Method.** `make agent-eval` (18 tasks, `--print`, seeds 1 and 2) on
