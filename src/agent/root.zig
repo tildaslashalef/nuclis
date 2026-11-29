@@ -327,7 +327,6 @@ const Ui = struct {
         return bar.paint(a, .{
             .width = columns,
             .th = self.th,
-            .frame = self.frame,
             .elapsed_seconds = seconds(self.turn_started, std.Io.Clock.awake.now(self.io)),
         });
     }
@@ -421,13 +420,12 @@ const Ui = struct {
             .max_rows = editor_cap,
             .theme = self.th,
         });
-        // The frame says what the next turn thinks with, and that one is
-        // running: the effort's colour, the spinner in its top edge.
+        // The frame says what the next turn thinks with: the effort's colour.
+        // A running turn animates in the chat body only.
         try rows.appendSlice(a, try editor.frame(a, layout, .{
             .width = columns,
             .theme = self.th,
             .style = frameStyle(self.effort),
-            .spinner = if (self.busy) self.spinnerFrame() else "",
         }));
         // Only the few shortcuts worth remembering sit under the input box;
         // the full key list is one `/help` away, so the line never overruns.
@@ -456,9 +454,10 @@ const Ui = struct {
         }, unchanged);
     }
 
-    /// The call being written: what it is (`Write(src/app.ts)`), how much
-    /// of it there is and for how long, and the last lines of the argument
-    /// still streaming, so a long call is watched rather than waited on.
+    /// The call the model is composing, in the finished call's own form
+    /// (`Write(src/app.ts) · composing`), how much of it there is and for
+    /// how long, and the last lines of the argument still streaming, so a
+    /// long call is watched rather than waited on. Nothing has run yet.
     /// `room` is the rows it may take.
     fn writingRows(self: *Ui, a: std.mem.Allocator, rows: *std.ArrayList(Row), columns: usize, room: usize) !void {
         const gl = self.th.glyphs();
@@ -467,9 +466,11 @@ const Ui = struct {
         const tool = tools.find(p.name);
         const display = if (tool) |t| t.display else if (p.name.len > 0) p.name else "a tool call";
         var head: std.Io.Writer.Allocating = .init(a);
-        try head.writer.print("{s} writing {s}", .{ self.spinnerFrame(), display });
-        // The subject once it is whole; a path the model writes after the
-        // content (Inkling sorts its keys) shows when it arrives.
+        try head.writer.print("{s} {s}", .{ self.spinnerFrame(), display });
+        // The subject once it is whole, `(…)` until then: a path the model
+        // writes after the content (Inkling sorts its keys) shows when it
+        // arrives.
+        var named = false;
         if (tool) |t| if (p.get(t.subject)) |subject| {
             const open = if (p.open) |i| std.mem.eql(u8, p.fields[i].key, t.subject) else false;
             // A script is named by its first line once that line is whole.
@@ -479,8 +480,11 @@ const Ui = struct {
                 try view.safe(&clean.writer, subject.value[0 .. nl orelse subject.value.len]);
                 const shown = try view.fit(a, clean.written(), 60);
                 try head.writer.print("({s}{s})", .{ shown, if (nl != null or shown.len < clean.written().len) gl.ellipsis else "" });
+                named = true;
             }
         };
+        if (tool != null and !named) try head.writer.print("({s})", .{gl.ellipsis});
+        try head.writer.print(" {s} composing", .{sep});
         const bytes: f64 = @floatFromInt(self.call_bytes);
         if (self.call_bytes < 1024) try head.writer.print(" {s} {d} B", .{ sep, self.call_bytes }) else try head.writer.print(" {s} {d:.1} KB", .{ sep, bytes / 1024.0 });
         // The argument being streamed, else the longest one: its lines.

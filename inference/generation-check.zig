@@ -339,6 +339,16 @@ fn promptSavesCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8
     const recurrent = eng.model.hasRecurrentState();
     if (recurrent) {
         if (engine.rewindSession(&eng, k, prompt[k - 1])) |_| return error.RecurrentRewound else |err| if (err != error.RecurrentStateNotRewindable) return err;
+        // The recurrent copy alone, over the attention rows left in place,
+        // returns to the same point after a generation past it.
+        resetForRun(&eng);
+        try eng.model.prefill(prompt[0..k], null, null, null, null, null, null);
+        var copy = try eng.model.saveRecurrent(alloc);
+        defer copy.deinit();
+        _ = try engine.runLoop(&eng, prompt[k..], generated, &sampler, null, .{}, null, logits, &.{}, &streams[1], null, null);
+        try eng.model.restoreRecurrent(&copy);
+        const copied = try engine.runLoop(&eng, prompt[k..], generated, &sampler, null, .{}, null, logits, &.{}, &streams[1], null, null);
+        if (!std.mem.eql(u32, expected, streams[1][0..copied.timing.generated_tokens])) return error.RecurrentCopyStreamMismatch;
     } else {
         try engine.rewindSession(&eng, k, prompt[k - 1]);
         const rewound = try engine.runLoop(&eng, prompt[k..], generated, &sampler, null, .{}, null, logits, &.{}, &streams[1], null, null);
@@ -349,7 +359,7 @@ fn promptSavesCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8
     try eng.model.restore(snap);
     const restored = try engine.runLoop(&eng, prompt[k..], generated, &sampler, null, .{}, null, logits, &.{}, &streams[1], null, null);
     if (!std.mem.eql(u32, expected, streams[1][0..restored.timing.generated_tokens])) return error.RestoredStreamMismatch;
-    std.debug.print("Prompt saves passed: saving after {d} of {d} prompt tokens, restoring{s} emit the same {d} tokens.\n", .{ k, prompt.len, if (recurrent) " the save" else ", and rewinding to it", expected.len });
+    std.debug.print("Prompt saves passed: saving after {d} of {d} prompt tokens, restoring{s} emit the same {d} tokens.\n", .{ k, prompt.len, if (recurrent) " the save, and restoring its recurrent copy," else ", and rewinding to it,", expected.len });
 }
 
 fn run(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.Mapped, use_metal: bool) !void {

@@ -414,7 +414,15 @@ pub const Mark = struct {
     /// The token fed at `position - 2`, when this step fed it (`Tail`).
     before: ?u32,
     history: ?std.bit_set.Dynamic,
+    /// A hybrid model's recurrent layers at `position`, taken as the prompt
+    /// was fed (`Saving`): with it the mark is reached by a copy back instead
+    /// of by position. Owned by the mark.
+    state: ?inference.session.Recurrent = null,
 };
+
+/// The most bytes a mark's recurrent copy may take; a model past it replays
+/// instead.
+pub const max_mark_bytes = 1 << 30;
 
 /// The last tokens of a prompt the session holds in full after moving back
 /// to its `Mark`: a request sent again re-runs `last` from `position - 1`
@@ -801,10 +809,14 @@ pub const Completer = struct {
         self.rewound += self.eng.model.session().position -| m.position;
         var bits = m.history;
         defer if (bits) |*b| b.deinit(self.alloc);
+        var state = m.state;
+        defer if (state) |*r| r.deinit();
         self.eng.model.release();
-        inference.engine.rewindSession(self.eng, m.position, m.last) catch |err| {
+        const moved = if (state) |*r| self.eng.model.restoreRecurrent(r) else inference.engine.rewindSession(self.eng, m.position, m.last);
+        moved catch |err| {
             if (err == error.RewindOutOfRange) self.cause = .rewind_out_of_reach;
             self.eng.model.reset();
+            if (self.eng.model.drafter()) |d| d.reset();
             if (self.history) |h| h.reset();
             self.seen.clearRetainingCapacity();
             self.primed_len = 0;
@@ -821,8 +833,23 @@ pub const Completer = struct {
         self.tail = .{ .position = m.position, .last = m.last, .before = m.before };
     }
 
+    /// After a cancel: back to the prompt's end when the mark is in reach
+    /// (the next step then reports the generated tokens as rewound), else
+    /// the session is reset and the next step replays.
+    fn settleCancel(self: *Completer) void {
+        // A failed rewind has reset the session already.
+        if (self.mark) |m| return self.rewindToMark(m) catch self.reset(.cancel);
+        self.eng.model.reset();
+        if (self.eng.model.drafter()) |d| d.reset();
+        if (self.history) |h| h.reset();
+        self.reset(.cancel);
+    }
+
     fn dropMark(self: *Completer) void {
-        if (self.mark) |*m| if (m.history) |*b| b.deinit(self.alloc);
+        if (self.mark) |*m| {
+            if (m.history) |*b| b.deinit(self.alloc);
+            if (m.state) |*r| r.deinit();
+        }
         if (self.mark != null) self.eng.model.release();
         self.mark = null;
         self.tail = null;
@@ -853,12 +880,12 @@ pub const Completer = struct {
         if (self.mark) |m| self.eng.model.hold(m.position -| 2);
     }
 
-    /// Marks where this step's prompt ends (`Mark`) when the model can move
-    /// back by position. `tokens` encodes `full` from `seen`, at session
-    /// position `reused`.
+    /// Marks where this step's prompt ends (`Mark`). A hybrid model's mark
+    /// is reached only through the recurrent copy `Saving` takes there, and
+    /// is dropped after the step without one. `tokens` encodes `full` from
+    /// `seen`, at session position `reused`.
     fn markPromptEnd(self: *Completer, full: []const u8, tokens: []const u32, reused: usize) !void {
         const profile = self.eng.profile orelse return;
-        if (self.eng.model.hasRecurrentState()) return;
         const start = self.seen.items.len;
         const end = profile.promptEnd(full);
         if (end <= start) return;
@@ -878,44 +905,54 @@ pub const Completer = struct {
 
     /// States kept inside a step's prompt: the system block's end, the
     /// boundary every conversation under the same system prompt shares
-    /// (the agent primes it; a server request does not), and, for a model
-    /// that cannot rewind by position (`markPromptEnd`), the history's end,
-    /// so a step whose output the next render drops (a call cut at its
-    /// budget, a cancel) restores it instead of replaying the turn. Fed to
-    /// `complete` as `inference.engine.Saves`.
+    /// (the agent primes it; a server request does not), kept in the cache;
+    /// and, for a model that cannot rewind by position, the history's end as
+    /// the mark's recurrent copy (`Mark.state`), so a step whose output the
+    /// next render drops (a call cut at its budget, a cancel) moves back to
+    /// it instead of replaying the turn. Fed to `complete` as
+    /// `inference.engine.Saves`.
     const Saving = struct {
         completer: *Completer,
         full: []const u8,
         offsets: [2]usize = undefined,
         bytes: [2]usize = undefined,
+        kinds: [2]Kind = undefined,
         count: usize = 0,
 
-        /// Picks each boundary that lies inside the remainder, encodes as a
-        /// prefix of `tokens`, is not held already, and leaves a state of
-        /// `min_save_tokens`, while the memory tier keeps states.
+        const Kind = enum { snapshot, mark };
+
+        /// Picks each boundary that lies inside the remainder and encodes as
+        /// a prefix of `tokens`: the system block while the memory tier
+        /// keeps states and has not got it, at `min_save_tokens` or more;
+        /// the history's end for a hybrid model whose copy fits
+        /// `max_mark_bytes`.
         fn plan(self: *Saving, messages: []const Profile.Message, definitions: []const Profile.ToolDefinition, tokens: []const u32, reused: usize) !void {
             const c = self.completer;
-            if (c.cache.budget == 0) return;
             if (c.observer) |o| if (o.layer != null) return;
-            const system = try c.eng.prefix(messages[0..Profile.leadingSystemCount(messages)], definitions, c.effort);
-            defer c.alloc.free(system);
-            if (std.mem.startsWith(u8, self.full, system)) try self.add(system.len, tokens, reused);
-            if (c.eng.model.hasRecurrentState()) try self.add(c.eng.profile.?.promptEnd(self.full), tokens, reused);
+            if (c.cache.budget > 0) {
+                const system = try c.eng.prefix(messages[0..Profile.leadingSystemCount(messages)], definitions, c.effort);
+                defer c.alloc.free(system);
+                if (std.mem.startsWith(u8, self.full, system)) try self.add(system.len, tokens, reused, .snapshot);
+            }
+            const target = &c.eng.model;
+            if (target.hasRecurrentState() and target.session().recurrentBytes() <= max_mark_bytes)
+                try self.add(c.eng.profile.?.promptEnd(self.full), tokens, reused, .mark);
         }
 
-        fn add(self: *Saving, end: usize, tokens: []const u32, reused: usize) !void {
+        fn add(self: *Saving, end: usize, tokens: []const u32, reused: usize, kind: Kind) !void {
             const c = self.completer;
             const start = c.seen.items.len;
             const after = if (self.count > 0) self.bytes[self.count - 1] else start;
             if (end <= after or end >= self.full.len) return;
-            if (c.cache.exact(self.full[0..end]) != null) return;
+            if (kind == .snapshot and c.cache.exact(self.full[0..end]) != null) return;
             const head = try c.eng.encode(self.full[start..end]);
             defer c.alloc.free(head);
-            if (head.len >= tokens.len or !std.mem.eql(u32, head, tokens[0..head.len])) return;
-            if (reused + head.len < min_save_tokens) return;
+            if (head.len == 0 or head.len >= tokens.len or !std.mem.eql(u32, head, tokens[0..head.len])) return;
+            if (kind == .snapshot and reused + head.len < min_save_tokens) return;
             if (self.count > 0 and head.len <= self.offsets[self.count - 1]) return;
             self.offsets[self.count] = head.len;
             self.bytes[self.count] = end;
+            self.kinds[self.count] = kind;
             self.count += 1;
         }
 
@@ -927,9 +964,18 @@ pub const Completer = struct {
         fn save(context: *anyopaque, i: usize) void {
             const self: *Saving = @ptrCast(@alignCast(context));
             const c = self.completer;
-            var snap = c.eng.model.snapshot(c.alloc) catch return;
-            if (snap.span_count != 0) return snap.deinit();
-            c.keepAs(snap, self.full[0..self.bytes[i]]);
+            switch (self.kinds[i]) {
+                .snapshot => {
+                    var snap = c.eng.model.snapshot(c.alloc) catch return;
+                    if (snap.span_count != 0) return snap.deinit();
+                    c.keepAs(snap, self.full[0..self.bytes[i]]);
+                },
+                .mark => {
+                    const m = &(c.mark orelse return);
+                    if (m.bytes != self.bytes[i] or m.position != c.eng.model.session().position or m.state != null) return;
+                    m.state = c.eng.model.saveRecurrent(c.alloc) catch null;
+                },
+            }
         }
     };
 
@@ -1043,6 +1089,7 @@ pub const Completer = struct {
         buffers.effort = self.effort;
         buffers.thinking_budget = config.thinkingBudget(self.thinking_budget, self.effort, limit);
         buffers.saves = saving.saves();
+        buffers.keep_cancelled = self.mark != null;
         const settings: inference.engine.Speculative = if (media_fed) .{ .enabled = false, .draft_length = self.speculative.draft_length } else self.speculative;
         const outcome = try inference.engine.complete(
             self.eng,
@@ -1065,7 +1112,8 @@ pub const Completer = struct {
         const fed_text = try inference.bpe.decode(self.alloc, self.eng.vocab, fed, true, .{});
         defer self.alloc.free(fed_text);
         try self.seen.appendSlice(self.alloc, fed_text);
-        if (outcome.stop == .cancelled) self.reset(.cancel);
+        // A hybrid model's mark the prompt never reached has no copy.
+        if (self.mark) |m| if (m.state == null and self.eng.model.hasRecurrentState()) self.dropMark();
         self.budget_stop = outcome.stop == .token_budget or outcome.stop == .context_limit;
         const window_end = (outcome.stop == .token_budget or outcome.stop == .context_limit) and limit < self.buffers.generated.len;
         if (window_end) self.overflow = .{ .needed = reused + tokens.len + self.buffers.generated.len, .capacity = session.capacity };
@@ -1075,6 +1123,7 @@ pub const Completer = struct {
         else if (lost == 0) .full else if (rewound_before + self.rewound > 0) .rewound else .reset;
         // A rewind inside this step is already counted in `lost`.
         self.rewound = 0;
+        if (outcome.stop == .cancelled) self.settleCancel();
         return .{ .outcome = outcome, .replay = replay, .window_end = window_end, .prompt_tokens = reused + tokens.len, .reused_tokens = reused, .reuse = reuse, .lost_tokens = lost };
     }
 

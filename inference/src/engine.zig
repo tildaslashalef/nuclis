@@ -528,6 +528,30 @@ pub const Model = struct {
         try self.sessionMut().restore(snap);
         @memcpy(carried, snap.carried);
     }
+    /// Ends a cancelled step without a reset (`Session.abandon`): an
+    /// attention-only session stands at its committed position, a recurrent
+    /// one stays failed until a restore or a reset.
+    pub fn abandon(self: *Model) void {
+        self.sessionMut().abandon();
+    }
+    /// A caller-owned copy of the recurrent layers and the drafter's carried
+    /// row at the current position (`Session.saveRecurrent`): a hybrid
+    /// model's way back to this point while its attention rows stand.
+    pub fn saveRecurrent(self: *Model, gpa: std.mem.Allocator) !inference.session.Recurrent {
+        try self.settle();
+        var copy = try self.sessionMut().saveRecurrent(gpa);
+        errdefer copy.deinit();
+        if (self.drafter()) |d| copy.carried = try gpa.dupe(f32, d.carried());
+        return copy;
+    }
+    /// Returns to a `saveRecurrent` copy; refusals leave the model as it was
+    /// (`Session.restoreRecurrent`).
+    pub fn restoreRecurrent(self: *Model, copy: *const inference.session.Recurrent) !void {
+        const carried: []f32 = if (self.drafter()) |d| d.carried() else &.{};
+        if (carried.len != copy.carried.len) return error.SnapshotMismatch;
+        try self.sessionMut().restoreRecurrent(copy);
+        @memcpy(carried, copy.carried);
+    }
     /// Records the committed recurrent state so a verify batch can be undone;
     /// see `recover`. Valid between steps and on both executors, as `snapshot`
     /// is. Nothing reads the region until `rewind`.
@@ -1373,6 +1397,9 @@ pub const Hooks = struct {
     force: ?*const fn (*anyopaque) ?u32 = null,
     /// Points inside the prompt where the caller keeps the session's state.
     saves: ?Saves = null,
+    /// A cancel abandons the step (`Model.abandon`) instead of resetting the
+    /// session, for a caller that moves back to a state it kept.
+    keep_cancelled: bool = false,
 };
 
 /// Prompt offsets at which `runLoop` stops feeding and calls `save(context,
@@ -1407,6 +1434,8 @@ pub const CompletionBuffers = struct {
     thinking_budget: ?usize = null,
     /// States the caller keeps inside the prompt (`Saves`).
     saves: ?Saves = null,
+    /// See `Hooks.keep_cancelled`.
+    keep_cancelled: bool = false,
 };
 
 /// Completes a rendered prompt as semantic events. `sink.send(Event)` is a
@@ -1470,7 +1499,7 @@ pub fn complete(
     };
     var bridge: Bridge = .{ .eng = eng, .decoder = try profile.decoder(eng.alloc, eng.vocab, buffers.effort, tokens), .sink = sink, .budget = buffers.thinking_budget };
     defer bridge.decoder.deinit();
-    var outcome = try runLoop(eng, tokens, limit, sampler, history, settings, images, buffers.logits, buffers.candidates, buffers.generated, observer, .{ .context = &bridge, .token = Bridge.token, .force = Bridge.force, .saves = buffers.saves });
+    var outcome = try runLoop(eng, tokens, limit, sampler, history, settings, images, buffers.logits, buffers.candidates, buffers.generated, observer, .{ .context = &bridge, .token = Bridge.token, .force = Bridge.force, .saves = buffers.saves, .keep_cancelled = buffers.keep_cancelled });
     outcome.reasoning_cut = bridge.cut;
     outcome.reasoning_tokens = bridge.reasoning;
     try bridge.decoder.end(outcome, sink);
@@ -1530,7 +1559,8 @@ test "a run drafts only when its prompt ends below the cap" {
 /// Shared prefill/decode loop. Prompt token IDs must fit the session; the
 /// loop stops at EOS, the token budget, the context limit, or cancellation.
 /// A cancelled step poisons the session; the loop resets it so the engine is
-/// immediately reusable, and reports `cancelled` with the tokens completed.
+/// immediately reusable (or abandons the step, `Hooks.keep_cancelled`), and
+/// reports `cancelled` with the tokens completed.
 ///
 /// `history` mirrors the session for the sampler's penalties: the loop
 /// observes every prompt token once the prefill completes and every
@@ -1615,7 +1645,7 @@ pub fn runLoop(
             const fed = if (spec != null) commitPrompt(eng, segment, null, observer) else eng.model.prefill(segment, null, null, null, null, null, observer);
             fed catch |err| switch (err) {
                 error.Cancelled => {
-                    resetAll(eng, history);
+                    cancelAll(eng, history, hooks);
                     timing.prefill = prefill_start.durationTo(std.Io.Clock.awake.now(io));
                     return .{ .stop = .cancelled, .timing = timing };
                 },
@@ -1641,7 +1671,7 @@ pub fn runLoop(
         if (hooks) |h| if (h.before_step) |call| try call(h.context, eng.model.session().position);
         eng.model.prefillVision(tokens, img.spans, img.features, if (want_logits) logits else null, if (gpu_greedy) &chosen else null, if (gpu_topk) &top else null, penalties, observer) catch |err| switch (err) {
             error.Cancelled => {
-                resetAll(eng, history);
+                cancelAll(eng, history, hooks);
                 timing.prefill = prefill_start.durationTo(std.Io.Clock.awake.now(io));
                 return .{ .stop = .cancelled, .timing = timing };
             },
@@ -1655,7 +1685,7 @@ pub fn runLoop(
         if (hooks) |h| if (h.before_step) |call| try call(h.context, eng.model.session().position);
         commitPrompt(eng, tokens, if (want_logits) logits else null, observer) catch |err| switch (err) {
             error.Cancelled => {
-                resetAll(eng, history);
+                cancelAll(eng, history, hooks);
                 timing.prefill = prefill_start.durationTo(std.Io.Clock.awake.now(io));
                 return .{ .stop = .cancelled, .timing = timing };
             },
@@ -1667,7 +1697,7 @@ pub fn runLoop(
         if (hooks) |h| if (h.before_step) |call| try call(h.context, eng.model.session().position);
         eng.model.prefill(tokens, if (want_logits) logits else null, if (gpu_greedy) &chosen else null, if (gpu_topk) &top else null, penalties, null, observer) catch |err| switch (err) {
             error.Cancelled => {
-                resetAll(eng, history);
+                cancelAll(eng, history, hooks);
                 timing.prefill = prefill_start.durationTo(std.Io.Clock.awake.now(io));
                 return .{ .stop = .cancelled, .timing = timing };
             },
@@ -1679,7 +1709,7 @@ pub fn runLoop(
         const last = i + 1 == tokens.len;
         eng.model.step(token, if (last and want_logits) logits else null, if (last and gpu_greedy) &chosen else null, if (last and gpu_topk) &top else null, penalties, observer) catch |err| switch (err) {
             error.Cancelled => {
-                resetAll(eng, history);
+                cancelAll(eng, history, hooks);
                 timing.prefill = prefill_start.durationTo(std.Io.Clock.awake.now(io));
                 return .{ .stop = .cancelled, .timing = timing };
             },
@@ -1749,7 +1779,7 @@ pub fn runLoop(
                 // A cancelled batch poisons the session exactly as a cancelled
                 // step does; the loop resets it and reports cancellation.
                 error.Cancelled => {
-                    resetAll(eng, history);
+                    cancelAll(eng, history, hooks);
                     stop = .cancelled;
                     break;
                 },
@@ -1833,7 +1863,7 @@ pub fn runLoop(
         if (hooks) |h| if (h.before_step) |call| try call(h.context, position);
         eng.model.step(token, if (want_logits) logits else null, if (gpu_greedy) &chosen else null, if (gpu_topk) &top else null, penalties, observer) catch |err| switch (err) {
             error.Cancelled => {
-                resetAll(eng, history);
+                cancelAll(eng, history, hooks);
                 stop = .cancelled;
                 break;
             },
@@ -2065,6 +2095,17 @@ fn recordRecovery(timing: *Timing, accepted_len: usize, total: std.Io.Duration, 
 
 /// The session and its token history are reset together: the history is
 /// meaningful only as a mirror of what the session has consumed.
+/// A cancelled step's cleanup: the reset, or `Model.abandon` when the
+/// caller keeps a state to move back to (`Hooks.keep_cancelled`).
+fn cancelAll(eng: *Engine, history: ?*inference.sampling.History, hooks: ?Hooks) void {
+    if (hooks) |h| if (h.keep_cancelled) {
+        eng.model.abandon();
+        if (history) |hist| hist.reset();
+        return;
+    };
+    resetAll(eng, history);
+}
+
 fn resetAll(eng: *Engine, history: ?*inference.sampling.History) void {
     eng.model.reset();
     if (eng.model.drafter()) |d| d.reset();

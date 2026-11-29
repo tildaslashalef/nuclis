@@ -177,7 +177,7 @@ pub fn run(
     defer if (instructions) |*ins| ins.deinit(alloc);
     const override: ?[]u8 = if (options.system_prompt) |path| try engine.readPrompt(alloc, io, null, path) else null;
     defer if (override) |text| alloc.free(text);
-    var agent = try loop.Agent.init(alloc, io, workspace, completer.model(), turn.events(), settings.max_steps_flag orelse config.print_max_steps, .{ .root = cwd, .date = now[0..10], .instructions = instructions, .override = override, .platform = loop.system_prompt.platform_rule });
+    var agent = try loop.Agent.init(alloc, io, workspace, completer.model(), turn.events(), settings.max_steps, .{ .root = cwd, .date = now[0..10], .instructions = instructions, .override = override, .platform = loop.system_prompt.platform_rule });
     defer agent.deinit();
     _ = completer.prime(agent.system, agent.tool_defs) catch |err| {
         if (err == error.ContextFull) {

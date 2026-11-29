@@ -138,8 +138,9 @@ it are [agent.md](agent.md).
   cancels the turn. Alt-Enter *queues* the
   text for after the turn; a queued message is not in the transcript
   until it is sent; a message with an attachment waits in the editor for the turn's end. Print mode has no steering.
-- The input box is framed; the frame's colour is the reasoning effort and
-  its top edge carries the spinner while a turn runs.
+- The input box is framed; the frame's colour is the reasoning effort. A
+  running turn has one animation, the live row in the chat body; the bar's
+  phase cell holds still.
 - **Commands.** A line is a command only when it starts with `/` and its
   first word is ASCII letters (`/usr/bin/env` stays a prompt). A command is
   an *action* (no argument, acts now; an argument is a usage error) or a
@@ -195,7 +196,7 @@ it are [agent.md](agent.md).
   its start: the prefill (`reading the prompt… 3s`, `reading results…
   1.2k/2.3k · 18s`, or `re-reading the conversation (the effort
   changed)…` when the step replays, by `Replay.Cause`), reasoning
-  (`thinking… 6s (Tab to unfold)`), and a call being written, peeked from the streaming native text (`peek.zig`): `writing Write(index.html) · 3.2 KB · 87 lines · 41s`, the argument's last four lines under it.
+  (`thinking… 6s (Tab to unfold)`), and a call the model is still composing, peeked from the streaming native text (`peek.zig`) and shown in the finished call's form: `Write(index.html) · composing · 3.2 KB · 87 lines · 41s` (`Write(…)` until the path arrives), the argument's last four lines under it.
 - At the step budget, Enter on an empty input continues the same turn with 16 more steps and no message added.
 - A tool call is a dot and `Name(argument)` (a script: its first line, `(+N lines)` on the detail row), the dot coloured by state
   (running pulses; settled well, failed, or a write), with the tool's

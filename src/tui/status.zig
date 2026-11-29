@@ -33,8 +33,6 @@ const spaces: [512]u8 = @splat(' ');
 pub const Paint = struct {
     width: usize,
     th: theme.Theme,
-    /// Spinner frame, advanced by the caller on every repaint.
-    frame: usize = 0,
     /// Seconds since the turn started, at paint time. The caller has the
     /// clock; this module has none.
     elapsed_seconds: f64 = 0,
@@ -165,7 +163,9 @@ pub const Status = struct {
         // the step, steering) and `ctx` always stay; the rest drop whole from
         // the right once every setting has gone.
         var head: std.Io.Writer.Allocating = .init(a);
-        const spin: []const u8 = if (self.busy) gl.spinner[options.frame % gl.spinner.len] else gl.idle;
+        // The one animation of a busy turn is the live row in the chat body;
+        // the bar marks its cell without moving.
+        const spin: []const u8 = gl.idle;
         // The bar is a raw row: its free text (the model's name comes from
         // the file) is cleaned here.
         if (self.busy and self.running != null) {
@@ -173,9 +173,8 @@ pub const Status = struct {
             try head.writer.print(" {s} running {s} · {d:.0}s", .{ spin, try plain(a, tool.name), @floor(tool.seconds) });
         } else if (self.busy and self.writing != null) {
             const call = self.writing.?;
-            try head.writer.print(" {s} writing {s} · ", .{ spin, if (call.name.len > 0) try plain(a, call.name) else "a call" });
+            try head.writer.print(" {s} composing {s} · ", .{ spin, if (call.name.len > 0) try plain(a, call.name) else "a call" });
             try writeBytes(&head.writer, call.bytes);
-            try head.writer.print(", {d:.0}s", .{options.elapsed_seconds});
         } else try head.writer.print(" {s} {s}", .{ spin, try plain(a, self.message) });
         if (self.busy and (self.running != null or self.writing != null)) {} else if (self.busy and self.phase == .prefill and self.target > 0 and self.position < self.target) {
             try head.writer.print(" {s}{d}/{d}{s}", .{ th.paint(.progress), self.position, self.target, theme.fg_default });
@@ -408,7 +407,7 @@ test "a busy bar at 80 columns drops a rate whole rather than cut it mid-word" {
     try testing.expect(std.mem.indexOf(u8, at80, "pp") == null and std.mem.indexOf(u8, at80, "tg") == null);
     try testing.expect(std.mem.indexOf(u8, at80, "think") == null);
     const at60 = try painted(a, status, .{ .width = 60, .th = .{ .kind = .plain }, .elapsed_seconds = 6 });
-    try testing.expectEqualStrings(" ⠋ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%", std.mem.trimEnd(u8, at60, " "));
+    try testing.expectEqualStrings(" ◆ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%", std.mem.trimEnd(u8, at60, " "));
 }
 
 test "a replay keeps its cell over the settings, and drops before the rates" {
@@ -534,10 +533,10 @@ test "a running tool takes the phase cell, timed from its call" {
     const a = arena.allocator();
     var status: Status = .{ .busy = true, .message = "generating", .phase = .decode, .generated = 58, .step = 2, .budget = 25, .context_used = 2310, .context_capacity = 13312, .prompt_tokens = 2310 };
     const generating = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain }, .elapsed_seconds = 6 });
-    try testing.expect(std.mem.startsWith(u8, generating, " ⠋ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%"));
+    try testing.expect(std.mem.startsWith(u8, generating, " ◆ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%"));
     status.running = .{ .name = "Bash", .seconds = 6.8 };
     const running = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain }, .elapsed_seconds = 31 });
-    try testing.expect(std.mem.startsWith(u8, running, " ⠋ running Bash · 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%"));
+    try testing.expect(std.mem.startsWith(u8, running, " ◆ running Bash · 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%"));
     try testing.expect(std.mem.indexOf(u8, running, "out, ") == null);
     // An idle bar never names a tool.
     status.busy = false;
@@ -569,7 +568,7 @@ test "a call being written names its tool and size, and the budget's last steps 
     const a = arena.allocator();
     var status: Status = .{ .busy = true, .message = "generating", .phase = .decode, .generated = 900, .step = 31, .budget = 32, .context_used = 50000, .context_capacity = 59392, .writing = .{ .name = "Write", .bytes = 3277 } };
     const row = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain }, .elapsed_seconds = 41 });
-    try testing.expect(std.mem.startsWith(u8, row, " ⠋ writing Write · 3.2 KB, 41s │ step 31/32 │ ▤ ctx 50.0k/59.4k 84%"));
+    try testing.expect(std.mem.startsWith(u8, row, " ◆ composing Write · 3.2 KB │ step 31/32 │ ▤ ctx 50.0k/59.4k 84%"));
     const colored = try painted(a, status, .{ .width = 160, .th = .{ .kind = .c16 } });
     try testing.expect(std.mem.indexOf(u8, colored, "step 31/32") != null);
     status.writing = null;

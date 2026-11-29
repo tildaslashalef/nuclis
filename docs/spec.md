@@ -437,7 +437,7 @@ nuclis deletes a session only when asked (`agent rm`).
 
 ### 7.5 The loop
 
-A turn is a loop of at most `agent.max_steps` steps (`--print` 16): render the system block, the history,
+A turn is a loop of at most `agent.max_steps` steps (32 by default): render the system block, the history,
 and the tool definitions through the profile; stream the completion;
 execute each decoded call in order, validated against the registry; send
 the results back, or finish when the response holds no calls. A turn

@@ -143,6 +143,30 @@ pub const Snapshot = struct {
     }
 };
 
+/// A copy of the recurrent layers alone at one position, owned by the
+/// caller (`Session.saveRecurrent`): the attention rows before it are left in
+/// the session, so it restores only into the session it came from while
+/// those rows are untouched (`Session.restoreRecurrent`). A hybrid model's
+/// way back to a prompt's end in megabytes rather than the whole cache.
+pub const Recurrent = struct {
+    gpa: std.mem.Allocator,
+    memory: []u8,
+    position: usize,
+    layout_digest: u64,
+    /// The session's count of copies when this one was taken; only the
+    /// latest copy restores.
+    serial: u64,
+    /// State kept outside the session for the same point (a drafter's
+    /// pending hidden row), owned like `memory`.
+    carried: []f32 = &.{},
+
+    pub fn deinit(self: *Recurrent) void {
+        self.gpa.free(self.memory);
+        self.gpa.free(self.carried);
+        self.* = undefined;
+    }
+};
+
 /// A run of rows whose rotary positions do not advance one per row: an
 /// image span under multi-axis RoPE occupies `count` rows (a grid of
 /// `columns` per line) but moves the text position by `advance` (the larger
@@ -204,6 +228,12 @@ pub const Session = struct {
     /// compaction keeps its window while it fits, and drops the hold when
     /// it does not.
     hold_position: ?usize = null,
+    /// Copies `saveRecurrent` has taken; the latest is the only one
+    /// `restoreRecurrent` accepts.
+    recurrent_serial: u64 = 0,
+    /// The lowest position since the latest `saveRecurrent`: rows from it on
+    /// may have been written again, so a copy above it cannot restore.
+    recurrent_low: usize = 0,
 
     /// Records a span whose rows `[row, row + count)` are about to be
     /// committed; spans are added in row order and never overlap.
@@ -476,6 +506,15 @@ pub const Session = struct {
     pub fn fail(self: *Session) void {
         self.status = .failed;
     }
+    /// Ends a forward that stopped before its commit (a cancel). Its rows lie
+    /// at and past `position`, which it never advanced, so an attention-only
+    /// session is ready as it stood; a recurrent layer may hold part of the
+    /// update, so a recurrent session stays failed until `restoreRecurrent`,
+    /// `restore`, or `reset`.
+    pub fn abandon(self: *Session) void {
+        if (self.status == .ready) return;
+        self.status = if (self.hasRecurrent()) .failed else .ready;
+    }
     /// Whether any layer carries recurrent state, which cannot be rewound by
     /// changing a position alone.
     pub fn hasRecurrent(self: *const Session) bool {
@@ -518,6 +557,75 @@ pub const Session = struct {
         self.checkpoint_span_count = self.span_count;
         self.checkpoint_has_recurrent = false;
     }
+    /// Bytes one `saveRecurrent` copy takes.
+    pub fn recurrentBytes(self: *const Session) usize {
+        var total: usize = 0;
+        for (self.layers) |layer| switch (layer) {
+            .attention => {},
+            .recurrent => |r| total += std.mem.sliceAsBytes(r.history).len + std.mem.sliceAsBytes(r.matrix).len,
+        };
+        return total;
+    }
+    /// Copies the recurrent layers and the position into a caller-owned
+    /// `Recurrent`, which replaces any earlier copy as the one that restores.
+    /// A ready session with no pending rows only; same GPU invariant as
+    /// `snapshot`.
+    pub fn saveRecurrent(self: *Session, gpa: std.mem.Allocator) !Recurrent {
+        if (self.status != .ready) return error.SessionNotReady;
+        if (self.pending_rows > 0) return error.ReplayPending;
+        const memory = try gpa.alloc(u8, self.recurrentBytes());
+        var cursor: usize = 0;
+        for (self.layers) |layer| switch (layer) {
+            .attention => {},
+            .recurrent => |r| for ([_][]const f32{ r.history, r.matrix }) |values| {
+                const region = std.mem.sliceAsBytes(values);
+                @memcpy(memory[cursor..][0..region.len], region);
+                cursor += region.len;
+            },
+        };
+        std.debug.assert(cursor == memory.len);
+        self.recurrent_serial += 1;
+        self.recurrent_low = self.position;
+        return .{ .gpa = gpa, .memory = memory, .position = self.position, .layout_digest = self.layout_digest, .serial = self.recurrent_serial };
+    }
+    /// Returns to a `saveRecurrent` copy: the recurrent layers are copied
+    /// back and every attention layer keeps its rows before the copy's
+    /// position, which never changed since. A session an abandoned forward
+    /// left failed is ready again: that forward wrote rows past the copy
+    /// alone (`recurrent_low`) and the recurrent layers are rewritten whole.
+    /// Refused, with the session
+    /// untouched, for another layout (`SnapshotMismatch`), a copy that is not
+    /// the latest, lies past the position, or sits above rows written again
+    /// since (a rewind, restore, or reset below it), or rows a window no
+    /// longer reaches (`RewindOutOfRange`).
+    pub fn restoreRecurrent(self: *Session, copy: *const Recurrent) !void {
+        if (self.status == .updating) return error.SessionNotReady;
+        if (copy.layout_digest != self.layout_digest or copy.memory.len != self.recurrentBytes()) return error.SnapshotMismatch;
+        const settled = self.position - self.pending_rows;
+        if (copy.serial != self.recurrent_serial or copy.position > settled or copy.position > self.recurrent_low or !self.reaches(copy.position)) return error.RewindOutOfRange;
+        try self.truncateSpans(copy.position);
+        var cursor: usize = 0;
+        for (self.layers) |layer| switch (layer) {
+            .attention => {},
+            .recurrent => |r| for ([_][]f32{ r.history, r.matrix }) |values| {
+                const region = std.mem.sliceAsBytes(values);
+                @memcpy(region, copy.memory[cursor..][0..region.len]);
+                cursor += region.len;
+            },
+        };
+        self.position = copy.position;
+        self.pending_rows = 0;
+        self.status = .ready;
+        // A verify checkpoint past the copy describes rows now dropped.
+        if (self.checkpoint_position) |c| if (c > copy.position) {
+            self.checkpoint_position = null;
+        };
+    }
+    /// Notes the position moving back to `position`: rows from it on may be
+    /// written again.
+    fn lowered(self: *Session, position: usize) void {
+        self.recurrent_low = @min(self.recurrent_low, position);
+    }
     /// Returns to the last `checkpoint`: the recurrent copy is restored and
     /// the position set. `NoCheckpoint` without one; `SessionNotReady` on an
     /// updating or failed session.
@@ -541,6 +649,7 @@ pub const Session = struct {
             // taped batch has not mutated the recurrent layers.
             if (self.pending_rows == 0 or self.position - self.pending_rows != at) return error.NoCheckpoint;
         }
+        self.lowered(at);
         self.position = at;
         self.span_count = self.checkpoint_span_count;
         self.pending_rows = 0;
@@ -561,6 +670,7 @@ pub const Session = struct {
         if (self.pending_rows == 0 or kept > self.pending_rows) return error.InvalidShape;
         const position = self.position - self.pending_rows + kept;
         try self.truncateSpans(position);
+        self.lowered(position);
         self.position = position;
         self.pending_rows = 0;
     }
@@ -576,6 +686,7 @@ pub const Session = struct {
         if (position < self.position and self.hasRecurrent()) return error.RecurrentStateNotRewindable;
         if (position < at or position > self.position or !self.reaches(position)) return error.RewindOutOfRange;
         try self.truncateSpans(position);
+        self.lowered(position);
         self.position = position;
     }
     /// Moves an attention-only session back to any earlier position: rows
@@ -588,6 +699,7 @@ pub const Session = struct {
         if (self.hasRecurrent()) return error.RecurrentStateNotRewindable;
         if (position > self.position or !self.reaches(position)) return error.RewindOutOfRange;
         try self.truncateSpans(position);
+        self.lowered(position);
         self.position = position;
         self.checkpoint_position = null;
     }
@@ -601,6 +713,7 @@ pub const Session = struct {
         self.span_count = 0;
         self.checkpoint_span_count = 0;
         self.hold_position = null;
+        self.recurrent_low = 0;
         self.setBases(0, 0);
     }
     /// Sets every windowed region's base to `position -| (window + margin)`.
@@ -710,6 +823,7 @@ pub const Session = struct {
             },
         };
         if (cursor != snap.memory.len) return error.SnapshotMismatch;
+        self.recurrent_low = 0;
         self.position = snap.position;
         self.spans = snap.spans;
         self.span_count = snap.span_count;
@@ -1111,6 +1225,99 @@ test "rewind restores the recorded bytes exactly and leaves a peer untouched" {
     try std.testing.expectEqualSlices(f32, &.{ 4, 5 }, first.layers[0].recurrent.matrix[0..2]);
     try std.testing.expectEqualSlices(u8, region, first.checkpoint_region);
     try std.testing.expectEqualSlices(f32, &.{ 7, 0, 0 }, peer.layers[0].recurrent.history[0..3]);
+}
+
+test "a recurrent copy restores over untouched attention rows and refuses once they change" {
+    const a = std.testing.allocator;
+    const layouts = [_]Layout{ .{ .attention = .{ .key_row = 1, .value_row = 1 } }, .{ .recurrent = .{ .history = 2, .matrix = 1 } } };
+    var s = try Session.init(a, &layouts, 16, true);
+    defer s.deinit();
+    try s.beginChunk(5);
+    try s.commitChunk(5);
+    s.layers[1].recurrent.history[0] = 1;
+    s.layers[1].recurrent.matrix[0] = 2;
+    var copy = try s.saveRecurrent(a);
+    defer copy.deinit();
+    try std.testing.expectEqual(@as(usize, 12), copy.memory.len);
+    // Generation past the copy, with a verify rewind that stays above it.
+    try s.beginChunk(4);
+    try s.commitChunk(4);
+    try s.checkpoint();
+    s.layers[1].recurrent.history[0] = 9;
+    try s.beginChunk(2);
+    try s.commitChunk(2);
+    try s.rewind();
+    try s.restoreRecurrent(&copy);
+    try std.testing.expectEqual(@as(usize, 5), s.position);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 0 }, s.layers[1].recurrent.history);
+    try std.testing.expectEqualSlices(f32, &.{2}, s.layers[1].recurrent.matrix);
+    try std.testing.expectEqual(@as(?usize, null), s.checkpoint_position);
+    // Restoring again is allowed: nothing moved below the copy.
+    try s.restoreRecurrent(&copy);
+
+    // A verify rewind below a copy, then rows written again: refused, untouched.
+    s.reset();
+    try s.beginChunk(3);
+    try s.commitChunk(3);
+    try s.checkpoint();
+    try s.beginChunk(2);
+    try s.commitChunk(2);
+    var mid = try s.saveRecurrent(a);
+    defer mid.deinit();
+    try s.rewind();
+    try s.beginChunk(4);
+    try s.commitChunk(4);
+    s.layers[1].recurrent.history[0] = 7;
+    try std.testing.expectError(error.RewindOutOfRange, s.restoreRecurrent(&mid));
+    try std.testing.expectEqual(@as(f32, 7), s.layers[1].recurrent.history[0]);
+    try std.testing.expectEqual(@as(usize, 7), s.position);
+
+    // Only the latest copy restores; a reset forgets it.
+    var later = try s.saveRecurrent(a);
+    defer later.deinit();
+    try std.testing.expectError(error.RewindOutOfRange, s.restoreRecurrent(&copy));
+    s.reset();
+    try s.beginChunk(8);
+    try s.commitChunk(8);
+    try std.testing.expectError(error.RewindOutOfRange, s.restoreRecurrent(&later));
+
+    const other = [_]Layout{.{ .recurrent = .{ .history = 2, .matrix = 1 } }};
+    var peer = try Session.init(a, &other, 16, false);
+    defer peer.deinit();
+    try std.testing.expectError(error.SnapshotMismatch, peer.restoreRecurrent(&later));
+}
+
+test "an abandoned forward leaves attention ready and recurrent state failed until a copy restores" {
+    const a = std.testing.allocator;
+    const attention = [_]Layout{.{ .attention = .{ .key_row = 1, .value_row = 1 } }};
+    var s = try Session.init(a, &attention, 16, false);
+    defer s.deinit();
+    try s.beginChunk(4);
+    try s.commitChunk(4);
+    try s.beginChunk(3);
+    s.abandon();
+    try std.testing.expect(s.status == .ready);
+    try std.testing.expectEqual(@as(usize, 4), s.position);
+
+    const mixed = [_]Layout{ .{ .attention = .{ .key_row = 1, .value_row = 1 } }, .{ .recurrent = .{ .history = 1, .matrix = 1 } } };
+    var r = try Session.init(a, &mixed, 16, false);
+    defer r.deinit();
+    try r.beginChunk(4);
+    try r.commitChunk(4);
+    r.layers[1].recurrent.history[0] = 1;
+    var copy = try r.saveRecurrent(a);
+    defer copy.deinit();
+    try r.beginChunk(2);
+    try r.commitChunk(2);
+    try r.beginChunk(1);
+    r.layers[1].recurrent.history[0] = 5;
+    r.abandon();
+    try std.testing.expect(r.status == .failed);
+    try std.testing.expectError(error.SessionNotReady, r.beginChunk(1));
+    try r.restoreRecurrent(&copy);
+    try std.testing.expect(r.status == .ready);
+    try std.testing.expectEqual(@as(usize, 4), r.position);
+    try std.testing.expectEqual(@as(f32, 1), r.layers[1].recurrent.history[0]);
 }
 
 fn windowedSession(a: std.mem.Allocator, capacity: usize) !Session {

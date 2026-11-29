@@ -222,10 +222,9 @@ pub const Config = struct {
         /// before the engine closes the reasoning itself; 0 for no cap. The
         /// other efforts are uncapped.
         thinking_budget: usize = default_thinking_budget,
-        /// Model steps one interactive turn may take before it stops and
-        /// offers to continue, 1..`max_steps`. `--print` keeps
-        /// `print_max_steps` unless `--max-steps` says otherwise, so
-        /// unattended runs and the task list stay comparable.
+        /// Model steps one turn may take before it stops (and, interactive,
+        /// offers to continue), 1..`max_steps`, for every model and `--print`
+        /// alike.
         max_steps: usize = default_max_steps,
         /// Offer `web_search` and `web_fetch`, and `web_context` when the
         /// service answers it, served by `web.url`. Off by default: the
@@ -309,12 +308,10 @@ pub const Config = struct {
 /// cost compaction (docs/benchmarks/record/agent.md § The thinking budget).
 pub const default_thinking_budget: usize = 2048;
 
-/// `agent.max_steps`' default for an interactive turn, and the host ceiling
-/// any setting, flag, or `/steps` is held to.
+/// `agent.max_steps`' default, and the host ceiling any setting, flag, or
+/// `/steps` is held to.
 pub const default_max_steps: usize = 32;
 pub const max_steps: usize = 128;
-/// The step budget of a `--print` turn unless `--max-steps` sets one.
-pub const print_max_steps: usize = 16;
 
 /// One registry entry: where a model lives and what it overrides for that
 /// model only. `path` (relative to `<root>/models` unless absolute) or
@@ -890,10 +887,8 @@ pub const Resolved = struct {
     instructions: []const u8,
     /// `agent.thinking_budget`; `thinkingBudget` applies it to an effort.
     thinking_budget: usize,
-    /// `agent.max_steps` or `--max-steps`: an interactive turn's step budget.
-    /// `--print` reads `max_steps_flag` instead.
+    /// `agent.max_steps` or `--max-steps`: a turn's step budget.
     max_steps: usize,
-    max_steps_flag: ?usize,
     /// The agent's token cache budgets.
     cache: Config.Cache,
     /// The search service the agent's web tools use; null unless
@@ -1031,7 +1026,6 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         .instructions = cfg.agent.instructions,
         .thinking_budget = flags.thinking_budget orelse e.agent.thinking_budget orelse cfg.agent.thinking_budget,
         .max_steps = flags.max_steps orelse cfg.agent.max_steps,
-        .max_steps_flag = flags.max_steps,
         .cache = cfg.cache,
         .web_url = if (cfg.agent.web) cfg.web.url else null,
         .config_file = if (loaded.found) loaded.path else null,
