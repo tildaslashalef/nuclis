@@ -29,7 +29,7 @@ hears audio natively.
 
 *`nuclis agent` with Inkling 2 Mini on an M4 Pro, speculative decoding on: it
 finds the broken `rect_perimeter` in a small Python project, fixes it, adds a
-test for a square, and runs the suite, in 10 steps and 31 seconds. Recorded in
+test for a square, and runs the suite, in 9 steps and 30 seconds. Recorded in
 real time, pauses over 1.5 s shortened (`scripts/app/agent-demo.py`).*
 
 **Why another local engine?** nuclis is an experimental project built in my
@@ -134,14 +134,15 @@ Qwen and Gemma [2026-11-19](docs/benchmarks/record/gemma4.md#sliding-layers-on-t
 
 **Speculative decoding**, off → on: greedy, each model's default draft length,
 the median of matched pairs (Inkling
-[2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28);
+[2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28),
+[2026-11-29](docs/benchmarks/record/inkling2.md#drafting-at-32639-2026-11-29);
 Qwen and Gemma [2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20)).
 In agent sessions Inkling writes files at 46.40 tokens/s with 90 % of drafts kept
 ([2026-11-29](docs/benchmarks/record/inkling2.md#drafting-in-agent-sessions-2026-11-29)).
 
 | Model | Draft | 512 | 32,639 |
 | --- | ---: | ---: | ---: |
-| Inkling 2 Mini | 3 | 44.71 → 51.35 (1.15×) | — |
+| Inkling 2 Mini | 3 | 44.71 → 51.35 (1.15×) | 36.56 → 35.25 (0.96×) |
 | Qwen3.8-27B | 7 | 11.52 → 18.70 (1.63×) | 10.53 → 13.50 (1.29×) |
 | Gemma 4 E4B QAT | 6 | 53.08 → 88.53 (1.67×) | 41.56 → 47.77 (1.15×) |
 

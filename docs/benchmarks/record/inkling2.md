@@ -834,3 +834,27 @@ written spec), its first 25 entries, read from the session file's per-step
   sessions' calls kept 75 % and gained nothing visible. Not measured: a
   matched off/on pair on the agent's task list (`make agent-eval`) in a
   `ReleaseSafe` build.
+
+## Drafting at 32,639 (2026-11-29)
+
+16-core Apple M4 Pro, 48 GB, AC power; nuclis at `4b8cdc6`, `ReleaseSafe`,
+Metal, F16 cache, context 32,768. The GPU read 0 % device utilization over
+the 20 seconds before the run (`ioreg` `IOAccelerator`) and 98 % median
+during it. `make spec-matrix ARGS='--model inkling2_dspark_pair --contexts
+32639 --sampling greedy --drafts 3 --p-min 0 --chain-min 0.4 --repeat 3
+--fresh'`: the 32,639 `wiki.test.raw` array, 128 greedy tokens, three
+interleaved off/on pairs.
+
+| Context | Draft | Accepted / proposed a batch | Verify ms | Off → on tok/s | Ratio (pairs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32,639 | 3 | 0.84 / 1.67 | 44.7 | 36.56 → 35.25 | **0.964×** (0.96–0.97) |
+
+- **Drafting loses at this depth on prose.** The chain stop keeps
+  proposals short (1.67 a batch) and half of them are kept, which does not
+  repay a 44.7 ms verify; at 16,384 the same draft gained 1.06×
+  ([Combined-stack acceptance](#combined-stack-acceptance-2026-11-28)), so
+  the break-even lies between the two.
+- **Not settled for the agent.** Agent file writes kept 75 % of drafts
+  above 32,768 ([Drafting in agent sessions](#drafting-in-agent-sessions-2026-11-29)),
+  far above this prompt's 50 %, and no matched pair covers them. The
+  catalogue's `max_depth` of 32,768 stands until one does.
