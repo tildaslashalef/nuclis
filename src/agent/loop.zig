@@ -30,6 +30,7 @@ const engine = @import("../engine.zig");
 const tui = @import("../tui/root.zig");
 const tools = @import("tools/root.zig");
 const handoff_mod = @import("handoff.zig");
+const values = @import("../ui/values.zig");
 const web = @import("../web/root.zig");
 const interrupt = @import("../interrupt.zig");
 const config = @import("../config.zig");
@@ -171,6 +172,8 @@ pub const Result = struct {
     summary: []const u8 = "",
     /// The tool's own wall time.
     seconds: f64 = 0,
+    /// A command's exit status, for the transcript's output view.
+    exit_code: ?u8 = null,
 };
 
 /// Tokens one tool result may occupy: a share of the prompt ceiling
@@ -995,6 +998,9 @@ pub const Agent = struct {
     /// turn, the request in progress. Returns false, changing nothing, when
     /// the step cannot run (the window, a cancel, an empty answer).
     pub fn handoff(self: *Agent, focus: []const u8) !bool {
+        // The conversation's size before and after, for the row that says
+        // what the hand-off saved.
+        const before = self.conversationTokens();
         const condensed_text = try self.condensed();
         defer self.alloc.free(condensed_text);
         const prompt = try std.fmt.allocPrint(self.alloc, "The session so far, condensed:\n\n{s}\n\n{s}{s}{s}", .{
@@ -1040,8 +1046,12 @@ pub const Agent = struct {
         try self.appendItem(.user, text, "", &.{}, null, &.{});
         try self.events.record(self.events.context, .{ .handoff = .{ .text = text } });
         var note: [128]u8 = undefined;
-        const tokens = self.model.count(self.model.context, text) catch 0;
-        try self.events.send(self.events.context, .{ .notice = std.fmt.bufPrint(&note, "  — handed off: the conversation is now a summary of {d} tokens", .{tokens}) catch "  — handed off" });
+        const after = self.measured() catch 0;
+        const row = if (before > 0 and after > 0)
+            std.fmt.bufPrint(&note, "  — compacted {f} → {f} tokens", .{ values.grouped(before), values.grouped(after) })
+        else
+            std.fmt.bufPrint(&note, "  — compacted to a summary of {f} tokens", .{values.grouped(self.model.count(self.model.context, text) catch 0)});
+        try self.events.send(self.events.context, .{ .notice = row catch "  — compacted" });
         return true;
     }
 
@@ -1170,6 +1180,19 @@ pub const Agent = struct {
             self.alloc.free(old.summary);
         }
         try self.touched.append(self.alloc, .{ .path = path, .summary = summary });
+    }
+
+    /// The conversation's tokens as the history stands: the next step's
+    /// render, or, after a finished turn (a render cannot end in the
+    /// answer), the last step's prompt and the answer it wrote. 0 when
+    /// neither can be told.
+    fn conversationTokens(self: *Agent) usize {
+        if (self.measured()) |tokens| return tokens else |_| {}
+        const last = self.history.getLastOrNull() orelse return 0;
+        if (last.role != .assistant or self.rendered_tokens == 0) return 0;
+        const answer = self.model.count(self.model.context, last.content) catch return 0;
+        const reasoning = self.model.count(self.model.context, last.reasoning) catch return 0;
+        return self.rendered_tokens + answer + reasoning;
     }
 
     /// The tokens the next step's render costs as the history stands.
@@ -1346,6 +1369,7 @@ pub const Agent = struct {
                 .cancelled = cancelled,
                 .summary = summary,
                 .seconds = ran,
+                .exit_code = result.exit_code,
             } });
             self.agg_tool_seconds += ran;
             var noted: ?[]u8 = null;
@@ -1363,6 +1387,7 @@ pub const Agent = struct {
                 .cancelled = cancelled,
                 .summary = summary,
                 .seconds = ran,
+                .exit_code = result.exit_code,
             } });
             try self.appendItem(.tool, model_text, "", &.{}, id, &.{});
         }
@@ -3335,6 +3360,24 @@ test "past the cheap cuts a full window hands off: one message with the ledger, 
     try testing.expect(std.mem.indexOf(u8, text, "## Summary\nGoal: read b\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "## The request in progress\nread b qq") != null);
     try testing.expectEqualStrings("done", agent.history.items[1].content);
+}
+
+test "a hand-off's row says the conversation's tokens before and after" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var stub: Stub = .{ .answers = &.{ "Here is a long answer " ++ @as([400]u8, @splat('a')), "Goal: x" } };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+    try testing.expectEqual(Stop.done, try agent.turn("tell me " ++ @as([400]u8, @splat('q')), &.{}));
+    const before = try agent.measured();
+    try testing.expect(try agent.handoff(""));
+    const after = try agent.measured();
+    const expected = try std.fmt.allocPrint(alloc, "  — compacted {f} → {f} tokens", .{ values.grouped(before), values.grouped(after) });
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, capture.last_notice.items);
 }
 
 test "compaction drops earlier turns before it elides the turn's own results" {

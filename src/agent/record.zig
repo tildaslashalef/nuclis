@@ -65,6 +65,7 @@ pub fn entry(scratch: *Scratch, record: loop.Record) session.Entry {
             .cancelled = result.cancelled,
             .summary = result.summary,
             .seconds = result.seconds,
+            .exit_code = result.exit_code,
         } },
     };
 }

@@ -2142,9 +2142,11 @@ fn runShell(ui: *Ui, sampler: *inference.sampling.Sampler, shell: commands.Shell
     interrupt.clear();
     ui.status = if (cancelled) "cancelled" else if (result.is_error) "command failed" else "ready";
     // A failed call's rows are its text; here the summary says it once
-    // (`exit 1 · 0 lines`) and the output follows in full below.
+    // (`exit 1 · 0 lines`) and the output follows in full below, so the row
+    // carries neither the text nor an `exit_code` line of its own. A failure
+    // with no summary (the command never ran) is its message.
     const summary = result.summary orelse "";
-    try ui.emit(.{ .tool_result = .{ .id = id, .text = if (result.is_error) summary else result.text, .truncated = result.truncated, .is_error = result.is_error, .cancelled = cancelled, .summary = summary, .seconds = if (cancelled) seconds(ui.turn_started, std.Io.Clock.awake.now(ui.io)) else 0 } });
+    try ui.emit(.{ .tool_result = .{ .id = id, .text = if (result.is_error and summary.len > 0) "" else result.text, .truncated = result.truncated, .is_error = result.is_error, .cancelled = cancelled, .summary = summary, .seconds = if (cancelled) seconds(ui.turn_started, std.Io.Clock.awake.now(ui.io)) else 0 } });
     // The user ran it, so the user sees it: the output's head, and the count
     // of what was left out. The trailing `[bash: …]` marker is the model's;
     // the summary row already said it. A run of `!` commands is not a run

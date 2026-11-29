@@ -232,8 +232,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     }
     const lines = countLines(text.items);
     try elide(alloc, &text, lines);
-    // The detail row says only what went wrong; a clean run shows nothing
-    // beyond its command.
+    // The detail row leads with what went wrong, or with `exit 0`.
     var summary: std.ArrayList(u8) = .empty;
     errdefer summary.deinit(alloc);
     var is_error = false;
@@ -276,12 +275,14 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
             is_error = true;
             var note: [32]u8 = undefined;
             try text.appendSlice(alloc, std.fmt.bufPrint(&note, "\n[bash: exit code {d}]", .{code}) catch "\n[bash: non-zero exit]");
+            if (summary.items.len > 0) try summary.appendSlice(alloc, " · ");
             try summary.print(alloc, "exit {d}", .{code});
         },
         .signal => |sig| {
             is_error = true;
             var note: [40]u8 = undefined;
             try text.appendSlice(alloc, std.fmt.bufPrint(&note, "\n[bash: killed by signal {d}]", .{sig}) catch "\n[bash: killed by a signal]");
+            if (summary.items.len > 0) try summary.appendSlice(alloc, " · ");
             try summary.print(alloc, "killed by signal {d}", .{sig});
         },
         else => {},
@@ -291,11 +292,16 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     const clean = outcome == .completed and term == .exited and term.exited == 0;
     if (clean and std.mem.trim(u8, text.items, " \t\r\n").len == 0) {
         try text.appendSlice(alloc, "[bash: no output, exit 0]");
-        try summary.appendSlice(alloc, "no output");
-    } else if (summary.items.len > 0 and outcome != .cancelled) try summary.print(alloc, " · {d} line{s}", .{ lines, if (lines == 1) "" else "s" });
+        try summary.appendSlice(alloc, "exit 0 · no output");
+    } else {
+        if (clean) try summary.appendSlice(alloc, "exit 0");
+        if (summary.items.len > 0 and outcome != .cancelled) try summary.print(alloc, " · {d} line{s}", .{ lines, if (lines == 1) "" else "s" });
+    }
+    // Only a shell that was waited for has a status of its own.
+    const exit_code: ?u8 = if ((outcome == .completed or outcome == .left_running) and term == .exited) term.exited else null;
     const owned_summary: ?[]u8 = if (summary.items.len > 0) try summary.toOwnedSlice(alloc) else null;
     errdefer if (owned_summary) |s| alloc.free(s);
-    return .{ .text = try text.toOwnedSlice(alloc), .truncated = outcome == .truncated, .is_error = is_error, .summary = owned_summary };
+    return .{ .text = try text.toOwnedSlice(alloc), .truncated = outcome == .truncated, .is_error = is_error, .summary = owned_summary, .exit_code = exit_code };
 }
 
 /// The child's environment: `forward_env` from the parent, `PATH` and
@@ -1131,8 +1137,9 @@ test "bash runs a command in the workspace and reports its output" {
     try testing.expectEqualStrings("hello\n", result.text);
     try testing.expect(!result.is_error);
     try testing.expect(!result.truncated);
-    // A clean run has nothing to add under its command.
-    try testing.expect(result.summary == null);
+    // A clean run's row says so: its status, then the output's length.
+    try testing.expectEqualStrings("exit 0 · 1 line", result.summary.?);
+    try testing.expectEqual(@as(?u8, 0), result.exit_code);
 }
 
 test "bash runs from the process's own directory, the agent's workspace" {
@@ -1166,6 +1173,7 @@ test "bash reports a non-zero exit as an error result" {
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "exit code 7") != null);
     try testing.expectEqualStrings("exit 7 · 0 lines", result.summary.?);
+    try testing.expectEqual(@as(?u8, 7), result.exit_code);
 }
 
 test "bash says when a clean run printed nothing but blank lines" {
@@ -1176,7 +1184,7 @@ test "bash says when a clean run printed nothing but blank lines" {
     defer result.deinit(alloc);
     try testing.expectEqualStrings("\n\n[bash: no output, exit 0]", result.text);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("no output", result.summary.?);
+    try testing.expectEqualStrings("exit 0 · no output", result.summary.?);
 
     // A failing command with no output keeps its exit note alone.
     var failed = try run(fixture.ws, alloc, "{\"command\":\"false\"}");
@@ -1353,6 +1361,16 @@ test "a background job left holding the output is stopped once the shell exits, 
         testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
     try testing.expect(gone);
+}
+
+test "a row with a note and a status keeps them apart" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var result = try run(fixture.ws, alloc, "{\"command\":\"(sleep 100) & echo done; exit 3\"}");
+    defer result.deinit(alloc);
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("a background process was stopped · exit 3 · 1 line", result.summary.?);
 }
 
 test "a quiet command listening on TCP is stopped as a server in the foreground" {

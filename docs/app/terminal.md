@@ -187,7 +187,7 @@ Two folds, both applied to whatever is rendered next and replayed over the
 last turn: Tab folds thinking, Ctrl-O cycles the tool view
 (`transcript.ToolView`: `summary`, one result row under each call;
 `output`, the result's text under it as the model received it, dim, cut at
-`max_output_rows`; `folded`, a call keeps its row and loses the detail
+`max_output_rows`, a live command's ending in `exit N` in place of its `[bash: …]` status note; `folded`, a call keeps its row and loses the detail
 under it, the result rows, and the diff's rows). A `!` line from the editor runs through the `bash` tool and
 shows as the same `Bash(cmd)` block followed by the output as an `info`
 block (40 rows, then `… N more lines`); with `!` the output is also the

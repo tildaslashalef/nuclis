@@ -48,7 +48,7 @@ pub const Block = union(enum) {
     thinking: Thinking,
     answer: Answer,
     tool_call: struct { id: event_mod.Id, name: []u8, summary: []u8, detail: ?[]u8 = null, running: bool = true, failed: bool = false, cancelled: bool = false },
-    tool_result: struct { id: event_mod.Id, text: []u8, truncated: bool, is_error: bool, cancelled: bool = false, summary: []u8, seconds: f64 = 0 },
+    tool_result: struct { id: event_mod.Id, text: []u8, truncated: bool, is_error: bool, cancelled: bool = false, summary: []u8, seconds: f64 = 0, exit_code: ?u8 = null },
     diff: Diff,
     notice: []u8,
     /// A command's answer, at the terminal's own foreground.
@@ -59,6 +59,10 @@ pub const Block = union(enum) {
     /// What a run of tool calls amounted to (`Read 2 files, ran 1 shell
     /// command`), written where the model's text resumes after them.
     ops: []u8,
+    /// The dim row under a turn of several steps, whole and without its
+    /// time breakdown: the renderer takes the short one when the whole does
+    /// not fit the width.
+    turn_summary: struct { full: []u8, short: []u8 },
 
     /// A prompt and the detail row per attachment under it; a detail may
     /// carry an inline preview: a raw row placed over `rows` blank ones.
@@ -93,6 +97,10 @@ pub const Block = union(enum) {
     fn deinit(self: *Block, alloc: Allocator) void {
         switch (self.*) {
             .notice, .info, .ops => |text| alloc.free(text),
+            .turn_summary => |t| {
+                alloc.free(t.full);
+                alloc.free(t.short);
+            },
             .user => |*u| {
                 alloc.free(u.text);
                 for (u.details.items) |d| {
@@ -357,7 +365,7 @@ pub const Transcript = struct {
                 errdefer self.alloc.free(text);
                 const summary = try self.alloc.dupe(u8, result.summary);
                 errdefer self.alloc.free(summary);
-                try self.blocks.append(self.alloc, .{ .tool_result = .{ .id = result.id, .text = text, .truncated = result.truncated, .is_error = result.is_error, .cancelled = result.cancelled, .summary = summary, .seconds = result.seconds } });
+                try self.blocks.append(self.alloc, .{ .tool_result = .{ .id = result.id, .text = text, .truncated = result.truncated, .is_error = result.is_error, .cancelled = result.cancelled, .summary = summary, .seconds = result.seconds, .exit_code = result.exit_code } });
             },
             .diff => |d| {
                 const path = try self.alloc.dupe(u8, d.path);
@@ -389,26 +397,46 @@ pub const Transcript = struct {
                 // said "cut" have scrolled away, so the warning goes under it.
                 var note: [192]u8 = undefined;
                 if (end.stats.partialNote(&note)) |text| try self.blocks.append(self.alloc, .{ .notice = try self.alloc.dupe(u8, text) });
-                if (try self.turnSummary(end.stats)) |text| {
-                    errdefer self.alloc.free(text);
-                    try self.blocks.append(self.alloc, .{ .notice = text });
+                if (try self.turnSummary(end.stats)) |summary| {
+                    errdefer {
+                        self.alloc.free(summary.full);
+                        self.alloc.free(summary.short);
+                    }
+                    try self.blocks.append(self.alloc, .{ .turn_summary = .{ .full = summary.full, .short = summary.short } });
                 }
                 try self.blocks.append(self.alloc, .{ .turn_end = .{ .stop = end.stop } });
             },
         }
     }
 
-    /// The dim row under a turn of several steps: what it took and what it
-    /// changed (`— 9 steps · 1m 52s · 2 files changed: index.html, app.js`),
-    /// the files from the turn's diffs. Owned; null for a one-step turn.
-    fn turnSummary(self: *Transcript, stats: event_mod.TurnStats) !?[]u8 {
+    /// The dim row under a turn of several steps: what it took, where the
+    /// time went, and what it changed (`— 9 steps · 1m 52s (prefill 14s,
+    /// decode 58s, tools 31s) · 2 files changed: index.html, app.js`), the
+    /// files from the turn's diffs; `short` leaves out the parenthesis.
+    /// Both owned; null for a one-step turn.
+    fn turnSummary(self: *Transcript, stats: event_mod.TurnStats) !?struct { full: []u8, short: []u8 } {
         if (stats.steps < 2) return null;
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        errdefer out.deinit();
-        const w = &out.writer;
-        try w.print("  — {d} steps · ", .{stats.steps});
+        var head: std.Io.Writer.Allocating = .init(self.alloc);
+        defer head.deinit();
+        try head.writer.print("  — {d} steps · ", .{stats.steps});
         const whole: u64 = @intFromFloat(@max(0, @round(stats.wall_seconds)));
-        if (whole >= 60) try w.print("{d}m {d}s", .{ whole / 60, whole % 60 }) else try w.print("{d}s", .{whole});
+        if (whole >= 60) try head.writer.print("{d}m {d}s", .{ whole / 60, whole % 60 }) else try head.writer.print("{d}s", .{whole});
+        var times: std.Io.Writer.Allocating = .init(self.alloc);
+        defer times.deinit();
+        const parts = [_]struct { name: []const u8, seconds: f64 }{
+            .{ .name = "prefill", .seconds = stats.prefill_seconds },
+            .{ .name = "decode", .seconds = stats.decode_seconds },
+            .{ .name = "tools", .seconds = stats.tool_seconds },
+        };
+        for (parts) |part| if (part.seconds >= 0.05) {
+            try times.writer.writeAll(if (times.written().len == 0) " (" else ", ");
+            try times.writer.print("{s} ", .{part.name});
+            try writeDuration(&times.writer, part.seconds);
+        };
+        if (times.written().len > 0) try times.writer.writeByte(')');
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        const w = &out.writer;
         var paths: [64][]const u8 = undefined;
         var count: usize = 0;
         for (self.blocks.items) |block| if (block == .diff) {
@@ -430,7 +458,10 @@ pub const Transcript = struct {
             }
             if (count > shown) try w.print(" (+{d})", .{count - shown});
         }
-        return try out.toOwnedSlice();
+        const full = try std.mem.concat(self.alloc, u8, &.{ head.written(), times.written(), out.written() });
+        errdefer self.alloc.free(full);
+        const short = try std.mem.concat(self.alloc, u8, &.{ head.written(), out.written() });
+        return .{ .full = full, .short = short };
     }
 
     /// Writes the `ops` row for the calls made since the last one, if any.
@@ -614,6 +645,7 @@ pub const Transcript = struct {
                 if (call.detail) |detail| if (self.tools != .folded) try pushDetail(a, out, gl, detail, options.width, .tool_result);
             },
             .ops => |text| try pushWrapped(a, out, text, options.width, .dim),
+            .turn_summary => |t| try pushWrapped(a, out, if (view.width(t.full) <= options.width) t.full else t.short, options.width, .dim),
             .tool_result => |result| {
                 // The result text is the model's; the reader gets one row
                 // (the tool's summary), or the message when the call failed,
@@ -626,8 +658,13 @@ pub const Transcript = struct {
                     try pushDetail(a, out, gl, try cancelledRow(a, result.summary, result.seconds), options.width, .dim);
                     if (self.tools == .output) try pushOutput(a, out, gl, result.text, options.width);
                 } else if (self.tools == .output) {
-                    if (result.summary.len > 0 or ranLong(result.seconds)) try pushDetail(a, out, gl, try timed(a, result.summary, result.seconds), options.width, if (result.is_error) .error_text else .tool_result);
-                    try pushOutput(a, out, gl, result.text, options.width);
+                    if (result.summary.len > 0 or ranLong(result.seconds)) try pushDetail(a, out, gl, try timed(a, result.summary, result.seconds), options.width, if (result.is_error) .error_text else .dim);
+                    if (result.exit_code) |code| {
+                        // A command's output ends with its status on a line
+                        // of its own, in place of the model's note.
+                        try pushOutput(a, out, gl, withoutExitNote(result.text), options.width);
+                        try out.append(a, .{ .text = try a.print("  exit {d}", .{code}), .style = if (code == 0) .dim else .error_text });
+                    } else try pushOutput(a, out, gl, result.text, options.width);
                 } else if (result.is_error and result.summary.len > 0) {
                     // A command that failed: the reason in red (`exit 1`),
                     // then the output's last lines as they are, where its
@@ -642,7 +679,7 @@ pub const Transcript = struct {
                     if (tail.len < body.len) try out.append(a, .{ .text = try a.print("  {s}", .{gl.ellipsis}), .style = .dim });
                     if (tail.len > 0) {
                         var lines = std.mem.splitScalar(u8, tail, '\n');
-                        while (lines.next()) |line| try pushWrapped(a, out, try a.print("  {s}", .{line}), options.width, .tool_result);
+                        while (lines.next()) |line| try pushWrapped(a, out, try a.print("  {s}", .{line}), options.width, .dim);
                     }
                 } else if (result.is_error) {
                     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.text, "\n"), '\n');
@@ -655,11 +692,11 @@ pub const Transcript = struct {
                         if (shown == 0) try pushDetail(a, out, gl, try timed(a, line, result.seconds), options.width, .error_text) else try pushWrapped(a, out, try a.print("  {s}", .{line}), options.width, .error_text);
                     }
                 } else if (result.summary.len > 0) {
-                    try pushDetail(a, out, gl, try timed(a, result.summary, result.seconds), options.width, .tool_result);
+                    try pushDetail(a, out, gl, try timed(a, result.summary, result.seconds), options.width, .dim);
                 } else if (result.truncated) {
                     try pushDetail(a, out, gl, try timed(a, "truncated", result.seconds), options.width, .dim);
                 } else if (ranLong(result.seconds)) {
-                    try pushDetail(a, out, gl, try timed(a, "", result.seconds), options.width, .tool_result);
+                    try pushDetail(a, out, gl, try timed(a, "", result.seconds), options.width, .dim);
                 }
             },
             .diff => |d| try self.renderDiff(a, out, d, options),
@@ -890,6 +927,27 @@ fn foldLabel(a: Allocator, t: Block.Thinking, expanded: bool, th: theme.Theme) !
         return a.print("{s} Thought ({s})", .{ arrow, hint });
     }
     return a.print("{s} thinking ({s})", .{ arrow, hint });
+}
+
+/// A command's text without the note that states its exit status, which
+/// the row's last line says instead; borrowed.
+fn withoutExitNote(text: []const u8) []const u8 {
+    var body = std.mem.trimEnd(u8, text, "\n");
+    for ([_][]const u8{ "[bash: no output, exit 0]", "[bash: exit code " }) |note| {
+        const at = std.mem.lastIndexOf(u8, body, note) orelse continue;
+        if (at > 0 and body[at - 1] != '\n') continue;
+        if (std.mem.indexOfScalarPos(u8, body, at, '\n') != null) continue;
+        body = std.mem.trimEnd(u8, body[0..at], "\n");
+    }
+    return body;
+}
+
+/// `4.2s` under ten seconds, `38s` under a minute, `1m 52s` from there.
+fn writeDuration(w: *std.Io.Writer, seconds: f64) !void {
+    const s = @max(0, seconds);
+    if (s < 9.95) return w.print("{d:.1}s", .{s});
+    const whole: u64 = @intFromFloat(@round(s));
+    if (whole >= 60) try w.print("{d}m {d}s", .{ whole / 60, whole % 60 }) else try w.print("{d}s", .{whole});
 }
 
 /// Whether a call ran long enough to state its time: under a second it
@@ -1404,7 +1462,8 @@ test "a failed command shows its reason in red and its output's last three rows"
     try testing.expectEqual(theme.Style.error_text, closed[2].style.?);
     try testing.expectEqualStrings("  …", closed[3].text);
     try testing.expectEqualStrings("  error: two", closed[4].text);
-    try testing.expectEqual(theme.Style.tool_result, closed[4].style.?);
+    // The output recedes; the reason keeps its red.
+    try testing.expectEqual(theme.Style.dim, closed[4].style.?);
     try testing.expectEqualStrings("  error: four", closed[6].text);
 }
 
@@ -1809,7 +1868,7 @@ test "a `!` command is a Bash block with its output under it, never summed up as
     try testing.expectEqualStrings("  …", counted[2].text);
     try testing.expectEqualStrings("    2 b", counted[3].text);
     try testing.expectEqualStrings("    7 total", counted[5].text);
-    try testing.expectEqual(@as(?theme.Style, .tool_result), counted[5].style);
+    try testing.expectEqual(@as(?theme.Style, .dim), counted[5].style);
 }
 
 test "Ctrl-O cycles the tool views: summary, output, folded (the call row stays, the detail, result, and diff rows go)" {
@@ -1870,6 +1929,41 @@ test "the output view cuts a long result at max_output_rows and dims it" {
     try testing.expectEqualStrings("  line 0", rows[2].text);
     try testing.expectEqual(theme.Style.dim, rows[2].style.?);
     try testing.expectEqualStrings("  … 5 more lines", rows[rows.len - 1].text);
+}
+
+test "a command's row ends with its exit status, exit 0 included" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const options: Render = .{ .width = 80, .th = .{ .kind = .plain } };
+    var tr = transcript();
+    defer tr.deinit();
+    try tr.apply(.{ .tool_call = .{ .id = 1, .name = "bash", .summary = "Bash(make test)", .detail = "$ make test" } });
+    try tr.apply(.{ .tool_result = .{ .id = 1, .text = "ok 1\nok 2\n", .truncated = false, .is_error = false, .summary = "exit 0 · 2 lines", .exit_code = 0 } });
+    // The summary view: one dim row that names the status.
+    const summary = try tr.takeClosed(a, options);
+    try testing.expectEqualStrings("└ exit 0 · 2 lines", summary[2].text);
+    try testing.expectEqual(theme.Style.dim, summary[2].style.?);
+    // The call row keeps its colours: the detail is the command, not output.
+    try testing.expectEqual(theme.Style.tool_result, summary[1].style.?);
+
+    // The output view: the output dim, then the status on its own last line.
+    var out = transcript();
+    defer out.deinit();
+    out.tools = .output;
+    try out.apply(.{ .tool_call = .{ .id = 1, .name = "bash", .summary = "Bash(make test)", .detail = "$ make test" } });
+    try out.apply(.{ .tool_result = .{ .id = 1, .text = "ok 1\nok 2\n", .truncated = false, .is_error = false, .summary = "exit 0 · 2 lines", .exit_code = 0 } });
+    try out.apply(.{ .tool_call = .{ .id = 2, .name = "bash", .summary = "Bash(false)", .detail = "$ false" } });
+    try out.apply(.{ .tool_result = .{ .id = 2, .text = "boom\n\n[bash: exit code 2]", .truncated = false, .is_error = true, .summary = "exit 2 · 1 line", .exit_code = 2 } });
+    try out.apply(.{ .tool_call = .{ .id = 3, .name = "bash", .summary = "Bash(true)", .detail = "$ true" } });
+    try out.apply(.{ .tool_result = .{ .id = 3, .text = "[bash: no output, exit 0]", .truncated = false, .is_error = false, .summary = "exit 0 · no output", .exit_code = 0 } });
+    const rows = try out.takeClosed(a, options);
+    const s = try texts(a, rows);
+    try testing.expectEqualStrings("● Bash(make test)\n└ $ make test\n└ exit 0 · 2 lines\n  ok 1\n  ok 2\n  exit 0\n" ++
+        "● Bash(false)\n└ $ false\n└ exit 2 · 1 line\n  boom\n  exit 2\n" ++
+        "● Bash(true)\n└ $ true\n└ exit 0 · no output\n  exit 0\n", s);
+    try testing.expectEqual(theme.Style.dim, rows[5].style.?);
+    try testing.expectEqual(theme.Style.error_text, rows[10].style.?);
 }
 
 test "an attachment is a dim detail row under its prompt, and a preview reserves its rows" {
@@ -1957,6 +2051,18 @@ test "a turn of several steps ends with what it took and the files it changed" {
     try tr.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 9, .wall_seconds = 112.4 } } });
     const s = try texts(a, try tr.takeClosed(a, options));
     try testing.expect(std.mem.indexOf(u8, s, "— 9 steps · 1m 52s · 2 files changed: index.html, app.js") != null);
+
+    // Where the time went, from the turn's stats, while the width holds it.
+    var timed_turn = transcript();
+    defer timed_turn.deinit();
+    try timed_turn.apply(.{ .user = "fix it" });
+    try timed_turn.apply(.{ .diff = .{ .path = "src/stats.py", .rows = &rows } });
+    try timed_turn.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 9, .wall_seconds = 85.2, .prefill_seconds = 14.4, .decode_seconds = 58.1, .tool_seconds = 4.25 } } });
+    const wide = try texts(a, try timed_turn.takeClosed(a, options));
+    try testing.expect(std.mem.indexOf(u8, wide, "  — 9 steps · 1m 25s (prefill 14s, decode 58s, tools 4.3s) · 1 file changed: stats.py\n") != null);
+    // A narrow terminal drops the breakdown first and keeps the row whole.
+    const narrow = try texts(a, try timed_turn.replayRows(a, .{ .width = 60, .th = .{ .kind = .plain } }));
+    try testing.expect(std.mem.indexOf(u8, narrow, "  — 9 steps · 1m 25s · 1 file changed: stats.py\n") != null);
 
     var one = transcript();
     defer one.deinit();

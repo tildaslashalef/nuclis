@@ -275,8 +275,8 @@ pub const Result = struct {
     truncated: bool = false,
     is_error: bool = false,
     /// One sentence for the transcript's detail row (`lines 1 to 40 of 96`),
-    /// owned; null when there is nothing to say (a clean `bash` run) and on
-    /// every `fail`, whose `text` is the message.
+    /// owned; null when there is nothing to say and on every `fail`, whose
+    /// `text` is the message.
     summary: ?[]u8 = null,
     /// A line-addressed read: where its text starts in the file and how long
     /// the file is, so a later cut can restate the range it actually kept.
@@ -285,6 +285,10 @@ pub const Result = struct {
     page: ?web.tools.Page = null,
     /// Set by a mutation tool; null for reads.
     change: ?Change = null,
+    /// A command's exit status when it exited on its own (`bash`); null
+    /// for every other tool and for a command stopped or killed. Display
+    /// only: the model reads the status in `text`.
+    exit_code: ?u8 = null,
 
     pub fn deinit(self: *Result, alloc: Allocator) void {
         alloc.free(self.text);

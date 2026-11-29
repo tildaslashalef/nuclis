@@ -520,6 +520,7 @@ pub fn replay(alloc: Allocator, tr: *transcript.Transcript, loaded: session.Load
                 .is_error = r.is_error,
                 .cancelled = r.cancelled,
                 .summary = r.summary,
+                .exit_code = r.exit_code,
             } }),
             // Display only: the rows above stay, the model resumes from here.
             .handoff => try tr.apply(.{ .notice = "  — handed off here: the model continues from a summary of the above" }),
@@ -632,6 +633,36 @@ test "the replay renders the saved conversation, tool call and result included" 
     const result_at = std.mem.indexOf(u8, s, "lines 1 to 1 of 1") orelse return error.TestUnexpectedResult;
     try testing.expect(answer_at < call_at);
     try testing.expect(call_at < result_at);
+}
+
+test "a resumed command's output view ends with its exit status, an older file's with the note" {
+    const alloc = testing.allocator;
+    const call = "{\"type\":\"assistant\",\"id\":2,\"parent\":1,\"time\":\"t\",\"answer\":\"\",\"tool_calls\":[{\"id\":4,\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make\\\"}\"}],\"stop\":\"eos\"}\n";
+    const result = "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":\"t\",\"call\":\"4\",\"text\":\"boom\\n[bash: exit code 2]\",\"is_error\":true,\"summary\":\"exit 2 · 1 line\"";
+    const head = "{\"type\":\"session\",\"version\":2,\"id\":\"a\",\"time\":\"t\",\"cwd\":\"/w\",\"model\":{\"path\":\"/m\"},\"effort\":\"off\",\"ctx_size\":8}\n" ++
+        "{\"type\":\"user\",\"id\":1,\"parent\":null,\"time\":\"t\",\"text\":\"build\"}\n" ++ call;
+    for ([_]struct { line: []const u8, status: bool }{
+        .{ .line = result ++ ",\"exit_code\":2}\n", .status = true },
+        .{ .line = result ++ "}\n", .status = false },
+    }) |case| {
+        const text = try std.mem.concat(alloc, u8, &.{ head, case.line });
+        defer alloc.free(text);
+        const loaded = try session.parseText(alloc, text, null);
+        defer loaded.deinit();
+        var tr: transcript.Transcript = .{ .alloc = alloc, .tools = .output };
+        defer tr.deinit();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const rows = try replay(arena.allocator(), &tr, loaded, .{ .width = 60, .th = .{ .kind = .plain } });
+        var shown: std.ArrayList(u8) = .empty;
+        for (rows) |row| {
+            try shown.appendSlice(arena.allocator(), row.text);
+            try shown.append(arena.allocator(), '\n');
+        }
+        try testing.expect(std.mem.indexOf(u8, shown.items, "boom") != null);
+        try testing.expectEqual(case.status, std.mem.indexOf(u8, shown.items, "  exit 2\n") != null);
+        try testing.expectEqual(!case.status, std.mem.indexOf(u8, shown.items, "[bash: exit code 2]") != null);
+    }
 }
 
 test "listing finds sessions for the working directory and orders them newest first" {

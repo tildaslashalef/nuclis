@@ -154,6 +154,9 @@ pub const Entry = union(enum) {
         summary: []const u8 = "",
         /// The tool's wall time; written only when measured, 0 in older files.
         seconds: f64 = 0,
+        /// A command's exit status, display only; written only when known,
+        /// absent in older files.
+        exit_code: ?u8 = null,
     },
     effort: struct { effort: []const u8 },
     context: struct { ctx_size: usize },
@@ -634,6 +637,7 @@ fn readRecord(a: Allocator, object: std.json.ObjectMap) !Record {
             .cancelled = boolean(object.get("cancelled")),
             .summary = try text(a, object, "summary"),
             .seconds = number(object.get("seconds")),
+            .exit_code = if (integer(object.get("exit_code"))) |code| try cast(u8, code) else null,
         } };
         if (std.mem.eql(u8, kind, "effort")) break :blk .{ .effort = .{ .effort = try text(a, object, "effort") } };
         if (std.mem.eql(u8, kind, "context")) break :blk .{ .context = .{ .ctx_size = try cast(usize, integer(object.get("ctx_size")) orelse 0) } };
@@ -952,7 +956,7 @@ test "a session round trips through the file, chained by id and parent" {
         .stop = "eos",
         .stats = .{ .generated = 3, .decode_seconds = 0.25 },
     } }, "t2");
-    try s.append(.{ .tool_result = .{ .call = "7", .text = "hello", .truncated = false, .is_error = false, .summary = "lines 1 to 1 of 1" } }, "t3");
+    try s.append(.{ .tool_result = .{ .call = "7", .text = "hello", .truncated = false, .is_error = false, .summary = "lines 1 to 1 of 1", .exit_code = 0 } }, "t3");
     try s.append(.{ .effort = .{ .effort = "medium" } }, "t4");
     try s.append(.{ .notice = .{ .text = "older turns dropped" } }, "t5");
 
@@ -977,6 +981,7 @@ test "a session round trips through the file, chained by id and parent" {
     try testing.expectEqualStrings("7", loaded.records[2].entry.tool_result.call);
     try testing.expectEqualStrings("hello", loaded.records[2].entry.tool_result.text);
     try testing.expectEqualStrings("lines 1 to 1 of 1", loaded.records[2].entry.tool_result.summary);
+    try testing.expectEqual(@as(?u8, 0), loaded.records[2].entry.tool_result.exit_code);
     // Every entry names the one before it, so a branch is representable later.
     for (loaded.records, 1..) |record, expected| {
         try testing.expectEqual(@as(u32, @intCast(expected)), record.id);

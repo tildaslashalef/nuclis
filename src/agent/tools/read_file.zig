@@ -9,6 +9,7 @@
 //! A file that is not valid UTF-8 is a typed error result.
 const std = @import("std");
 const root = @import("root.zig");
+const values = @import("../../ui/values.zig");
 
 pub const tool: root.Tool = .{
     .name = "read_file",
@@ -116,7 +117,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     }
     var summary: std.ArrayList(u8) = .empty;
     errdefer summary.deinit(alloc);
-    try describe(alloc, &summary, offset, taken, total, line_truncated, file_size);
+    try rowSummary(alloc, &summary, offset, taken, total, line_truncated, file_size);
     const owned_summary = try summary.toOwnedSlice(alloc);
     errdefer alloc.free(owned_summary);
     return .{
@@ -128,8 +129,8 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
 }
 
 /// The range shown, the file's length, and, when the read stopped early,
-/// the offset that continues it: the transcript's detail row, and the note
-/// the model reads after a partial page.
+/// the offset that continues it: the note the model reads after a partial
+/// page (the transcript's row is `rowSummary`).
 fn describe(alloc: std.mem.Allocator, out: *std.ArrayList(u8), offset: usize, taken: usize, total: usize, line_truncated: bool, file_size: ?usize) std.mem.Allocator.Error!void {
     if (taken == 0) {
         try out.print(alloc, "no lines at offset {d}; the file has {d}", .{ offset, total });
@@ -138,6 +139,19 @@ fn describe(alloc: std.mem.Allocator, out: *std.ArrayList(u8), offset: usize, ta
     }
     if (line_truncated) try out.print(alloc, " · truncated, continue with offset={d}", .{offset + taken});
     if (file_size) |size| try out.print(alloc, " · first {d} of {d} bytes only; use bash (head, wc, grep) for the rest", .{ max_bytes, size });
+}
+
+/// The transcript's detail row for a read: the range with grouped numbers
+/// and, when the read stopped early, where the next page starts
+/// (`lines 1 to 120 of 3,000 · next from 121`). The model reads `describe`.
+fn rowSummary(alloc: std.mem.Allocator, out: *std.ArrayList(u8), offset: usize, taken: usize, total: usize, line_truncated: bool, file_size: ?usize) std.mem.Allocator.Error!void {
+    if (taken == 0) {
+        try out.print(alloc, "no lines at offset {f}; the file has {f}", .{ values.grouped(offset), values.grouped(total) });
+    } else {
+        try out.print(alloc, "lines {f} to {f} of {f}", .{ values.grouped(offset), values.grouped(offset + taken - 1), values.grouped(total) });
+    }
+    if (line_truncated) try out.print(alloc, " · next from {f}", .{values.grouped(offset + taken)});
+    if (file_size) |size| try out.print(alloc, " · first {f} of {f} bytes only; use bash (head, wc, grep) for the rest", .{ values.grouped(max_bytes), values.grouped(size) });
 }
 
 /// What an outline lists: markdown headings, or one family's definitions.
@@ -308,7 +322,8 @@ test "read_file returns the addressed lines and marks truncation" {
     // the same words without the brackets.
     try testing.expectEqualStrings("two\nthree\n[lines 2 to 3 of 4 · truncated, continue with offset=4]", middle.text);
     try testing.expect(middle.truncated); // "four" was not shown
-    try testing.expectEqualStrings("lines 2 to 3 of 4 · truncated, continue with offset=4", middle.summary.?);
+    // The row says where the next page starts; the model's note is unchanged.
+    try testing.expectEqualStrings("lines 2 to 3 of 4 · next from 4", middle.summary.?);
 
     var past = try run(w.ws, testing.allocator, "{\"path\":\"a.txt\",\"offset\":9}");
     defer past.deinit(testing.allocator);
@@ -331,6 +346,21 @@ test "read_file returns the addressed lines and marks truncation" {
     try testing.expectError(error.OutsideWorkspace, @as(root.Workspace, w.ws).resolve(testing.allocator, "/"));
 }
 
+test "a partial page's row says where the next one starts, with grouped numbers" {
+    const alloc = testing.allocator;
+    var f = testWorkspace();
+    defer alloc.free(f.root_path);
+    defer f.tmp.cleanup();
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(alloc);
+    for (0..3000) |i| try data.print(alloc, "{d}\n", .{i});
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "long.txt", .data = data.items });
+    var result = try tool.run(f.ws, alloc, "{\"path\":\"long.txt\"}");
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("lines 1 to 120 of 3,000 · next from 121", result.summary.?);
+    try testing.expect(std.mem.endsWith(u8, result.text, "[lines 1 to 120 of 3000 · truncated, continue with offset=121]"));
+}
+
 test "a file over the byte bound serves its first MiB with the size in the summary" {
     const alloc = testing.allocator;
     var f = testWorkspace();
@@ -350,7 +380,10 @@ test "a file over the byte bound serves its first MiB with the size in the summa
     try testing.expect(std.mem.startsWith(u8, result.text, line[0 .. line.len - 1]));
     const expected = try alloc.print("first {d} of {d} bytes only", .{ max_bytes, data.items.len });
     defer alloc.free(expected);
-    try testing.expect(std.mem.indexOf(u8, result.summary.?, expected) != null);
+    try testing.expect(std.mem.indexOf(u8, result.text, expected) != null);
+    const grouped = try alloc.print("first {f} of {f} bytes only", .{ values.grouped(max_bytes), values.grouped(data.items.len) });
+    defer alloc.free(grouped);
+    try testing.expect(std.mem.indexOf(u8, result.summary.?, grouped) != null);
     try testing.expect(std.mem.indexOf(u8, result.summary.?, "use bash") != null);
 }
 

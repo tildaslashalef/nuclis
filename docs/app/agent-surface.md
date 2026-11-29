@@ -110,8 +110,7 @@ it are [agent.md](agent.md).
   entries); one with a `/` lists that directory by prefix, so Tab walks into it. The `@path`
   list closes when Tab takes a file, or when the word already names the one file it offers; a
   directory keeps it open. Ctrl-O cycles the tool rows of the last turn through three views: the
-  summary (each call's row, detail, and one result row), the output (the result's text under it,
-  40 rows then `… N more lines`), and folded (the call rows stay, their detail, result, and diff
+  summary (each call's row, detail, and one result row), the output (the result's text under it, dim, 40 rows then `… N more lines`; a command's ends with its status on a line of its own, `exit 0` included, in place of the model's `[bash: exit code N]` note; a session saved before the status was recorded keeps the note), and folded (the call rows stay, their detail, result, and diff
   rows go). The last turn is rewritten in the new view when it is still wholly on screen; a
   taller one keeps its rows, and the status bar says the view applies from the next turn
   (`tools: folded · from the next turn`). Ctrl-T cycles the efforts the model's profile renders
@@ -201,12 +200,12 @@ it are [agent.md](agent.md).
 - At the step budget, Enter on an empty input continues the same turn with 16 more steps and no message added.
 - A tool call is a dot and `Name(argument)` (a script: its first line, `(+N lines)` on the detail row), the dot coloured by state
   (running pulses; settled well, failed, or a write), with the tool's
-  one-sentence result under it; a failed call shows its message, bounded; a failed command its reason in red (`exit 1 · 4 lines`) and its output's last three lines as they are.
+  one-sentence result under it, dim, the call row and its detail keeping their colours; a failed call shows its message, bounded, in red; a command's result row leads with its status (`exit 0 · 12 lines`, `exit 0 · no output`), a failed command's in red (`exit 1 · 4 lines`) with its output's last three lines under it, dim, as they are. A partial read says where the next page starts (`lines 1 to 120 of 3,000 · next from 121`); the model's note is unchanged.
   A running call counts its seconds after its row (`● Bash(sleep 20) ·
   6s`), and the bar's activity cell names it (`● running Bash 6s`) in place
   of the last model phase; the settled row keeps the tool's own time
-  (`└ no output · 20.0s`), left off for a call under a second. `--print
-  --json` carries it as the `tool_result` event's `seconds`.
+  (`└ exit 0 · no output · 20.0s`), left off for a call under a second. `--print
+  --json` carries it as the `tool_result` event's `seconds`, and a command's status as its `exit_code` (null for other tools and for a command stopped or killed).
   A call Ctrl-C stopped is cancelled, not failed (dim dot, `└ cancelled
   after 6.1s · 3 lines of output`, `└ cancelled` if it never ran; the
   event and session entry carry `cancelled`; the model's text is the
@@ -222,6 +221,7 @@ it are [agent.md](agent.md).
   heuristic highlighter, rules, tables); a soft line break inside a
   paragraph stays a line break; model-supplied control bytes are stripped;
   no rendered row is ever wider than the terminal, whatever the input.
+- A turn of several steps ends with one dim row: its steps, its time and where it went, and the files it changed (`— 9 steps · 1m 25s (prefill 14s, decode 58s, tools 4.3s) · 1 file changed: stats.py`), the parts summed from the turn's stats; a terminal too narrow for the whole row drops the parenthesis first.
 - An answer that rests on partial reads ends with one dim row under it,
   because the tool rows that said `cut` have scrolled away:
   `— this answer used partial reads: 5 results cut, 4 elided · /clear or
@@ -259,7 +259,7 @@ it are [agent.md](agent.md).
   directory, the model's path and verified digest, effort, context size),
   then entries with `id` and `parent`: `user`, `assistant` (thinking,
   answer, tool calls, stop, stats, and on a turn's last step the
-  `boundary` of its state saved in the token cache), `tool_result` (with its summary),
+  `boundary` of its state saved in the token cache), `tool_result` (with its summary, and a command's `exit_code`),
   `effort`, `context`, `model` (a `/model` switch: the name, file, digest,
   context, and effort the conversation continued on; readers older than
   the entry refuse the file, as any unknown type), `compaction`, `notice`, `cut` (a dropped call), `handoff`, `system` (the system block, before the first user entry).
@@ -340,7 +340,7 @@ it are [agent.md](agent.md).
   [focus]`): one step without tools summarizes a condensed render, and the
   conversation becomes one message: the host's ledger (every request, the
   answer replied to, the files written, the last failing command's end),
-  the summary, and the request in progress. When it cannot run, earlier
+  the summary, and the request in progress; its row gives the render's tokens before and after (`— compacted 16,880 → 2,922 tokens`; `— compacted to a summary of N tokens` when the size before cannot be told). When it cannot run, earlier
   turns go oldest first, then the turn's results become stubs, keeping the
   last two. Each cut is an entry a resume replays, announced once per kind
   (`— 3 older turns dropped from context to fit`); past them the turn ends
