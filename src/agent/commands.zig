@@ -35,12 +35,12 @@ pub const Spec = struct {
 };
 
 pub const table = [_]Spec{
-    .{ .kind = .model, .name = "model", .form = .chooser, .argument = "[name]", .summary = "switch the model; its effort and context window", .keys = "Ctrl-T effort, Ctrl-W context" },
+    .{ .kind = .model, .name = "model", .form = .chooser, .argument = "[name]", .summary = "switch the model, its effort, and its context window" },
     .{ .kind = .resume_session, .name = "resume", .form = .chooser, .argument = "[id]", .summary = "continue a saved session (Ctrl-D in the list deletes one)" },
     .{ .kind = .compact, .name = "compact", .form = .chooser, .argument = "[focus]", .summary = "replace the conversation with a hand-off summary, to continue with room" },
-    .{ .kind = .steps, .name = "steps", .form = .chooser, .argument = "[n]", .summary = "show or set the model steps one turn may take (1..128)" },
-    .{ .kind = .clear, .name = "clear", .summary = "drop the conversation; the old session stays resumable", .keys = "Ctrl-N" },
-    .{ .kind = .help, .name = "help", .summary = "keys and commands" },
+    .{ .kind = .steps, .name = "steps", .form = .chooser, .argument = "[n]", .summary = "show or set the steps one turn may take (1..128)" },
+    .{ .kind = .clear, .name = "clear", .summary = "start over; the old session stays resumable", .keys = "Ctrl-N" },
+    .{ .kind = .help, .name = "help", .summary = "this page" },
 };
 
 /// The `!` form, described like a command but not in the table: it is not
@@ -140,11 +140,12 @@ pub fn matching(prefix: []const u8, out: *[table.len]Spec) []const Spec {
 }
 
 /// The help text, as the rows an `info` block renders: a title, the
-/// commands with the keys that do the same beside them, then the keys that
-/// belong to no command (editing, folding). Every command and key is spelled
-/// once; the same `table` drives completion. Caller owns the strings (an
-/// arena, in the agent).
-pub fn help(alloc: Allocator, ascii: bool) ![]const []const u8 {
+/// commands with the keys that do the same beside them, then the keys by
+/// when they apply (a running turn, the model, the input, the transcript),
+/// and a line on the status bar. Every command and key is spelled once; the
+/// same `table` drives completion. `continue_steps` is what Enter adds at a
+/// budget stop. Caller owns the strings (an arena, in the agent).
+pub fn help(alloc: Allocator, ascii: bool, continue_steps: usize) ![]const []const u8 {
     var rows: std.ArrayList([]const u8) = .empty;
     try rows.append(alloc, "");
     try rows.append(alloc, if (ascii) "nuclis agent - keys and commands" else "nuclis agent — keys and commands");
@@ -159,29 +160,43 @@ pub fn help(alloc: Allocator, ascii: bool) ![]const []const u8 {
         try rows.append(alloc, try alloc.print("    {s: <17}  {s}{s}", .{ name, spec.summary, keys_note }));
     }
     try rows.append(alloc, try alloc.print("    {s: <17}  {s}", .{ "!<command>", shell_spec.summary }));
-    try rows.append(alloc, "");
-    try rows.append(alloc, "  keys");
-    const keys = [_][2][]const u8{
-        .{ "Enter", "send; while a turn runs, steer it with the message" },
-        .{ "Alt-Enter", "while a turn runs, queue the message for the next one" },
-        .{ "Shift-Enter", "newline (Ctrl-J too)" },
-        .{ "Up / Down", "move in the input; history at the first and last row" },
-        .{ "Tab", "complete a /command or an @path, otherwise fold thinking" },
-        .{ "Ctrl-O", "cycle the tool rows of the last turn: summary, output, folded" },
-        .{ "Ctrl-E", "expand a paste, file, image, or audio chip into editable text" },
-        .{ "Ctrl-G", "edit the input in $VISUAL or $EDITOR" },
-        .{ "Ctrl-X", "copy the last answer to the clipboard" },
-        .{ "Esc", "cancel a turn; close a list or picker" },
-        .{ "Ctrl-C / Ctrl-D", "cancel a turn, or quit" },
+    const groups = [_]struct { title: []const u8, keys: []const [2][]const u8 }{
+        .{ .title = "while a turn runs", .keys = &.{
+            .{ "Enter", "steer it: the message joins at the next step" },
+            .{ "Alt-Enter", "queue the message for the next turn" },
+            .{ "Esc", "cancel it (Ctrl-C too; a second Ctrl-C quits)" },
+        } },
+        .{ .title = "the model", .keys = &.{
+            .{ "Ctrl-T", "cycle the reasoning effort" },
+            .{ "Ctrl-W", "cycle the context window (re-opens the model)" },
+            .{ "Ctrl-S", "speculative decoding on or off (on loads the drafter)" },
+        } },
+        .{ .title = "the input", .keys = &.{
+            .{ "Shift-Enter", "newline (Ctrl-J too)" },
+            .{ "Up / Down", "move in the input; history at the first and last row" },
+            .{ "Tab", "complete a /command or an @path, otherwise fold thinking" },
+            .{ "Ctrl-E", "expand a paste, file, image, or audio chip into editable text" },
+            .{ "Ctrl-G", "edit the input in $VISUAL or $EDITOR" },
+        } },
+        .{ .title = "the transcript", .keys = &.{
+            .{ "Ctrl-O", "cycle the last turn's tool rows: summary, output, folded" },
+            .{ "Ctrl-X", "copy the last answer to the clipboard" },
+            .{ "Esc", "close a list or picker" },
+            .{ "Ctrl-C / Ctrl-D", "quit" },
+        } },
     };
-    for (keys) |pair| try rows.append(alloc, try alloc.print("    {s: <17}  {s}", .{ pair[0], pair[1] }));
+    for (groups) |group| {
+        try rows.append(alloc, "");
+        try rows.append(alloc, try alloc.print("  {s}", .{group.title}));
+        for (group.keys) |pair| try rows.append(alloc, try alloc.print("    {s: <17}  {s}", .{ pair[0], pair[1] }));
+        if (std.mem.eql(u8, group.title, "while a turn runs"))
+            try rows.append(alloc, try alloc.print("    {s: <17}  {s}", .{ "Enter, empty", try alloc.print("after the step budget stopped it, continue with {d} more steps", .{continue_steps}) }));
+    }
     try rows.append(alloc, "");
-    try rows.append(alloc, "  The status bar says \"re-read 2.3k tokens (after a cancel)\" when a turn");
-    try rows.append(alloc, try alloc.print("  prefilled the conversation again, from {d} tokens; every replay's cause", .{status.replay_shown}));
-    try rows.append(alloc, "  and its tokens prefilled and restored are in the session file and --json.");
-    try rows.append(alloc, "");
-    try rows.append(alloc, "  Drop a file onto the window, or type @path, to attach it: text, images,");
+    try rows.append(alloc, "  Attach a file by dropping it onto the window or typing @path: text, images,");
     try rows.append(alloc, try alloc.print("  and audio clips up to {d} s on a model that hears ({s}).", .{ inference.engine.max_audio_seconds, if (catalog.hearing()) |e| e.name else "none" }));
+    try rows.append(alloc, "  The bar's ctx is the window used, marked near compaction; \"re-read N tokens\"");
+    try rows.append(alloc, try alloc.print("  means the last step read the conversation again (from {d} tokens).", .{status.replay_shown}));
     return rows.toOwnedSlice(alloc);
 }
 
@@ -350,7 +365,7 @@ test "completion offers the commands that start with what was typed" {
 test "the help text names every key and every command once" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const rows = try help(arena.allocator(), false);
+    const rows = try help(arena.allocator(), false, 16);
     var joined: std.ArrayList(u8) = .empty;
     for (rows) |row| {
         try joined.appendSlice(arena.allocator(), row);
@@ -362,9 +377,9 @@ test "the help text names every key and every command once" {
     }
     try testing.expect(std.mem.indexOf(u8, joined.items, "Shift-Enter") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "queue the message") != null);
-    // The accelerators sit beside their command.
-    try testing.expect(std.mem.indexOf(u8, joined.items, "(Ctrl-T effort, Ctrl-W context)") != null);
+    // An accelerator sits beside its command; the model's keys have a group.
     try testing.expect(std.mem.indexOf(u8, joined.items, "(Ctrl-N)") != null);
+    for ([_][]const u8{ "Ctrl-T", "Ctrl-W", "Ctrl-S", "16 more steps" }) |needle| try testing.expect(std.mem.indexOf(u8, joined.items, needle) != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "!<command>") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "Ctrl-O") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "re-read") != null);

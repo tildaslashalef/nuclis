@@ -184,6 +184,9 @@ const Ui = struct {
     /// Context size requested with Ctrl-W or `/model`; the main loop
     /// re-opens the engine.
     ctx_request: ?usize = null,
+    /// Ctrl-S asked for speculative decoding with no drafter loaded: the
+    /// main loop re-opens the model with one, as for `ctx_request`.
+    draft_request: bool = false,
     /// A model chosen with `/model`; the main loop switches to it.
     model_request: ?ModelRequest = null,
     /// The configuration `/model` resolves an entry's settings from.
@@ -302,12 +305,14 @@ const Ui = struct {
         bar.busy = self.busy;
         bar.message = self.status;
         bar.context_used = self.context_hold orelse session.position;
-        // The prompt's ceiling, not the window: the bar fills where
-        // compaction starts.
-        bar.context_capacity = self.completer.window().ceiling();
+        // The window as configured; the share is marked as the prompt nears
+        // where compaction starts.
+        const window = self.completer.window();
+        bar.context_capacity = window.capacity;
+        bar.context_ceiling = window.ceiling();
         bar.effort = @tagName(self.effort);
         bar.model = self.model_label;
-        bar.speculative = self.eng.model.drafter() != null;
+        bar.speculative = self.eng.model.drafter() != null and self.completer.speculative.enabled;
         bar.draft_length = self.draft_length;
         bar.kv = self.kv_label;
         bar.backend = @tagName(self.eng.backend);
@@ -1022,6 +1027,7 @@ const Ui = struct {
                     self.record(.{ .effort = .{ .effort = @tagName(self.effort) } });
                 },
                 'n' => self.newSession(),
+                's' => try self.toggleSpeculative(),
                 'o' => try self.cycleTools(true),
                 'x' => try self.copyLastAnswer(),
                 'g' => try self.editExternally(),
@@ -1047,6 +1053,19 @@ const Ui = struct {
         if (!self.ed.takeRefusedPaste()) return;
         var note: [96]u8 = undefined;
         try self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — paste refused: the input holds at most {d} KiB", .{editor.max_input >> 10}) catch "  — paste refused" });
+    }
+
+    /// Ctrl-S: speculative decoding off, or on again while the drafter is
+    /// loaded, from the next step; on without one re-opens the model with
+    /// its drafter between turns (`draft_request`).
+    fn toggleSpeculative(self: *Ui) !void {
+        const c = self.completer;
+        if (self.eng.model.drafter() != null) {
+            c.speculative.enabled = !c.speculative.enabled;
+            return self.emit(.{ .notice = if (c.speculative.enabled) "  — speculative decoding on" else "  — speculative decoding off" });
+        }
+        if (self.busy) return self.emit(.{ .notice = "  — speculative decoding turns on between turns: it loads the drafter" });
+        self.draft_request = true;
     }
 
     /// Ctrl-X: the last answer, as the model wrote it, onto the clipboard.
@@ -2045,7 +2064,7 @@ fn runCommand(ui: *Ui, sampler: *inference.sampling.Sampler, parsed: commands.Re
             try a.print("  — /{s} takes no argument — {s}", .{ spec.name, spec.summary }) }),
         .command => |command| switch (command) {
             .help => {
-                const rows = try commands.help(a, ui.th.glyph_set == .ascii);
+                const rows = try commands.help(a, ui.th.glyph_set == .ascii, continue_steps);
                 try ui.emit(.{ .info = try std.mem.join(a, "\n", rows) });
             },
             .clear => {
@@ -2165,7 +2184,7 @@ fn performResume(ui: *Ui, alloc: std.mem.Allocator, io: std.Io, path: []const u8
         return;
     };
     const effort = std.meta.stringToEnum(Profile.Effort, loaded.header.effort) orelse ui.effort;
-    var fresh = newSessionLog(alloc, io, root_dir, cwd, model_path, digest, effort, ui.eng.model.session().capacity, runOf(ui.profile.samplingOptions(effort, ui.overrides), ui.eng.model.drafter() != null, ui.draft_length)) catch |err| {
+    var fresh = newSessionLog(alloc, io, root_dir, cwd, model_path, digest, effort, ui.eng.model.session().capacity, runOf(ui.profile.samplingOptions(effort, ui.overrides), ui.eng.model.drafter() != null and ui.completer.speculative.enabled, ui.draft_length)) catch |err| {
         var note: [96]u8 = undefined;
         try ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s} opening a session for the replay", .{@errorName(err)}) catch "  — could not open a session" });
         return;
@@ -2631,7 +2650,23 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             try ui.poll(100);
             // Everything below uses the engine, except a plain submit, whose
             // turn settles the encode with its own label (`loadMedia`).
-            if (ui.ctx_request != null or ui.model_request != null or ui.new_session or ui.resume_request != null or ui.quit) ahead.settle();
+            if (ui.ctx_request != null or ui.draft_request or ui.model_request != null or ui.new_session or ui.resume_request != null or ui.quit) ahead.settle();
+            if (ui.draft_request) {
+                ui.draft_request = false;
+                var drafted = open.settings;
+                drafted.speculative = true;
+                const path = try alloc.dupe(u8, open.model_path);
+                defer alloc.free(path);
+                switchModel(&ui, &open, &sampler, path, drafted, ui.effort) catch |err| {
+                    if (!open.alive) return err;
+                    ui.status = @errorName(err);
+                    var note: [128]u8 = undefined;
+                    ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — speculative decoding stays off: {s} (this model may have no drafter)", .{@errorName(err)}) catch "  — speculative decoding stays off" }) catch {};
+                    continue;
+                };
+                ui.emit(.{ .notice = "  — speculative decoding on" }) catch {};
+                continue;
+            }
             if (ui.ctx_request) |newcap| {
                 ui.ctx_request = null;
                 // KV capacity is allocated at open time: the same file again.
@@ -2669,7 +2704,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             }
             if (ui.new_session) {
                 ui.new_session = false;
-                var fresh = newSessionLog(alloc, io, root_dir, cwd, open.model_path, open.digest, ui.effort, open.eng.model.session().capacity, runOf(ui.profile.samplingOptions(ui.effort, ui.overrides), ui.eng.model.drafter() != null, ui.draft_length)) catch null;
+                var fresh = newSessionLog(alloc, io, root_dir, cwd, open.model_path, open.digest, ui.effort, open.eng.model.session().capacity, runOf(ui.profile.samplingOptions(ui.effort, ui.overrides), ui.eng.model.drafter() != null and ui.completer.speculative.enabled, ui.draft_length)) catch null;
                 if (fresh) |*value| {
                     log.deinit();
                     log = value.*;

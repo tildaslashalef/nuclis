@@ -115,8 +115,8 @@ it are [agent.md](agent.md).
   taller one keeps its rows, and the status bar says the view applies from the next turn
   (`tools: folded · from the next turn`). Ctrl-T cycles the efforts the model's profile renders
   distinctly and Ctrl-W the context window (2K up to the build's ceiling, re-opening the engine), both accelerators
-  for `/model`; Ctrl-N is `/clear`; Ctrl-C cancels a turn, twice quits, or quits when idle;
-  Ctrl-D quits.
+  for `/model`; Ctrl-S turns speculative decoding off, or on (from the next step while the drafter is loaded, else by
+  re-opening the model with it between turns); Ctrl-N is `/clear`; Ctrl-C cancels a turn, twice quits, or quits when idle; Ctrl-D quits.
 - Ctrl-X copies the last answer to the clipboard through OSC 52 (at most
   256 KiB); Ctrl-G opens the input in `$VISUAL` or `$EDITOR` with the
   terminal released around the child and takes the edited text back.
@@ -237,10 +237,10 @@ it are [agent.md](agent.md).
   one: the settings from the right (model, backend, cache precision, the switch, effort), then
   the measurements from the right (the replay, `tg`, `pp`, `in/out`); only the state cell and
   `ctx` are cut at the column when even they do not fit. The replay outlasts the settings
-  because it is news of the last turn and they are not. Context use is `ctx used/ceiling share` (`ctx 2.3k/13.3k 17%`, marked from 80 %): the
-  tokens the session holds against the prompt's ceiling, the window less the step's reserve
-  (`ctx 7694/13312` at 16K, `low`, and a 1,024 budget), so the bar fills where compaction
-  starts; `/model`'s note for the model in use names the window, the ceiling, and the reserve.
+  because it is news of the last turn and they are not. Context use is `ctx used/window share` (`ctx 2.3k/64k 3%`), in the 1,024-token units the
+  window is set in, against the window as configured; the share is marked from 80 % of the
+  prompt's ceiling, the window less one step's reserve (thinking cap and answer), where
+  compaction starts. `/model`'s note for the model in use names the window, the ceiling, and the reserve.
   After a cancel, until the next step, `ctx` is the conversation's size at the last step. A
   replay of 1,024 tokens or more (`status.replay_shown`) reads `re-read 2.3k tokens (after a
   cancel)`, its cause in plain words; a smaller one has no cell. `/help` explains it; the
