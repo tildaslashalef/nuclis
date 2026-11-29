@@ -200,7 +200,7 @@ it are [agent.md](agent.md).
 - At the step budget, Enter on an empty input continues the same turn with 16 more steps and no message added.
 - A tool call is a dot and `Name(argument)` (a script: its first line, `(+N lines)` on the detail row), the dot coloured by state
   (running pulses; settled well, failed, or a write), with the tool's
-  one-sentence result under it; a failed call shows its message, bounded.
+  one-sentence result under it; a failed call shows its message, bounded; a failed command its reason in red (`exit 1 · 4 lines`) and its output's last three lines as they are.
   A running call counts its seconds after its row (`● Bash(sleep 20) ·
   6s`), and the bar's phase cell names it (`running Bash · 6s`) in place
   of the last model phase; the settled row keeps the tool's own time

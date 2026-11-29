@@ -802,3 +802,35 @@ Host-timed recovery and commit stay 0.0 ms across every cell (propose
   plain decode. Sampled `--raw` drafting stays at 0.87–1.07×, so the catalogue
   entry keeps `speculative = false` (re-measuring templated chat/agent `T=1`
   drafting on `make agent-eval` is a separate follow-up).
+
+## Drafting in agent sessions (2026-11-29)
+
+The same machine, AC power, the GPU otherwise idle; nuclis at `bc3ddc7`, a
+Debug build (`zig build`), Metal, F16 cache, the profile's sampling
+(`T=1`, `top_k 0`), effort medium; the DSpark drafter at draft 3 with
+`chain_min 0.4`, turned on in the session with Ctrl-S. One `nuclis agent`
+session in the nuplay workspace `spec-todo-bun` (a Bun TODO app from a
+written spec), its first 25 entries, read from the session file's per-step
+`stats` (`decode_seconds`, `accepted`, `drafted`, `verify_batches`):
+
+| Steps | Context | Tokens | Decode tok/s | Drafts kept | Tokens a verify |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 7 file writes (`write_file`) | 9,529–15,001 | 9,093 | **46.40** | 6,599 / 7,332 (90.0 %) | 3.65 |
+| 1 reasoning (4,098 tokens, cut at its budget) | 5,363 | 4,153 | 43.47 | 2,537 / 3,784 (67.0 %) | 2.56 |
+| 3 short calls and a prose plan | 3,886–4,228 | 1,322 | 37.06 | 774 / 1,273 (60.8 %) | 2.42 |
+
+- **Against plain decode.** No matched off run was taken: plain decode on
+  the record's workloads (`ReleaseSafe`, [Combined-stack acceptance](#combined-stack-acceptance-2026-11-28))
+  is 43.07 tok/s at 4,096 and 40.08 at 16,384. File writes at 9.5–15k ran
+  above both; the prose plan (36.1 tok/s, 59 % kept) ran below.
+- **Across the session files.** Every Inkling session under
+  `~/.nuclis/agent/sessions` with steps of at least 80 tokens (202 steps,
+  drafting on in 86): calls with drafting kept 80 to 90 % of drafts at
+  every depth below 32,768 and 75 % above it; reasoning kept 63 to 71 %.
+  The off steps came from other sessions and builds, not pairs, so their
+  rates (29 to 42 tok/s) are not a baseline.
+- **Verdict.** The catalogue entry turns drafting on at draft 3 and
+  `chain_min 0.4` up to 32,768 prompt tokens (`max_depth`), where the
+  sessions' calls kept 75 % and gained nothing visible. Not measured: a
+  matched off/on pair on the agent's task list (`make agent-eval`) in a
+  `ReleaseSafe` build.

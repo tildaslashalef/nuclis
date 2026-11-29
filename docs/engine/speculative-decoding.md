@@ -20,7 +20,7 @@ follow the record
 | Gemma 4 26B-A4B (archived) | on at draft 4 | its assistant head |
 | Gemma 4 12B QAT (archived) | on at draft 5 | its assistant head |
 | Muse Glimmer | on at draft 6 | its DFlash drafter |
-| Inkling 2 Mini | off | its DSpark drafter |
+| Inkling 2 Mini | on at draft 3, to 32,768 | its DSpark drafter |
 
 ## The draft contract
 

@@ -1062,6 +1062,7 @@ const Ui = struct {
         const c = self.completer;
         if (self.eng.model.drafter() != null) {
             c.speculative.enabled = !c.speculative.enabled;
+            self.record(.{ .drafting = .{ .speculative = c.speculative.enabled, .draft_length = self.draft_length } });
             return self.emit(.{ .notice = if (c.speculative.enabled) "  — speculative decoding on" else "  — speculative decoding off" });
         }
         if (self.busy) return self.emit(.{ .notice = "  — speculative decoding turns on between turns: it loads the drafter" });
@@ -2664,6 +2665,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                     ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — speculative decoding stays off: {s} (this model may have no drafter)", .{@errorName(err)}) catch "  — speculative decoding stays off" }) catch {};
                     continue;
                 };
+                ui.record(.{ .drafting = .{ .speculative = true, .draft_length = ui.draft_length } });
                 ui.emit(.{ .notice = "  — speculative decoding on" }) catch {};
                 continue;
             }

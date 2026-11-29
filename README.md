@@ -16,8 +16,8 @@ On an Apple M4 Pro with 48 GB of unified memory, the headline model is
 **Inkling 2 Mini** — Thinking Machines' looped mixture of experts (24 stored
 blocks run as 48 applications, NVFP4 experts) — decoding up to **44.95
 tokens/s** plain (`31.76` at a 64K prompt) and **60.30 tokens/s** on greedy
-code with its opt-in DSpark drafter, while passing 34 of 36 agent runs in half
-Qwen's time. Beside it sit **Qwen3.8-27B** — where nuclis started, a dense
+code with its DSpark drafter, now on by default (agent file writes at **46.40
+tokens/s**, 90 % of drafts kept), while passing 34 of 36 agent runs in half Qwen's time. Beside it sit **Qwen3.8-27B** — where nuclis started, a dense
 27B hybrid of 16 attention and 48 Gated DeltaNet layers that writes code at
 **25.69 tokens/s** in `nuclis agent` with its DFlash2 drafter (84 % of drafts
 accepted over 18,345 tokens,
@@ -137,7 +137,8 @@ draft length, the median of three pairs (models whose drafter is on by default).
 Qwen's DFlash2 also reaches 11.73 → 19.30 (1.71×) on a short code prompt with
 thinking sampling and 9.23 → 11.13 (1.25×) at 65,407
 ([2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20));
-Inkling 2 Mini's opt-in DSpark drafter (`--speculative on`) reaches 44.71 →
+Inkling 2 Mini's DSpark drafter, on by default to 32,768 tokens (90 % kept in agent
+file writes, [2026-11-29](docs/benchmarks/record/inkling2.md#drafting-in-agent-sessions-2026-11-29)), reaches 44.71 →
 51.35 (1.15×) at 512, 43.04 → 52.01 (1.21×, draft 2) at 4,096, and 44.92 →
 60.30 (1.34×) on greedy code
 ([2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)):

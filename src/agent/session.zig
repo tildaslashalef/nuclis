@@ -157,6 +157,9 @@ pub const Entry = union(enum) {
     },
     effort: struct { effort: []const u8 },
     context: struct { ctx_size: usize },
+    /// Speculative decoding turned on or off in the session (Ctrl-S); the
+    /// header's `run` is what it opened with.
+    drafting: struct { speculative: bool, draft_length: usize },
     /// The conversation continued on another model (`/model`): the name it
     /// was chosen by, its file and verified digest, and what it opened with.
     model: struct { name: []const u8, path: []const u8, sha256: ?[]const u8 = null, ctx_size: usize, effort: []const u8 },
@@ -634,6 +637,10 @@ fn readRecord(a: Allocator, object: std.json.ObjectMap) !Record {
         } };
         if (std.mem.eql(u8, kind, "effort")) break :blk .{ .effort = .{ .effort = try text(a, object, "effort") } };
         if (std.mem.eql(u8, kind, "context")) break :blk .{ .context = .{ .ctx_size = try cast(usize, integer(object.get("ctx_size")) orelse 0) } };
+        if (std.mem.eql(u8, kind, "drafting")) break :blk .{ .drafting = .{
+            .speculative = boolean(object.get("speculative")),
+            .draft_length = try cast(usize, integer(object.get("draft_length")) orelse 0),
+        } };
         if (std.mem.eql(u8, kind, "model")) break :blk .{ .model = .{
             .name = try text(a, object, "name"),
             .path = try text(a, object, "path"),
@@ -866,6 +873,7 @@ pub fn exportMarkdown(loaded: Loaded, out: *std.Io.Writer) !void {
             },
             .effort => |e| try out.print("_effort: {s}_\n\n", .{e.effort}),
             .context => |c| try out.print("_context: {d}_\n\n", .{c.ctx_size}),
+            .drafting => |d| if (d.speculative) try out.print("_speculative decoding: on, draft {d}_\n\n", .{d.draft_length}) else try out.writeAll("_speculative decoding: off_\n\n"),
             .model => |m| try out.print("_model: {s} (context {d}, effort {s})_\n\n", .{ m.name, m.ctx_size, m.effort }),
             .compaction => |c| try out.print("_older turns dropped ({s}), from turn {d}_\n\n", .{ c.reason, c.first_kept }),
             .notice => |n| try out.print("_{s}_\n\n", .{n.text}),

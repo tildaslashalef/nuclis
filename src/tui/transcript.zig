@@ -628,6 +628,22 @@ pub const Transcript = struct {
                 } else if (self.tools == .output) {
                     if (result.summary.len > 0 or ranLong(result.seconds)) try pushDetail(a, out, gl, try timed(a, result.summary, result.seconds), options.width, if (result.is_error) .error_text else .tool_result);
                     try pushOutput(a, out, gl, result.text, options.width);
+                } else if (result.is_error and result.summary.len > 0) {
+                    // A command that failed: the reason in red (`exit 1`),
+                    // then the output's last lines as they are, where its
+                    // error usually is; the tool's own notes stay out.
+                    try pushDetail(a, out, gl, try timed(a, result.summary, result.seconds), options.width, .error_text);
+                    var body = std.mem.trimEnd(u8, result.text, "\n");
+                    while (std.mem.lastIndexOfScalar(u8, body, '\n')) |nl| {
+                        if (!std.mem.startsWith(u8, body[nl + 1 ..], "[bash:")) break;
+                        body = std.mem.trimEnd(u8, body[0..nl], "\n");
+                    } else if (std.mem.startsWith(u8, body, "[bash:")) body = "";
+                    const tail = tailRows(body, max_error_rows);
+                    if (tail.len < body.len) try out.append(a, .{ .text = try a.print("  {s}", .{gl.ellipsis}), .style = .dim });
+                    if (tail.len > 0) {
+                        var lines = std.mem.splitScalar(u8, tail, '\n');
+                        while (lines.next()) |line| try pushWrapped(a, out, try a.print("  {s}", .{line}), options.width, .tool_result);
+                    }
                 } else if (result.is_error) {
                     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.text, "\n"), '\n');
                     var shown: usize = 0;
@@ -922,6 +938,19 @@ fn callRow(a: Allocator, call: anytype, th: theme.Theme, pulse: bool) !Row {
     try view.safe(&w.writer, call.summary);
     try w.writer.writeAll(theme.reset);
     return .{ .text = w.written(), .raw = true };
+}
+
+/// The last `n` lines of `text`, borrowed.
+fn tailRows(text: []const u8, n: usize) []const u8 {
+    var start = text.len;
+    var seen: usize = 0;
+    while (start > 0) : (start -= 1) {
+        if (text[start - 1] == '\n') {
+            seen += 1;
+            if (seen == n) break;
+        }
+    }
+    return text[start..];
 }
 
 fn pushDetail(a: Allocator, out: *std.ArrayList(Row), gl: theme.Glyphs, text: []const u8, width: usize, style: ?theme.Style) !void {
@@ -1360,7 +1389,7 @@ test "a run of tool calls is summed up where the text resumes, and at the end of
     try testing.expect(std.mem.indexOf(u8, plain, "shell command") == null);
 }
 
-test "a failed tool shows its message under the call, bounded to three rows" {
+test "a failed command shows its reason in red and its output's last three rows" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1370,12 +1399,13 @@ test "a failed tool shows its message under the call, bounded to three rows" {
     try tr.apply(.{ .tool_call = .{ .id = 2, .name = "bash", .summary = "Running command", .detail = "$ zig build" } });
     try tr.apply(.{ .tool_result = .{ .id = 2, .text = "error: one\nerror: two\nerror: three\nerror: four\n[bash: exit code 1]", .truncated = false, .is_error = true, .summary = "exit 1 · 4 lines" } });
     const closed = try tr.takeClosed(a, options);
-    try testing.expectEqual(@as(usize, 6), closed.len);
-    try testing.expectEqualStrings("└ error: one", closed[2].text);
+    try testing.expectEqual(@as(usize, 7), closed.len);
+    try testing.expectEqualStrings("└ exit 1 · 4 lines", closed[2].text);
     try testing.expectEqual(theme.Style.error_text, closed[2].style.?);
-    try testing.expectEqualStrings("  error: two", closed[3].text);
-    try testing.expectEqualStrings("  error: three", closed[4].text);
-    try testing.expectEqualStrings("  …", closed[5].text);
+    try testing.expectEqualStrings("  …", closed[3].text);
+    try testing.expectEqualStrings("  error: two", closed[4].text);
+    try testing.expectEqual(theme.Style.tool_result, closed[4].style.?);
+    try testing.expectEqualStrings("  error: four", closed[6].text);
 }
 
 test "an empty result row is skipped unless the result was truncated" {
@@ -1770,6 +1800,16 @@ test "a `!` command is a Bash block with its output under it, never summed up as
     try tr.apply(.{ .tool_result = .{ .id = 10, .text = "\n[bash: exit code 1]", .truncated = false, .is_error = true, .summary = "exit 1 · 0 lines" } });
     const failed = try tr.takeClosed(a, options);
     try testing.expect(std.mem.startsWith(u8, failed[0].text, th.paint(.op_error)));
+    // Its reason is the red row; the output's last lines follow as they are.
+    try tr.apply(.{ .tool_call = .{ .id = 11, .name = "bash", .summary = "Bash(wc -l a b c)" } });
+    try tr.apply(.{ .tool_result = .{ .id = 11, .text = "  1 a\n  2 b\n  4 c\n  7 total\n\n[bash: exit code 1]", .truncated = false, .is_error = true, .summary = "exit 1 · 4 lines" } });
+    const counted = try tr.takeClosed(a, .{ .width = 80, .th = .{ .kind = .plain } });
+    try testing.expectEqualStrings("└ exit 1 · 4 lines", counted[1].text);
+    try testing.expectEqual(@as(?theme.Style, .error_text), counted[1].style);
+    try testing.expectEqualStrings("  …", counted[2].text);
+    try testing.expectEqualStrings("    2 b", counted[3].text);
+    try testing.expectEqualStrings("    7 total", counted[5].text);
+    try testing.expectEqual(@as(?theme.Style, .tool_result), counted[5].style);
 }
 
 test "Ctrl-O cycles the tool views: summary, output, folded (the call row stays, the detail, result, and diff rows go)" {
@@ -1792,7 +1832,7 @@ test "Ctrl-O cycles the tool views: summary, output, folded (the call row stays,
     _ = try tr.takeClosed(a, options);
     const open = try texts(a, try tr.replayRows(a, options));
     try testing.expectEqualStrings(
-        "● Bash(make)\n└ $ make\n└ boom\n● Edit(a.zig)\n▾ a.zig  +1 −1\n1   − old\n  1 + new\n└ Edited a.zig: +1 −1 lines\nWrote 1 file, 1 call failed\n\n",
+        "● Bash(make)\n└ $ make\n└ exit 2 · 1 line\n  boom\n● Edit(a.zig)\n▾ a.zig  +1 −1\n1   − old\n  1 + new\n└ Edited a.zig: +1 −1 lines\nWrote 1 file, 1 call failed\n\n",
         open,
     );
     const rows_open = tr.rows;
