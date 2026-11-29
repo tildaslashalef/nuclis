@@ -64,9 +64,10 @@
   });
 
   // ---------- the agent replay ----------
-  // Transcribed from docs/media/agent.gif. Pauses over 1.5 s are shortened,
-  // as in the recording; the closing answer streams at the recorded tg rate.
-  const W = 57;
+  // Transcribed from docs/media/agent.gif and its session file: Inkling 2 Mini,
+  // speculative decoding on. Each step's thinking and writing run at the
+  // recorded times with pauses over 1.5 s shortened, as in the recording; the
+  // bar carries each step's recorded context and rates.
   const mark = [
     ".__   __.  __    __    ______  __       __       _______.",
     "|  \\ |  | |  |  |  |  /      ||  |     |  |     /       |",
@@ -75,149 +76,196 @@
     "|  |\\   | |  `--'  | |  `----.|  `----.|  | .----)   |",
     "|__| \\__|  \\______/   \\______||_______||__| |_______/",
   ];
-  const boxed = (inner, cls = "") =>
-    `<span class="t-green">│</span>  <span class="${cls}">${esc(inner.text ?? inner)}</span>${" ".repeat(W + 2 - (inner.text ?? inner).length)}<span class="t-green">│</span>`;
+  const head = [
+    { text: "nuclis agent 0.15.0-dev", cls: "t-greenb" },
+    { text: "inkling-2-mini · Inkling-2-Mini · metal · kv f16 · inkling2 profile", cls: "t-dim" },
+    { text: "ctx 65536 · think medium · /private/tmp/playground", cls: "t-dim" },
+  ];
+  const W = Math.max(...mark.map((l) => l.length), ...head.map((h) => h.text.length));
+  const boxed = (text, cls = "") =>
+    `<span class="t-green">│</span>  <span class="${cls}">${esc(text)}</span>${" ".repeat(W + 2 - text.length)}<span class="t-green">│</span>`;
+  const warmed = `<span class="t-dim">  — warmed up in 10.8s · 2957 tokens</span>`;
   const banner = [
     `<span class="t-green">┌${"─".repeat(W + 4)}┐</span>`,
     ...mark.map((l) => boxed(l, "t-green")),
     boxed(""),
-    boxed("nuclis agent 0.6.0-dev", "t-greenb"),
-    boxed("qwen3.8-27b · Qwen3.8-27B · metal · qwen38 profile", "t-dim"),
-    boxed("ctx 16384 · think low · /private/tmp/playground", "t-dim"),
+    ...head.map((h) => boxed(h.text, h.cls)),
     `<span class="t-green">└${"─".repeat(W + 4)}┘</span>`,
     "",
-    `<span class="t-dim">  — warmed up in 23.0s · 1447 tokens</span>`,
+    warmed,
   ];
   // The TUI drops the boxed mark for plain lines when the terminal is narrow.
-  const bannerNarrow = [
-    ` <span class="t-greenb">nuclis agent 0.6.0-dev</span>`,
-    ` <span class="t-dim">qwen3.8-27b · Qwen3.8-27B · metal · qwen38 profile</span>`,
-    ` <span class="t-dim">ctx 16384 · think low · /private/tmp/playground</span>`,
-    "",
-    `<span class="t-dim">  — warmed up in 23.0s · 1447 tokens</span>`,
-  ];
+  const bannerNarrow = [...head.map((h) => ` <span class="${h.cls}">${esc(h.text)}</span>`), "", warmed];
   const narrowTerm = matchMedia("(max-width: 760px)");
   const bannerRows = () => (narrowTerm.matches ? bannerNarrow : banner);
 
-  const P = "/private/tmp/playground";
   const half = (ln, mk, body, cls) =>
     `<span class="half ${cls}"><span class="t-ln">${ln}</span> <span class="m">${mk}</span>${body}</span>`;
-  const ctxLine = (ln, s) => half(ln, " ", `   ${esc(s)}`, "t-dim");
-  const diff = [
-    `<span class="t-dhead">▾ ${P}/src/shapes/rect.py  +1 −1</span>`,
-    ...[
-      ["12", `   """Perimeter of a rectangle. Raises ValueErr`],
-      ["13", `   if width < 0 or height < 0:`],
-      ["14", `       raise ValueError("sides must be non-nega`],
-    ].map(([n, s]) => ctxLine(n, s) + `<span class="t-sep"> │ </span>` + ctxLine(n, s).replace('class="half', 'class="half ctx-r')),
-    half("15", "−", `    return <b>width + height</b>`, "t-rm") +
-      `<span class="t-sep"> │ </span>` +
-      half("15", "+", `    return <b>2 * (width + height)</b>`, "t-add"),
-    `└ Edited ${P}/src/shapes/rect.py: +1 −1 lines`,
-    `<span class="t-dim">Wrote 1 file</span>`,
+  const ctxHalf = (ln, s) => half(ln, " ", `   ${esc(s)}`, "t-dim");
+  // A narrow screen shows one column: a context row's left copy, and both
+  // halves of a changed row, stacked; an added row's empty left half hides.
+  const sep = `<span class="t-sep"> │ </span>`;
+  const pair = (l, r) => l + sep + r;
+  const same = (n, s, m = n) => pair(ctxHalf(n, s), ctxHalf(m, s).replace('class="half', 'class="half ctx-r'));
+  const added = (n, s) => pair(half("", " ", "", "t-dim ctx-r"), half(n, "+", `   ${esc(s)}`, "t-add"));
+  const diffRect = [
+    `<span class="t-dhead">▾ src/shapes/rect.py  +1 −1</span>`,
+    same("12", `   """Perimeter of a rectangle. Raises ValueErr`),
+    same("13", `   if width < 0 or height < 0:`),
+    same("14", `       raise ValueError("sides must be non-nega`),
+    pair(half("15", "−", `    return <b>width + height</b>`, "t-rm"), half("15", "+", `    return <b>2 * (width + height)</b>`, "t-add")),
+    `└ Edited src/shapes/rect.py: +1 −1 lines`,
+  ];
+  const diffTest = [
+    `<span class="t-dhead">▾ tests/test_shapes.py  +5 −0</span>`,
+    same("27", `   def test_perimeter(self):`),
+    same("28", `       self.assertEqual(rect_perimeter(3, 4), 1`),
+    same("29", ""),
+    added("30", " def test_square(self):"),
+    added("31", "     # A square is a rectangle with equal sid"),
+    added("32", "     self.assertEqual(rect_area(5, 5), 25)"),
+    added("33", "     self.assertEqual(rect_perimeter(5, 5), 2"),
+    added("34", ""),
+    same("30", "", "35"),
+    same("31", `if __name__ == "__main__":`, "36"),
+    same("32", `    unittest.main()`, "37"),
+    `└ Edited tests/test_shapes.py: +5 −0 lines`,
   ];
 
-  const call = (s, edit) => `<span class="${edit ? "t-bul-edit" : "t-bul"}">●</span> <span class="t-call">${esc(s)}</span>`;
+  const call = (s, cls = "t-bul") => `<span class="${cls}">●</span> <span class="t-call">${esc(s)}</span>`;
   const res = (s) => `└ ${esc(s)}`;
   const dim = (s) => `<span class="t-dim">${esc(s)}</span>`;
+  // Markdown's code spans and bold, as the TUI renders them.
+  const md = (s) => esc(s).replace(/`([^`]+)`/g, '<span class="t-green">$1</span>').replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  const refused = "bash: not run: this command writes a workspace file through the shell. Use edit_file to change a file (old_string copied from it, new_string; several changes as edits) and write_file to create one: they check the path and show the user the change. A scratch file under /tmp may still be written with bash.";
 
-  // Each step: the thought it shows, the lines it adds, and the counters after it.
+  // Each step as recorded: its thinking seconds, its narration, the rows it
+  // adds, the tokens it wrote and their rate, and the context and prefill
+  // rate after it.
   const steps = [
-    { think: "1.7", lines: [call(`Bash(ls ${P})`), dim("Ran 1 shell command")], ctx: 1563, tg: "24.30" },
-    { think: "2.2", lines: [call(`Read(${P}/Makefile)`), res("lines 1 to 11 of 11"), call(`Read(${P}/README.md)`), res("lines 1 to 25 of 25"), dim("Read 2 files")], ctx: 1892, tg: "26.12", pp: "43.41" },
-    { think: "5.2", lines: [call("Bash(make test 2>&1 | head -80)"), call("Bash(find src tests -type f -name '*.py' | sort)"), dim("Ran 2 shell commands")], ctx: 2214, tg: "27.05" },
-    { think: "5.1", lines: [call(`Read(${P}/src/shapes/rect.py)`), res("lines 1 to 15 of 15"), dim("Read 1 file")], ctx: 2433, tg: "28.53" },
-    { think: "5.0", lines: [call(`Edit(${P}/src/shapes/rect.py)`, true), ...diff], ctx: 2637, tg: "28.53" },
-    { think: "2.6", lines: [call("Bash(make test 2>&1 | tail -15)"), dim("Ran 1 shell command")], ctx: 2763, tg: "23.33" },
+    { think: 0.2, lines: [call("Bash(ls -la && cat README* 2>/dev/null | head -50)")], gen: 55, tg: 56.9, pp: 40, ctx: 3039 },
+    { lines: [call("Bash(make test 2>&1 | tail -30)")], gen: 38, tg: 47.5, pp: 241, ctx: 3647 },
+    { lines: [call("Bash(find src tests -type f | head -20 && cat Makefile)")], gen: 41, tg: 45.1, pp: 235, ctx: 3958 },
+    { lines: [call("Read(src/shapes/rect.py)"), res("lines 1 to 15 of 15"), call("Read(tests/test_shapes.py)"), res("lines 1 to 32 of 32"), dim("Read 2 files, ran 3 shell commands")], gen: 75, tg: 52.4, pp: 259, ctx: 4264 },
+    { think: 0.8, say: "The bug is in `rect_perimeter` — it returns `width + height` instead of `2 * (width + height)`. I'll fix it and add a square test.", lines: [call("Bash(cat src/shapes/__init__.py src/cli.py)")], gen: 121, tg: 47.8, pp: 262, ctx: 4823 },
+    { lines: [call("Bash(python3 - <<'EOF'…)", "t-bul-fail"), res("$ python3 - <<'EOF' (+7 lines)"), `<span class="t-err">└ ${esc(refused)}</span>`, dim("Ran 1 shell command, 1 call failed")], gen: 130, tg: 50.0, pp: 274, ctx: 5464 },
+    { think: 0.8, lines: [call("Edit(src/shapes/rect.py)", "t-bul-edit"), ...diffRect, dim("Wrote 1 file")], gen: 100, tg: 47.4, pp: 158, ctx: 5641, tool: "Edit" },
+    { think: 1.5, say: "Now I'll add a square test to the rect tests.", lines: [call("Edit(tests/test_shapes.py)", "t-bul-edit"), ...diffTest], gen: 263, tg: 46.3, pp: 134, ctx: 5968, tool: "Edit" },
+    { lines: [call("Bash(make test)"), dim("Ran 1 shell command, wrote 1 file")], gen: 29, tg: 56.1, pp: 183, ctx: 6101 },
   ];
-  const answer = "Fixed. The bug was in `src/shapes/rect.py`: `rect_perimeter` returned `width + height` (half the perimeter) instead of `2 * (width + height)`.";
-  const prompt = "The tests fail. Find the bug, fix it, and run the tests again.";
+  const answer = [
+    "All 6 tests pass.",
+    "",
+    "• **Bug:** `rect_perimeter` in `src/shapes/rect.py` returned `width + height` (7 for 3×4) instead of `2 * (width + height)`. Fixed.",
+    "• **Test added:** `test_square` in `tests/test_shapes.py` — a 5×5 square: area 25, perimeter 20.",
+    "• **Result:** `make test` — 6 tests, all ok.",
+  ];
+  const last = { gen: 116, tg: 43.8, pp: 222, ctx: 6369 };
+  const summary = dim("  — 10 steps · 31s · 2 files changed: rect.py, test_shapes.py");
+  const prompt = "The tests fail. Find the bug, fix it, add a test for a square, and run the tests again.";
 
   const out = $("#term-out");
-  const spinEl = $("#term-spin");
-  const st = { gen: $("#st-gen"), step: $("#st-step"), ctx: $("#st-ctx"), pp: $("#st-pp"), tg: $("#st-tg") };
-  const spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+  const st = { act: $("#st-act"), step: $("#st-step"), gauge: $("#st-gauge"), pct: $("#st-pct"), rate: $("#st-rate") };
+  const WINDOW = 65536, BUDGET = 32;
   let run = 0;
 
   const sleep = (ms, id) => new Promise((ok, no) => setTimeout(() => (id === run ? ok() : no()), ms));
   const add = (html) => { const d = document.createElement("div"); d.innerHTML = html; out.append(d); trim(); return d; };
   // Keep the transcript bounded like a terminal's scrollback.
-  const trim = () => { while (out.children.length > 60) out.firstChild.remove(); };
+  const trim = () => { while (out.children.length > 80) out.firstChild.remove(); };
   const typed = $("#term-typed");
-  const setInput = (s) => (typed.textContent = s);
+  const placeholder = $("#term-ph");
+  const setInput = (s) => { typed.textContent = s; placeholder.hidden = s.length > 0; };
+  const busyHint = "type to steer the turn · Esc cancels · Ctrl-S drafting · /help";
+  const idleHint = "Ask anything · Shift-Enter newline · @ attaches a file · /help for keys";
+
+  // The bar's three zones, as `src/tui/status.zig` paints them.
+  const activity = (dot, words, after = "") =>
+    (st.act.innerHTML = `<span class="${dot}">${dot === "t-dim" ? "○" : "●"}</span> ${esc(words)}${after ? ` <span class="t-dim">${esc(after)}</span>` : ""}`);
+  const setStep = (n) => (st.step.innerHTML = n ? `step ${n}<span class="t-dim">/${BUDGET}</span>` : "");
+  const setCtx = (used) => {
+    const filled = Math.floor((used * 10) / WINDOW);
+    st.gauge.innerHTML = `<span class="t-green">${"▰".repeat(filled)}</span><span class="t-dim">${"▱".repeat(10 - filled)}</span>`;
+    st.pct.textContent = `${Math.floor((used * 100) / WINDOW)}%`;
+  };
+  const setRate = (pp, tg, lastTurn) =>
+    (st.rate.innerHTML = pp == null ? "" : `${lastTurn ? '<span class="t-dim">last turn</span> ' : ""}<span class="t-dim">↓</span>${Math.round(pp)} <span class="t-dim">↑</span>${Math.round(tg)} <span class="t-dim">tok/s</span>`);
+
+  const answerRows = () => answer.map((l) => (l ? md(l) : "")).map((h) => (h.startsWith("•") ? h.replace("•", '<span class="t-bullet">•</span>') : h));
 
   const finalState = () => {
     out.innerHTML = "";
     bannerRows().forEach(add);
     add(`<span class="t-user">${esc(prompt)}</span>`);
     add("");
-    steps.forEach((s) => { add(`<span class="t-think">▸ Thought for ${s.think}s (Tab to unfold)</span>`); s.lines.forEach(add); });
-    add(`<span class="t-think">▸ Thought for 4.2s (Tab to unfold)</span>`);
-    add(esc(answer));
-    st.step.textContent = "7";
-    st.ctx.textContent = "2975"; st.pp.textContent = "43.41"; st.tg.textContent = "23.72";
-    st.gen.textContent = "done, 99 out";
+    steps.forEach((s) => {
+      if (s.think) add(`<span class="t-think">▸ Thought for ${s.think.toFixed(1)}s (Tab to unfold)</span>`);
+      if (s.say) add(md(s.say));
+      s.lines.forEach(add);
+    });
+    answerRows().forEach(add);
+    add(summary);
+    activity("t-dim", "ready"); setStep(0); setCtx(last.ctx); setRate(last.pp, last.tg, true);
+    setInput("");
   };
 
   async function play() {
     const id = ++run;
-    out.innerHTML = ""; setInput("");
-    st.gen.textContent = "idle"; st.step.textContent = "0"; st.ctx.textContent = "1447"; st.pp.textContent = "–"; st.tg.textContent = "–";
-    spinEl.textContent = "";
+    out.innerHTML = ""; placeholder.textContent = idleHint; setInput("");
+    activity("t-dim", "ready"); setStep(0); setCtx(2957); setRate(null);
     if (reduced) return finalState();
 
     bannerRows().forEach(add);
     await sleep(700, id);
-    for (let i = 1; i <= prompt.length; i++) { setInput(prompt.slice(0, i)); await sleep(28, id); }
+    for (let i = 1; i <= prompt.length; i++) { setInput(prompt.slice(0, i)); await sleep(24, id); }
     await sleep(350, id);
-    setInput("");
+    setInput(""); placeholder.textContent = busyHint;
     add(`<span class="t-user">${esc(prompt)}</span>`);
     add("");
 
-    const t0 = performance.now();
-    let out_n = 0, ticker = 0;
-    const tick = setInterval(() => {
-      if (id !== run) return clearInterval(tick);
-      const s = Math.round((performance.now() - t0) / 1000);
-      spinEl.textContent = spin[ticker++ % spin.length];
-      st.gen.innerHTML = `${spin[ticker % spin.length]} generating <span class="t-hi">${out_n}</span> out, ${s}s`;
-    }, 90);
-
     const thinking = async (secs) => {
       const row = add("");
-      const shown = Math.min(+secs, 1.5) * 1000;
-      const start = performance.now();
+      const shown = Math.min(secs, 1.5) * 1000, start = performance.now();
       while (performance.now() - start < shown) {
         const s = ((performance.now() - start) / 1000).toFixed(0);
-        row.innerHTML = `<span class="t-think">${spin[Math.floor(performance.now() / 90) % spin.length]} thinking… ${s}s (Tab to unfold)</span>`;
-        out_n += 2;
+        row.innerHTML = `<span class="t-think">⠿ thinking… ${s}s (Tab to unfold)</span>`;
+        activity("t-purple", "thinking", `${s}s`);
         await sleep(90, id);
       }
-      row.innerHTML = `<span class="t-think">▸ Thought for ${secs}s (Tab to unfold)</span>`;
+      row.innerHTML = `<span class="t-think">▸ Thought for ${secs.toFixed(1)}s (Tab to unfold)</span>`;
     };
+    // The tokens a step writes, at its recorded rate, the pauses over 1.5 s shortened.
+    const writing = (s) => { activity(s.tool ? "t-blue" : "t-yellow", s.tool ? `composing ${s.tool}` : "answering"); return sleep(Math.min(s.gen / s.tg, 1.5) * 1000, id); };
 
     try {
       for (const [i, s] of steps.entries()) {
-        st.step.textContent = String(i + 1);
-        await thinking(s.think);
-        for (const l of s.lines) { add(l); await sleep(l.includes("class=\"half") ? 70 : 220, id); }
-        st.ctx.textContent = String(s.ctx);
-        st.tg.textContent = s.tg;
-        if (s.pp) st.pp.textContent = s.pp;
-        await sleep(260, id);
+        setStep(i + 1);
+        activity("t-aqua", "reading");
+        await sleep(240, id);
+        if (s.think) await thinking(s.think);
+        if (s.say) add(md(s.say));
+        await writing(s);
+        setRate(s.pp, s.tg);
+        for (const l of s.lines) { add(l); await sleep(l.includes('class="half') ? 60 : 200, id); }
+        setCtx(s.ctx);
+        await sleep(220, id);
       }
-      st.step.textContent = "7";
-      await thinking("4.2");
-      // Stream the answer in ~4-character tokens at the recorded 23.7 tokens/s.
-      const row = add("");
-      const toks = answer.match(/.{1,4}/gs);
-      let acc = "";
-      for (const t of toks) { acc += t; row.textContent = acc; out_n++; await sleep(1000 / 23.72, id); }
-      st.ctx.textContent = "2975"; st.tg.textContent = "23.72";
-      clearInterval(tick);
-      spinEl.textContent = "";
-      st.gen.innerHTML = `done, <span class="t-hi">99</span> out, 38s`;
-    } catch { clearInterval(tick); }
+      setStep(10);
+      activity("t-aqua", "reading");
+      await sleep(240, id);
+      activity("t-yellow", "answering");
+      // Stream the answer in ~4-character tokens at the recorded rate.
+      for (const [n, html] of answerRows().entries()) {
+        const row = add("");
+        const text = answer[n];
+        for (let k = 4; k < text.length + 4; k += 4) { row.textContent = text.slice(0, k); await sleep(1000 / last.tg, id); }
+        row.innerHTML = html;
+      }
+      add(summary);
+      setCtx(last.ctx); setRate(last.pp, last.tg, true);
+      activity("t-dim", "ready"); setStep(0);
+      placeholder.textContent = idleHint;
+    } catch { /* a newer play() took over */ }
   }
 
   $("#replay-again").addEventListener("click", play);

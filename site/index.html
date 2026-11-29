@@ -118,26 +118,25 @@
   </div>
 
   <figure class="wrap replay-fig">
-    <div class="term" id="term" role="img" aria-label="A replay of an earlier nuclis agent session with Qwen3.8-27B finding and fixing a failing test in a small Python project.">
+    <div class="term" id="term" role="img" aria-label="A replay of nuclis agent with Inkling 2 Mini and speculative decoding finding and fixing a failing test, then adding one, in a small Python project.">
       <div class="term-bar" aria-hidden="true"><i></i><i></i><i></i><span>nuclis agent</span></div>
       <div class="term-body">
         <div class="term-scroll"><div id="term-out"></div></div>
-        <div class="term-input" aria-hidden="true"><span class="t-spin" id="term-spin"></span><span class="t-prompt">&gt;</span><span id="term-typed"></span><span class="t-cursor"></span></div>
-        <div class="term-hint" aria-hidden="true">Enter send · Shift-Enter newline · ↑↓ history · Tab complete · /help</div>
+        <div class="term-input" aria-hidden="true"><span class="t-prompt">&gt;</span><span id="term-typed"></span><span class="t-cursor"></span><span class="t-ph" id="term-ph">Ask anything · Shift-Enter newline · @ attaches a file · /help for keys</span></div>
         <div class="term-status" aria-hidden="true">
-          <span id="st-gen">idle</span>
-          <span>step <b id="st-step">0</b>/16</span>
-          <span>ctx <b class="y" id="st-ctx">1447</b>/16384</span>
-          <span>pp <b id="st-pp">–</b> t/s</span>
-          <span>tg <b id="st-tg">–</b> t/s</span>
+          <span id="st-act"><span class="t-dim">○</span> ready</span>
+          <span id="st-step"></span>
+          <span><span id="st-gauge"></span> <span id="st-pct">4%</span> <span class="t-dim">of 64k</span></span>
+          <span class="st-rate" id="st-rate"></span>
+          <span class="st-run">inkling-2-mini <span class="t-dim">·</span> <span class="t-green">medium</span> <span class="t-dim">·</span> draft 3</span>
         </div>
       </div>
     </div>
     <figcaption>
-      <span>Where nuclis started: an earlier session, retyped, on Qwen3.8-27B — the first model the engine ran — fixing a failing test on an M4 Pro with speculative decoding on. Long pauses are trimmed; the rest runs at recorded speed.</span>
+      <span>Inkling 2 Mini on an M4 Pro, speculative decoding on, retyped from the README's recording and its session file: it finds the broken function, fixes it, adds a test, and runs the suite. Pauses over 1.5 s are shortened; the rest runs at recorded speed.</span>
       <button class="link-btn" id="replay-again" type="button"><svg><use href="#i-replay"/></svg>Replay</button>
     </figcaption>
-    <noscript><p class="noscript">The replay needs JavaScript. In words: asked to fix a failing test suite, the agent listed the project, read the Makefile, the README and <code>src/shapes/rect.py</code>, ran the tests, changed <code>return width + height</code> to <code>return 2 * (width + height)</code>, ran the tests again, and reported the fix: seven steps, 36 seconds.</p></noscript>
+    <noscript><p class="noscript">The replay needs JavaScript. In words: asked to fix a failing test suite and add a test for a square, the agent listed the project, ran the tests, read <code>src/shapes/rect.py</code> and the tests, had a shell edit refused in favour of its edit tool, changed <code>return width + height</code> to <code>return 2 * (width + height)</code>, added <code>test_square</code>, and ran the six tests to a pass: ten steps, 31 seconds.</p></noscript>
   </figure>
 </section>
 
