@@ -241,7 +241,7 @@ it are [agent.md](agent.md).
   (`status.replay_shown`) in plain words (`re-read 2.3k tokens (after a cancel)`). Right, what
   runs it: the model, the effort in the input frame's colour (`no thinking` when off), and
   `draft 3 (2.65 kept)` while speculative decoding is on; the cache precision and backend are in
-  the welcome. A narrow bar drops whole cells: the right zone from the right, the replay, the
+  the welcome. A narrow bar drops whole cells: the effort, the draft, the model, the replay, the
   rates; only the activity and context cells are cut at the column. After a cancel, until the
   next step, the context is the conversation's size at the last step. `/model`'s note names the
   window, ceiling, and reserve; the session file and `--print --json` keep every replay.

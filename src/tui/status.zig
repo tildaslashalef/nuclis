@@ -9,7 +9,7 @@
 //! Three zones, set apart by space: what the turn is doing (a dot in the
 //! phase's colour), how far it has got (the step, a context gauge, the
 //! rates), and what runs it (model, effort, drafting), right-aligned. A bar
-//! too narrow for all drops the right zone's cells from the right, then whole
+//! too narrow for all drops the right zone's cells (effort, draft, model), then whole
 //! measurement cells (the replay, the rates); only the activity and context
 //! cells are cut at the column, since a wrapped bar would break the cursor
 //! arithmetic in `screen.zig`. The row is padded to exactly `width` cells.
@@ -259,19 +259,26 @@ pub const Status = struct {
             try measures.append(a, cell.written());
         };
 
-        // The right zone: what runs the turn, each cell its own string so a
-        // narrow bar drops them one at a time from the right.
+        // The right zone: what runs the turn. A narrow bar drops its cells
+        // by rank, keeping the order of the rest: the effort first (the input
+        // frame's colour shows it too), then the draft, the model last.
         var cells: std.ArrayList([]const u8) = .empty;
-        if (self.model.len != 0) try cells.append(a, try plain(a, self.model));
+        var ranks: std.ArrayList(u8) = .empty;
+        if (self.model.len != 0) {
+            try cells.append(a, try plain(a, self.model));
+            try ranks.append(a, 3);
+        }
         if (std.mem.eql(u8, self.effort, "off"))
             try cells.append(a, try a.print("{s}no thinking{s}", .{ th.paint(.dim), unstyled }))
         else
             try cells.append(a, try a.print("{s}{s}{s}", .{ th.paint(effortStyle(self.effort)), self.effort, unstyled }));
+        try ranks.append(a, 1);
         if (self.speculative) {
             if (self.accepted_per_step) |accepted|
                 try cells.append(a, try a.print("draft {d} {s}({d:.2} kept){s}", .{ self.draft_length, th.paint(.dim), accepted, unstyled }))
             else
                 try cells.append(a, try a.print("draft {d}", .{self.draft_length}));
+            try ranks.append(a, 2);
         }
         const dot = try a.print(" {s}·{s} ", .{ th.paint(.dim), unstyled });
 
@@ -280,9 +287,12 @@ pub const Status = struct {
         var keep = cells.items.len;
         var right: []const u8 = "";
         while (keep > 0) : (keep -= 1) {
-            right = try std.mem.join(a, dot, cells.items[0..keep]);
+            right = try std.mem.join(a, dot, cells.items);
             // A gap at least, and one cell of margin at the right edge.
             if (left_width + gap.len + view.styledWidth(right) + 1 <= options.width) break;
+            const lowest = std.mem.indexOfMin(u8, ranks.items);
+            _ = cells.orderedRemove(lowest);
+            _ = ranks.orderedRemove(lowest);
         }
         if (keep == 0) {
             right = "";
@@ -433,7 +443,7 @@ test "three zones: activity, progress, and what runs the turn at the right edge"
     try testing.expect(std.mem.indexOf(u8, ascii, "######---- 65% of 64k   v130 ^35 tok/s") != null);
 }
 
-test "a narrow bar drops the right zone from the right, then the rates, then truncates" {
+test "a narrow bar drops the right zone by rank, then the rates, then truncates" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -445,9 +455,10 @@ test "a narrow bar drops the right zone from the right, then the rates, then tru
     at.width = 98;
     const at98 = try painted(a, status, at);
     try testing.expect(std.mem.indexOf(u8, at98, "qwen3.8-27b · low · draft 4") != null);
-    at.width = 90;
-    const at90 = try painted(a, status, at);
-    try testing.expect(std.mem.endsWith(u8, at90, "qwen3.8-27b · low "));
+    // The effort goes first, then the draft; the model stays longest.
+    at.width = 92;
+    const at92 = try painted(a, status, at);
+    try testing.expect(std.mem.endsWith(u8, at92, "qwen3.8-27b · draft 4 "));
     at.width = 81;
     const at81 = try painted(a, status, at);
     try testing.expect(std.mem.endsWith(u8, at81, "↓84 ↑20 tok/s   qwen3.8-27b "));
