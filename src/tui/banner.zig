@@ -37,6 +37,8 @@ pub const Info = struct {
     /// The artifact's own `general.name`.
     model: []const u8,
     backend: []const u8,
+    /// The KV cache's precision, as its name; empty leaves it out.
+    kv: []const u8 = "",
     profile: []const u8,
     /// The profile was forced (`--prompt-profile`, the entry's `profile`),
     /// not selected by the file's template.
@@ -82,7 +84,9 @@ pub fn rows(a: std.mem.Allocator, info: Info, width: usize, th: theme.Theme) ![]
 fn modelLine(a: std.mem.Allocator, info: Info) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(a);
     if (info.name) |name| try w.writer.print("{s} · ", .{name});
-    try w.writer.print("{s} · {s} · {s} profile", .{ info.model, info.backend, info.profile });
+    try w.writer.print("{s} · {s}", .{ info.model, info.backend });
+    if (info.kv.len > 0) try w.writer.print(" · kv {s}", .{info.kv});
+    try w.writer.print(" · {s} profile", .{info.profile});
     if (info.forced) try w.writer.writeAll(" (forced)");
     return w.written();
 }

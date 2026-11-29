@@ -140,7 +140,7 @@ it are [agent.md](agent.md).
   until it is sent; a message with an attachment waits in the editor for the turn's end. Print mode has no steering.
 - The input box is framed; the frame's colour is the reasoning effort. A
   running turn has one animation, the live row in the chat body; the bar's
-  phase cell holds still.
+  activity dot holds still.
 - **Commands.** A line is a command only when it starts with `/` and its
   first word is ASCII letters (`/usr/bin/env` stays a prompt). A command is
   an *action* (no argument, acts now; an argument is a usage error) or a
@@ -202,7 +202,7 @@ it are [agent.md](agent.md).
   (running pulses; settled well, failed, or a write), with the tool's
   one-sentence result under it; a failed call shows its message, bounded; a failed command its reason in red (`exit 1 · 4 lines`) and its output's last three lines as they are.
   A running call counts its seconds after its row (`● Bash(sleep 20) ·
-  6s`), and the bar's phase cell names it (`running Bash · 6s`) in place
+  6s`), and the bar's activity cell names it (`● running Bash 6s`) in place
   of the last model phase; the settled row keeps the tool's own time
   (`└ no output · 20.0s`), left off for a call under a second. `--print
   --json` carries it as the `tool_result` event's `seconds`.
@@ -230,21 +230,20 @@ it are [agent.md](agent.md).
   --json` writes the row as a `notice` event before `turn_end`, whose
   `stats` carry the three counts (`results_cut`, `results_elided`,
   `turns_dropped`); a turn whose reads were whole adds nothing.
-- The status bar shows measurements on the left (state, progress, the loop step, context use,
-  token counts, prefill and decode rates) and settings on the right (effort, the speculative
-  switch and draft length, cache precision, backend, model). A rate that was not measured prints
-  as absent; a countdown is marked as an estimate. A narrow bar drops whole cells, never part of
-  one: the settings from the right (model, backend, cache precision, the switch, effort), then
-  the measurements from the right (the replay, `tg`, `pp`, `in/out`); only the state cell and
-  `ctx` are cut at the column when even they do not fit. The replay outlasts the settings
-  because it is news of the last turn and they are not. Context use is `ctx used/window share` (`ctx 2.3k/64k 3%`), in the 1,024-token units the
-  window is set in, against the window as configured; the share is marked from 80 % of the
-  prompt's ceiling, the window less one step's reserve (thinking cap and answer), where
-  compaction starts. `/model`'s note for the model in use names the window, the ceiling, and the reserve.
-  After a cancel, until the next step, `ctx` is the conversation's size at the last step. A
-  replay of 1,024 tokens or more (`status.replay_shown`) reads `re-read 2.3k tokens (after a
-  cancel)`, its cause in plain words; a smaller one has no cell. `/help` explains it; the
-  session file and `--print --json` keep every replay's cause and tokens prefilled and restored.
+- The status bar has three zones set apart by space. Left, what the turn is doing: a dot in the
+  phase's colour and its words (`● reading 2.1k/4.2k ~6s`, `● thinking 41s`, `● composing Write
+  3.2 KB`, `● running Bash 6s`; idle `○ ready`). Middle, how far it has got: `step 19/32`
+  (marked in its last two), a context gauge (`▰▰▰▰▰▰▱▱▱▱ 65% of 64k`, the window as configured
+  in 1,024-token units, marked from 80 % of the ceiling, the window less one step's reserve,
+  where compaction starts), and the rates, `↓` prefill and `↑` decode (`↓130 ↑35 tok/s`, `last
+  turn` once it ends; `—` when not measured), then a replay of 1,024 tokens or more
+  (`status.replay_shown`) in plain words (`re-read 2.3k tokens (after a cancel)`). Right, what
+  runs it: the model, the effort in the input frame's colour (`no thinking` when off), and
+  `draft 3 (2.65 kept)` while speculative decoding is on; the cache precision and backend are in
+  the welcome. A narrow bar drops whole cells: the right zone from the right, the replay, the
+  rates; only the activity and context cells are cut at the column. After a cancel, until the
+  next step, the context is the conversation's size at the last step. `/model`'s note names the
+  window, ceiling, and reserve; the session file and `--print --json` keep every replay.
 
 ## Sessions and storage
 

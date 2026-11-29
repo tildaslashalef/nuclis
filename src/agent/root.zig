@@ -314,8 +314,6 @@ const Ui = struct {
         bar.model = self.model_label;
         bar.speculative = self.eng.model.drafter() != null and self.completer.speculative.enabled;
         bar.draft_length = self.draft_length;
-        bar.kv = self.kv_label;
-        bar.backend = @tagName(self.eng.backend);
         if (self.busy and !self.warming and !self.shell and self.preparing == null) {
             bar.prompt_tokens = self.stats.prompt_tokens;
             bar.generated = self.stats.generated;
@@ -324,15 +322,22 @@ const Ui = struct {
             bar.steering = self.agent.pendingSteering();
             bar.budget = self.agent.turn_budget;
             if (self.live_phase == .running) bar.running = .{ .name = self.tool_name_buf[0..self.tool_name_len], .seconds = self.phaseSeconds() };
-            if (self.live_phase == .writing and self.call_bytes > 0) {
+            if (self.live_phase == .writing) {
                 const p = try peek.peek(a, self.call_body.items);
                 bar.writing = .{ .name = if (tools.find(p.name)) |t| t.display else p.name, .bytes = self.call_bytes };
             }
+            bar.live = switch (self.live_phase) {
+                .reading => .reading,
+                .thinking => .thinking,
+                .answering => .answering,
+                .writing, .running => .none,
+            };
         }
         return bar.paint(a, .{
             .width = columns,
             .th = self.th,
             .elapsed_seconds = seconds(self.turn_started, std.Io.Clock.awake.now(self.io)),
+            .phase_seconds = self.phaseSeconds(),
         });
     }
 
@@ -2608,6 +2613,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                 .name = if (named) settings.model else null,
                 .model = open.eng.name,
                 .backend = @tagName(open.eng.backend),
+                .kv = ui.kv_label,
                 .profile = @tagName(open.profile()),
                 .forced = open.eng.profile_forced,
                 .ctx_size = settings.ctx_size,

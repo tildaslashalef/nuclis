@@ -195,7 +195,8 @@ pub fn help(alloc: Allocator, ascii: bool, continue_steps: usize) ![]const []con
     try rows.append(alloc, "");
     try rows.append(alloc, "  Attach a file by dropping it onto the window or typing @path: text, images,");
     try rows.append(alloc, try alloc.print("  and audio clips up to {d} s on a model that hears ({s}).", .{ inference.engine.max_audio_seconds, if (catalog.hearing()) |e| e.name else "none" }));
-    try rows.append(alloc, "  The bar's ctx is the window used, marked near compaction; \"re-read N tokens\"");
+    try rows.append(alloc, "  The bar's gauge is the window used, marked near compaction; ↓ and ↑ are the");
+    try rows.append(alloc, "  rates the prompt is read and the answer written at; \"re-read N tokens\"");
     try rows.append(alloc, try alloc.print("  means the last step read the conversation again (from {d} tokens).", .{status.replay_shown}));
     return rows.toOwnedSlice(alloc);
 }
