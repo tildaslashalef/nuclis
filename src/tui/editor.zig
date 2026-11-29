@@ -178,6 +178,9 @@ pub const Frame = struct {
     /// Drawn in the top edge after the corner while a turn runs; empty when
     /// idle.
     spinner: []const u8 = "",
+    /// Dim text shown in the first row of an empty box: the keys that matter
+    /// now. Cut at the text area's width; empty draws nothing.
+    placeholder: []const u8 = "",
 };
 
 /// Cells the frame and the prompt take from a row: the two edges, a space
@@ -204,11 +207,21 @@ pub fn frame(a: Allocator, layout: Layout, options: Frame) ![]const screen.Row {
     for (drawn..inner) |_| try top.writer.writeAll(gl.box_h);
     try top.writer.print("{s}{s}", .{ gl.box_tr, theme.reset });
     try rows.append(a, .{ .text = top.written(), .raw = true });
-    for (layout.rows) |row| {
+    const text_width = options.width -| frame_cells;
+    for (layout.rows, 0..) |row, i| {
+        var text = row.text;
+        if (i == 0 and options.placeholder.len > 0) {
+            const shown = try view.fit(a, options.placeholder, text_width);
+            const pad = text_width -| view.width(shown);
+            var padded: std.ArrayList(u8) = .empty;
+            try padded.print(a, "{s}{s}{s}", .{ th.paint(.dim), shown, theme.reset });
+            try padded.appendNTimes(a, ' ', pad);
+            text = padded.items;
+        }
         var w: std.Io.Writer.Allocating = .init(a);
         try w.writer.print("{s}{s}{s} {s}{s} {s}{s}{s}", .{
             th.paint(options.style), gl.box_v,    theme.reset,
-            row.prefix,              row.text,    th.paint(options.style),
+            row.prefix,              text,        th.paint(options.style),
             gl.box_v,                theme.reset,
         });
         try rows.append(a, .{ .text = w.written(), .raw = true });
@@ -1545,6 +1558,21 @@ test "the frame wraps the box: edges around every row, the spinner in the top ed
     const styled = try frame(a, l, .{ .width = 30, .theme = .{ .kind = .truecolor }, .style = .frame_low });
     try testing.expect(std.mem.indexOf(u8, styled[1].text, "\x1b[") != null);
     try testing.expectEqual(@as(usize, 30), view.styledWidth(styled[1].text));
+}
+
+test "an empty box shows its placeholder dimmed, cut to the text area" {
+    var e = editor();
+    defer e.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain: theme.Theme = .{ .kind = .plain };
+    const l = try e.layout(a, .{ .width = 30 - frame_cells, .min_rows = 2, .max_rows = 6, .theme = plain });
+    const rows = try frame(a, l, .{ .width = 30, .theme = plain, .placeholder = "Ask anything · /help for keys" });
+    for (rows) |row| try testing.expectEqual(@as(usize, 30), view.styledWidth(row.text));
+    try testing.expectEqualStrings("│ > Ask anything · /help for │", try stripped(a, rows[1].text));
+    try testing.expect(std.mem.indexOf(u8, rows[1].text, plain.paint(.dim)) != null);
+    try testing.expectEqualStrings("│  " ++ repeat(" ", 25) ++ " │", try stripped(a, rows[2].text));
 }
 
 test "a scrolled box keeps its indicator row inside the frame" {

@@ -380,7 +380,7 @@ const Ui = struct {
             .th = self.th,
         });
         // The streaming block gets the screen minus editor rows, the list,
-        // the spacer, the hint, rule, and bar, and one spare line. Saturated
+        // the spacer, the frame's two edges, the bar, and one spare line. Saturated
         // twice rather than `rows -| (cap + 5)`: the combined form hit a
         // spurious integer-overflow panic in Zig 0.16.0 (aarch64) on plain
         // values; this form is semantically identical.
@@ -431,25 +431,14 @@ const Ui = struct {
             .theme = self.th,
         });
         // The frame says what the next turn thinks with: the effort's colour.
-        // A running turn animates in the chat body only.
+        // A running turn animates in the chat body only. An empty box holds
+        // the keys that matter now; the full list is one `/help` away.
         try rows.appendSlice(a, try editor.frame(a, layout, .{
             .width = columns,
             .theme = self.th,
             .style = frameStyle(self.effort),
+            .placeholder = if (self.ed.isEmpty()) self.placeholder() else "",
         }));
-        // Only the few shortcuts worth remembering sit under the input box;
-        // the full key list is one `/help` away, so the line never overruns.
-        const hint = if (self.continuable and self.agent.canProceed() and !self.busy and self.ed.isEmpty())
-            (if (self.th.glyph_set == .ascii)
-                std.fmt.comptimePrint("Enter continue the turn (+{d} steps) | type to steer it | /steps sets the budget", .{continue_steps})
-            else
-                std.fmt.comptimePrint("Enter continue the turn (+{d} steps) · type to steer it · /steps sets the budget", .{continue_steps}))
-        else if (self.th.glyph_set == .ascii)
-            "Enter send | Shift-Enter newline | up/down history | Tab complete | /help"
-        else
-            "Enter send · Shift-Enter newline · ↑↓ history · Tab complete · /help";
-        const hint_rows = try view.lines(a, hint, columns - 1, .character);
-        try rows.append(a, .{ .text = try std.mem.concat(a, u8, &.{ " ", hint_rows[0] }), .style = .dim });
         try rows.append(a, .{ .text = try self.statusLine(a, columns), .bar = true, .raw = true });
         if (self.busy) self.frame += 1;
         // The cursor is parked after the editor's insertion point (two cells
@@ -462,6 +451,24 @@ const Ui = struct {
             .row = editor_base + 1 + layout.cursor_row,
             .column = editor.frame_lead + 1 + layout.cursor_col,
         }, unchanged);
+    }
+
+    /// The empty input box's text: what Enter does now, and where the rest
+    /// of the keys are.
+    fn placeholder(self: *Ui) []const u8 {
+        const ascii = self.th.glyph_set == .ascii;
+        if (self.busy) return if (ascii)
+            "type to steer the turn | Esc cancels | Ctrl-S drafting | /help"
+        else
+            "type to steer the turn · Esc cancels · Ctrl-S drafting · /help";
+        if (self.continuable and self.agent.canProceed()) return if (ascii)
+            std.fmt.comptimePrint("Enter continues the turn (+{d} steps) | type to steer it | /steps sets the budget", .{continue_steps})
+        else
+            std.fmt.comptimePrint("Enter continues the turn (+{d} steps) · type to steer it · /steps sets the budget", .{continue_steps});
+        return if (ascii)
+            "Ask anything | Shift-Enter newline | @ attaches a file | /help for keys"
+        else
+            "Ask anything · Shift-Enter newline · @ attaches a file · /help for keys";
     }
 
     /// The call the model is composing, in the finished call's own form

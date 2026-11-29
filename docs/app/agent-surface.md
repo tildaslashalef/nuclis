@@ -14,8 +14,9 @@ it are [agent.md](agent.md).
 - Startup clears the visible screen (scrollback kept), prints the welcome
   in a box when the terminal is wide enough for the wordmark, primes the
   session ([§ The loop](#the-loop)), and paints the live region right under
-  the welcome: the active turn, the framed input box, a hint row, and the
-  status bar.
+  the welcome: the active turn, the framed input box, and the status bar.
+  An empty box shows, dimmed, the keys that matter now: how to ask, attach, and reach `/help`;
+  during a turn, steering, cancelling and Ctrl-S; after a budget stop, continuing.
 - Completed turns are written once above the region and never repainted;
   the region is the only thing repainted, inside synchronized output.
   Insertion above the region uses a scrolling region with the top margin
