@@ -25,12 +25,12 @@ accepted over 18,345 tokens,
 — and **Gemma 4 E4B QAT**, the compact 4.2 GB model that hits 53 tokens/s and
 hears audio natively.
 
-![nuclis agent with Qwen3.8-27B finding and fixing a failing test](docs/media/agent.gif)
+![nuclis agent with Inkling 2 Mini finding and fixing a failing test, then adding one](docs/media/agent.gif)
 
-*Where nuclis started: an earlier run on Qwen3.8-27B's first pinned file —
-`nuclis agent` on an M4 Pro fixing a broken function in a small Python project,
-speculative decoding on, pauses over 1.5 s shortened (`scripts/app/agent-demo.py`).
-[engine.nuclis.dev](https://engine.nuclis.dev) replays it.*
+*`nuclis agent` with Inkling 2 Mini on an M4 Pro, speculative decoding on: it
+finds the broken `rect_perimeter` in a small Python project, fixes it, adds a
+test for a square, and runs the suite, in 10 steps and 31 seconds. Recorded in
+real time, pauses over 1.5 s shortened (`scripts/app/agent-demo.py`).*
 
 **Why another local engine?** nuclis is an experimental project built in my
 free time to understand how an inference stack actually works — from GGUF
@@ -109,42 +109,39 @@ judges a file before the download.
 
 ## Results
 
-Apple M4 Pro, 48 GiB, macOS 27.2.1, ReleaseSafe, Metal, F16 cache; each
-record is measured against nuclis's own previous one (method and every
-record: [docs/benchmarks](docs/benchmarks/README.md)). On the agent's
-eighteen tasks Qwen3.8-27B passes 18 of 18 with its DFlash2 drafter and
-Gemma 4 E4B QAT 46 of 54 runs over three seeds ([2026-11-18](docs/benchmarks/record/agent.md#where-an-agent-turn-goes-2026-11-18)),
-Inkling 2 Mini 34 of 36 over two at medium effort, in half Qwen's time a
-run ([2026-11-27](docs/benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)).
-Tokens per second by prompt length, no drafter, 128 greedy tokens, the mean
-of three runs to 16,384 and one at 32,639 and 65,407 ([2026-11-19](docs/benchmarks/record/gemma4.md#sliding-layers-on-the-materialized-body-2026-11-19);
-Inkling [2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)):
+Apple M4 Pro, 48 GiB, macOS 27.2.1, ReleaseSafe, Metal, F16 cache; every
+number is measured against nuclis's own previous record
+([docs/benchmarks](docs/benchmarks/README.md)). On the agent's eighteen tasks
+Inkling 2 Mini passes 34 of 36 runs in half Qwen's time a run
+([2026-11-27](docs/benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)),
+Qwen3.8-27B 18 of 18, and Gemma 4 E4B QAT 46 of 54
+([2026-11-18](docs/benchmarks/record/agent.md#where-an-agent-turn-goes-2026-11-18)).
+Tokens per second by prompt length, no drafter, 128 greedy tokens
+([2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28);
+Qwen and Gemma [2026-11-19](docs/benchmarks/record/gemma4.md#sliding-layers-on-the-materialized-body-2026-11-19)):
 
 | Decode | 512 | 4,096 | 16,384 | 32,639 | 65,407 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | 11.16 | 9.23 | 9.02 | 9.17 | 8.41 |
 | Inkling 2 Mini | 44.95 | 43.07 | 40.08 | 36.79 | 31.76 |
+| Qwen3.8-27B | 11.16 | 9.23 | 9.02 | 9.17 | 8.41 |
 | Gemma 4 E4B QAT | 53.19 | 50.13 | 47.22 | 41.90 | 33.03 |
 
 | Prefill | 512 | 4,096 | 16,384 | 32,639 | 65,407 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | 93.16 | 84.02 | 77.48 | 73.17 | 61.19 |
 | Inkling 2 Mini | 442.57 | 459.41 | 427.71 | 384.18 | 298.90 |
+| Qwen3.8-27B | 93.16 | 84.02 | 77.48 | 73.17 | 61.19 |
 | Gemma 4 E4B QAT | 585.95 | 551.42 | 500.96 | 437.29 | 337.20 |
 
-**Speculative decoding**, the drafter loaded, off → on: greedy, the entry's
-draft length, the median of three pairs (models whose drafter is on by default).
-Qwen's DFlash2 also reaches 11.73 → 19.30 (1.71×) on a short code prompt with
-thinking sampling and 9.23 → 11.13 (1.25×) at 65,407
-([2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20));
-Inkling 2 Mini's DSpark drafter, on by default to 32,768 tokens (90 % kept in agent
-file writes, [2026-11-29](docs/benchmarks/record/inkling2.md#drafting-in-agent-sessions-2026-11-29)), reaches 44.71 →
-51.35 (1.15×) at 512, 43.04 → 52.01 (1.21×, draft 2) at 4,096, and 44.92 →
-60.30 (1.34×) on greedy code
-([2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)):
+**Speculative decoding**, off → on: greedy, each model's default draft length,
+the median of matched pairs (Inkling
+[2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28);
+Qwen and Gemma [2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20)).
+In agent sessions Inkling writes files at 46.40 tokens/s with 90 % of drafts kept
+([2026-11-29](docs/benchmarks/record/inkling2.md#drafting-in-agent-sessions-2026-11-29)).
 
 | Model | Draft | 512 | 32,639 |
 | --- | ---: | ---: | ---: |
+| Inkling 2 Mini | 3 | 44.71 → 51.35 (1.15×) | — |
 | Qwen3.8-27B | 7 | 11.52 → 18.70 (1.63×) | 10.53 → 13.50 (1.29×) |
 | Gemma 4 E4B QAT | 6 | 53.08 → 88.53 (1.67×) | 41.56 → 47.77 (1.15×) |
 

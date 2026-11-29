@@ -301,7 +301,8 @@
 
     function update(data, fmtTip, fmtRatio) {
       last = [data, fmtTip, fmtRatio];
-      const max = niceMax(Math.max(...data.flat()));
+      // A row with a length that was not measured (null) draws no marks.
+      const max = niceMax(Math.max(...data.flat().filter((v) => v != null)));
       const x = (v) => L + (v / max) * (Wd - L - R - 16);
       grid.replaceChildren();
       for (let t = 0; t <= 4; t++) {
@@ -311,6 +312,15 @@
       }
       data.forEach((vals, i) => {
         const m = marks[i];
+        const missing = vals.some((v) => v == null);
+        m.link.style.opacity = missing ? 0 : "";
+        m.dots.forEach((d) => { d.style.opacity = missing ? 0 : ""; });
+        if (missing) {
+          m.ratio.textContent = "not measured";
+          m.ratio.classList.remove("lose");
+          m.hit.onmousemove = null;
+          return;
+        }
         vals.forEach((v, j) => move(m.dots[j], x(v), m.y));
         const a = x(Math.min(...vals)), b = x(Math.max(...vals));
         m.link.style.transform = `translateX(${a}px) scaleX(${Math.max(b - a, 1)})`;
@@ -380,7 +390,7 @@
   table(todayHost, "Show the numbers: tokens per second", ["Model", ...CTX.map((c) => (+c).toLocaleString("en"))],
     ["decode", "prefill"].flatMap((p) => bench.today.map((r) => [`${r.model}, ${p}`, ...CTX.map((c) => r[p][c].toFixed(2))])));
   table(specHost, "Show the numbers: off → on, tokens per second", ["Model", "Draft", "512", "32,639"],
-    specNames.map((n, i) => [n, specDraft[i], ...["512", "32639"].map((c) => `${spec[c][i][0].toFixed(1)} → ${spec[c][i][1].toFixed(1)}`)]));
+    specNames.map((n, i) => [n, specDraft[i], ...["512", "32639"].map((c) => (spec[c][i] ? `${spec[c][i][0].toFixed(1)} → ${spec[c][i][1].toFixed(1)}` : "—"))]));
 
   // ---------- the engine strip: Qwen3.8 runs attention where layer % 4 == 3 ----------
   const engine = $("#engine");

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Record the README's GIF: `nuclis agent` with Qwen3.8-27B fixing a failing
-test in a scratch clone of the generated playground (scripts/app/playground.py).
+"""Record the README's GIF: `nuclis agent` with Inkling 2 Mini, drafting on,
+fixing a failing test and adding one in a scratch clone of the generated
+playground (scripts/app/playground.py).
 
 The shell runs in a Rex terminal (rexterm.py, the one the screenshot
 harness uses) under this script's `--record` mode: a pty between the
@@ -37,7 +38,8 @@ WORK = pathlib.Path("/tmp/playground")
 CAST = ROOT / ".zig-cache/demo/agent.cast"
 GIF = ROOT / "docs/media/agent.gif"
 COLUMNS, ROWS = 110, 32
-TASK = "The tests fail. Find the bug, fix it, and run the tests again."
+MODEL = "inkling-2-mini"
+TASK = "The tests fail. Find the bug, fix it, add a test for a square, and run the tests again."
 TERM: Terminal | None = None  # the Rex terminal main() starts
 
 
@@ -161,15 +163,15 @@ def main():
         type_text("make test 2>&1 | tail -3")
         enter()
         time.sleep(2.5)
-        type_text("nuclis agent")
+        type_text("nuclis agent --model %s" % MODEL)
         enter()
-        until(r"◆ ready", 180)
+        until(r"○ ready", 180)
         time.sleep(1.5)
         type_text(TASK)
         time.sleep(0.5)
         enter()
         time.sleep(10)
-        until(r"◆ ready", 900)
+        until(r"○ ready", 900)
         time.sleep(4)
         TERM.send_key("ctrl+c")
         time.sleep(1.5)

@@ -188,6 +188,10 @@ def readme_speculative(markdown):
     for model, draft, c512, c32k in rows:
         entry = {"draft": int(draft), "ratios": {}}
         for ctx, cell in (("512", c512), ("32639", c32k)):
+            if cell == "—":  # not measured: the site shows no marks
+                entry[ctx] = None
+                entry["ratios"][ctx] = None
+                continue
             m = SPEC_CELL.match(cell)
             if not m:
                 raise ValueError(f"speculation cell {cell!r} for {model}")
@@ -428,6 +432,17 @@ class SelfTest(unittest.TestCase):
         assert spec is not None
         self.assertEqual(spec["A"]["ratios"], {"512": "1.51", "32639": "1.26"})
         self.assertEqual(compare_spec(self.bench(), spec), [])
+
+    def test_a_length_not_measured_matches_null(self):
+        readme = self.README.replace("| 8.9 → 11.2 (1.26×) |", "| — |")
+        spec = readme_speculative(readme)
+        assert spec is not None
+        self.assertIsNone(spec["A"]["32639"])
+        bench = self.bench()
+        bench["speculative"][0]["32639"] = None
+        bench["speculative"][0]["ratio"]["32639"] = None
+        self.assertEqual(compare_spec(bench, spec), [])
+        self.assertNotEqual(compare_spec(self.bench(), spec), [])
 
     def test_today_parses_and_matches(self):
         today = readme_today(self.README)
