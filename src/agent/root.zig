@@ -61,6 +61,7 @@ const min_editor_rows = 3;
 /// One paintable row. The type is the screen module's: the agent builds
 /// rows, `tui.screen` decides how they reach the terminal.
 const Row = screen.Row;
+const peek = @import("peek.zig");
 
 /// Per-turn statistics with `bench`'s definitions: prefill covers this turn's
 /// new prompt tokens; decode covers `generated - 1` steps after the first token.
@@ -125,6 +126,12 @@ const Ui = struct {
     preparing: ?[]const u8 = null,
     /// Bytes of the tool call the model is writing; 0 when none is open.
     call_bytes: usize = 0,
+    /// The call's native text so far, copied from the last progress event:
+    /// the live row peeks into it (`peek.zig`). Cleared with `call_bytes`.
+    call_body: std.ArrayList(u8) = .empty,
+    /// The last turn stopped at its step budget: Enter on an empty input
+    /// continues it (`loop.Agent.proceed`) with `continue_steps` more.
+    continuable: bool = false,
     /// What the step is doing now, for the live region's row and the bar's
     /// tool cell; each phase is timed from its own start, never the turn's.
     live_phase: LivePhase = .reading,
@@ -244,6 +251,7 @@ const Ui = struct {
         self.forgetFrame();
         self.last_frame.deinit(self.alloc);
         self.queued.deinit(self.alloc);
+        self.call_body.deinit(self.alloc);
         self.freeKeys();
         self.pick_keys.deinit(self.alloc);
         if (self.resume_request) |path| self.alloc.free(path);
@@ -253,6 +261,7 @@ const Ui = struct {
     fn newSession(self: *Ui) void {
         // The log is replaced by the main loop, which owns its storage.
         self.new_session = true;
+        self.continuable = false;
         self.tr.reset();
         self.bar = .{};
         self.agent.resetConversation();
@@ -306,10 +315,14 @@ const Ui = struct {
             bar.prompt_tokens = self.stats.prompt_tokens;
             bar.generated = self.stats.generated;
             bar.replay = null;
-            bar.step = @min(self.agent.steps_done + 1, self.agent.budget);
+            bar.step = @min(self.agent.steps_done + 1, self.agent.turn_budget);
             bar.steering = self.agent.pendingSteering();
-            bar.budget = self.agent.budget;
+            bar.budget = self.agent.turn_budget;
             if (self.live_phase == .running) bar.running = .{ .name = self.tool_name_buf[0..self.tool_name_len], .seconds = self.phaseSeconds() };
+            if (self.live_phase == .writing and self.call_bytes > 0) {
+                const p = try peek.peek(a, self.call_body.items);
+                bar.writing = .{ .name = if (tools.find(p.name)) |t| t.display else p.name, .bytes = self.call_bytes };
+            }
         }
         return bar.paint(a, .{
             .width = columns,
@@ -391,13 +404,7 @@ const Ui = struct {
                     .seconds = self.phaseSeconds(),
                 }), .style = .thinking_header });
             }
-            if (self.call_bytes > 0) {
-                const written = if (self.call_bytes < 1024)
-                    try a.print("{d} B", .{self.call_bytes})
-                else
-                    try a.print("{d:.1} KB", .{@as(f64, @floatFromInt(self.call_bytes)) / 1024.0});
-                try rows.append(a, .{ .text = try a.print("{s} writing a tool call{s} {s}", .{ self.spinnerFrame(), self.th.glyphs().ellipsis, written }), .style = .thinking_header });
-            }
+            if (self.call_bytes > 0) try self.writingRows(a, &rows, columns, max_live -| rows.items.len);
             clampTop(&rows, max_live);
         }
         try rows.appendSlice(a, list);
@@ -424,7 +431,12 @@ const Ui = struct {
         }));
         // Only the few shortcuts worth remembering sit under the input box;
         // the full key list is one `/help` away, so the line never overruns.
-        const hint = if (self.th.glyph_set == .ascii)
+        const hint = if (self.continuable and self.agent.canProceed() and !self.busy and self.ed.isEmpty())
+            (if (self.th.glyph_set == .ascii)
+                std.fmt.comptimePrint("Enter continue the turn (+{d} steps) | type to steer it | /steps sets the budget", .{continue_steps})
+            else
+                std.fmt.comptimePrint("Enter continue the turn (+{d} steps) · type to steer it · /steps sets the budget", .{continue_steps}))
+        else if (self.th.glyph_set == .ascii)
             "Enter send | Shift-Enter newline | up/down history | Tab complete | /help"
         else
             "Enter send · Shift-Enter newline · ↑↓ history · Tab complete · /help";
@@ -442,6 +454,55 @@ const Ui = struct {
             .row = editor_base + 1 + layout.cursor_row,
             .column = editor.frame_lead + 1 + layout.cursor_col,
         }, unchanged);
+    }
+
+    /// The call being written: what it is (`Write(src/app.ts)`), how much
+    /// of it there is and for how long, and the last lines of the argument
+    /// still streaming, so a long call is watched rather than waited on.
+    /// `room` is the rows it may take.
+    fn writingRows(self: *Ui, a: std.mem.Allocator, rows: *std.ArrayList(Row), columns: usize, room: usize) !void {
+        const gl = self.th.glyphs();
+        const sep: []const u8 = if (self.th.glyph_set == .ascii) "-" else "·";
+        const p = try peek.peek(a, self.call_body.items);
+        const tool = tools.find(p.name);
+        const display = if (tool) |t| t.display else if (p.name.len > 0) p.name else "a tool call";
+        var head: std.Io.Writer.Allocating = .init(a);
+        try head.writer.print("{s} writing {s}", .{ self.spinnerFrame(), display });
+        // The subject once it is whole; a path the model writes after the
+        // content (Inkling sorts its keys) shows when it arrives.
+        if (tool) |t| if (p.get(t.subject)) |subject| {
+            const open = if (p.open) |i| std.mem.eql(u8, p.fields[i].key, t.subject) else false;
+            // A script is named by its first line once that line is whole.
+            const nl = std.mem.indexOfScalar(u8, subject.value, '\n');
+            if (!subject.clipped and (!open or nl != null)) {
+                var clean: std.Io.Writer.Allocating = .init(a);
+                try view.safe(&clean.writer, subject.value[0 .. nl orelse subject.value.len]);
+                const shown = try view.fit(a, clean.written(), 60);
+                try head.writer.print("({s}{s})", .{ shown, if (nl != null or shown.len < clean.written().len) gl.ellipsis else "" });
+            }
+        };
+        const bytes: f64 = @floatFromInt(self.call_bytes);
+        if (self.call_bytes < 1024) try head.writer.print(" {s} {d} B", .{ sep, self.call_bytes }) else try head.writer.print(" {s} {d:.1} KB", .{ sep, bytes / 1024.0 });
+        // The argument being streamed, else the longest one: its lines.
+        var shown: ?peek.Field = if (p.open) |i| p.fields[i] else null;
+        if (shown == null) for (p.fields) |f| {
+            if (f.lines > 0 and (shown == null or f.value.len > shown.?.value.len)) shown = f;
+        };
+        if (shown) |f| if (f.lines > 0) try head.writer.print(" {s} {d} lines", .{ sep, f.lines + 1 });
+        try head.writer.print(" {s} {d:.0}s", .{ sep, @floor(self.phaseSeconds()) });
+        try rows.append(a, .{ .text = try view.fit(a, head.written(), columns -| 1), .style = .thinking_header });
+        const f = shown orelse return;
+        const want = @min(@as(usize, 4), room -| 1);
+        if (want == 0) return;
+        var it = std.mem.splitScalar(u8, peek.tailLines(f.value, want), '\n');
+        while (it.next()) |line| {
+            var clean: std.Io.Writer.Allocating = .init(a);
+            for (line) |c| if (c == '\t') try clean.writer.writeAll("    ") else try clean.writer.writeByte(c);
+            var safe_line: std.Io.Writer.Allocating = .init(a);
+            try view.safe(&safe_line.writer, clean.written());
+            const text = try std.mem.concat(a, u8, &.{ "  ", gl.box_v, " ", safe_line.written() });
+            try rows.append(a, .{ .text = try view.fit(a, text, columns -| 1), .style = .dim });
+        }
     }
 
     /// One comparable key per row: every field the screen paints from.
@@ -571,14 +632,22 @@ const Ui = struct {
             else => {},
         }
         switch (e) {
-            .call_progress => |bytes| self.call_bytes = bytes,
-            .tool_call, .turn_end => self.call_bytes = 0,
+            .call_progress => |p| {
+                self.call_bytes = p.bytes;
+                self.call_body.clearRetainingCapacity();
+                // A copy the row can keep; a failed one only loses the peek.
+                self.call_body.appendSlice(self.alloc, p.body) catch {};
+            },
+            .tool_call, .turn_end => {
+                self.call_bytes = 0;
+                self.call_body.clearRetainingCapacity();
+            },
             else => {},
         }
         switch (e) {
             .thinking_delta => self.enterPhase(.thinking),
             .answer_delta => self.enterPhase(.answering),
-            .call_progress => |bytes| if (bytes > 0) self.enterPhase(.writing),
+            .call_progress => |p| if (p.bytes > 0) self.enterPhase(.writing),
             .tool_call => |call| {
                 const name = if (tools.find(call.name)) |tool| tool.display else call.name;
                 self.tool_name_len = @min(name.len, self.tool_name_buf.len);
@@ -1033,6 +1102,11 @@ const Ui = struct {
     /// if the user quits before the turn ends.
     fn queue(self: *Ui) !void {
         if (self.ed.isEmpty()) return;
+        // The queue holds text; attachments stay in the editor with theirs.
+        if (self.ed.attachmentList().len > 0) {
+            self.status = "attachments go with the next turn: Enter once this one ends";
+            return;
+        }
         self.queued.clearRetainingCapacity();
         try self.queued.appendSlice(self.alloc, self.ed.text());
         self.ed.clear();
@@ -1046,6 +1120,12 @@ const Ui = struct {
     fn steer(self: *Ui) !void {
         if (self.ed.isEmpty()) return;
         if (commands.parse(self.ed.text()) != null) return self.queue();
+        // Steering carries text only: a message with an image or a clip
+        // stays in the editor, whole, for the turn that can take it.
+        if (self.ed.attachmentList().len > 0) {
+            self.status = "attachments go with the next turn: Enter once this one ends";
+            return;
+        }
         self.agent.steer(self.ed.text()) catch |err| switch (err) {
             error.TooManySteered => {
                 self.status = "steering queue full";
@@ -1700,11 +1780,51 @@ fn runTurn(ui: *Ui, sampler: *inference.sampling.Sampler, user: []const u8, want
     defer reclaimSteering(ui) catch {};
     ui.attachments_pending = images;
     defer ui.attachments_pending = &.{};
+    ui.continuable = false;
     const stop = ui.agent.turn(user, images) catch |err| {
         // The caller reports the failure; a long one still calls the user back.
         notifyTurnEnd(ui, entered, true, .{ .stopped = if (err == error.ContextFull) "context full" else @errorName(err) }) catch {};
         return err;
     };
+    try finishTurn(ui, entered, stop);
+}
+
+/// Continues the turn the step budget stopped, `continue_steps` more, as
+/// the same turn: no message is added, and the transcript says so.
+fn continueTurn(ui: *Ui, sampler: *inference.sampling.Sampler) !void {
+    const entered = std.Io.Clock.awake.now(ui.io);
+    ui.continuable = false;
+    ui.completer.effort = ui.effort;
+    try sampler.setOptions(ui.profile.samplingOptions(ui.effort, ui.overrides));
+    ui.tr.reset();
+    ui.busy = true;
+    ui.cancel_pending = false;
+    ui.first_token = null;
+    ui.prefill_started = null;
+    ui.prefill_rate = null;
+    ui.startRun();
+    ui.live_phase = .reading;
+    ui.phase_started = ui.turn_started;
+    ui.stats = .{};
+    ui.bar = .{ .phase = .prefill };
+    ui.status = "prefill";
+    interrupt.clear();
+    defer ui.busy = false;
+    defer reclaimSteering(ui) catch {};
+    var note: [96]u8 = undefined;
+    try ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — continuing the turn: steps {d} to {d}", .{ ui.agent.steps_done + 1, ui.agent.steps_done + continue_steps }) catch "  — continuing the turn" });
+    const stop = ui.agent.proceed(continue_steps) catch |err| {
+        notifyTurnEnd(ui, entered, true, .{ .stopped = if (err == error.ContextFull) "context full" else @errorName(err) }) catch {};
+        return err;
+    };
+    try finishTurn(ui, entered, stop);
+}
+
+/// Steps Enter adds to a turn the budget stopped.
+const continue_steps: usize = 16;
+
+fn finishTurn(ui: *Ui, entered: std.Io.Timestamp, stop: loop.Stop) !void {
+    ui.continuable = stop == .budget and ui.agent.canProceed();
     if (stop == .cancelled and ui.agent.rendered_tokens > 0) ui.context_hold = ui.agent.rendered_tokens;
     ui.status = switch (stop) {
         .done => "ready",
@@ -1931,9 +2051,20 @@ fn runCommand(ui: *Ui, sampler: *inference.sampling.Sampler, parsed: commands.Re
             .compact => |focus| try compactCommand(ui, focus orelse ""),
             .resume_session => |query| try ui.resumeCommand(a, query),
             .model => |query| try ui.modelCommand(a, query),
+            .steps => |value| try stepsCommand(ui, a, value),
             .shell => |shell| try runShell(ui, sampler, shell),
         },
     }
+}
+
+/// `/steps [n]`: the step budget of the turns that follow, for this
+/// process; `agent.max_steps` is the setting a new process starts from.
+fn stepsCommand(ui: *Ui, a: std.mem.Allocator, value: ?[]const u8) !void {
+    const text = value orelse return ui.emit(.{ .notice = try a.print("  — a turn may take {d} steps; /steps <1..{d}> changes it, agent.max_steps sets the default", .{ ui.agent.budget, config.max_steps }) });
+    const n = std.fmt.parseInt(usize, text, 10) catch 0;
+    if (n == 0 or n > config.max_steps) return ui.emit(.{ .notice = try a.print("  — /steps takes a number of steps, 1..{d}", .{config.max_steps}) });
+    ui.agent.budget = n;
+    try ui.emit(.{ .notice = try a.print("  — a turn may now take {d} steps", .{n}) });
 }
 
 /// Rows of a `!` command's output shown in the transcript; the rest is
@@ -2016,6 +2147,7 @@ fn runShell(ui: *Ui, sampler: *inference.sampling.Sampler, shell: commands.Shell
 /// with the saved entries, so the resumed conversation is complete on disk and
 /// can itself be resumed.
 fn performResume(ui: *Ui, alloc: std.mem.Allocator, io: std.Io, path: []const u8, root_dir: ?[]const u8, cwd: []const u8, model_path: []const u8, digest: ?[]const u8, log: *session_log.Session) !void {
+    ui.continuable = false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2029,7 +2161,7 @@ fn performResume(ui: *Ui, alloc: std.mem.Allocator, io: std.Io, path: []const u8
         return;
     };
     const effort = std.meta.stringToEnum(Profile.Effort, loaded.header.effort) orelse ui.effort;
-    var fresh = newSessionLog(alloc, io, root_dir, cwd, model_path, digest, effort, ui.eng.model.session().capacity) catch |err| {
+    var fresh = newSessionLog(alloc, io, root_dir, cwd, model_path, digest, effort, ui.eng.model.session().capacity, runOf(ui.profile.samplingOptions(effort, ui.overrides), ui.eng.model.drafter() != null, ui.draft_length)) catch |err| {
         var note: [96]u8 = undefined;
         try ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s} opening a session for the replay", .{@errorName(err)}) catch "  — could not open a session" });
         return;
@@ -2156,7 +2288,7 @@ fn freeWanted(alloc: std.mem.Allocator, list: []const Wanted) void {
 /// Names a new session file for this working directory. A session without a
 /// user root (no `HOME`, no `NUCLIS_HOME`) still runs; it just records
 /// nothing, which is also what print mode will want.
-fn newSessionLog(alloc: std.mem.Allocator, io: std.Io, root_dir: ?[]const u8, cwd: []const u8, model_path: []const u8, digest: ?[]const u8, effort: Profile.Effort, ctx_size: usize) !session_log.Session {
+fn newSessionLog(alloc: std.mem.Allocator, io: std.Io, root_dir: ?[]const u8, cwd: []const u8, model_path: []const u8, digest: ?[]const u8, effort: Profile.Effort, ctx_size: usize, settings_run: session_log.Header.Run) !session_log.Session {
     var id: [32]u8 = undefined;
     var stamp: [20]u8 = undefined;
     return session_log.create(alloc, io, .cwd(), .{
@@ -2168,7 +2300,13 @@ fn newSessionLog(alloc: std.mem.Allocator, io: std.Io, root_dir: ?[]const u8, cw
         .model_sha256 = digest,
         .effort = @tagName(effort),
         .ctx_size = ctx_size,
+        .run = settings_run,
     });
+}
+
+/// The header's record of how the session samples and drafts.
+fn runOf(sampling: inference.sampling.Options, speculative: bool, draft_length: usize) session_log.Header.Run {
+    return .{ .temperature = sampling.temperature, .top_k = sampling.top_k, .top_p = sampling.top_p, .min_p = sampling.min_p, .speculative = speculative, .draft_length = draft_length };
 }
 
 /// The context windows Ctrl-W cycles and `/model` offers, up to the build's ceiling.
@@ -2337,7 +2475,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", alloc) catch try alloc.dupeSentinel(u8, ".", 0);
     defer alloc.free(cwd);
     const start_effort = open.profile().nearestEffort(settings.think);
-    var log = try newSessionLog(alloc, io, root_dir, cwd, open.model_path, open.digest, start_effort, settings.ctx_size);
+    var log = try newSessionLog(alloc, io, root_dir, cwd, open.model_path, open.digest, start_effort, settings.ctx_size, runOf(open.profile().samplingOptions(start_effort, settings.sampling), settings.speculative, settings.draft_length));
     defer log.deinit();
 
     var term = try terminal.Terminal.init(io, out);
@@ -2374,7 +2512,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     // is awaited before either is torn down.
     var ahead: ahead_mod.Ahead = .init(alloc, io);
     defer ahead.deinit();
-    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ };
+    const scratch = try tools.scratchRoots(alloc, io, environ);
+    defer tools.freeScratch(alloc, scratch);
+    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch };
     // The web tools exist only when the configuration opts in (`agent.web`).
     var web_service: ?web.Service = if (settings.web_url) |url| .init(alloc, io, url, web.user_agent) else null;
     defer if (web_service) |*service| service.deinit();
@@ -2407,13 +2547,15 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     const override: ?[]u8 = if (system_prompt_file) |path| try engine.readPrompt(alloc, io, null, path) else null;
     defer if (override) |text| alloc.free(text);
     var date: [20]u8 = undefined;
-    agent = try loop.Agent.init(alloc, io, workspace, completer.model(), ui.events(), loop.budget_default, .{
+    agent = try loop.Agent.init(alloc, io, workspace, completer.model(), ui.events(), settings.max_steps, .{
         .root = cwd,
         .date = model.rfc3339(&date, std.Io.Timestamp.now(io, .real).toSeconds())[0..10],
         .instructions = instructions,
         .override = override,
+        .platform = loop.system_prompt.platform_rule,
     });
     defer agent.deinit();
+    agent.continue_hint = std.fmt.comptimePrint(" · Enter continues with {d} more, or type to steer", .{continue_steps});
     try bind(&ui, &open, &sampler, modelLabel(settings, &open.eng), settings.think);
     if (instructions) |ins| {
         const m = completer.model();
@@ -2523,7 +2665,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             }
             if (ui.new_session) {
                 ui.new_session = false;
-                var fresh = newSessionLog(alloc, io, root_dir, cwd, open.model_path, open.digest, ui.effort, open.eng.model.session().capacity) catch null;
+                var fresh = newSessionLog(alloc, io, root_dir, cwd, open.model_path, open.digest, ui.effort, open.eng.model.session().capacity, runOf(ui.profile.samplingOptions(ui.effort, ui.overrides), ui.eng.model.drafter() != null, ui.draft_length)) catch null;
                 if (fresh) |*value| {
                     log.deinit();
                     log = value.*;
@@ -2553,7 +2695,22 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             }
             if (!ui.submit) continue;
             ui.submit = false;
-            if (ed.isEmpty()) continue;
+            if (ed.isEmpty()) {
+                if (ui.continuable and ui.agent.canProceed()) continueTurn(&ui, &sampler) catch |err| {
+                    ui.agent.abortTurn();
+                    ui.eng.model.reset();
+                    ui.tokens_seen.reset();
+                    ui.context_hold = null;
+                    ui.completer.reset(.failure);
+                    interrupt.clear();
+                    ui.status = @errorName(err);
+                    var note: [96]u8 = undefined;
+                    ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s}", .{@errorName(err)}) catch "  — failed" }) catch {};
+                    ui.emit(.{ .turn_end = .{ .stop = .failure } }) catch {};
+                };
+                continue;
+            }
+            ui.continuable = false;
             if (!std.unicode.utf8ValidateSlice(ed.text())) {
                 ui.status = "invalid UTF-8 input";
                 continue;
@@ -2674,4 +2831,5 @@ test {
     _ = ahead_mod;
     _ = clip_mod;
     _ = record_entry;
+    _ = peek;
 }

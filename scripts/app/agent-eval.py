@@ -504,14 +504,24 @@ def parse(events_text: str, session_path: Path, run: Run, walls=()) -> Run:
     return run
 
 
-BEHAVIOURS = ("regex_grep", "pytest", "reread", "cd")
+BEHAVIOURS = ("regex_grep", "pytest", "reread", "cd", "bash_read", "bash_write", "file_tools")
+
+# A bash command that reads a file the file tools would read: `cat`, `head`,
+# `tail`, `sed -n`, `nl`, `less` with an argument, not in a pipeline's tail.
+BASH_READ = re.compile(r"(^|[;&]\s*)(cat|head|tail|nl|less|more)\s+(-\S+\s+)*[\w./][\w./-]*|(^|[;&]\s*)sed\s+-n\s")
+# A bash command that writes a file: a heredoc or redirect into one, an
+# in-place edit, or a script that opens one to write.
+BASH_WRITE = re.compile(
+    r"cat\s*>|<<\s*['\"]?\w+['\"]?\s*>|>\s*[\w./-]+\.(py|md|txt|json|js|ts|html|css|zig|sh|toml|yaml|yml)\b|sed\s+-i|perl\s+-p?i|open\([^)]*['\"][wa]['\"]|write_text\("
+)
 COMPACTION = ("dropped", "elided", "clipped", "replayed_prompt")
 
 
 def behaviours(session_path: Path) -> dict:
     """Habits worth counting per run, read from the session: a regex handed to
     the literal grep, a guessed test runner, a file re-read right after its
-    own edit, and a `cd` before a command."""
+    own edit, a `cd` before a command, bash reading or writing a file the
+    file tools would have handled, and the calls to those file tools."""
     counts = dict.fromkeys(BEHAVIOURS, 0)
     if not session_path.exists():
         return counts
@@ -537,6 +547,12 @@ def behaviours(session_path: Path) -> dict:
                     counts["pytest"] += 1
                 if cmd.lstrip().startswith("cd "):
                     counts["cd"] += 1
+                if BASH_WRITE.search(cmd):
+                    counts["bash_write"] += 1
+                elif BASH_READ.search(cmd):
+                    counts["bash_read"] += 1
+            if name in ("read_file", "write_file", "edit_file", "grep", "glob"):
+                counts["file_tools"] += 1
             if name in ("edit_file", "write_file"):
                 last_edit = a.get("path")
             elif name == "read_file":
@@ -710,7 +726,7 @@ def aggregate(records: list) -> dict:
         "reasoning_p50": percentile(reasoning, 0.5),
         "reasoning_p90": percentile(reasoning, 0.9),
         "reasoning_max": max(reasoning, default=0),
-        **{b: sum(r["behaviours"][b] for r in records) for b in BEHAVIOURS},
+        **{b: sum(r["behaviours"].get(b, 0) for r in records) for b in BEHAVIOURS},
     }
 
 

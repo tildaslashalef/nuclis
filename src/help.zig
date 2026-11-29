@@ -409,6 +409,7 @@ fn agent(p: *Page) !void {
     try row(p, "--think <effort>", "off, low, medium, high, xhigh; default low");
     try row(p, "--thinking-budget <n>", "reasoning cap at low (x2 medium ... x4 xhigh, at");
     try more(p, "most max-tokens - 2048); 0 none; entry's, else 2048");
+    try row(p, "--max-steps <n>", "steps a turn may take; default 32, print mode 16");
     try row(p, "--system-prompt <path>", "the file's text replaces the built prompt");
     try more(p, "sections (for tuning); AGENTS.md still follows");
     try row(p, "--image-max-tokens <n>", "most tokens a dropped image becomes: auto (the");
@@ -1247,7 +1248,7 @@ test "every page is self-contained, has the standard sections, and fits 80 colum
                 return error.TestUnexpectedResult;
             }
         }
-        try testing.expect(count > 8 and count <= 90);
+        try testing.expect(count > 8 and count <= 96);
         try testing.expect(std.mem.endsWith(u8, text, "\n\n"));
     }
 }

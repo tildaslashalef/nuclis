@@ -95,7 +95,7 @@ pub const Options = struct {
 
 /// The flags `generate`, `bench`, `agent`, and `tokenize` read with a value;
 /// which command accepts which is decided where the value is read.
-const value_flags = [_][]const u8{ "--accept", "--audio", "--backend", "--capture", "--ctx-size", "--draft", "--draft-length", "--draft-max-depth", "--draft-p-min", "--draft-chain-min", "--image", "--image-max-tokens", "--kv", "--logits", "--max-tokens", "--min-p", "--prefix-cache", "--presence-penalty", "--prompt", "--prompt-file", "--prompt-profile", "--prompt-tokens", "--repeat", "--repetition-penalty", "--seed", "--speculative", "--temperature", "--think", "--thinking-budget", "--top-k", "--top-p", "--trace-dir", "--verify-rows", "--warmup" };
+const value_flags = [_][]const u8{ "--accept", "--audio", "--backend", "--capture", "--ctx-size", "--draft", "--draft-length", "--draft-max-depth", "--draft-p-min", "--draft-chain-min", "--image", "--image-max-tokens", "--kv", "--logits", "--max-tokens", "--min-p", "--prefix-cache", "--presence-penalty", "--prompt", "--prompt-file", "--prompt-profile", "--prompt-tokens", "--repeat", "--repetition-penalty", "--seed", "--speculative", "--temperature", "--think", "--thinking-budget", "--max-steps", "--top-k", "--top-p", "--trace-dir", "--verify-rows", "--warmup" };
 
 fn isValueFlag(flag: []const u8) bool {
     for (value_flags) |known| if (std.mem.eql(u8, flag, known)) return true;
@@ -489,6 +489,11 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
                 const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
                 if (n > config.max_output_tokens) return error.InvalidNumber;
                 f.thinking_budget = n;
+            } else if (command == .agent and std.mem.eql(u8, flag, "--max-steps")) {
+                if (f.max_steps != null) return error.DuplicateOption;
+                const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                if (n == 0 or n > config.max_steps) return error.InvalidNumber;
+                f.max_steps = n;
             } else if ((command == .generate or command == .agent) and std.mem.eql(u8, flag, "--image-max-tokens")) {
                 if (f.image_max_tokens != null) return error.DuplicateOption;
                 const cap = config.ImageMaxTokens.parse(value) orelse return error.InvalidNumber;
@@ -1459,6 +1464,9 @@ test "agent parses sampling and effort flags without a prompt" {
     try std.testing.expectEqual(config.ImageMaxTokens.auto, (try parseArgs(&.{ "agent", "--image-max-tokens", "auto" })).flags.image_max_tokens.?);
     try std.testing.expectEqual(@as(?usize, 0), (try parseArgs(&.{ "agent", "--thinking-budget", "0" })).flags.thinking_budget);
     try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "agent", "--thinking-budget", "99999" }));
+    try std.testing.expectEqual(@as(?usize, 64), (try parseArgs(&.{ "agent", "--max-steps", "64" })).flags.max_steps);
+    try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "agent", "--max-steps", "0" }));
+    try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "agent", "--max-steps", "129" }));
     try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "generate", "--prompt", "a", "--image-max-tokens", "0" }));
     try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "generate", "--prompt", "a", "--image-max-tokens", "4097" }));
     try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "generate", "--prompt", "a", "--image-max-tokens", "most" }));

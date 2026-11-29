@@ -14,15 +14,19 @@ pub const ToolCall = @import("profiles/root.zig").ToolCall;
 pub const Event = union(enum) {
     thinking: []const u8,
     answer: []const u8,
-    /// Bytes of a call body collected so far, sent as it grows: a long call
-    /// streams nothing else, and a consumer can show it is being written.
-    tool_progress: usize,
+    /// A call body collected so far, sent as it grows: a long call streams
+    /// nothing else, and a consumer can show what is being written.
+    tool_progress: ToolProgress,
     tool_call: ToolCall,
     /// A call dropped unrun: the completion stopped inside it, or its body
     /// did not parse. It is neither an action nor answer text.
     tool_cut: ToolCut,
     stop: engine.Outcome,
 };
+
+/// The body of a call still being written. `body` borrows until the sink's
+/// `send` returns; it is the profile's native syntax, not yet a call.
+pub const ToolProgress = struct { bytes: usize, body: []const u8 = "" };
 
 /// Why a call was dropped, and enough of it to say so. Slices borrow until
 /// the sink's `send` returns, except `hint`, which is static.

@@ -137,14 +137,14 @@ it are [agent.md](agent.md).
   step again against the step budget; Ctrl-C in that window still
   cancels the turn. Alt-Enter *queues* the
   text for after the turn; a queued message is not in the transcript
-  until it is sent. Print mode has no steering.
+  until it is sent; a message with an attachment waits in the editor for the turn's end. Print mode has no steering.
 - The input box is framed; the frame's colour is the reasoning effort and
   its top edge carries the spinner while a turn runs.
 - **Commands.** A line is a command only when it starts with `/` and its
   first word is ASCII letters (`/usr/bin/env` stays a prompt). A command is
   an *action* (no argument, acts now; an argument is a usage error) or a
   *chooser* (no argument opens its picker; the choice typed as the argument
-  skips it). The commands are `/model [name]`, `/resume [id]`, `/compact [focus]`, `/clear`,
+  skips it). The commands are `/model [name]`, `/resume [id]`, `/compact [focus]`, `/steps [n]` (steps a turn may take), `/clear`,
   and `/help`, plus `!`/`!!`; a retired command (`/new`, `/think`, `/ctx`,
   `/list`, `/delete`, `/save`, `/image`) answers with where its job went.
   A command typed during a turn waits for the turn's end instead of
@@ -195,9 +195,9 @@ it are [agent.md](agent.md).
   its start: the prefill (`reading the prompt… 3s`, `reading results…
   1.2k/2.3k · 18s`, or `re-reading the conversation (the effort
   changed)…` when the step replays, by `Replay.Cause`), reasoning
-  (`thinking… 6s (Tab to unfold)`), and a call being written (`writing a
-  tool call… 1.4 KB`).
-- A tool call is a dot and `Name(argument)`, the dot coloured by state
+  (`thinking… 6s (Tab to unfold)`), and a call being written, peeked from the streaming native text (`peek.zig`): `writing Write(index.html) · 3.2 KB · 87 lines · 41s`, the argument's last four lines under it.
+- At the step budget, Enter on an empty input continues the same turn with 16 more steps and no message added.
+- A tool call is a dot and `Name(argument)` (a script: its first line, `(+N lines)` on the detail row), the dot coloured by state
   (running pulses; settled well, failed, or a write), with the tool's
   one-sentence result under it; a failed call shows its message, bounded.
   A running call counts its seconds after its row (`● Bash(sleep 20) ·
@@ -236,7 +236,7 @@ it are [agent.md](agent.md).
   one: the settings from the right (model, backend, cache precision, the switch, effort), then
   the measurements from the right (the replay, `tg`, `pp`, `in/out`); only the state cell and
   `ctx` are cut at the column when even they do not fit. The replay outlasts the settings
-  because it is news of the last turn and they are not. Context use is `ctx used/ceiling`: the
+  because it is news of the last turn and they are not. Context use is `ctx used/ceiling share` (`ctx 2.3k/13.3k 17%`, marked from 80 %): the
   tokens the session holds against the prompt's ceiling, the window less the step's reserve
   (`ctx 7694/13312` at 16K, `low`, and a 1,024 budget), so the bar fills where compaction
   starts; `/model`'s note for the model in use names the window, the ceiling, and the reserve.
@@ -388,7 +388,7 @@ The requirements every tool meets are [spec.md § 7.6](../spec.md#76-tools).
 | `web_fetch` | offered as `web_search`; one `http`/`https` URL (≤ 2,048 bytes) of an HTML page or a PDF, fetched by the service, which refuses non-public addresses; its Markdown text a page at a time, sized from the result budget (5,632 code points at 16K and 13,139 at 32K with the default budget, at most 16,000), the range noted with the `offset` that continues it; or, with `question` (≤ 400 bytes, not with `offset`), only the parts that answer it, a few thousand characters; a page behind a bot challenge named as such; 30 s; Ctrl-C cancels |
 | `web_context` | offered as `web_search` when the service's health lists `/v1/context`, probed once at startup; one query and optional `freshness`; passages from at most 8 pages, a 2,048-token budget, each source's title, URL, and date above its passages, at most 12,000 characters, or the page size when smaller, cut at a source boundary; 25 s; Ctrl-C cancels |
 
-The web tools are off by default: without `agent.web` the model is shown
+A `bash` command that authors a workspace file's text (`bash.authoredWrite`: a heredoc into it, `echo`/`printf` into it, `sed -i`, a script opening it to write) is not run: its result names `edit_file` and `write_file`, which show the user the change. Output saved to a file, `/tmp`, and anything after a `cd` run as asked. The web tools are off by default: without `agent.web` the model is shown
 the six tools and the same system prompt, byte for byte. Searches and
 contexts are metered upstream, so a turn makes at most six uncached ones;
 past that the call answers that the budget is spent. The service and

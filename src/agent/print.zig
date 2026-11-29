@@ -97,7 +97,8 @@ pub fn run(
     var eng = try engine.Engine.open(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft);
     defer eng.deinit();
     const profile = eng.profile orelse return error.UnsupportedPromptTemplate;
-    try sampler.setOptions(profile.samplingOptions(settings.think, settings.sampling));
+    const sampling = profile.samplingOptions(settings.think, settings.sampling);
+    try sampler.setOptions(sampling);
     interrupt.install();
 
     const logits = try alloc.alloc(f32, eng.vocab.tokens.len);
@@ -126,6 +127,14 @@ pub fn run(
         .model_path = model_path,
         .effort = @tagName(settings.think),
         .ctx_size = capacity,
+        .run = .{
+            .temperature = sampling.temperature,
+            .top_k = sampling.top_k,
+            .top_p = sampling.top_p,
+            .min_p = sampling.min_p,
+            .speculative = settings.speculative,
+            .draft_length = settings.draft_length,
+        },
     });
     defer log.deinit();
 
@@ -153,7 +162,9 @@ pub fn run(
         .reserve = .{ .step = config.answer_reserve },
     };
     defer completer.deinit();
-    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ };
+    const scratch = try tools.scratchRoots(alloc, io, environ);
+    defer tools.freeScratch(alloc, scratch);
+    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch };
     // The web tools exist only when the configuration opts in (`agent.web`).
     var web_service: ?web.Service = if (settings.web_url) |url| .init(alloc, io, url, web.user_agent) else null;
     defer if (web_service) |*service| service.deinit();
@@ -166,7 +177,7 @@ pub fn run(
     defer if (instructions) |*ins| ins.deinit(alloc);
     const override: ?[]u8 = if (options.system_prompt) |path| try engine.readPrompt(alloc, io, null, path) else null;
     defer if (override) |text| alloc.free(text);
-    var agent = try loop.Agent.init(alloc, io, workspace, completer.model(), turn.events(), loop.budget_default, .{ .root = cwd, .date = now[0..10], .instructions = instructions, .override = override });
+    var agent = try loop.Agent.init(alloc, io, workspace, completer.model(), turn.events(), settings.max_steps_flag orelse config.print_max_steps, .{ .root = cwd, .date = now[0..10], .instructions = instructions, .override = override, .platform = loop.system_prompt.platform_rule });
     defer agent.deinit();
     _ = completer.prime(agent.system, agent.tool_defs) catch |err| {
         if (err == error.ContextFull) {

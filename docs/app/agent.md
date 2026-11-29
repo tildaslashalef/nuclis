@@ -18,7 +18,7 @@ instead of (or before) an answer, and the host has to execute it and hand the
 result back before the model can continue. `src/agent/loop.zig` is that loop:
 render the history, complete one step, parse the response for calls, execute
 every call in order, append the results, and repeat — until a response carries
-no calls, a step budget is spent (16), or the step is cancelled. A step that
+no calls, a step budget is spent (`agent.max_steps`), or the step is cancelled. A step that
 was cancelled is *not* appended to the history: the model never saw its end,
 so it is display-only.
 
@@ -129,7 +129,8 @@ The bounds are host constants, never the model's; the tools' rows
 | draft length | 15 | inference/src/engine.zig `max_draft_length` |
 | prefill chunk (tokens) | 256 | inference/src/engine.zig `prefill_chunk` |
 | config file (bytes) | 65,536 | src/config.zig `max_file_bytes` |
-| agent steps per turn | 16 | src/agent/loop.zig `budget_default` |
+| agent steps per turn (`agent.max_steps`) | 32 | src/config.zig `default_max_steps` |
+| agent steps per turn, most | 128 | src/config.zig `max_steps` |
 | agent turns per session | 256 | src/agent/loop.zig `max_turns` |
 | agent instructions file (bytes) | 8,192 | src/agent/system_prompt.zig `max_instructions_bytes` |
 | read_file lines per call | 2,000 | src/agent/tools/read_file.zig `max_lines` |

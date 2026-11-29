@@ -19,7 +19,7 @@ const status = @import("../tui/status.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { clear, compact, resume_session, model, help, shell };
+pub const Kind = enum { clear, compact, resume_session, model, steps, help, shell };
 
 pub const Form = enum { action, chooser };
 
@@ -38,6 +38,7 @@ pub const table = [_]Spec{
     .{ .kind = .model, .name = "model", .form = .chooser, .argument = "[name]", .summary = "switch the model; its effort and context window", .keys = "Ctrl-T effort, Ctrl-W context" },
     .{ .kind = .resume_session, .name = "resume", .form = .chooser, .argument = "[id]", .summary = "continue a saved session (Ctrl-D in the list deletes one)" },
     .{ .kind = .compact, .name = "compact", .form = .chooser, .argument = "[focus]", .summary = "replace the conversation with a hand-off summary, to continue with room" },
+    .{ .kind = .steps, .name = "steps", .form = .chooser, .argument = "[n]", .summary = "show or set the model steps one turn may take (1..128)" },
     .{ .kind = .clear, .name = "clear", .summary = "drop the conversation; the old session stays resumable", .keys = "Ctrl-N" },
     .{ .kind = .help, .name = "help", .summary = "keys and commands" },
 };
@@ -70,6 +71,8 @@ pub const Command = union(enum) {
     resume_session: ?[]const u8,
     /// A model name (or a fuzzy query for one), or null to pick it.
     model: ?[]const u8,
+    /// The new step budget as typed, or null to show the current one.
+    steps: ?[]const u8,
     help,
     shell: Shell,
 };
@@ -114,6 +117,7 @@ pub fn parse(line: []const u8) ?Result {
                 .help => .help,
                 .resume_session => .{ .resume_session = argument },
                 .model => .{ .model = argument },
+                .steps => .{ .steps = argument },
                 .shell => unreachable, // never in the table
             },
         };

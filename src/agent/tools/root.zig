@@ -37,8 +37,13 @@ pub const Tick = struct {
 pub const Workspace = struct {
     io: std.Io,
     dir: std.Io.Dir,
-    /// Canonical, absolute. No requested path may resolve outside it.
+    /// Canonical, absolute. No requested path may resolve outside it, or
+    /// outside `scratch`.
     root: []const u8,
+    /// Canonical directories outside the workspace the file tools may also
+    /// read and write: the system's temp directories (`scratchRoots`), where
+    /// models put throwaway files. Empty in tests unless a test sets it.
+    scratch: []const []const u8 = &.{},
     /// The parent environment, for tools that start a child. Null in tests and
     /// in a caller that has none; `bash` then runs with a fixed PATH.
     environ: ?*const std.process.Environ.Map = null,
@@ -50,6 +55,16 @@ pub const Workspace = struct {
     /// The page a web fetch asks for (`web.tools.pageChars`); the loop sets
     /// it from its result budget, so a page fits the result it becomes.
     web_page_chars: u32 = web.tools.max_page_chars,
+
+    /// Whether a canonical path is the workspace's or a scratch directory's.
+    fn allowed(self: Workspace, abs: []const u8) bool {
+        return allowedIn(self.root, self.scratch, abs);
+    }
+
+    /// Whether a canonical path is the workspace root or beneath it.
+    pub fn inRoot(self: Workspace, abs: []const u8) bool {
+        return within(self.root, abs);
+    }
 
     /// Which web tools are offered: none without a service, `web_context`
     /// too when the service's probe found it.
@@ -63,7 +78,7 @@ pub const Workspace = struct {
     pub fn resolve(self: Workspace, alloc: Allocator, path: []const u8) ![:0]u8 {
         const abs = try self.dir.realPathFileAlloc(self.io, path, alloc);
         errdefer alloc.free(abs);
-        if (!within(self.root, abs)) return error.OutsideWorkspace;
+        if (!self.allowed(abs)) return error.OutsideWorkspace;
         return abs;
     }
 
@@ -77,7 +92,7 @@ pub const Workspace = struct {
     /// is created here. The caller owns `abs`.
     pub fn resolveTarget(self: Workspace, alloc: Allocator, path: []const u8) !ResolvedTarget {
         if (self.dir.realPathFileAlloc(self.io, path, alloc)) |abs| {
-            if (!within(self.root, abs)) {
+            if (!self.allowed(abs)) {
                 alloc.free(abs);
                 return error.OutsideWorkspace;
             }
@@ -107,7 +122,7 @@ pub const Workspace = struct {
             ancestor = std.fs.path.dirname(ancestor) orelse ".";
         };
         defer alloc.free(ancestor_abs);
-        if (!within(self.root, ancestor_abs)) return error.OutsideWorkspace;
+        if (!self.allowed(ancestor_abs)) return error.OutsideWorkspace;
 
         const parts = try alloc.alloc([]const u8, missing.items.len + 2);
         defer alloc.free(parts);
@@ -176,9 +191,51 @@ fn plainName(name: []const u8) bool {
     return name.len != 0 and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
 }
 
+fn allowedIn(root: []const u8, scratch: []const []const u8, abs: []const u8) bool {
+    if (within(root, abs)) return true;
+    for (scratch) |dir| if (within(dir, abs)) return true;
+    return false;
+}
+
+/// The canonical temp directories the file tools may use beside the
+/// workspace: `/tmp` and `$TMPDIR`, each once, those that exist. Owned;
+/// `freeScratch` releases it.
+pub fn scratchRoots(alloc: Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer freeScratch(alloc, out.items);
+    const candidates = [_]?[]const u8{ "/tmp", if (environ) |env| env.get("TMPDIR") else null };
+    for (candidates) |candidate| {
+        const path = candidate orelse continue;
+        if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
+        const real = std.Io.Dir.cwd().realPathFileAlloc(io, path, alloc) catch continue;
+        // Owned without its sentinel, so `freeScratch` frees what it holds.
+        const abs = alloc.dupe(u8, real) catch |err| {
+            alloc.free(real);
+            return err;
+        };
+        alloc.free(real);
+        var seen = false;
+        for (out.items) |dir| seen = seen or std.mem.eql(u8, dir, abs);
+        // A temp directory that is `/` or holds the user's home is no scratch.
+        const home = if (environ) |env| env.get("HOME") else null;
+        const holds_home = if (home) |h| within(abs, h) else false;
+        if (seen or abs.len <= 1 or holds_home) {
+            alloc.free(abs);
+            continue;
+        }
+        try out.append(alloc, abs);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+pub fn freeScratch(alloc: Allocator, roots: []const []const u8) void {
+    for (roots) |dir| alloc.free(dir);
+    alloc.free(roots);
+}
+
 /// Whether `abs` is `root` itself or a path beneath it. `abs` and `root` are
 /// both canonical, so a prefix comparison plus a separator is exact.
-fn within(root: []const u8, abs: []const u8) bool {
+pub fn within(root: []const u8, abs: []const u8) bool {
     if (!std.mem.startsWith(u8, abs, root)) return false;
     return abs.len == root.len or abs[root.len] == std.fs.path.sep;
 }
@@ -368,6 +425,21 @@ pub fn describe(alloc: Allocator, name: []const u8, arguments: []const u8) !Desc
     defer parsed.deinit();
     if (parsed.value != .object) return .{ .summary = try alloc.print("{s}({s})", .{ tool.display, arguments }) };
     const subject = parsed.value.object.get(tool.subject) orelse return .{ .summary = try alloc.print("{s}()", .{tool.display}) };
+    // A script or a heredoc is named by its first line and its length: the
+    // body flattened onto one row is unreadable, and Ctrl-O shows the output.
+    if (subject == .string) if (std.mem.indexOfScalar(u8, std.mem.trimEnd(u8, subject.string, "\n"), '\n')) |nl| {
+        const text = std.mem.trimEnd(u8, subject.string, "\n");
+        const first = std.mem.trimEnd(u8, text[0..nl], " \t\r");
+        const more = std.mem.count(u8, text[nl..], "\n");
+        var clean: std.Io.Writer.Allocating = .init(alloc);
+        defer clean.deinit();
+        try writeDisplayValue(&clean.writer, .{ .string = first });
+        const shown = try tui.view.fit(alloc, clean.written(), max_argument_cells);
+        const summary = try alloc.print("{s}({s}…)", .{ tool.display, shown });
+        errdefer alloc.free(summary);
+        const detail = try alloc.print("{s}{s} (+{d} line{s})", .{ tool.detail_prefix orelse "", clean.written(), more, if (more == 1) "" else "s" });
+        return .{ .summary = summary, .detail = detail };
+    };
 
     var full: std.Io.Writer.Allocating = .init(alloc);
     defer full.deinit();
@@ -469,10 +541,11 @@ test "describe humanizes a call: Name(argument), a long argument cut and repeate
     try std.testing.expectEqualStrings("Bash(ls -la)", bash_line.summary);
     try std.testing.expect(bash_line.detail == null);
 
-    // A multi-line command stays on one display row.
-    var multiline = try describe(alloc, "bash", "{\"command\":\"echo a\\necho b\"}");
+    // A multi-line command is its first line and how many follow.
+    var multiline = try describe(alloc, "bash", "{\"command\":\"cat > a.txt <<'EOF'\\none\\ntwo\\nEOF\\n\"}");
     defer multiline.deinit(alloc);
-    try std.testing.expectEqualStrings("Bash(echo a echo b)", multiline.summary);
+    try std.testing.expectEqualStrings("Bash(cat > a.txt <<'EOF'…)", multiline.summary);
+    try std.testing.expectEqualStrings("$ cat > a.txt <<'EOF' (+3 lines)", multiline.detail.?);
 
     // A long command is cut on the row and given in full underneath.
     var long = try describe(alloc, "bash", "{\"command\":\"cd /Users/alef/Code/playground && python3 -m pytest tests/test_shapes.py -v 2>/dev/null || python3 -m unittest\"}");
@@ -510,6 +583,40 @@ test "resolve accepts inside the workspace and refuses escapes" {
     try std.testing.expect(std.mem.endsWith(u8, inside, "inside.txt"));
 
     try std.testing.expectError(error.OutsideWorkspace, workspace.resolve(std.testing.allocator, "/"));
+}
+
+test "a scratch directory is reachable beside the workspace, and nothing else is" {
+    const alloc = std.testing.allocator;
+    var inside = std.testing.tmpDir(.{});
+    defer inside.cleanup();
+    var scratch = std.testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    const root = try inside.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const scratch_path = try scratch.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(scratch_path);
+    const other_path = try other.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(other_path);
+    const workspace: Workspace = .{ .io = std.testing.io, .dir = inside.dir, .root = root, .scratch = &.{scratch_path} };
+
+    const new_file = try std.fs.path.join(alloc, &.{ scratch_path, "notes", "a.txt" });
+    defer alloc.free(new_file);
+    const target = try workspace.resolveTarget(alloc, new_file);
+    defer alloc.free(target.abs);
+    try std.testing.expect(!target.exists);
+    const elsewhere = try std.fs.path.join(alloc, &.{ other_path, "a.txt" });
+    defer alloc.free(elsewhere);
+    try std.testing.expectError(error.OutsideWorkspace, workspace.resolveTarget(alloc, elsewhere));
+    try std.testing.expectError(error.OutsideWorkspace, workspace.resolve(alloc, other_path));
+}
+
+test "the scratch roots are canonical, absolute, and listed once" {
+    const alloc = std.testing.allocator;
+    const roots = try scratchRoots(alloc, std.testing.io, null);
+    defer freeScratch(alloc, roots);
+    for (roots) |dir| try std.testing.expect(std.fs.path.isAbsolute(dir) and dir.len > 1);
 }
 
 test "resolve refuses dot-dot, absolute paths, and a symlink out of the tree" {

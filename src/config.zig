@@ -222,6 +222,11 @@ pub const Config = struct {
         /// before the engine closes the reasoning itself; 0 for no cap. The
         /// other efforts are uncapped.
         thinking_budget: usize = default_thinking_budget,
+        /// Model steps one interactive turn may take before it stops and
+        /// offers to continue, 1..`max_steps`. `--print` keeps
+        /// `print_max_steps` unless `--max-steps` says otherwise, so
+        /// unattended runs and the task list stay comparable.
+        max_steps: usize = default_max_steps,
         /// Offer `web_search` and `web_fetch`, and `web_context` when the
         /// service answers it, served by `web.url`. Off by default: the
         /// tools and their guidelines are absent until set.
@@ -303,6 +308,13 @@ pub const Config = struct {
 /// cut Gemma's longer steps and failed tasks on it, 4,096 cut no more and
 /// cost compaction (docs/benchmarks/record/agent.md § The thinking budget).
 pub const default_thinking_budget: usize = 2048;
+
+/// `agent.max_steps`' default for an interactive turn, and the host ceiling
+/// any setting, flag, or `/steps` is held to.
+pub const default_max_steps: usize = 32;
+pub const max_steps: usize = 128;
+/// The step budget of a `--print` turn unless `--max-steps` sets one.
+pub const print_max_steps: usize = 16;
 
 /// One registry entry: where a model lives and what it overrides for that
 /// model only. `path` (relative to `<root>/models` unless absolute) or
@@ -742,6 +754,10 @@ fn validate(cfg: *const Config, diag: *Diagnostic) !void {
     if (cfg.generation.draft_max_depth) |n| try validateDepth(n, "generation.draft_max_depth", diag);
     if (cfg.generation.image_max_tokens.count()) |n| try validateRange(n, "generation.image_max_tokens", max_image_tokens, diag);
     try validateBudget(cfg.agent.thinking_budget, "agent.thinking_budget", diag);
+    if (cfg.agent.max_steps == 0 or cfg.agent.max_steps > max_steps) {
+        diag.set("agent.max_steps must be 1..{d} (found {d})", .{ max_steps, cfg.agent.max_steps });
+        return error.InvalidConfigValue;
+    }
     try validateSampling(cfg.generation.sampling, "generation.sampling", diag);
     try validateWeb(cfg, diag);
     try validateRange(cfg.serve.transcription_bytes, "serve.transcription_bytes", max_transcription_bytes, diag);
@@ -819,6 +835,8 @@ pub const Flags = struct {
     image_max_tokens: ?ImageMaxTokens = null,
     /// `--thinking-budget`, the agent's only.
     thinking_budget: ?usize = null,
+    /// `--max-steps`, the agent's only.
+    max_steps: ?usize = null,
     /// `--prompt-profile`: see `ModelEntry.profile`.
     prompt_profile: ?Profile = null,
     sampling: Overrides = .{},
@@ -872,6 +890,10 @@ pub const Resolved = struct {
     instructions: []const u8,
     /// `agent.thinking_budget`; `thinkingBudget` applies it to an effort.
     thinking_budget: usize,
+    /// `agent.max_steps` or `--max-steps`: an interactive turn's step budget.
+    /// `--print` reads `max_steps_flag` instead.
+    max_steps: usize,
+    max_steps_flag: ?usize,
     /// The agent's token cache budgets.
     cache: Config.Cache,
     /// The search service the agent's web tools use; null unless
@@ -1008,6 +1030,8 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         .theme = cfg.agent.theme,
         .instructions = cfg.agent.instructions,
         .thinking_budget = flags.thinking_budget orelse e.agent.thinking_budget orelse cfg.agent.thinking_budget,
+        .max_steps = flags.max_steps orelse cfg.agent.max_steps,
+        .max_steps_flag = flags.max_steps,
         .cache = cfg.cache,
         .web_url = if (cfg.agent.web) cfg.web.url else null,
         .config_file = if (loaded.found) loaded.path else null,
@@ -1029,6 +1053,7 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
     if (e.agent.fold_thinking != null) o[comptime leafIndex(Config, "agent.fold_thinking")] = .model;
     const cap = comptime leafIndex(Config, "agent.thinking_budget");
     if (flags.thinking_budget != null) o[cap] = .flag else if (e.agent.thinking_budget != null) o[cap] = .model;
+    if (flags.max_steps != null) o[comptime leafIndex(Config, "agent.max_steps")] = .flag;
     if (choice != null) {
         o[comptime leafIndex(Config, "generation.speculative")] = .model;
         o[comptime leafIndex(Config, "generation.draft_length")] = .model;
@@ -1536,7 +1561,7 @@ pub const Effective = struct {
     engine: struct { model: []const u8, backend: Backend, ctx_size: usize, kv_precision: KvPrecision },
     /// `draft_max_depth` is the resolved cap, 0 when drafting has none.
     generation: struct { max_tokens: usize, think: Effort, speculative: bool, draft_length: usize, draft_max_depth: usize, image_max_tokens: ImageMaxTokens, sampling: inference.sampling.Options },
-    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, thinking_budget: usize, web: bool },
+    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, thinking_budget: usize, max_steps: usize, web: bool },
     decide: Config.Decide,
     embed: Config.Embed,
     speech: Config.Speech,
@@ -1557,7 +1582,7 @@ pub const Effective = struct {
             .profile = gen.profile,
             .engine = .{ .model = gen.model, .backend = gen.backend, .ctx_size = gen.ctx_size, .kv_precision = gen.kv_precision },
             .generation = .{ .max_tokens = gen.max_tokens, .think = gen.think, .speculative = gen.speculative, .draft_length = gen.draft_length, .draft_max_depth = gen.draft_max_depth orelse 0, .image_max_tokens = gen.image_max_tokens, .sampling = gen.samplingOptions() },
-            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .thinking_budget = agent.thinking_budget, .web = loaded.config.agent.web },
+            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .web = loaded.config.agent.web },
             .decide = loaded.config.decide,
             .embed = loaded.config.embed,
             .speech = loaded.config.speech,

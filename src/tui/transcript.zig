@@ -307,7 +307,12 @@ pub const Transcript = struct {
                     try self.blocks.append(self.alloc, .{ .notice = try self.alloc.print("  {s}", .{a.label}) });
                 }
             },
-            .notice => |text| try self.blocks.append(self.alloc, .{ .notice = try self.alloc.dupe(u8, text) }),
+            .notice => |text| {
+                // The calls above a notice are counted above it, so a budget
+                // stop reads after what the turn did.
+                try self.summarizeOps();
+                try self.blocks.append(self.alloc, .{ .notice = try self.alloc.dupe(u8, text) });
+            },
             .info => |text| try self.blocks.append(self.alloc, .{ .info = try self.alloc.dupe(u8, text) }),
             .thinking_delta => |text| {
                 try self.summarizeOps();
@@ -384,9 +389,48 @@ pub const Transcript = struct {
                 // said "cut" have scrolled away, so the warning goes under it.
                 var note: [192]u8 = undefined;
                 if (end.stats.partialNote(&note)) |text| try self.blocks.append(self.alloc, .{ .notice = try self.alloc.dupe(u8, text) });
+                if (try self.turnSummary(end.stats)) |text| {
+                    errdefer self.alloc.free(text);
+                    try self.blocks.append(self.alloc, .{ .notice = text });
+                }
                 try self.blocks.append(self.alloc, .{ .turn_end = .{ .stop = end.stop } });
             },
         }
+    }
+
+    /// The dim row under a turn of several steps: what it took and what it
+    /// changed (`— 9 steps · 1m 52s · 2 files changed: index.html, app.js`),
+    /// the files from the turn's diffs. Owned; null for a one-step turn.
+    fn turnSummary(self: *Transcript, stats: event_mod.TurnStats) !?[]u8 {
+        if (stats.steps < 2) return null;
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        errdefer out.deinit();
+        const w = &out.writer;
+        try w.print("  — {d} steps · ", .{stats.steps});
+        const whole: u64 = @intFromFloat(@max(0, @round(stats.wall_seconds)));
+        if (whole >= 60) try w.print("{d}m {d}s", .{ whole / 60, whole % 60 }) else try w.print("{d}s", .{whole});
+        var paths: [64][]const u8 = undefined;
+        var count: usize = 0;
+        for (self.blocks.items) |block| if (block == .diff) {
+            const path = block.diff.path;
+            const seen = for (paths[0..count]) |p| {
+                if (std.mem.eql(u8, p, path)) break true;
+            } else false;
+            if (!seen and count < paths.len) {
+                paths[count] = path;
+                count += 1;
+            }
+        };
+        if (count > 0) {
+            try w.print(" · {d} file{s} changed: ", .{ count, if (count == 1) "" else "s" });
+            const shown = @min(count, 4);
+            for (paths[0..shown], 0..) |p, i| {
+                if (i > 0) try w.writeAll(", ");
+                try view.safe(w, std.fs.path.basename(p));
+            }
+            if (count > shown) try w.print(" (+{d})", .{count - shown});
+        }
+        return try out.toOwnedSlice();
     }
 
     /// Writes the `ops` row for the calls made since the last one, if any.
@@ -1855,4 +1899,30 @@ test "the tally counts a call by its result: web calls as searches and pages, a 
     const alone = try texts(a, try tr.takeClosed(a, options));
     try testing.expect(std.mem.indexOf(u8, alone, "1 call failed\n") != null);
     try testing.expect(std.mem.indexOf(u8, alone, "fetched") == null);
+}
+
+test "a turn of several steps ends with what it took and the files it changed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = transcript();
+    defer tr.deinit();
+    const options: Render = .{ .width = 100, .th = .{ .kind = .plain } };
+    const rows = [_]diff.Row{.{ .new_line = 1, .kind = .add, .text = "x" }};
+    try tr.apply(.{ .user = "build it" });
+    try tr.apply(.{ .diff = .{ .path = "src/index.html", .rows = &rows } });
+    try tr.apply(.{ .diff = .{ .path = "src/app.js", .rows = &rows } });
+    try tr.apply(.{ .diff = .{ .path = "src/index.html", .rows = &rows } });
+    try tr.apply(.{ .answer_delta = "Done." });
+    try tr.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 9, .wall_seconds = 112.4 } } });
+    const s = try texts(a, try tr.takeClosed(a, options));
+    try testing.expect(std.mem.indexOf(u8, s, "— 9 steps · 1m 52s · 2 files changed: index.html, app.js") != null);
+
+    var one = transcript();
+    defer one.deinit();
+    try one.apply(.{ .user = "hi" });
+    try one.apply(.{ .answer_delta = "Hello." });
+    try one.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 1, .wall_seconds = 3 } } });
+    const quiet = try texts(a, try one.takeClosed(a, options));
+    try testing.expect(std.mem.indexOf(u8, quiet, "steps") == null);
 }

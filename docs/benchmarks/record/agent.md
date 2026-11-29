@@ -4,6 +4,35 @@
 The dated record behind [the agent concepts](../../app/agent.md): the
 measurements behind the web tools and the token cache.
 
+### Inkling 2 Mini and the file tools (2026-11-29)
+
+**Method.** `make agent-eval` (18 tasks, `--print`, seeds 1 and 2) on
+Inkling 2 Mini, M4 Pro, Metal: `ink-base` is `main` before this work,
+`ink-cand2` adds the tool descriptions, the guidelines, and the refusal of
+bash commands that author a workspace file, `ink-final` is the branch tip
+(the refusal judged per segment, chat questions without tools). The habit
+counters are calls: `bash_read` a bash call that reads a file (`cat`,
+`head`, `sed -n`…), `bash_write` one that writes one (each refused from
+`ink-cand2` on), `file_tools` the calls to `read_file`, `grep`, `glob`,
+`write_file`, `edit_file`.
+
+| metric | ink-base | ink-cand2 | ink-final |
+| --- | ---: | ---: | ---: |
+| runs passed | 34/36 | 34/36 | 34/36 |
+| steps | 5.00 | 5.56 | 5.58 |
+| errors (refusals) | 0 | 16 | 13 |
+| model seconds | 30.4 | 34.9 | 33.1 |
+| bash_read | 37 | 32 | 27 |
+| bash_write | 17 | 16 | 12 |
+| file_tools | 56 | 85 | 89 |
+
+**Reading it.** Every refused write was followed by the file tool that
+does it (`edit_file` or `write_file`, never a second shell route), so the
+user sees a diff; the price is about half a step a run. `manysteps` fails
+in `ink-base` and passes once in `ink-final`: Inkling batches its reads
+into one shell call and ends under the calls the task asks for. The one
+`big` failure in `ink-final` took 7 steps where the check allows 6.
+
 ### Agent long tasks (2026-11-20)
 
 **Question.** Can the agent build a small app in the 64K window, over

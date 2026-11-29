@@ -19,7 +19,7 @@ const ignore = @import("ignore.zig");
 pub const tool: root.Tool = .{
     .name = "grep",
     .description = "Search workspace files for a literal, case-sensitive string. `path` narrows it to a directory, a file, or a glob (`src/**/*.py`); `context` adds up to 5 lines around each match. Output is grouped by file: the path, then `line: text` (context `line- text`); at most 50 matches, the total stated. Files .gitignore excludes are skipped.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"context\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Literal text, not a regular expression.\"},\"path\":{\"type\":\"string\",\"description\":\"A directory, a file, or a glob to search in; the whole workspace when absent.\"},\"context\":{\"type\":\"integer\",\"description\":\"Lines around each match, up to 5.\"}},\"required\":[\"pattern\"]}",
     .label = "Searching",
     .display = "Grep",
     .subject = "pattern",
@@ -87,6 +87,8 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
             else => return root.fail(alloc, "grep: {s}: {s}", .{ scope, @errorName(err) }),
         };
         defer alloc.free(abs);
+        // `resolve` also admits the temp directories, which grep does not walk.
+        if (!workspace.inRoot(abs)) return root.fail(alloc, "grep: {s} is outside the workspace; grep searches the workspace only", .{scope});
         const rel = if (abs.len == workspace.root.len) "" else abs[workspace.root.len + 1 ..];
         const stat = workspace.dir.statFile(workspace.io, abs, .{}) catch |err|
             return root.fail(alloc, "grep: {s}: {s}", .{ scope, @errorName(err) });
@@ -385,6 +387,24 @@ test "grep narrows to a directory, a file, or a glob, and adds merged context" {
         try testing.expect(escaped.is_error);
         try testing.expect(std.mem.indexOf(u8, escaped.text, "outside the workspace") != null);
     }
+}
+
+test "grep refuses a temp-directory path the file tools may use" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    const scratch = try other.dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(scratch);
+    var ws = fixture.ws;
+    ws.scratch = &.{scratch};
+    const args = try std.fmt.allocPrint(alloc, "{{\"pattern\":\"x\",\"path\":\"{s}\"}}", .{scratch});
+    defer alloc.free(args);
+    var result = try run(ws, alloc, args);
+    defer result.deinit(alloc);
+    try testing.expect(result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.text, "searches the workspace only") != null);
 }
 
 test "grep stops at its file bound and says so" {

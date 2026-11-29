@@ -50,8 +50,9 @@ const Allocator = std.mem.Allocator;
 const Profile = inference.profiles;
 const Event = tui.event.Event;
 
-/// Model completions allowed in one turn before the loop stops. A host
-/// constant, never model-supplied (docs/spec.md § The loop).
+/// Model completions allowed in one turn before the loop stops, unless the
+/// driver passes its own (`agent.max_steps`, `--max-steps`). A host bound,
+/// never model-supplied (docs/spec.md § The loop).
 pub const budget_default: usize = 16;
 /// Consecutive steps of only dropped calls that end the turn: the model was
 /// told once why its call failed and wrote another that failed too.
@@ -273,8 +274,16 @@ pub const Agent = struct {
     result_budget: usize = resultBudget(8192),
     next_id: u32 = 1,
     /// Model completions completed in the turn in progress; the status bar
-    /// shows it against `budget`. Reset at the start of every turn.
+    /// shows it against `turn_budget`. Reset at the start of every turn.
     steps_done: usize = 0,
+    /// The turn in progress's budget: `budget`, raised by `proceed`.
+    turn_budget: usize = 0,
+    /// `steps_done` when the current run began: 0 for a turn, the steps
+    /// already taken for a continuation, whose summary counts its own.
+    run_from: usize = 0,
+    /// The notice a budget stop shows after "step budget reached": the
+    /// driver's way to continue (the TUI's Enter), empty for none.
+    continue_hint: []const u8 = "",
     max_turns: usize = max_turns,
     /// Where the turn in progress begins in `history`; only earlier items may
     /// be dropped by compaction.
@@ -654,6 +663,8 @@ pub const Agent = struct {
         self.turn_clipped = 0;
         self.turn_cuts = .{};
 
+        self.turn_budget = self.budget;
+        self.run_from = 0;
         self.in_turn = true;
         try self.handOffIfNearFull();
         const stop = try self.steps();
@@ -662,11 +673,55 @@ pub const Agent = struct {
         return stop;
     }
 
+    /// Continues the turn that stopped at its step budget with `extra` more
+    /// steps, adding no message: its last tool results are the next step's
+    /// input. The turn's aggregates carry on, so its end row covers both
+    /// parts. `error.NothingToContinue` when the conversation does not end
+    /// in tool results (a new turn, a resume, or a cleared session).
+    pub fn proceed(self: *Agent, extra: usize) !Stop {
+        if (!self.canProceed()) return error.NothingToContinue;
+        // The last results may say the budget is nearly spent; say it grew.
+        const last = &self.history.items[self.history.items.len - 1];
+        const grown = try std.fmt.allocPrint(self.alloc, "{s}\n[host: the user gave this turn {d} more steps: carry on with the work in progress]", .{ last.content, extra });
+        self.alloc.free(last.content);
+        last.content = grown;
+        self.clearReads();
+        if (self.workspace.web) |service| service.beginTurn();
+        self.turn_budget = self.steps_done + extra;
+        self.run_from = self.steps_done;
+        self.turn_started = std.Io.Clock.awake.now(self.io);
+        self.in_turn = true;
+        try self.handOffIfNearFull();
+        const stop = try self.steps();
+        try self.emitTurnEnd(stop);
+        self.in_turn = false;
+        return stop;
+    }
+
+    /// Whether `proceed` has a turn to continue: the history ends in tool
+    /// results no model step has answered yet.
+    pub fn canProceed(self: *const Agent) bool {
+        const items = self.history.items;
+        return !self.in_turn and items.len > 0 and items[items.len - 1].role == .tool;
+    }
+
+    /// The host note a step's last result carries when the turn's budget is
+    /// nearly spent, so the model ends with a summary rather than at a wall.
+    /// `left` is the steps the turn still allows after this one.
+    pub fn budgetNote(left: usize) ?[]const u8 {
+        return switch (left) {
+            1 => "\n[host: one step left in this turn: answer now, without tool calls: what is done, what was checked, and what remains]",
+            2 => "\n[host: two steps left in this turn: finish or verify the change in progress, then summarize what is done and what remains]",
+            else => null,
+        };
+    }
+
     fn steps(self: *Agent) !Stop {
-        var completed: usize = 0;
+        var completed: usize = self.steps_done;
         while (true) {
-            if (completed >= self.budget) {
-                try self.events.send(self.events.context, .{ .notice = "  — step budget reached" });
+            if (completed >= self.turn_budget) {
+                var note: [256]u8 = undefined;
+                try self.events.send(self.events.context, .{ .notice = std.fmt.bufPrint(&note, "  — step budget reached ({d} steps){s}", .{ completed, self.continue_hint }) catch "  — step budget reached" });
                 return .budget;
             }
             const step_started = std.Io.Clock.awake.now(self.io);
@@ -764,7 +819,7 @@ pub const Agent = struct {
             } });
             try self.appendItem(.assistant, self.answer.written(), self.thinking.written(), calls, null, &.{});
             if (calls.len == 0) return .done;
-            try self.execute(calls);
+            try self.execute(calls, budgetNote(self.turn_budget -| completed));
             try self.deliverSteering();
             if (self.cut_streak >= max_cut_streak) {
                 try self.events.send(self.events.context, .{ .notice = "  — two steps in a row wrote only tool calls that did not parse; the turn stops" });
@@ -1191,7 +1246,10 @@ pub const Agent = struct {
     /// mutation), records it, and appends each result as a `.tool` history
     /// message. The results the model and the session read carry the unified
     /// diff for a mutation, so both see exactly what changed.
-    fn execute(self: *Agent, calls: []const Profile.ToolCall) !void {
+    /// Runs the step's calls in order. `note`, when set, is appended to the
+    /// last result the model reads (the budget's warning); the transcript
+    /// shows the result without it.
+    fn execute(self: *Agent, calls: []const Profile.ToolCall, note: ?[]const u8) !void {
         for (calls, 0..) |call, index| {
             const id = call.id;
             // A cancel between calls answers the rest without running them:
@@ -1206,7 +1264,12 @@ pub const Agent = struct {
             try self.events.send(self.events.context, .{ .tool_call = .{ .id = id, .name = call.name, .summary = described.summary, .detail = described.detail } });
 
             const started = std.Io.Clock.awake.now(self.io);
-            var result = if (self.cutMessage(index)) |message| try tools.fail(self.alloc, "{s}", .{message}) else try self.runTool(call);
+            var result = if (self.cutMessage(index)) |message|
+                try tools.fail(self.alloc, "{s}", .{message})
+            else if (try self.shellWriteRefusal(call)) |refusal|
+                refusal
+            else
+                try self.runTool(call);
             defer result.deinit(self.alloc);
             // A failed edit means the model's picture of the file is wrong:
             // its next read must be the text, not a pointer to an earlier one.
@@ -1282,6 +1345,13 @@ pub const Agent = struct {
                 .summary = summary,
                 .seconds = ran,
             } });
+            self.agg_tool_seconds += ran;
+            var noted: ?[]u8 = null;
+            defer if (noted) |bytes| self.alloc.free(bytes);
+            if (note) |text| if (index + 1 == calls.len) {
+                noted = try std.mem.concat(self.alloc, u8, &.{ model_text, text });
+                model_text = noted.?;
+            };
             try self.events.record(self.events.context, .{ .tool_result = .{
                 .call = id,
                 .name = call.name,
@@ -1292,9 +1362,23 @@ pub const Agent = struct {
                 .summary = summary,
                 .seconds = ran,
             } });
-            self.agg_tool_seconds += ran;
             try self.appendItem(.tool, model_text, "", &.{}, id, &.{});
         }
+    }
+
+    /// The answer to a `bash` call that would author a workspace file's
+    /// content through the shell (a heredoc, `echo` into a file, `sed -i`, a
+    /// script opening a file to write): nothing runs, and the result names
+    /// the file tools, which check the path and show the user the change.
+    /// Null for any other call, a program's output saved to a file, and a
+    /// write under a scratch directory.
+    fn shellWriteRefusal(self: *Agent, call: Profile.ToolCall) !?tools.Result {
+        if (!std.mem.eql(u8, call.name, "bash")) return null;
+        const parsed = std.json.parseFromSlice(struct { command: []const u8 }, self.alloc, call.arguments, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        const target = tools.bash.authoredWrite(parsed.value.command, self.workspace.root) orelse return null;
+        const named = if (target.len == 0) "a workspace file" else target;
+        return try tools.fail(self.alloc, "bash: not run: this command writes {s} through the shell. Use edit_file to change a file (old_string copied from it, new_string; several changes as edits) and write_file to create one: they check the path and show the user the change. A scratch file under /tmp may still be written with bash.", .{named});
     }
 
     /// The typed result of a call the user cancelled before it ran.
@@ -1612,7 +1696,7 @@ pub const Agent = struct {
             else => {},
         }
         if (cut.hint.len > 0) try w.print(" {s}", .{cut.hint});
-        if (cut.bytes > large_call_bytes) try w.writeAll(" A call this large is fragile: write a big file in parts (write_file, then write_file with append: true).");
+        if (cut.bytes > large_call_bytes) try w.writeAll(" A call this large is fragile: split the file into smaller files (markup, style, script, modules), each its own write_file.");
         try w.writeAll(" Nothing ran.");
         var kept: CutCall = .{ .reason = cut.reason, .at = cut.at, .bytes = cut.bytes };
         errdefer kept.deinit(self.alloc);
@@ -1720,12 +1804,12 @@ pub const Agent = struct {
             },
             // The profile decoded a native call; the host assigns its
             // correlation id once the step completes.
-            .tool_progress => |bytes| {
+            .tool_progress => |p| {
                 if (self.thinking_open and !self.thinking_ended) try self.endThinking();
-                try self.events.send(self.events.context, .{ .call_progress = bytes });
+                try self.events.send(self.events.context, .{ .call_progress = .{ .bytes = p.bytes, .body = p.body } });
             },
             .tool_cut => |cut| {
-                try self.events.send(self.events.context, .{ .call_progress = 0 });
+                try self.events.send(self.events.context, .{ .call_progress = .{ .bytes = 0 } });
                 var note: [160]u8 = undefined;
                 const why: []const u8 = switch (cut.reason) {
                     .unclosed => "was cut off",
@@ -1769,6 +1853,7 @@ pub const Agent = struct {
                     .results_cut = self.turn_clipped,
                     .results_elided = self.turn_cuts.results,
                     .turns_dropped = self.turn_cuts.turns,
+                    .steps = self.steps_done - self.run_from,
                 },
             },
         });
@@ -2624,6 +2709,82 @@ test "the step budget stops a model that keeps calling" {
     try testing.expect(agent.turnAnswer() == null);
 }
 
+test "a turn stopped at its budget continues with more steps and no new message" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "a" });
+    var stub: Stub = .{
+        .answers = &.{ "", "", "", "Done." },
+        .calls = &.{ &.{read_a}, &.{read_a}, &.{read_a} },
+    };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), 2, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+    agent.continue_hint = " · Enter continues";
+
+    try testing.expectEqual(Stop.budget, try agent.turn("go", &.{}));
+    try testing.expectEqualStrings("  — step budget reached (2 steps) · Enter continues", capture.last_notice.items);
+    const users = agent.history.items.len;
+    try testing.expect(agent.canProceed());
+    try testing.expectEqual(Stop.done, try agent.proceed(2));
+    // The model is told the budget grew, past the earlier "one step left".
+    try testing.expect(std.mem.indexOf(u8, agent.history.items[users - 1].content, "gave this turn 2 more steps") != null);
+    try testing.expectEqual(@as(usize, 4), agent.steps_done);
+    try testing.expectEqual(@as(usize, 4), agent.turn_budget);
+    try testing.expectEqualStrings("Done.", agent.turnAnswer().?);
+    // Nothing but the two steps' own items joined the history.
+    var added_users: usize = 0;
+    for (agent.history.items[users..]) |item| added_users += @intFromBool(item.role == .user);
+    try testing.expectEqual(@as(usize, 0), added_users);
+    // An answered turn has nothing to continue.
+    try testing.expect(!agent.canProceed());
+    try testing.expectError(error.NothingToContinue, agent.proceed(2));
+}
+
+test "the last two steps of a budget warn the model in its results" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "a" });
+    var stub: Stub = .{
+        .answers = &.{ "", "", "", "Summary." },
+        .calls = &.{ &.{read_a}, &.{read_a}, &.{read_a} },
+    };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), 4, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+    try testing.expectEqual(Stop.done, try agent.turn("go", &.{}));
+    var notes: [3]bool = undefined;
+    var n: usize = 0;
+    for (agent.history.items) |item| if (item.role == .tool) {
+        notes[n] = std.mem.indexOf(u8, item.content, "[host: ") != null;
+        n += 1;
+    };
+    try testing.expectEqual(@as(usize, 3), n);
+    // Step 1 leaves three steps: no note. Steps 2 and 3 leave two and one.
+    try testing.expect(!notes[0] and notes[1] and notes[2]);
+    try testing.expect(std.mem.indexOf(u8, agent.history.items[agent.history.items.len - 2].content, "one step left") != null);
+}
+
+test "a bash heredoc into a workspace file is refused with the file tools named" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const heredoc: Profile.ToolCall = .{ .id = 0, .name = "bash", .arguments = "{\"command\":\"cat > made.txt <<'EOF'\\nhi\\nEOF\"}" };
+    var stub: Stub = .{ .answers = &.{ "", "ok" }, .calls = &.{&.{heredoc}} };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+    try testing.expectEqual(Stop.done, try agent.turn("make it", &.{}));
+    const told = capture.results.items[0];
+    try testing.expect(std.mem.indexOf(u8, told, "not run") != null and std.mem.indexOf(u8, told, "edit_file") != null);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
 test "the turn's answer is its final message, never an earlier turn's" {
     const alloc = testing.allocator;
     var fixture = try Fixture.init(alloc);
@@ -2830,7 +2991,7 @@ test "a dropped call is answered with why, and the turn goes on" {
     try testing.expectEqual(@as(usize, 1), capture.results.items.len);
     const told = capture.results.items[0];
     try testing.expect(std.mem.startsWith(u8, told, "write_file: the call (6000 bytes) did not parse: the output stopped before the call was closed. HINT"));
-    try testing.expect(std.mem.indexOf(u8, told, "write_file with append: true") != null);
+    try testing.expect(std.mem.indexOf(u8, told, "split the file into smaller files") != null);
     // The history carries the substitute call, never the dropped body.
     const step = agent.history.items[agent.history.items.len - 3];
     try testing.expectEqual(@as(usize, 1), step.tool_calls.len);
@@ -2956,7 +3117,7 @@ test "the tools block the profile renders is pinned to its measured size" {
     // The six tools' block in the pinned Qwen rendering, in bytes; its
     // measured sizes are in docs/benchmarks/record/agent.md. Pinned so a
     // tool description edit cannot grow the context silently.
-    try testing.expectEqual(@as(usize, 3788), with_tools.len - without.len);
+    try testing.expectEqual(@as(usize, 5148), with_tools.len - without.len);
 }
 
 test "every step that reasoned closes its own thinking block" {

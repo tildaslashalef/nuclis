@@ -171,6 +171,7 @@ pub const commands = [_]Command{
             .{ .name = "--system-prompt", .value = .file, .summary = "replace the built system prompt" },
             think,
             .{ .name = "--thinking-budget", .value = .number, .summary = "most reasoning tokens per step" },
+            .{ .name = "--max-steps", .value = .number, .summary = "most model steps per turn" },
             image_max_tokens,
         } ++ engine_flags) },
         .{ .name = "ls", .summary = "this workspace's saved sessions", .flags = &.{json} },

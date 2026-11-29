@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 pub const tool: root.Tool = .{
     .name = "edit_file",
     .description = "Replace unique text in a workspace file: `old_string` with `new_string` (empty deletes), or `edits`, up to 16 pairs applied in order, all or none. Tolerates trailing whitespace, CRLF, indentation; `line` picks among several matches. A miss shows the closest region.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"old_string\",\"new_string\"]}}},\"required\":[\"path\"]}",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file, relative to the workspace.\"},\"old_string\":{\"type\":\"string\",\"description\":\"A few lines copied from the file that occur once in it.\"},\"new_string\":{\"type\":\"string\",\"description\":\"What replaces them; empty deletes them.\"},\"line\":{\"type\":\"integer\",\"description\":\"A line number near the match, to pick one of several.\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"old_string\",\"new_string\"]}}},\"required\":[\"path\"]}",
     .label = "Editing",
     .display = "Edit",
     .subject = "path",
@@ -96,7 +96,7 @@ fn run(workspace: root.Workspace, alloc: Allocator, arguments: []const u8) Alloc
         null;
 
     const target = workspace.resolveTarget(alloc, path) catch |err| switch (err) {
-        error.OutsideWorkspace => return root.fail(alloc, "edit_file: {s} is outside the workspace", .{path}),
+        error.OutsideWorkspace => return root.fail(alloc, "edit_file: {s} is outside the workspace; nothing was changed. Only files in the workspace or under /tmp can be edited", .{path}),
         else => return root.fail(alloc, "edit_file: {s}: {s}", .{ path, @errorName(err) }),
     };
     defer alloc.free(target.abs);

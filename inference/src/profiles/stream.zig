@@ -85,8 +85,9 @@ fn isSpace(byte: u8) bool {
         else => false,
     };
 }
-/// A call body reports its size each time it grows past a multiple of this.
-pub const progress_step = 256;
+/// A call body is reported each time it grows past a multiple of this: often
+/// enough that a consumer can show the call being written as it streams.
+pub const progress_step = 64;
 
 pub const Markers = struct {
     open: u32,
@@ -282,7 +283,7 @@ pub const Decoder = struct {
         const before = self.tool_buf.items.len;
         try self.tool_buf.appendSlice(self.alloc, piece);
         const after = self.tool_buf.items.len;
-        if (before / progress_step != after / progress_step or (before == 0 and after != 0)) try sink.send(.{ .tool_progress = after });
+        if (before / progress_step != after / progress_step or (before == 0 and after != 0)) try sink.send(.{ .tool_progress = .{ .bytes = after, .body = self.tool_buf.items } });
     }
 
     /// `piece` is the decoded bytes of exactly `token`, not accumulated text.
@@ -807,8 +808,8 @@ const ToolSink = struct {
                 try self.name.writer.writeAll(call.name);
                 try self.arguments.writer.writeAll(call.arguments);
             },
-            .tool_progress => |bytes| {
-                self.progress = bytes;
+            .tool_progress => |p| {
+                self.progress = p.bytes;
                 self.progress_events += 1;
             },
             .tool_cut => |c| {
@@ -1049,8 +1050,8 @@ test "a growing call body reports its size; a stray close while answering is dro
     try d.feed(3, "<tool_call>", &r);
     const piece: [100]u8 = @splat('x');
     for (0..6) |_| try d.feed(11, &piece, &r);
-    // 100 bytes (the first piece), then 300 and 600 cross 256 and 512.
-    try std.testing.expectEqual(@as(usize, 3), r.progress_events);
+    // Every 100-byte piece crosses a multiple of 64.
+    try std.testing.expectEqual(@as(usize, 6), r.progress_events);
     try std.testing.expectEqual(@as(usize, 600), r.progress);
     try d.end(.{ .stop = .token_budget, .timing = .{} }, &r);
     try std.testing.expectEqualStrings("plan done", r.answer.written());

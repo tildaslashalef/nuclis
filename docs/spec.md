@@ -213,7 +213,7 @@ generation.*     max_tokens, think, speculative, draft_length,
                  draft_max_depth, image_max_tokens, sampling.{temperature,
                  top_k, top_p, min_p, presence_penalty, repetition_penalty}
 agent.*          think, fold_thinking, theme, instructions, thinking_budget,
-                 web
+                 max_steps, web
 decide.*         model
 embed.*          model
 speech.*         model, voice
@@ -437,12 +437,12 @@ nuclis deletes a session only when asked (`agent rm`).
 
 ### 7.5 The loop
 
-A turn is a loop of at most 16 steps: render the system block, the history,
+A turn is a loop of at most `agent.max_steps` steps (`--print` 16): render the system block, the history,
 and the tool definitions through the profile; stream the completion;
 execute each decoded call in order, validated against the registry; send
 the results back, or finish when the response holds no calls. A turn
 stops on cancellation, an unrecoverable failure, or the step budget, with
-its reason. Failures are results saying why (an unknown tool, bad
+its reason; its last two steps' results tell the model to wrap up, and Enter continues a stopped turn in the terminal. Failures are results saying why (an unknown tool, bad
 arguments, a timeout, a dropped call, a tool failure); two steps of only
 dropped calls, or a transport failure, end the turn. Only each turn's
 increment is prefilled; a result over an eighth of the window is cut; old
@@ -456,7 +456,7 @@ Six fixed tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`,
 `bash`) and, only when the configuration opts in, three web tools; their
 contracts are [app/agent-surface.md § Tools](app/agent-surface.md#tools).
 Every path is resolved under the workspace, the process's working
-directory, and a symlink escape is refused. Limits are host constants,
+directory (`read_file`, `write_file`, `edit_file`: also `/tmp` and `$TMPDIR`), and a symlink escape is refused; a `bash` command that authors a workspace file (a heredoc, `echo` into it, `sed -i`, a script opening it to write) is not run, and its result names the file tools; a program's output saved to a file runs. Limits are host constants,
 never model-supplied; truncation is always marked; exceeding a limit is a
 typed result. Without `agent.web` the model sees the six tools and the
 same system prompt, byte for byte. The host constants:
@@ -470,7 +470,8 @@ same system prompt, byte for byte. The host constants:
 | draft length | 15 | inference/src/engine.zig `max_draft_length` |
 | prefill chunk (tokens) | 256 | inference/src/engine.zig `prefill_chunk` |
 | config file (bytes) | 65,536 | src/config.zig `max_file_bytes` |
-| agent steps per turn | 16 | src/agent/loop.zig `budget_default` |
+| agent steps per turn (`agent.max_steps`) | 32 | src/config.zig `default_max_steps` |
+| agent steps per turn, most | 128 | src/config.zig `max_steps` |
 | agent turns per session | 256 | src/agent/loop.zig `max_turns` |
 | agent instructions file (bytes) | 8,192 | src/agent/system_prompt.zig `max_instructions_bytes` |
 | read_file lines per call | 2,000 | src/agent/tools/read_file.zig `max_lines` |

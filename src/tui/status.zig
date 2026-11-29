@@ -44,6 +44,14 @@ pub const Paint = struct {
 /// started, from the caller's clock.
 pub const Running = struct { name: []const u8, seconds: f64 };
 
+/// A call being written: the tool's display name (empty before the profile
+/// has named it) and the bytes written so far.
+pub const Writing = struct { name: []const u8, bytes: usize };
+
+/// The share of the context past which the bar marks its cell: compaction
+/// is near.
+pub const context_warn_percent = 80;
+
 pub const Status = struct {
     /// The word on the left: "ready", "prefill", "generating", or why a turn
     /// stopped.
@@ -76,6 +84,9 @@ pub const Status = struct {
     /// The tool call running now, if any: it takes the phase cell, since
     /// the last model phase says nothing while a command holds the turn.
     running: ?Running = null,
+    /// The tool call the model is writing, if any: the phase cell names it
+    /// and its size, since the decode count alone says nothing of what.
+    writing: ?Writing = null,
     /// Mean accepted drafts per verify batch, from the turn's engine timing;
     /// null on an ordinary run. Shown inside the `spec` cell while non-null.
     accepted_per_step: ?f64 = null,
@@ -113,6 +124,23 @@ pub const Status = struct {
         }
     }
 
+    /// `▤ ctx 2.3k/13.3k 17%`: how full the window is, the share marked
+    /// once compaction is near (`context_warn_percent`).
+    fn contextCell(self: Status, a: std.mem.Allocator, th: theme.Theme) ![]const u8 {
+        var cell: std.Io.Writer.Allocating = .init(a);
+        try cell.writer.print("{s} ctx {s}", .{ th.glyphs().context, th.paint(.accent) });
+        try writeCount(&cell.writer, self.context_used);
+        try cell.writer.writeByte('/');
+        try writeCount(&cell.writer, self.context_capacity);
+        try cell.writer.writeAll(theme.fg_default);
+        if (self.context_capacity > 0) {
+            const percent = self.context_used * 100 / self.context_capacity;
+            const warn = percent >= context_warn_percent;
+            try cell.writer.print(" {s}{d}%{s}", .{ if (warn) th.paint(.warning) else "", percent, if (warn) theme.fg_default else "" });
+        }
+        return cell.written();
+    }
+
     /// Seconds left in the prefill at the rate measured so far, or null
     /// before there is a measurement to extrapolate from.
     pub fn eta(self: Status, elapsed_seconds: f64) ?f64 {
@@ -143,20 +171,28 @@ pub const Status = struct {
         if (self.busy and self.running != null) {
             const tool = self.running.?;
             try head.writer.print(" {s} running {s} · {d:.0}s", .{ spin, try plain(a, tool.name), @floor(tool.seconds) });
+        } else if (self.busy and self.writing != null) {
+            const call = self.writing.?;
+            try head.writer.print(" {s} writing {s} · ", .{ spin, if (call.name.len > 0) try plain(a, call.name) else "a call" });
+            try writeBytes(&head.writer, call.bytes);
+            try head.writer.print(", {d:.0}s", .{options.elapsed_seconds});
         } else try head.writer.print(" {s} {s}", .{ spin, try plain(a, self.message) });
-        if (self.busy and self.running != null) {} else if (self.busy and self.phase == .prefill and self.target > 0 and self.position < self.target) {
+        if (self.busy and (self.running != null or self.writing != null)) {} else if (self.busy and self.phase == .prefill and self.target > 0 and self.position < self.target) {
             try head.writer.print(" {s}{d}/{d}{s}", .{ th.paint(.progress), self.position, self.target, theme.fg_default });
             if (self.eta(options.elapsed_seconds)) |seconds_left| try head.writer.print(" ~{d:.0}s", .{seconds_left});
         } else if (self.busy and self.phase == .decode) {
             try head.writer.print(" {s}{d}{s} out, {d:.0}s", .{ th.paint(.progress), self.generated, theme.fg_default, options.elapsed_seconds });
         }
-        if (self.busy and self.budget > 0)
-            try head.writer.print(" {s} step {d}/{d}", .{ gl.table_bar, self.step, self.budget });
+        // The last two steps of a budget are marked: the turn is about to stop.
+        if (self.busy and self.budget > 0) {
+            const late = self.step + 1 >= self.budget;
+            try head.writer.print(" {s} {s}step {d}/{d}{s}", .{ gl.table_bar, if (late) th.paint(.warning) else "", self.step, self.budget, if (late) theme.fg_default else "" });
+        }
         if (self.busy and self.steering > 0)
             try head.writer.print(" {s} steering ×{d}", .{ gl.table_bar, self.steering });
         var measures: std.ArrayList([]const u8) = .empty;
         try measures.append(a, head.written());
-        try measures.append(a, try a.print("{s} ctx {s}{d}/{d}{s}", .{ gl.context, th.paint(.accent), self.context_used, self.context_capacity, theme.fg_default }));
+        try measures.append(a, try self.contextCell(a, th));
         try measures.append(a, try a.print("{s} in {d} out {d}", .{ gl.tokens, self.prompt_tokens, self.generated }));
         try measures.append(a, try rateCell(a, gl.prefill, "pp", self.rates.prefill));
         try measures.append(a, try rateCell(a, gl.decode, "tg", self.rates.decode));
@@ -233,6 +269,12 @@ pub fn causePhrase(cause: []const u8) []const u8 {
     return cause;
 }
 
+/// A byte count for a narrow row: `812 B`, `3.2 KB`.
+pub fn writeBytes(w: *std.Io.Writer, n: usize) !void {
+    if (n < 1024) return w.print("{d} B", .{n});
+    try w.print("{d:.1} KB", .{@as(f64, @floatFromInt(n)) / 1024.0});
+}
+
 /// A token count for a narrow row: exact under a thousand, `2.3k` above.
 pub fn writeCount(w: *std.Io.Writer, n: usize) !void {
     if (n < 1000) return w.print("{d}", .{n});
@@ -291,7 +333,7 @@ test "an idle bar states the settings and no rate it did not measure" {
     const status: Status = .{ .context_used = 129, .context_capacity = 4096, .effort = "low" };
     const row = try painted(a, status, .{ .width = 100, .th = .{ .kind = .plain } });
     try testing.expect(std.mem.indexOf(u8, row, "◆ ready") != null);
-    try testing.expect(std.mem.indexOf(u8, row, "ctx 129/4096") != null);
+    try testing.expect(std.mem.indexOf(u8, row, "ctx 129/4.1k 3%") != null);
     try testing.expect(std.mem.indexOf(u8, row, "pp — t/s") != null);
     try testing.expect(std.mem.indexOf(u8, row, "tg — t/s") != null);
     try testing.expect(std.mem.indexOf(u8, row, "think low") != null);
@@ -309,7 +351,7 @@ test "the settings sit at the right edge, every one of them on a wide bar" {
     const row = try painted(a, status, .{ .width = 200, .th = .{ .kind = .plain } });
     try testing.expectEqual(@as(usize, 200), view.width(row));
     try testing.expect(std.mem.endsWith(u8, row, "✦ think low │ speculative on 4 │ kv f16 │ metal │ qwen3.8-27b "));
-    try testing.expect(std.mem.startsWith(u8, row, " ◆ ready │ ▤ ctx 934/29696 │ ⇅ in 0 out 0 │ ⇤ pp — t/s │ ⇥ tg — t/s"));
+    try testing.expect(std.mem.startsWith(u8, row, " ◆ ready │ ▤ ctx 934/29.7k 3% │ ⇅ in 0 out 0 │ ⇤ pp — t/s │ ⇥ tg — t/s"));
     // The gap between the groups is blank.
     const left_end = std.mem.lastIndexOf(u8, row, "t/s").? + 3;
     const right_start = std.mem.indexOf(u8, row, "✦").?;
@@ -327,25 +369,25 @@ test "a narrow bar drops settings from the right, then truncates the measurement
     const a = arena.allocator();
     const status: Status = .{ .context_used = 934, .context_capacity = 29696, .effort = "low", .speculative = true, .draft_length = 4, .kv = "f16", .backend = "metal", .model = "qwen3.8-27b" };
     // The measurements are 67 cells; the settings need 1 cell of gap and 1
-    // of margin: 120 holds up to the backend, 100 up to the switch, 80 the
+    // of margin: 123 holds up to the backend, 103 up to the switch, 83 the
     // effort alone.
-    const at120 = try painted(a, status, .{ .width = 120, .th = .{ .kind = .plain } });
+    const at120 = try painted(a, status, .{ .width = 123, .th = .{ .kind = .plain } });
     try testing.expect(std.mem.indexOf(u8, at120, "kv f16 │ metal") != null);
     try testing.expect(std.mem.indexOf(u8, at120, "qwen3.8-27b") == null);
-    const at100 = try painted(a, status, .{ .width = 100, .th = .{ .kind = .plain } });
+    const at100 = try painted(a, status, .{ .width = 103, .th = .{ .kind = .plain } });
     try testing.expect(std.mem.indexOf(u8, at100, "speculative on 4") != null);
     try testing.expect(std.mem.indexOf(u8, at100, "kv f16") == null);
-    const at80 = try painted(a, status, .{ .width = 80, .th = .{ .kind = .plain } });
+    const at80 = try painted(a, status, .{ .width = 83, .th = .{ .kind = .plain } });
     try testing.expect(std.mem.indexOf(u8, at80, "think low") != null);
     try testing.expect(std.mem.indexOf(u8, at80, "speculative") == null);
     // Then whole measurement cells from the right: `tg` (13 cells) goes at
-    // 60, `pp` and `in/out` at 40, and what stays is never cut.
-    const at60 = try painted(a, status, .{ .width = 60, .th = .{ .kind = .plain } });
+    // 63, `pp` and `in/out` at 40, and what stays is never cut.
+    const at60 = try painted(a, status, .{ .width = 63, .th = .{ .kind = .plain } });
     try testing.expect(std.mem.indexOf(u8, at60, "think") == null);
     try testing.expect(std.mem.indexOf(u8, at60, "⇤ pp — t/s ") != null);
     try testing.expect(std.mem.indexOf(u8, at60, "tg") == null);
     const at40 = try painted(a, status, .{ .width = 40, .th = .{ .kind = .plain } });
-    try testing.expectEqualStrings(" ◆ ready │ ▤ ctx 934/29696", std.mem.trimEnd(u8, at40, " "));
+    try testing.expectEqualStrings(" ◆ ready │ ▤ ctx 934/29.7k 3%", std.mem.trimEnd(u8, at40, " "));
     // Only the phase cell and `ctx` are ever truncated.
     const at20 = try painted(a, status, .{ .width = 20, .th = .{ .kind = .plain } });
     try testing.expect(std.mem.startsWith(u8, at20, " ◆ ready │ ▤ ctx"));
@@ -366,7 +408,7 @@ test "a busy bar at 80 columns drops a rate whole rather than cut it mid-word" {
     try testing.expect(std.mem.indexOf(u8, at80, "pp") == null and std.mem.indexOf(u8, at80, "tg") == null);
     try testing.expect(std.mem.indexOf(u8, at80, "think") == null);
     const at60 = try painted(a, status, .{ .width = 60, .th = .{ .kind = .plain }, .elapsed_seconds = 6 });
-    try testing.expectEqualStrings(" ⠋ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2310/13312", std.mem.trimEnd(u8, at60, " "));
+    try testing.expectEqualStrings(" ⠋ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%", std.mem.trimEnd(u8, at60, " "));
 }
 
 test "a replay keeps its cell over the settings, and drops before the rates" {
@@ -374,8 +416,8 @@ test "a replay keeps its cell over the settings, and drops before the rates" {
     defer arena.deinit();
     const a = arena.allocator();
     const status: Status = .{ .context_used = 4900, .context_capacity = 32768, .effort = "low", .speculative = true, .draft_length = 4, .kv = "f16", .backend = "metal", .model = "qwen3.8-27b", .replay = .{ .cause = "rewrite", .prefilled = 4900 } };
-    // At 160 the settings go first, from the right; the replay stays whole.
-    const at160 = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain } });
+    // At 164 the settings go first, from the right; the replay stays whole.
+    const at160 = try painted(a, status, .{ .width = 164, .th = .{ .kind = .plain } });
     try testing.expect(std.mem.indexOf(u8, at160, "│ re-read 4.9k tokens (an earlier message changed)") != null);
     try testing.expect(std.mem.indexOf(u8, at160, "qwen3.8-27b") == null);
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, at160, " "), "think low │ speculative on 4 │ kv f16"));
@@ -492,10 +534,10 @@ test "a running tool takes the phase cell, timed from its call" {
     const a = arena.allocator();
     var status: Status = .{ .busy = true, .message = "generating", .phase = .decode, .generated = 58, .step = 2, .budget = 25, .context_used = 2310, .context_capacity = 13312, .prompt_tokens = 2310 };
     const generating = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain }, .elapsed_seconds = 6 });
-    try testing.expect(std.mem.startsWith(u8, generating, " ⠋ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2310/13312"));
+    try testing.expect(std.mem.startsWith(u8, generating, " ⠋ generating 58 out, 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%"));
     status.running = .{ .name = "Bash", .seconds = 6.8 };
     const running = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain }, .elapsed_seconds = 31 });
-    try testing.expect(std.mem.startsWith(u8, running, " ⠋ running Bash · 6s │ step 2/25 │ ▤ ctx 2310/13312"));
+    try testing.expect(std.mem.startsWith(u8, running, " ⠋ running Bash · 6s │ step 2/25 │ ▤ ctx 2.3k/13.3k 17%"));
     try testing.expect(std.mem.indexOf(u8, running, "out, ") == null);
     // An idle bar never names a tool.
     status.busy = false;
@@ -519,4 +561,19 @@ test "the bar names a replay only from 1,024 re-read tokens, in plain words" {
     try testing.expect(std.mem.indexOf(u8, try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain } }), "re-read 1.0k tokens (an earlier message changed)") != null);
     status.replay = .{ .cause = "effort", .prefilled = replay_shown - 1 };
     try testing.expect(std.mem.indexOf(u8, try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain } }), "re-read") == null);
+}
+
+test "a call being written names its tool and size, and the budget's last steps are marked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var status: Status = .{ .busy = true, .message = "generating", .phase = .decode, .generated = 900, .step = 31, .budget = 32, .context_used = 50000, .context_capacity = 59392, .writing = .{ .name = "Write", .bytes = 3277 } };
+    const row = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain }, .elapsed_seconds = 41 });
+    try testing.expect(std.mem.startsWith(u8, row, " ⠋ writing Write · 3.2 KB, 41s │ step 31/32 │ ▤ ctx 50.0k/59.4k 84%"));
+    const colored = try painted(a, status, .{ .width = 160, .th = .{ .kind = .c16 } });
+    try testing.expect(std.mem.indexOf(u8, colored, "step 31/32") != null);
+    status.writing = null;
+    status.step = 3;
+    const early = try painted(a, status, .{ .width = 160, .th = .{ .kind = .plain } });
+    try testing.expect(std.mem.indexOf(u8, early, "generating 900 out") != null);
 }

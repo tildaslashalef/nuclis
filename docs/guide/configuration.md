@@ -70,6 +70,7 @@ holds its entry ([the registry](#naming-your-models-the-registry)):
     "theme": "gruvbox-dark",
     "instructions": "auto",
     "thinking_budget": 2048,
+    "max_steps": 32,
     "web": false
   },
   "decide": {
@@ -132,7 +133,7 @@ generation.*     max_tokens, think, speculative, draft_length,
                  draft_max_depth, image_max_tokens, sampling.{temperature,
                  top_k, top_p, min_p, presence_penalty, repetition_penalty}
 agent.*          think, fold_thinking, theme, instructions, thinking_budget,
-                 web
+                 max_steps, web
 decide.*         model
 embed.*          model
 speech.*         model, voice

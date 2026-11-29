@@ -26,8 +26,8 @@ const interrupt = @import("../../interrupt.zig");
 
 pub const tool: root.Tool = .{
     .name = "bash",
-    .description = "Run one shell command in the workspace. Combined stdout and stderr is bounded and the exit status is reported.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+    .description = "Run a shell command in the workspace and get its exit status and output (stdout and stderr together, bounded). For running things: tests, builds, git, scripts, and counting over files (wc, grep -c, sort | uniq -c). Not for workspace files: read_file reads one, grep and glob search, write_file creates one, edit_file changes one, and they show the user the change.",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The command line, run by /bin/sh from the workspace root.\"}},\"required\":[\"command\"]}",
     .label = "Running command",
     .display = "Bash",
     .subject = "command",
@@ -394,6 +394,187 @@ fn capture(alloc: std.mem.Allocator, reader: *std.Io.Reader) std.mem.Allocator.E
 
 // ----- tests -----
 
+/// The workspace file a command *authors* through the shell, where that is
+/// plain to see: `cat`/`tee` fed by a heredoc, `echo`/`printf` into a file,
+/// `sed -i`/`perl -pi`, or a script opening a file to write. "" when the file
+/// is not named; null for a program's output saved to a file, a write under
+/// `/tmp` or a variable, and anything after a `cd`. Every segment of every
+/// line is looked at, heredoc bodies only for scripts. A heuristic for the
+/// agent's file-tool rule, never a sandbox.
+pub fn authoredWrite(command: []const u8, workspace_root: []const u8) ?[]const u8 {
+    const scratch_named = std.mem.indexOf(u8, command, "/tmp") != null or std.mem.indexOf(u8, command, "TMPDIR") != null or
+        std.mem.indexOf(u8, command, "tempfile") != null or std.mem.indexOf(u8, command, "mktemp") != null;
+    var lines = std.mem.splitScalar(u8, command, '\n');
+    var delimiter: ?[]const u8 = null;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (delimiter) |word| {
+            if (std.mem.eql(u8, line, word)) {
+                delimiter = null;
+            } else if (opensForWrite(line)) |target| {
+                if (inWorkspace(target, workspace_root, scratch_named)) return target;
+            }
+            continue;
+        }
+        var segments: Segments = .{ .line = line };
+        while (segments.next()) |segment| {
+            const head = std.mem.trimStart(u8, segment, " \t(");
+            if (std.mem.startsWith(u8, head, "cd ")) return null;
+            const heredoc = heredocAt(segment);
+            if (heredoc) |at| delimiter = heredocWord(segment[at + 2 ..]);
+            if (inPlace(head)) |target| if (inWorkspace(target, workspace_root, scratch_named)) return target;
+            if (opensForWrite(segment)) |target| if (inWorkspace(target, workspace_root, scratch_named)) return target;
+            if (redirectTarget(segment)) |r| {
+                const authored = std.mem.startsWith(u8, head, "echo ") or std.mem.startsWith(u8, head, "printf ") or
+                    (heredoc != null and (std.mem.startsWith(u8, head, "cat") or std.mem.startsWith(u8, head, "tee")));
+                if (authored and inWorkspace(r.target, workspace_root, false)) return r.target;
+            }
+        }
+    }
+    return null;
+}
+
+/// A line's commands, split at `;`, `&&`, and `||` outside quotes; a
+/// pipeline stays one segment.
+const Segments = struct {
+    line: []const u8,
+    at: usize = 0,
+
+    fn next(self: *Segments) ?[]const u8 {
+        if (self.at >= self.line.len) return null;
+        const start = self.at;
+        var quote: u8 = 0;
+        var i = start;
+        while (i < self.line.len) : (i += 1) {
+            const c = self.line[i];
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                continue;
+            }
+            if (c == '\'' or c == '"') {
+                quote = c;
+                continue;
+            }
+            const pair = i + 1 < self.line.len and self.line[i + 1] == c and (c == '&' or c == '|');
+            if (c == ';' or pair) {
+                self.at = i + if (pair) @as(usize, 2) else 1;
+                return self.line[start..i];
+            }
+        }
+        self.at = self.line.len;
+        return self.line[start..];
+    }
+};
+
+/// Where a heredoc's `<<` stands in `segment` (not a `<<<` here-string).
+fn heredocAt(segment: []const u8) ?usize {
+    const at = std.mem.indexOf(u8, segment, "<<") orelse return null;
+    if (at + 2 < segment.len and segment[at + 2] == '<') return null;
+    return at;
+}
+
+/// Whether a write's target lands in the workspace: relative and not
+/// climbing out, or absolute beneath the root. An unnamed target counts
+/// unless the command names a temp directory.
+fn inWorkspace(target: []const u8, workspace_root: []const u8, scratch_named: bool) bool {
+    if (target.len == 0) return !scratch_named;
+    if (target[0] == '$' or target[0] == '~') return false;
+    if (std.fs.path.isAbsolute(target)) return root.within(workspace_root, target);
+    return !(std.mem.eql(u8, target, "..") or std.mem.startsWith(u8, target, "../"));
+}
+
+/// The file an in-place edit (`sed -i`, `perl -pi`) of the segment `head`
+/// changes: its last word, or "" when that is not a path.
+fn inPlace(head: []const u8) ?[]const u8 {
+    const sed = std.mem.startsWith(u8, head, "sed ") and std.mem.indexOf(u8, head, " -i") != null;
+    const perl = std.mem.startsWith(u8, head, "perl ") and (std.mem.indexOf(u8, head, " -pi") != null or std.mem.indexOf(u8, head, " -i") != null);
+    if (!sed and !perl) return null;
+    const trimmed = std.mem.trimEnd(u8, head, " \t|");
+    const space = std.mem.lastIndexOfScalar(u8, trimmed, ' ') orelse return "";
+    const word = std.mem.trim(u8, trimmed[space + 1 ..], "'\"");
+    return if (word.len == 0 or word[0] == '-' or std.mem.indexOfScalar(u8, word, '/') == null and std.mem.indexOfScalar(u8, word, '.') == null) "" else word;
+}
+
+/// The file a script line opens to write (`open(…, 'w')`, `.write_text(`):
+/// its literal path, or "" when the path is a variable.
+fn opensForWrite(line: []const u8) ?[]const u8 {
+    if (std.mem.indexOf(u8, line, ".write_text(")) |at| {
+        const path = std.mem.lastIndexOf(u8, line[0..at], "Path(") orelse return "";
+        return literal(line[path + "Path(".len ..]);
+    }
+    const at = std.mem.indexOf(u8, line, "open(") orelse return null;
+    const rest = line[at..];
+    const writes = std.mem.indexOf(u8, rest, "'w'") != null or std.mem.indexOf(u8, rest, "\"w\"") != null or
+        std.mem.indexOf(u8, rest, "'a'") != null or std.mem.indexOf(u8, rest, "\"a\"") != null;
+    if (!writes) return null;
+    return literal(rest["open(".len..]);
+}
+
+/// The quoted string `text` starts with, or "".
+fn literal(text: []const u8) []const u8 {
+    if (text.len == 0 or (text[0] != '\'' and text[0] != '"')) return "";
+    const close = std.mem.indexOfScalarPos(u8, text, 1, text[0]) orelse return "";
+    return text[1..close];
+}
+
+/// The word that ends a heredoc opened by `rest` (what follows `<<`).
+fn heredocWord(rest: []const u8) ?[]const u8 {
+    var r = rest;
+    if (r.len > 0 and r[0] == '-') r = r[1..];
+    r = std.mem.trimStart(u8, r, " \t");
+    if (r.len > 0 and (r[0] == '\'' or r[0] == '"')) r = r[1..];
+    var end: usize = 0;
+    while (end < r.len and (std.ascii.isAlphanumeric(r[end]) or r[end] == '_')) end += 1;
+    return if (end == 0) null else r[0..end];
+}
+
+/// The first file `line` redirects into or tees to, outside quotes, and
+/// where its operator stands.
+fn redirectTarget(line: []const u8) ?struct { target: []const u8, at: usize } {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            quote = c;
+            continue;
+        }
+        const tee = c == 't' and std.mem.startsWith(u8, line[i..], "tee ") and (i == 0 or line[i - 1] == ' ' or line[i - 1] == '|');
+        if (c != '>' and !tee) continue;
+        var j = i + 1;
+        if (tee) {
+            j = i + 4;
+            while (true) {
+                while (j < line.len and line[j] == ' ') j += 1;
+                if (j < line.len and line[j] == '-') {
+                    while (j < line.len and line[j] != ' ') j += 1;
+                } else break;
+            }
+        } else {
+            // `2>&1`, `>&2`, `&>`: a descriptor, not a file.
+            if (j < line.len and line[j] == '>') j += 1;
+            if (j < line.len and line[j] == '&') continue;
+        }
+        while (j < line.len and line[j] == ' ') j += 1;
+        var end = j;
+        if (end < line.len and (line[end] == '\'' or line[end] == '"')) {
+            const q = line[end];
+            j += 1;
+            end = std.mem.indexOfScalarPos(u8, line, j, q) orelse line.len;
+        } else {
+            while (end < line.len and line[end] != ' ' and line[end] != ';' and line[end] != '&' and line[end] != '|' and line[end] != ')') end += 1;
+        }
+        const target = line[j..end];
+        if (target.len == 0 or std.mem.startsWith(u8, target, "/dev/") or std.mem.endsWith(u8, target, ".log")) continue;
+        return .{ .target = target, .at = i };
+    }
+    return null;
+}
+
 const testing = std.testing;
 
 const Fixture = struct {
@@ -691,4 +872,38 @@ test "the tick can request cancellation mid-command" {
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "cancelled") != null);
     try testing.expect(elapsed_ns < 10 * std.time.ns_per_s);
+}
+
+test "an authored workspace write is seen; output, temp files, and reads are not" {
+    const ws = "/w/proj";
+    const seen = struct {
+        fn f(command: []const u8) ?[]const u8 {
+            return authoredWrite(command, ws);
+        }
+    }.f;
+    try testing.expectEqualStrings("index.html", seen("cat > index.html << 'EOF'\n<p>a > b</p>\nEOF").?);
+    try testing.expectEqualStrings("notes/ports.txt", seen("mkdir -p notes && printf '1, 2\\n' > notes/ports.txt").?);
+    try testing.expectEqualStrings("a b.md", seen("echo hi | tee -a \"a b.md\"").?);
+    try testing.expectEqualStrings("src/x.zig", seen("sed -i '' 's/a/b/' src/x.zig").?);
+    try testing.expectEqualStrings("", seen("python3 - <<'PY'\np='s.zig'\nopen(p,'w').write(s)\nPY").?);
+    try testing.expectEqualStrings("s.py", seen("python3 -c \"open('s.py','w').write('x')\"").?);
+    try testing.expectEqualStrings("/w/proj/a.txt", seen("echo x > /w/proj/a.txt").?);
+    // Every segment counts, not only the first redirect.
+    try testing.expectEqualStrings("src/a.py", seen("make > b.txt\ncat > src/a.py <<EOF\nx\nEOF").?);
+    try testing.expectEqualStrings("src/x", seen("sed -i s/a/b/ src/x; echo ok > /tmp/f").?);
+
+    try testing.expect(seen("ls -la >> out.txt 2>&1") == null);
+    try testing.expect(seen("python3 - <<'PY' > out.txt\nprint(1)\nPY") == null);
+    try testing.expect(seen("make test 2>&1 | tail -5") == null);
+    try testing.expect(seen("grep -rn \"sed -i\" scripts/") == null);
+    try testing.expect(seen("git log -S \"sed -i\"") == null);
+    try testing.expect(seen("grep -n 'a > b' x.txt") == null);
+    try testing.expect(seen("cat <<EOF\nwrite > here\nEOF") == null);
+    try testing.expect(seen("cat > /tmp/x.txt <<'EOF'\nx\nEOF") == null);
+    try testing.expect(seen("cat > \"$TMPDIR/n\" <<EOF\nx\nEOF") == null);
+    try testing.expect(seen("cd /tmp && cat > x.txt <<'EOF'\nx\nEOF") == null);
+    try testing.expect(seen("sed -i '' s/a/b/ /tmp/x") == null);
+    try testing.expect(seen("python3 -c \"open('/tmp/o','w')\"") == null);
+    try testing.expect(seen("echo x > /w/proj2/x") == null);
+    try testing.expect(seen("echo x > ../x") == null);
 }

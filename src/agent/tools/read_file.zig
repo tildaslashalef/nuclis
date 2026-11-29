@@ -13,7 +13,7 @@ const root = @import("root.zig");
 pub const tool: root.Tool = .{
     .name = "read_file",
     .description = "Read a UTF-8 text file in the workspace a page at a time: `offset` is a 1-based line, `count` the number of lines (default 120, at most 2000); a partial page ends with its range and where to continue. `outline: true` instead lists a markdown file's headings or a source file's definitions with their line numbers.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"outline\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file, relative to the workspace.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\"},\"count\":{\"type\":\"integer\",\"description\":\"Lines to read (default 120, at most 2000).\"},\"outline\":{\"type\":\"boolean\",\"description\":\"List the headings or definitions with their line numbers instead.\"}},\"required\":[\"path\"]}",
     .label = "Reading",
     .display = "Read",
     .subject = "path",
@@ -48,7 +48,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
         return root.fail(alloc, "read_file: no outline for {s} (markdown and Python, Zig, JS/TS, Go, Rust, C-family, shell sources have one); use grep to find its definitions", .{path}) else null;
 
     const abs = workspace.resolve(alloc, path) catch |err| switch (err) {
-        error.OutsideWorkspace => return root.fail(alloc, "read_file: {s} is outside the workspace", .{path}),
+        error.OutsideWorkspace => return root.fail(alloc, "read_file: {s} is outside the workspace and the temp directory, so it was not read; tell the user rather than working around it", .{path}),
         else => return root.fail(alloc, "read_file: {s}: {s}", .{ path, @errorName(err) }),
     };
     defer alloc.free(abs);

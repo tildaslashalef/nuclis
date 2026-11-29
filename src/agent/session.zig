@@ -59,8 +59,20 @@ pub const Header = struct {
     model: Model,
     effort: []const u8,
     ctx_size: usize,
+    /// The sampling and drafting the session started with, so a file read
+    /// later says whether its turns were greedy or sampled. Null in files
+    /// written before it was kept.
+    run: ?Run = null,
 
     pub const Model = struct { path: []const u8, sha256: ?[]const u8 = null };
+    pub const Run = struct {
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        min_p: f32,
+        speculative: bool,
+        draft_length: usize,
+    };
 
     /// Frees a header whose strings were allocated by `parseHeader`. The header
     /// `create` builds points into its own `storage`; that one must not be
@@ -293,6 +305,7 @@ pub fn create(alloc: Allocator, io: std.Io, dir: std.Io.Dir, options: Options) !
         },
         .effort = try keep(alloc, &storage, options.effort),
         .ctx_size = options.ctx_size,
+        .run = options.run,
     };
     const owned = try storage.toOwnedSlice(alloc);
     errdefer alloc.free(owned);
@@ -329,6 +342,7 @@ pub const Options = struct {
     model_sha256: ?[]const u8 = null,
     effort: []const u8,
     ctx_size: usize,
+    run: ?Header.Run = null,
 };
 
 fn keep(alloc: Allocator, storage: *std.ArrayList(u8), bytes: []const u8) ![]const u8 {
@@ -557,6 +571,40 @@ fn readHeader(a: Allocator, object: std.json.ObjectMap) !Header {
         },
         .effort = try a.dupe(u8, string(object.get("effort")) orelse "off"),
         .ctx_size = try cast(usize, integer(object.get("ctx_size")) orelse 0),
+        .run = readRun(object.get("run")),
+    };
+}
+
+/// The header's `run` object, or null when it is absent or malformed: it
+/// describes the session, and a resume needs none of it.
+fn readRun(value: ?std.json.Value) ?Header.Run {
+    const object = switch (value orelse return null) {
+        .object => |o| o,
+        else => return null,
+    };
+    const numeric = struct {
+        fn of(v: ?std.json.Value) ?f64 {
+            return switch (v orelse return null) {
+                .integer => |n| @floatFromInt(n),
+                .float => |f| f,
+                else => null,
+            };
+        }
+    }.of;
+    const speculative = switch (object.get("speculative") orelse return null) {
+        .bool => |b| b,
+        else => return null,
+    };
+    const top_k = numeric(object.get("top_k")) orelse return null;
+    const draft_length = numeric(object.get("draft_length")) orelse return null;
+    if (!(top_k >= 0 and top_k <= 1e6 and draft_length >= 0 and draft_length <= 1e3)) return null;
+    return .{
+        .temperature = @floatCast(numeric(object.get("temperature")) orelse return null),
+        .top_k = @intFromFloat(top_k),
+        .top_p = @floatCast(numeric(object.get("top_p")) orelse return null),
+        .min_p = @floatCast(numeric(object.get("min_p")) orelse return null),
+        .speculative = speculative,
+        .draft_length = @intFromFloat(draft_length),
     };
 }
 
@@ -1212,4 +1260,18 @@ test "a step's breakdown and a tool's time round-trip, and an older line loads w
     try testing.expectEqualStrings("", old.reuse);
     try testing.expectEqual(@as(f64, 0), old.run_seconds);
     try testing.expectEqual(@as(f64, 0), loaded.records[3].entry.tool_result.seconds);
+}
+
+test "the header keeps the run's sampling, and a file without it still reads" {
+    const alloc = testing.allocator;
+    const with_run = "{\"type\":\"session\",\"version\":1,\"id\":\"a\",\"time\":\"t\",\"cwd\":\"/w\",\"model\":{\"path\":\"/m\"},\"effort\":\"low\",\"ctx_size\":8,\"run\":{\"temperature\":0.6,\"top_k\":20,\"top_p\":0.95,\"min_p\":0,\"speculative\":true,\"draft_length\":3}}\n";
+    const header = try parseHeader(alloc, with_run);
+    defer header.deinit(alloc);
+    const run = header.run.?;
+    try testing.expectApproxEqAbs(@as(f32, 0.6), run.temperature, 1e-6);
+    try testing.expectEqual(@as(usize, 20), run.top_k);
+    try testing.expect(run.speculative and run.draft_length == 3);
+    const older = try parseHeader(alloc, "{\"type\":\"session\",\"version\":1,\"id\":\"a\",\"model\":{\"path\":\"/m\"},\"ctx_size\":8}\n");
+    defer older.deinit(alloc);
+    try testing.expect(older.run == null);
 }

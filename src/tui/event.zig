@@ -57,6 +57,8 @@ pub const TurnStats = struct {
     results_cut: usize = 0,
     results_elided: usize = 0,
     turns_dropped: usize = 0,
+    /// Model steps the turn took (its continuation's, after a budget stop).
+    steps: usize = 0,
 
     /// The dim row under an answer that rests on partial reads, written into
     /// `buf`; null when nothing was cut, elided, or dropped.
@@ -151,9 +153,11 @@ pub const Event = union(enum) {
     /// that draws inline images, the preview's escape sequence with the rows
     /// it occupies. The producer builds the sequence; the transcript places it.
     attachment: struct { label: []const u8, preview: ?Preview = null },
-    /// Bytes of a tool call the model is still writing, 0 once it closed or
-    /// was cut: a long call streams nothing else, so the region says so.
-    call_progress: usize,
+    /// A tool call the model is still writing (`bytes` 0 once it closed or
+    /// was cut): a long call streams nothing else, so the region shows it.
+    /// `body` is the profile's native text so far, borrowed until `send`
+    /// returns.
+    call_progress: struct { bytes: usize, body: []const u8 = "" },
     /// Dim system lines: a replay, dropped turns, a failure under a prompt.
     notice: []const u8,
     /// What a command *answered*, as opposed to what it remarked. `/help` is
@@ -185,9 +189,9 @@ pub const Event = union(enum) {
                 try s.objectField("seconds");
                 try s.write(seconds);
             },
-            .call_progress => |bytes| {
+            .call_progress => |p| {
                 try s.objectField("bytes");
-                try s.write(bytes);
+                try s.write(p.bytes);
             },
             .attachment => |a| {
                 try s.objectField("label");
@@ -280,7 +284,7 @@ test "every event kind has a JSON line, with its own fields beside the type" {
         .{ .diff = .{ .path = "p", .rows = &.{} } },                 .{ .status = .{ .phase = .decode } },
         .{ .turn_end = .{ .stop = .eos } },                          .{ .notice = "n" },
         .{ .attachment = .{ .label = "image #1: a.png" } },          .{ .info = "i" },
-        .{ .call_progress = 2048 },
+        .{ .call_progress = .{ .bytes = 2048 } },
     };
     for (kinds) |kind| {
         buffer.clearRetainingCapacity();
@@ -306,7 +310,7 @@ test "an event is a value: no allocation, and the payloads the turn needs" {
         .{ .notice = "older turns dropped from context to fit" },
         .{ .info = "keys and commands" },
         .{ .attachment = .{ .label = "image #1: shot.png" } },
-        .{ .call_progress = 2048 },
+        .{ .call_progress = .{ .bytes = 2048 } },
     };
     try std.testing.expectEqual(@typeInfo(Event).@"union".field_names.len, events.len);
     try std.testing.expectEqualStrings("hello", events[0].user);

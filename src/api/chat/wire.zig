@@ -1218,7 +1218,7 @@ test "the response: reasoning, calls with their ids, null content beside calls, 
     const arena = arena_state.allocator();
     var collected: Collector = .{ .arena = arena };
     try collected.send(.{ .thinking = "Need the file." });
-    try collected.send(.{ .tool_progress = 3 });
+    try collected.send(.{ .tool_progress = .{ .bytes = 3 } });
     try collected.send(.{ .tool_call = .{ .id = 1, .name = "read", .arguments = "{\"path\":\"x\"}" } });
     const finish = finishReason(.eos, collected.calls.items.len);
     try testing.expectEqual(FinishReason.tool_calls, finish);
@@ -1269,7 +1269,7 @@ test "a stream: the role first, deltas per channel, a split code point held whol
     try w.event(&out.writer, arena, .{ .thinking = "Hm" }, "");
     try w.event(&out.writer, arena, .{ .answer = "caf\xc3" }, "");
     try w.event(&out.writer, arena, .{ .answer = "\xa9!" }, "");
-    try w.event(&out.writer, arena, .{ .tool_progress = 4 }, "");
+    try w.event(&out.writer, arena, .{ .tool_progress = .{ .bytes = 4 } }, "");
     try w.event(&out.writer, arena, .{ .tool_call = .{ .id = 1, .name = "read", .arguments = "{\"path\":\"x\"}" } }, "call_1");
     try w.finish(&out.writer, .tool_calls, .{ .prompt = 10, .cached = 4, .completion = 6, .reasoning = 1 });
 

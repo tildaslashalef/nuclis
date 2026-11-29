@@ -21,7 +21,7 @@ const tui = @import("../../tui/root.zig");
 pub const tool: root.Tool = .{
     .name = "write_file",
     .description = "Create or replace a UTF-8 text file in the workspace, giving the whole content at once; `append: true` adds to the end, to write a large file in parts. The write is atomic.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"append\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file, relative to the workspace (or under /tmp for a scratch file); missing directories are created.\"},\"content\":{\"type\":\"string\",\"description\":\"The whole text of the file.\"},\"append\":{\"type\":\"boolean\",\"description\":\"Add content to the end instead of replacing the file.\"}},\"required\":[\"path\",\"content\"]}",
     .label = "Writing",
     .display = "Write",
     .subject = "path",
@@ -44,7 +44,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     }
 
     const target = workspace.resolveTarget(alloc, args.path) catch |err| switch (err) {
-        error.OutsideWorkspace => return root.fail(alloc, "write_file: {s} is outside the workspace", .{args.path}),
+        error.OutsideWorkspace => return root.fail(alloc, "write_file: {s} is outside the workspace; nothing was written. Use a path in the workspace, or under /tmp for a scratch file", .{args.path}),
         else => return root.fail(alloc, "write_file: {s}: {s}", .{ args.path, @errorName(err) }),
     };
     defer alloc.free(target.abs);
