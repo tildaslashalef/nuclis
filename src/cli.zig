@@ -71,7 +71,11 @@ pub const Options = struct {
     printing: bool = false,
     /// `agent --resume [<id>]`: replay a saved session before the first turn;
     /// `resume.pick` when no id followed the flag (print mode: `resume.latest`).
+    /// `-c`/`--continue` sets `resume.latest` and `continuing`.
     resume_id: ?[]const u8 = null,
+    /// `agent -c`: a workspace with no session starts a new one instead of
+    /// failing (print mode).
+    continuing: bool = false,
     /// `agent ls` lists the workspace's sessions instead of running one;
     /// `agent rm <id>` deletes the one `session_id` names; `agent export
     /// <id> [path]` writes it as markdown to `export_path` (or the default).
@@ -308,6 +312,10 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             i += 1;
             if (i == args.len) return error.MissingOptionValue;
             options.system_prompt_file = args[i];
+        } else if (command == .agent and (std.mem.eql(u8, args[i], "-c") or std.mem.eql(u8, args[i], "--continue"))) {
+            if (options.resume_id != null) return error.DuplicateOption;
+            options.resume_id = agent.resume_mod.latest;
+            options.continuing = true;
         } else if (command == .agent and std.mem.eql(u8, args[i], "--resume")) {
             if (options.resume_id != null) return error.DuplicateOption;
             // The id is optional: alone, the flag opens the session picker.
@@ -551,6 +559,7 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             (if (std.mem.eql(u8, id, agent.resume_mod.pick)) agent.resume_mod.latest else id)
         else
             null;
+        options.print.continuing = options.continuing;
         options.print.system_prompt = options.system_prompt_file;
     }
     if (command == .eval and options.evaluation.file == null) return error.MissingTextFile;
@@ -982,7 +991,14 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     }
     var loaded = try config.load(alloc, io, .cwd(), config_path, diag);
     defer loaded.deinit();
-    const wanted = options.model orelse loaded.config.engine.model;
+    // A resume continues with the session's model, context, effort and
+    // drafting, each unless a flag names its own, chosen before the engine
+    // opens so the configured default never loads in its place.
+    var flags = options.flags;
+    const session_model: ?[]u8 = if (options.command == .agent) try adoptSession(alloc, io, root, &loaded, options, &flags) else null;
+    defer if (session_model) |m| alloc.free(m);
+    const model_arg: ?[]const u8 = options.model orelse session_model;
+    const wanted = model_arg orelse loaded.config.engine.model;
     // `inspect` reads any model's file; the others run chat models only.
     if (options.command != .inspect) switch (catalog.kindOf(loaded.config.models, wanted)) {
         .generation => {},
@@ -999,7 +1015,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             return error.AudioModel;
         },
     };
-    const path = try paths.modelPath(alloc, options.model, loaded.config.engine.model, root, loaded.config.models);
+    const path = try paths.modelPath(alloc, model_arg, loaded.config.engine.model, root, loaded.config.models);
     defer alloc.free(path);
     std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => {
@@ -1011,9 +1027,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     if (options.command != .inspect and options.command != .validate and options.command != .tokenize) previewNotice(path);
     // A file named by path takes the settings of the registry entry that
     // locates it, as its name would.
-    const model_name: ?[]const u8 = if (options.model) |m| (try paths.registryName(alloc, path, root, loaded.config.models)) orelse m else null;
-    if (options.flags.draft != null or (if (config.resolve(&loaded, model_name, options.flags, .generate).entry) |e| e.generation.draft != null else false)) {
-        const probe = config.resolve(&loaded, model_name, options.flags, .generate);
+    const model_name: ?[]const u8 = if (model_arg) |m| (try paths.registryName(alloc, path, root, loaded.config.models)) orelse m else null;
+    if (flags.draft != null or (if (config.resolve(&loaded, model_name, flags, .generate).entry) |e| e.generation.draft != null else false)) {
+        const probe = config.resolve(&loaded, model_name, flags, .generate);
         _ = probe.draftFile() catch |err| {
             diag.set("{s} has no draft variant {s} in the index (`nuclis model ls --available -l` lists each model's variants)", .{ probe.model, probe.draft.? });
             return err;
@@ -1035,9 +1051,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         },
         .eval => eval.run(alloc, io, path, config.resolve(&loaded, model_name, options.flags, .bench), options.evaluation, options.json, out, ui, &step, diag),
         .agent => if (options.printing)
-            agent.print_mode.run(alloc, io, environ, path, config.resolve(&loaded, model_name, options.flags, .agent), options.print, out, diag)
+            agent.print_mode.run(alloc, io, environ, path, config.resolve(&loaded, model_name, flags, .agent), options.print, out, diag)
         else
-            agent.run(alloc, io, environ, path, root, config.resolve(&loaded, model_name, options.flags, .agent), .{ .loaded = &loaded, .flags = options.flags }, options.generation.seed, options.resume_id, options.system_prompt_file, out),
+            agent.run(alloc, io, environ, path, root, config.resolve(&loaded, model_name, flags, .agent), .{ .loaded = &loaded, .flags = options.flags, .model_given = options.model != null }, options.generation.seed, options.resume_id, options.system_prompt_file, out),
         .inspect, .validate => blk: {
             if (try isSafetensors(io, path)) {
                 if (options.command == .validate) {
@@ -1141,6 +1157,36 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         },
         else => return err,
     };
+}
+
+/// For `agent --resume <id>` and `-c`: the session's last configuration
+/// (`resume.lastConfig`) fills the flags the command line left unset: its
+/// context size and effort always, its drafting when its model is the one
+/// that opens. Returns the `--model` value that opens its model file, owned,
+/// or null when `--model` was given, the file is gone, or there is no such
+/// session (the agent then says why, when it replays).
+fn adoptSession(alloc: std.mem.Allocator, io: std.Io, root: ?[]const u8, loaded: *const config.Loaded, options: Options, flags: *config.Flags) !?[]u8 {
+    const id = (if (options.printing) options.print.resume_id else options.resume_id) orelse return null;
+    if (std.mem.eql(u8, id, agent.resume_mod.pick)) return null;
+    const cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", alloc) catch return null;
+    defer alloc.free(cwd);
+    const found = agent.resume_mod.find(alloc, io, root orelse "", cwd, id) catch null;
+    const session_path = found orelse return null;
+    defer alloc.free(session_path);
+    const stored = agent.session_log.load(alloc, io, .cwd(), session_path, null) catch return null;
+    defer stored.deinit();
+    const last = agent.resume_mod.lastConfig(stored);
+    if (flags.ctx_size == null) flags.ctx_size = last.ctx_size;
+    if (flags.think == null) flags.think = std.meta.stringToEnum(config.Effort, last.effort);
+    if (options.model != null) return null;
+    std.Io.Dir.cwd().access(io, last.model_path, .{}) catch return null;
+    const model_arg = try paths.modelArgFor(alloc, last.model_path, last.model_name, root, loaded.config.models);
+    // A file reached by its path alone has no entry to name its drafter:
+    // drafting on is adopted only through a name.
+    const named = !std.mem.eql(u8, model_arg, last.model_path);
+    if (flags.speculative == null and (named or last.speculative == false)) flags.speculative = last.speculative;
+    if (flags.draft_length == null and named) flags.draft_length = last.draft_length;
+    return model_arg;
 }
 
 /// A `.safetensors` file, an index, or a directory (which only a
@@ -1397,6 +1443,20 @@ test "agent print mode takes a prompt, JSON lines, and a session file" {
     const latest_print = try parseArgs(&.{ "agent", "--resume", "-p", "hi" });
     try std.testing.expectEqualStrings(agent.resume_mod.latest, latest_print.print.resume_id.?);
     try std.testing.expectEqualStrings("hi", latest_print.print.prompt.?);
+    // `-c` continues the newest session, on the interactive surface and in
+    // print mode, where an empty workspace then starts a new one.
+    for ([_][]const u8{ "-c", "--continue" }) |flag| {
+        const continued = try parseArgs(&.{ "agent", flag });
+        try std.testing.expectEqualStrings(agent.resume_mod.latest, continued.resume_id.?);
+        try std.testing.expect(continued.continuing);
+    }
+    const continued_print = try parseArgs(&.{ "agent", "-c", "-p", "hi" });
+    try std.testing.expectEqualStrings(agent.resume_mod.latest, continued_print.print.resume_id.?);
+    try std.testing.expect(continued_print.print.continuing);
+    try std.testing.expect(!(try parseArgs(&.{ "agent", "--resume", "-p", "hi" })).print.continuing);
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "-c", "--resume", "ab" }));
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "--resume", "-c" }));
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "generate", "--prompt", "a", "-c" }));
     // `agent ls` lists sessions; `--json` applies.
     const rm = try parseArgs(&.{ "agent", "rm", "ab12" });
     try std.testing.expect(rm.agent_action == .rm);

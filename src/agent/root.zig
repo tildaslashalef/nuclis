@@ -194,6 +194,11 @@ const Ui = struct {
     /// Set the first time a session write failed, so the notice is printed
     /// once rather than after every turn.
     log_failed: bool = false,
+    /// Set while a `/resume` reopens the engine for the chosen session, so
+    /// the switch is not recorded in the session being left.
+    quiet_record: bool = false,
+    /// The startup picker (`--resume --model <m>`) keeps the named model.
+    keep_model: bool = false,
     /// Ctrl-N asks the main loop for a fresh session file.
     new_session: bool = false,
     /// A message typed while a turn was running, to be sent as the next one
@@ -614,6 +619,7 @@ const Ui = struct {
     /// first time it happens (retention and storage are the user's, so a full
     /// disk is not a reason to lose what the model just wrote).
     fn record(self: *Ui, entry: session_log.Entry) void {
+        if (self.quiet_record) return;
         var stamp: [20]u8 = undefined;
         const now = model.rfc3339(&stamp, std.Io.Timestamp.now(self.io, .real).toSeconds());
         self.log.append(entry, now) catch |err| {
@@ -1231,7 +1237,7 @@ const Ui = struct {
             var size: [16]u8 = undefined;
             try items.append(a, .{
                 .label = try a.print("{s}  {s}", .{ short, summary.time }),
-                .detail = try a.print("{s} · ctx {d} · {s} · {s}", .{ summary.effort, summary.ctx_size, loop.cache.byteLabel(&size, summary.bytes), about }),
+                .detail = try a.print("{s} · {s} · ctx {d} · {s} · {s}", .{ summary.model, summary.effort, summary.ctx_size, loop.cache.byteLabel(&size, summary.bytes), about }),
                 .search = try a.print("{s} {s}", .{ summary.id, about }),
                 .current = std.mem.eql(u8, summary.id, self.log.header.id),
             });
@@ -2198,7 +2204,8 @@ fn performResume(ui: *Ui, alloc: std.mem.Allocator, io: std.Io, path: []const u8
         try ui.emit(.{ .notice = reason });
         return;
     };
-    const effort = std.meta.stringToEnum(Profile.Effort, loaded.header.effort) orelse ui.effort;
+    const last = resume_mod.lastConfig(loaded);
+    const effort = sessionEffort(ui, last);
     var fresh = newSessionLog(alloc, io, root_dir, cwd, model_path, digest, effort, ui.eng.model.session().capacity, runOf(ui.profile.samplingOptions(effort, ui.overrides), ui.eng.model.drafter() != null and ui.completer.speculative.enabled, ui.draft_length)) catch |err| {
         var note: [96]u8 = undefined;
         try ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s} opening a session for the replay", .{@errorName(err)}) catch "  — could not open a session" });
@@ -2218,6 +2225,11 @@ fn performResume(ui: *Ui, alloc: std.mem.Allocator, io: std.Io, path: []const u8
     if (seed_failed) |err| {
         var note: [128]u8 = undefined;
         try ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — session not recorded: {s}", .{@errorName(err)}) catch "  — session not recorded" });
+    } else recordDifferences(ui, last, model_path, digest, effort);
+    {
+        const missing = if (std.Io.Dir.cwd().access(io, last.model_path, .{})) false else |_| true;
+        var note: [256]u8 = undefined;
+        if (resume_mod.modelNotice(&note, last, model_path, digest, missing)) |text| try ui.emit(.{ .notice = text });
     }
     // Forget the running session: the resumed conversation is rendered from
     // the stored entries and prefilled on the next turn.
@@ -2238,6 +2250,82 @@ fn performResume(ui: *Ui, alloc: std.mem.Allocator, io: std.Io, path: []const u8
     if (own_system) try ui.emit(.{ .notice = "  — kept the session's own system prompt; /new reads the instructions file and the date again" });
     ui.bar = .{};
     ui.status = "resumed";
+}
+
+/// Before a `/resume` replay: reopens the engine with the chosen session's
+/// model, context size and drafting (`resume.lastConfig`) where they differ
+/// from what runs, each unless a flag named its own; the startup picker
+/// under `--model` keeps that model. The switch is not recorded in the
+/// session being left. A session that does not load changes nothing here:
+/// `performResume` reports it.
+fn adoptSession(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, path: []const u8, root_dir: ?[]const u8) !void {
+    const keep_model = ui.keep_model;
+    ui.keep_model = false;
+    var arena = std.heap.ArenaAllocator.init(ui.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stored = session_log.load(a, ui.io, .cwd(), path, null) catch return;
+    const last = resume_mod.lastConfig(stored);
+    const flags = ui.switching.flags;
+    const present = if (std.Io.Dir.cwd().access(ui.io, last.model_path, .{})) true else |_| false;
+    const target = if (present and !keep_model) last.model_path else open.model_path;
+    const same_file = std.mem.eql(u8, target, open.model_path);
+    const registry = ui.switching.loaded.config.models;
+    const name = if (same_file) open.settings.model else try paths.modelArgFor(a, target, last.model_name, root_dir, registry);
+    var chosen = if (same_file) open.settings else ui.resolveModel(lastingName(registry, name) orelse name);
+    chosen.ctx_size = flags.ctx_size orelse last.ctx_size;
+    // A file reached by its path alone has no entry to name its drafter:
+    // drafting on is adopted only through a name.
+    const named = same_file or lastingName(registry, name) != null;
+    if (std.mem.eql(u8, target, last.model_path)) {
+        if (flags.speculative == null) if (last.speculative) |on| if (named or !on) {
+            chosen.speculative = on;
+        };
+        if (flags.draft_length == null and named) if (last.draft_length) |n| {
+            chosen.draft_length = n;
+        };
+    }
+    const effort = ui.switching.flags.think orelse std.meta.stringToEnum(Profile.Effort, last.effort) orelse ui.effort;
+    chosen.think = effort;
+    if (same_file and chosen.ctx_size == open.settings.ctx_size and chosen.speculative == open.settings.speculative and chosen.draft_length == open.settings.draft_length) return;
+    ui.quiet_record = true;
+    defer ui.quiet_record = false;
+    try switchModel(ui, open, sampler, target, chosen, effort);
+    // A path borrowed from the arena: the open file's own copy outlives it.
+    if (lastingName(registry, chosen.model) == null) open.settings.model = open.model_path;
+}
+
+/// `name` as the registry or the index keeps it, for the life of the run;
+/// null for a path.
+fn lastingName(registry: config.Models, name: []const u8) ?[]const u8 {
+    for (registry.entries) |named| if (std.mem.eql(u8, named.name, name)) return named.name;
+    if (catalog.find(name)) |artifact| return artifact.name;
+    return null;
+}
+
+/// The effort a resume continues with: `--think` when given, else the
+/// session's last, as near as the running profile supports.
+fn sessionEffort(ui: *Ui, last: resume_mod.SessionConfig) Profile.Effort {
+    const wanted = ui.switching.flags.think orelse std.meta.stringToEnum(Profile.Effort, last.effort) orelse return ui.effort;
+    return ui.profile.nearestEffort(wanted);
+}
+
+/// After the stored entries are copied into the new file: records what the
+/// resumed conversation runs with where it differs from what they end on
+/// (`resume.lastConfig`), so a later resume of this file continues with what
+/// actually ran.
+fn recordDifferences(ui: *Ui, last: resume_mod.SessionConfig, model_path: []const u8, digest: ?[]const u8, effort: Profile.Effort) void {
+    const ctx_size = ui.eng.model.session().capacity;
+    const drafting = ui.eng.model.drafter() != null and ui.completer.speculative.enabled;
+    if (!std.mem.eql(u8, last.model_path, model_path)) {
+        ui.record(.{ .model = .{ .name = ui.model_label, .path = model_path, .sha256 = digest, .ctx_size = ctx_size, .effort = @tagName(effort) } });
+        ui.record(.{ .drafting = .{ .speculative = drafting, .draft_length = ui.draft_length } });
+        return;
+    }
+    if (last.ctx_size != ctx_size) ui.record(.{ .context = .{ .ctx_size = ctx_size } });
+    if (!std.mem.eql(u8, last.effort, @tagName(effort))) ui.record(.{ .effort = .{ .effort = @tagName(effort) } });
+    const same_drafting = if (last.speculative) |was| was == drafting and (!drafting or last.draft_length == ui.draft_length) else false;
+    if (!same_drafting) ui.record(.{ .drafting = .{ .speculative = drafting, .draft_length = ui.draft_length } });
 }
 
 /// The id in a session file's name, `<stamp>_<id>.jsonl`.
@@ -2360,6 +2448,8 @@ const context_sizes = blk: {
 pub const Switching = struct {
     loaded: *const config.Loaded,
     flags: config.Flags = .{},
+    /// `--model` was on the command line: a resume keeps that model.
+    model_given: bool = false,
 
     /// The flags that hold across a switch: where and how the engine runs,
     /// the output ceiling, the image cap. The per-model ones (context,
@@ -2643,6 +2733,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         // `--resume` opens the picker, as `/resume` does.
         if (resume_id) |id| {
             if (std.mem.eql(u8, id, resume_mod.pick)) {
+                ui.keep_model = switching.model_given;
                 ui.resumeCommand(alloc, null) catch |err| {
                     ui.status = @errorName(err);
                 };
@@ -2654,6 +2745,8 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                     performResume(&ui, alloc, io, path, root_dir, cwd, open.model_path, open.digest, &log) catch |err| {
                         ui.status = @errorName(err);
                     };
+                } else if (std.mem.eql(u8, id, resume_mod.latest)) {
+                    ui.emit(.{ .notice = "  — no session to continue in this workspace; starting a new one" }) catch {};
                 } else {
                     var note: [128]u8 = undefined;
                     ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — no session {s} for this workspace", .{id}) catch "  — no such session" }) catch {};
@@ -2735,6 +2828,12 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             if (ui.resume_request) |path| {
                 ui.resume_request = null;
                 defer alloc.free(path);
+                adoptSession(&ui, &open, &sampler, path, root_dir) catch |err| {
+                    if (!open.alive) return err;
+                    ui.status = @errorName(err);
+                    var note: [160]u8 = undefined;
+                    ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s} opening the session's model; staying on {s}", .{ @errorName(err), ui.model_label }) catch "  — the session's model did not open" }) catch {};
+                };
                 performResume(&ui, alloc, io, path, root_dir, cwd, open.model_path, open.digest, &log) catch |err| {
                     ui.status = @errorName(err);
                     var note: [96]u8 = undefined;

@@ -316,7 +316,7 @@ The commands, and their usage as their help pages print it:
 
 <!-- gen:cli-synopsis -->
 ```text
-nuclis agent [flags] [--resume [<id>]]
+nuclis agent [flags] [--resume [<id>] | -c]
 nuclis agent -p <text> [--json] [--session <path>]
 nuclis agent --print --prompt-file <path> [--json] [--session <path>]
 nuclis agent ls [--json]
@@ -428,12 +428,12 @@ terminal. A rate that was not measured prints as absent.
 
 ### 7.4 Sessions and storage
 
-Sessions are append-only JSONL files under
-`~/.nuclis/agent/sessions/<cwd-slug>/` that store what the model saw and
-produced; a truncated last line is dropped, any other bad line is a typed
-error naming it, and a failed write is a notice, never a lost turn.
-Resuming restores a saved state from the token cache when one matches.
-nuclis deletes a session only when asked (`agent rm`).
+Sessions are append-only JSONL files under `~/.nuclis/agent/sessions/<cwd-slug>/`
+that store what the model saw and produced; a truncated last line is dropped,
+any other bad line is a typed error naming it, and a failed write is a notice,
+never a lost turn. A resume (`--resume`, `-c`, `/resume`) continues with the
+session's last model, context, effort and drafting unless a flag names its own, and
+restores a saved state from the token cache when one matches. nuclis deletes a session only when asked (`agent rm`).
 
 ### 7.5 The loop
 

@@ -392,7 +392,7 @@ fn overview(p: *Page, version: []const u8) !void {
 fn agent(p: *Page) !void {
     try title(p, "nuclis agent", "the interactive chat, with tools for small coding tasks");
     try heading(p, "Usage:");
-    try code(p, "nuclis agent [flags] [--resume [<id>]]");
+    try code(p, "nuclis agent [flags] [--resume [<id>] | -c]");
     try code(p, "nuclis agent -p <text> [--json] [--session <path>]");
     try code(p, "nuclis agent --print --prompt-file <path> [--json] [--session <path>]");
     try code(p, "nuclis agent ls [--json]");
@@ -405,7 +405,9 @@ fn agent(p: *Page) !void {
     try row(p, "--prompt-file <path>", "the prompt's text, for print mode");
     try row(p, "--json", "in print mode: one event per line instead of text");
     try row(p, "--session <path>", "record a printed turn to this session file");
-    try row(p, "--resume [<id>]", "replay a saved session first; alone, pick (-p: latest)");
+    try row(p, "--resume [<id>]", "replay a saved session, on its model and settings");
+    try more(p, "unless a flag names its own; alone, pick (-p: latest)");
+    try row(p, "-c, --continue", "resume this directory's newest session, or start one");
     try row(p, "--think <effort>", "off, low, medium, high, xhigh; default low");
     try row(p, "--thinking-budget <n>", "reasoning cap at low (x2 medium ... x4 xhigh, at");
     try more(p, "most max-tokens - 2048); 0 none; entry's, else 2048");

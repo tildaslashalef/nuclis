@@ -190,14 +190,22 @@ pub fn run(
     // `--resume <id>`: replay the saved conversation before this turn, so a
     // print run can continue a session. The fresh turn is recorded under
     // `--session`; the replay itself is not, unless that file was named.
-    if (options.resume_id) |session_id| {
+    if (options.resume_id) |session_id| resumed: {
         // A path needs no root; an id is resolved through the user root.
         const resume_root = root orelse "";
-        const path = (try resume_mod.find(alloc, io, resume_root, cwd, session_id)) orelse return error.SessionNotFound;
+        const path = (try resume_mod.find(alloc, io, resume_root, cwd, session_id)) orelse {
+            if (!options.continuing) return error.SessionNotFound;
+            std.log.info("no session to continue in this workspace; starting a new one", .{});
+            break :resumed;
+        };
         defer alloc.free(path);
         var diagnostic: session_log.Diagnostic = .{};
         const loaded = try session_log.load(alloc, io, .cwd(), path, &diagnostic);
         defer loaded.deinit();
+        const missing = if (std.Io.Dir.cwd().access(io, resume_mod.lastConfig(loaded).model_path, .{})) false else |_| true;
+        var note: [256]u8 = undefined;
+        if (resume_mod.modelNotice(&note, resume_mod.lastConfig(loaded), model_path, null, missing)) |text|
+            std.log.info("{s}", .{std.mem.trimStart(u8, text, " —")});
         const built = try resume_mod.conversation(alloc, loaded);
         defer built.deinit(alloc);
         completer.resumeFrom(resume_mod.lastBoundary(loaded));
@@ -236,6 +244,8 @@ pub const Options = struct {
     session: ?[]const u8 = null,
     /// A saved session id to replay before this turn (`--resume`).
     resume_id: ?[]const u8 = null,
+    /// `-c`: a workspace with no saved session starts a new one.
+    continuing: bool = false,
     seed: ?u64 = null,
     /// `--system-prompt`: a file whose text replaces the built prompt sections.
     system_prompt: ?[]const u8 = null,

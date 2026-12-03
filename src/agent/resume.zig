@@ -10,6 +10,7 @@
 const std = @import("std");
 const inference = @import("inference");
 const paths = @import("../paths.zig");
+const catalog = @import("../catalog.zig");
 const tui = @import("../tui/root.zig");
 const session = @import("session.zig");
 const cache = @import("../completer/cache.zig");
@@ -40,6 +41,9 @@ pub const Summary = struct {
     cwd: []u8,
     effort: []u8,
     ctx_size: usize,
+    /// The model it started on, by its index name when the index pins the
+    /// file, else the file's name (`modelLabel`).
+    model: []u8,
     /// The file's size on disk.
     bytes: u64,
     path: []u8,
@@ -52,6 +56,7 @@ pub const Summary = struct {
         alloc.free(self.time);
         alloc.free(self.cwd);
         alloc.free(self.effort);
+        alloc.free(self.model);
         alloc.free(self.path);
         alloc.free(self.first_prompt);
     }
@@ -82,6 +87,7 @@ pub const Listing = struct {
         const columns = [_]kit.table.Column{
             .{ .title = "ID", .truncate = false },
             .{ .title = "STARTED" },
+            .{ .title = "MODEL", .drop = 3 },
             .{ .title = "EFFORT", .drop = 2 },
             .{ .title = "CTX", .alignment = .right, .drop = 1 },
             .{ .title = "PROMPT", .min = 12 },
@@ -90,13 +96,14 @@ pub const Listing = struct {
         for (self.sessions, rows) |s, *row| row.* = try arena.dupe(kit.table.Cell, &.{
             .{ .text = try kit.text.clean(arena, s.id[0..@min(8, s.id.len)]), .role = .id },
             .{ .text = if (v.parseUtc(s.time)) |t| try std.fmt.allocPrint(arena, "{f}", .{v.ago(now - t)}) else try kit.text.clean(arena, s.time) },
+            .{ .text = try kit.text.clean(arena, s.model) },
             .{ .text = try kit.text.clean(arena, s.effort) },
             .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.grouped(s.ctx_size)}) },
             .{ .text = try kit.text.clean(arena, s.first_prompt), .role = .muted },
         });
         try kit.table.render(out, ui, arena, 0, &columns, rows);
         try out.writeByte('\n');
-        try kit.blocks.hint(out, ui, "", "nuclis agent --resume <id>", " continues one; --resume alone picks");
+        try kit.blocks.hint(out, ui, "", "nuclis agent --resume <id>", " continues one; -c the newest, --resume alone picks");
     }
 };
 
@@ -156,12 +163,15 @@ pub fn list(alloc: Allocator, io: std.Io, root_dir: []const u8, cwd: []const u8)
         errdefer alloc.free(directory);
         const effort = try alloc.dupe(u8, header.effort);
         errdefer alloc.free(effort);
+        const model_label = try alloc.dupe(u8, modelLabel(header.model.path));
+        errdefer alloc.free(model_label);
         try out.append(alloc, .{
             .id = id,
             .time = time,
             .cwd = directory,
             .effort = effort,
             .ctx_size = header.ctx_size,
+            .model = model_label,
             .bytes = head.size,
             .path = path,
             .first_prompt = first_prompt,
@@ -169,6 +179,14 @@ pub fn list(alloc: Allocator, io: std.Io, root_dir: []const u8, cwd: []const u8)
     }
     std.mem.sort(Summary, out.items, {}, newerFirst);
     return out.toOwnedSlice(alloc);
+}
+
+/// How a session's model file is shown: the index name of the artifact whose
+/// main file it is, else the file's name without `.gguf`. Borrows `path`.
+pub fn modelLabel(path: []const u8) []const u8 {
+    if (catalog.ofPath(path)) |a| return a.name;
+    const name = std.fs.path.basename(path);
+    return if (std.mem.endsWith(u8, name, ".gguf")) name[0 .. name.len - ".gguf".len] else name;
 }
 
 /// The first bytes of `name` (at most `buffer.len`, borrowed from it) and
@@ -325,6 +343,66 @@ pub fn lastBoundary(loaded: session.Loaded) ?cache.Boundary {
         }
     }
     return null;
+}
+
+/// What a stored conversation last ran with, which a resume continues with
+/// unless a flag names otherwise (docs/spec.md § Sessions and storage).
+/// Strings borrow the `Loaded` arena.
+pub const SessionConfig = struct {
+    /// The name a `/model` switch chose the model by; null when the header
+    /// is the source.
+    model_name: ?[]const u8 = null,
+    model_path: []const u8,
+    sha256: ?[]const u8 = null,
+    ctx_size: usize,
+    effort: []const u8,
+    /// Null when the model's own default applies: after a `/model` switch
+    /// with no later toggle, or a header written before `run` was kept.
+    speculative: ?bool = null,
+    draft_length: ?usize = null,
+};
+
+/// The model, context size, effort and drafting in force at the end of the
+/// stored conversation: the header's, then each later record's in order. A
+/// `model` record carries its own context and effort and resets drafting to
+/// that model's default.
+pub fn lastConfig(loaded: session.Loaded) SessionConfig {
+    const header = loaded.header;
+    var config: SessionConfig = .{
+        .model_path = header.model.path,
+        .sha256 = header.model.sha256,
+        .ctx_size = header.ctx_size,
+        .effort = header.effort,
+        .speculative = if (header.run) |r| r.speculative else null,
+        .draft_length = if (header.run) |r| r.draft_length else null,
+    };
+    for (loaded.records) |record| switch (record.entry) {
+        .model => |m| config = .{ .model_name = m.name, .model_path = m.path, .sha256 = m.sha256, .ctx_size = m.ctx_size, .effort = m.effort },
+        .context => |c| config.ctx_size = c.ctx_size,
+        .effort => |e| config.effort = e.effort,
+        .drafting => |d| {
+            config.speculative = d.speculative;
+            config.draft_length = d.draft_length;
+        },
+        else => {},
+    };
+    return config;
+}
+
+/// The line a resume shows when it does not continue on the session's own
+/// model file: another one is open (`--model`, or the session's file is gone,
+/// `missing`), or the same path now holds other bytes (`open_sha256`).
+/// Null when nothing differs. Written into `buffer`.
+pub fn modelNotice(buffer: []u8, last: SessionConfig, open_path: []const u8, open_sha256: ?[]const u8, missing: bool) ?[]const u8 {
+    if (std.mem.eql(u8, last.model_path, open_path)) {
+        const was = last.sha256 orelse return null;
+        const now = open_sha256 orelse return null;
+        if (std.mem.eql(u8, was, now)) return null;
+        return std.fmt.bufPrint(buffer, "  — the model file changed since this session: its saved states will not match, so the conversation is read again", .{}) catch "  — the model file changed since this session";
+    }
+    const theirs = last.model_name orelse modelLabel(last.model_path);
+    const reason: []const u8 = if (missing) " (its file is gone)" else "";
+    return std.fmt.bufPrint(buffer, "  — resuming on {s}; the session ran on {s}{s}: the conversation is read again", .{ modelLabel(open_path), theirs, reason }) catch "  — resuming on another model than the session's";
 }
 
 /// The directory holding `cwd`'s session files under `root_dir`. Caller owns it.
@@ -547,6 +625,63 @@ fn sampleSession(alloc: Allocator) !session.Loaded {
     return session.parseText(alloc, text, null);
 }
 
+test "a session's last configuration: the header's, then each later record's" {
+    const alloc = testing.allocator;
+    const header = "{\"type\":\"session\",\"version\":2,\"id\":\"abc\",\"time\":\"t\",\"cwd\":\"/w\",\"model\":{\"path\":\"/m/a.gguf\",\"sha256\":\"aa\"},\"effort\":\"medium\",\"ctx_size\":65536," ++
+        "\"run\":{\"temperature\":1,\"top_k\":0,\"top_p\":1,\"min_p\":0,\"speculative\":true,\"draft_length\":3}}\n";
+    {
+        const only = try session.parseText(alloc, header, null);
+        defer only.deinit();
+        const last = lastConfig(only);
+        try testing.expectEqualStrings("/m/a.gguf", last.model_path);
+        try testing.expectEqualStrings("aa", last.sha256.?);
+        try testing.expect(last.model_name == null);
+        try testing.expectEqual(@as(usize, 65536), last.ctx_size);
+        try testing.expectEqualStrings("medium", last.effort);
+        try testing.expectEqual(true, last.speculative.?);
+        try testing.expectEqual(@as(usize, 3), last.draft_length.?);
+    }
+    {
+        // Context, effort and drafting changes, then a `/model` switch that
+        // brings its own context and effort and the new model's drafting,
+        // then a context change on it.
+        const text = header ++
+            "{\"type\":\"context\",\"id\":1,\"parent\":null,\"time\":\"t\",\"ctx_size\":32768}\n" ++
+            "{\"type\":\"effort\",\"id\":2,\"parent\":1,\"time\":\"t\",\"effort\":\"high\"}\n" ++
+            "{\"type\":\"drafting\",\"id\":3,\"parent\":2,\"time\":\"t\",\"speculative\":false,\"draft_length\":3}\n";
+        const changed = try session.parseText(alloc, text, null);
+        defer changed.deinit();
+        const before = lastConfig(changed);
+        try testing.expectEqual(@as(usize, 32768), before.ctx_size);
+        try testing.expectEqualStrings("high", before.effort);
+        try testing.expectEqual(false, before.speculative.?);
+        const switched = try session.parseText(alloc, text ++
+            "{\"type\":\"model\",\"id\":4,\"parent\":3,\"time\":\"t\",\"name\":\"b\",\"path\":\"/m/b.gguf\",\"sha256\":\"bb\",\"ctx_size\":16384,\"effort\":\"low\"}\n" ++
+            "{\"type\":\"context\",\"id\":5,\"parent\":4,\"time\":\"t\",\"ctx_size\":24576}\n", null);
+        defer switched.deinit();
+        const last = lastConfig(switched);
+        try testing.expectEqualStrings("b", last.model_name.?);
+        try testing.expectEqualStrings("/m/b.gguf", last.model_path);
+        try testing.expectEqualStrings("bb", last.sha256.?);
+        try testing.expectEqual(@as(usize, 24576), last.ctx_size);
+        try testing.expectEqualStrings("low", last.effort);
+        try testing.expect(last.speculative == null);
+        try testing.expect(last.draft_length == null);
+    }
+}
+
+test "a resume on another model file, or changed bytes, says so; the same file says nothing" {
+    var buffer: [256]u8 = undefined;
+    const last: SessionConfig = .{ .model_path = "/m/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf", .sha256 = "aa", .ctx_size = 65536, .effort = "medium" };
+    try testing.expect(modelNotice(&buffer, last, last.model_path, "aa", false) == null);
+    try testing.expect(modelNotice(&buffer, last, last.model_path, null, false) == null);
+    try testing.expect(std.mem.indexOf(u8, modelNotice(&buffer, last, last.model_path, "bb", false).?, "changed since this session") != null);
+    const other = modelNotice(&buffer, last, "/m/x/other.gguf", null, false).?;
+    try testing.expect(std.mem.indexOf(u8, other, "resuming on other; the session ran on inkling-2-mini:") != null);
+    const gone = modelNotice(&buffer, last, "/m/x/other.gguf", null, true).?;
+    try testing.expect(std.mem.indexOf(u8, gone, "(its file is gone)") != null);
+}
+
 test "the conversation is rebuilt from the entries, tool exchange included" {
     const alloc = testing.allocator;
     const loaded = try sampleSession(alloc);
@@ -700,11 +835,11 @@ test "listing finds sessions for the working directory and orders them newest fi
     try testing.expectEqualStrings(
         \\◆ sessions · /work/proj · 2 sessions
         \\
-        \\ID    STARTED  EFFORT     CTX
-        \\bbbb  2m ago   medium  16,384
-        \\aaaa  2h ago   low      8,192
+        \\ID    STARTED  MODEL  EFFORT     CTX
+        \\bbbb  2m ago   m      medium  16,384
+        \\aaaa  2h ago   m      low      8,192
         \\
-        \\→ nuclis agent --resume <id> continues one; --resume alone picks
+        \\→ nuclis agent --resume <id> continues one; -c the newest, --resume alone picks
         \\
     , text.written());
     try testing.expectEqualStrings("bbbb", items[0].id);

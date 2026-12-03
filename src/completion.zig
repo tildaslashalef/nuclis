@@ -168,6 +168,7 @@ pub const commands = [_]Command{
             .{ .name = "--json", .summary = "print mode: one event per line" },
             .{ .name = "--session", .value = .file, .summary = "record a printed turn to this file" },
             .{ .name = "--resume", .value = .session, .optional = true, .summary = "replay a saved session first" },
+            .{ .name = "--continue", .short = "-c", .summary = "continue the newest session with its model and settings" },
             .{ .name = "--system-prompt", .value = .file, .summary = "replace the built system prompt" },
             think,
             .{ .name = "--thinking-budget", .value = .number, .summary = "most reasoning tokens per step" },

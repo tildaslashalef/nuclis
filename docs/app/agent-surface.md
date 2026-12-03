@@ -271,7 +271,7 @@ it are [agent.md](agent.md).
 - Entries store what the model saw and produced, never terminal styling.
   `nuclis agent export` derives markdown from the same entries. A failed write is a dim
   notice, never a lost turn.
-- Resuming (`/resume`, `--resume [<id>]`; print mode's default `latest`) renders
+- Resuming (`/resume`, `--resume [<id>]`, `-c`; print mode's default `latest`) renders
   the conversation the model last saw through the profile into a fresh
   session: cancelled steps left out and every `compaction` applied where
   it was written (`context_full`, `results_elided`, `turn_aborted`, `reasoning_dropped`, `arguments_stubbed`), from the latest `handoff`, under the latest `system` block when only its date or instructions differ (those wait for `/new`). When the
@@ -279,8 +279,8 @@ it are [agent.md](agent.md).
   model files, backend, context size, and build), the state is restored and
   only the rest is prefilled; otherwise the whole conversation is
   ([agent.md § The agent's token cache](agent.md#12-the-agents-token-cache)).
-- `agent ls` and the `/resume` picker list a workspace's sessions (the
-  picker marks the one in use); `agent rm <id>` and Ctrl-D in the picker
+- A resume continues with the session's last model, context size, effort and drafting (`resume.lastConfig`: the header's, then each later entry's), each unless a flag names its own. `--resume <id>` and `-c` (the newest session) choose them before the engine opens; the picker switches before the replay without recording the switch in the session left. Drafting on is adopted only through a name that knows the drafter. Another file than the session's (`--model`, or the file gone) or changed bytes is one notice, and the new file records what runs.
+- `agent ls` and the `/resume` picker list a workspace's sessions and their models (the picker marks the one in use); `agent rm <id>` and Ctrl-D in the picker
   delete one, named by its id or a prefix of exactly one id (the picker
   asks first and refuses the session in use), together with the
   token-cache states its boundaries name. `agent export <id> [path]`

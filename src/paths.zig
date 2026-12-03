@@ -114,6 +114,44 @@ pub fn registryName(alloc: Allocator, path: []const u8, root_dir: ?[]const u8, r
     return null;
 }
 
+/// The `--model` value that opens `path` with its entry's settings (drafter,
+/// draft length, sampling): the name a `/model` switch recorded, the registry
+/// entry, or the index artifact, whichever locates exactly this file; else
+/// the path. Owned.
+pub fn modelArgFor(alloc: Allocator, path: []const u8, recorded: ?[]const u8, root_dir: ?[]const u8, registry: config.Models) ![]u8 {
+    const candidates = [_]?[]const u8{ recorded, try registryName(alloc, path, root_dir, registry), if (catalog.ofPath(path)) |a| a.name else null };
+    for (candidates) |candidate| if (candidate) |name| {
+        const located = modelPath(alloc, name, "", root_dir, registry) catch continue;
+        defer alloc.free(located);
+        if (std.mem.eql(u8, located, path)) return alloc.dupe(u8, name);
+    };
+    return alloc.dupe(u8, path);
+}
+
+test "a session's model file is reopened by the name that locates exactly it" {
+    const alloc = std.testing.allocator;
+    const entries = [_]config.NamedModel{
+        .{ .name = "qwen", .entry = .{ .repo = "o/r", .file = "q.gguf" } },
+        .{ .name = "other-quant", .entry = .{ .repo = "o/r", .file = "q8.gguf" } },
+    };
+    const registry: config.Models = .{ .entries = &entries };
+    const cases = [_]struct { path: []const u8, recorded: ?[]const u8, want: []const u8 }{
+        // The registry entry that locates the file.
+        .{ .path = "/root/models/o/r/q.gguf", .recorded = null, .want = "qwen" },
+        // A recorded name wins when it locates the same file.
+        .{ .path = "/root/models/o/r/q8.gguf", .recorded = "other-quant", .want = "other-quant" },
+        // A recorded name that now locates another file is not used.
+        .{ .path = "/root/models/o/r/q.gguf", .recorded = "other-quant", .want = "qwen" },
+        // No entry locates it: the path itself.
+        .{ .path = "/elsewhere/x.gguf", .recorded = null, .want = "/elsewhere/x.gguf" },
+    };
+    for (cases) |case| {
+        const got = try modelArgFor(alloc, case.path, case.recorded, "/root", registry);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
+}
+
 test "a model file named by path finds the registry entry that locates it" {
     const alloc = std.testing.allocator;
     const entries = [_]config.NamedModel{

@@ -77,7 +77,7 @@
   "cli": {
     "agent": {
       "usage": [
-        "nuclis agent [flags] [--resume [<id>]]",
+        "nuclis agent [flags] [--resume [<id>] | -c]",
         "nuclis agent -p <text> [--json] [--session <path>]",
         "nuclis agent --print --prompt-file <path> [--json] [--session <path>]",
         "nuclis agent ls [--json]",
@@ -92,6 +92,8 @@
         "--json",
         "--session",
         "--resume",
+        "-c",
+        "--continue",
         "--think",
         "--thinking-budget",
         "--max-steps",
