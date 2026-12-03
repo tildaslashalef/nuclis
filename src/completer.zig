@@ -251,15 +251,34 @@ pub const Model = struct {
     /// Tokens the render of `messages` costs, without feeding it: what
     /// compaction measures against the window.
     measure: *const fn (*anyopaque, messages: []const Profile.Message, definitions: []const Profile.ToolDefinition) anyerror!usize,
-    /// Called when a turn ends in an answer: a boundary the next turn's
-    /// render starts with, worth keeping. Returns where the state was saved
-    /// to disk, which the session records for a resume; null when it was
-    /// not. Best effort, never an error.
-    checkpoint: *const fn (*anyopaque) ?cache.Boundary = noCheckpoint,
+    /// Called when a step ends its turn (an answer, or the step budget): a
+    /// boundary the next render starts with, worth keeping. Says where the
+    /// state was saved to disk, which the session records for a resume, or
+    /// why it was not; never an error.
+    checkpoint: *const fn (*anyopaque) Checkpoint = noCheckpoint,
 };
 
-fn noCheckpoint(_: *anyopaque) ?cache.Boundary {
-    return null;
+/// What `Model.checkpoint` did with the turn's state.
+pub const Checkpoint = union(enum) {
+    /// Nothing to keep: no tier would take it, or it is held already.
+    none,
+    /// Kept, in memory only.
+    kept,
+    /// Written to disk at this boundary (and kept in memory when it fits).
+    saved: cache.Boundary,
+    /// Not saved: the rewind, the copy, or the write failed.
+    failed: anyerror,
+
+    pub fn boundary(self: Checkpoint) ?cache.Boundary {
+        return switch (self) {
+            .saved => |b| b,
+            else => null,
+        };
+    }
+};
+
+fn noCheckpoint(_: *anyopaque) Checkpoint {
+    return .none;
 }
 
 fn noVision(_: *anyopaque, _: Allocator, _: []const u8) anyerror!inference.engine.PreparedImage {
@@ -698,27 +717,23 @@ pub const Completer = struct {
         self.seen_effort = self.effort;
     }
 
-    /// The turn ended in an answer: keep the state under what it consumed,
-    /// in memory and, when turns are saved, on disk in place of this
+    /// The step ended its turn: keep the state under what it consumed, in
+    /// memory and, when turns are saved, on disk in place of this
     /// conversation's previous turn. With a `Mark`, the session first moves
     /// back to the prompt's end, the last point the next render shares.
-    fn checkpoint(context: *anyopaque) ?cache.Boundary {
+    fn checkpoint(context: *anyopaque) Checkpoint {
         const self: *Completer = @ptrCast(@alignCast(context));
-        if (self.seen.items.len == 0) return null;
+        if (self.seen.items.len == 0) return .none;
         // The next render cannot continue past the prompt's end: go back
         // there first, so the state kept is one it can use. An output cut
         // at its budget may not render as generated either (a call it was
         // writing is dropped), and a resume would then miss the whole state.
-        if (self.mark) |m| if (self.eng.profile.?.rewritesTurn(self.effort) or self.budget_stop) self.rewindToMark(m) catch return null;
+        if (self.mark) |m| if (self.eng.profile.?.rewritesTurn(self.effort) or self.budget_stop) self.rewindToMark(m) catch |err| return .{ .failed = err };
         const to_disk = self.save_turns and self.disk != null;
         const in_memory = self.cache.budget > 0 and self.cache.exact(self.seen.items) == null;
-        if (!to_disk and !in_memory) return null;
-        var snap = self.eng.model.snapshot(self.alloc) catch return null;
-        if (snap.span_count != 0) {
-            snap.deinit();
-            return null;
-        }
-        var saved: ?cache.Boundary = null;
+        if (!to_disk and !in_memory) return .none;
+        var snap = self.eng.model.snapshot(self.alloc) catch |err| return .{ .failed = err };
+        var result: Checkpoint = if (in_memory) .kept else .none;
         if (to_disk) {
             const boundary: cache.Boundary = .of(self.seen.items);
             const d = &self.disk.?;
@@ -726,11 +741,11 @@ pub const Completer = struct {
             if (d.save(self.alloc, k, &snap)) {
                 if (self.saved_turn) |old| if (!std.meta.eql(old, k)) d.remove(old);
                 self.saved_turn = k;
-                saved = boundary;
-            } else |_| {}
+                result = .{ .saved = boundary };
+            } else |err| result = .{ .failed = err };
         }
         if (in_memory) self.keep(snap) else snap.deinit();
-        return saved;
+        return result;
     }
 
     /// Continues a stored conversation: `reset(.resumed)`, and the next
@@ -966,8 +981,7 @@ pub const Completer = struct {
             const c = self.completer;
             switch (self.kinds[i]) {
                 .snapshot => {
-                    var snap = c.eng.model.snapshot(c.alloc) catch return;
-                    if (snap.span_count != 0) return snap.deinit();
+                    const snap = c.eng.model.snapshot(c.alloc) catch return;
                     c.keepAs(snap, self.full[0..self.bytes[i]]);
                 },
                 .mark => {

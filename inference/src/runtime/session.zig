@@ -178,6 +178,20 @@ pub const PositionSpan = struct { row: usize, count: usize, advance: usize, colu
 /// Spans a session can hold at once (images across a conversation).
 pub const max_spans = 64;
 
+/// Whether `spans` could have been recorded by `Session.addSpan` before
+/// `position`: in row order, apart, each committed (ending by `position`)
+/// and well formed. For spans read from outside, a saved prefix's.
+pub fn validSpans(spans: []const PositionSpan, position: usize) bool {
+    if (spans.len > max_spans) return false;
+    var end: usize = 0;
+    for (spans) |span| {
+        if (span.count == 0 or span.columns == 0 or span.advance > span.count or span.row < end) return false;
+        end = std.math.add(usize, span.row, span.count) catch return false;
+        if (end > position) return false;
+    }
+    return true;
+}
+
 pub const page = 16384;
 /// Every region starts on a 16-byte boundary so its F32 view is aligned and
 /// a GPU can bind it for vector loads.
@@ -1448,4 +1462,14 @@ test "a session past the byte limit is refused by name" {
         unexpected.deinit();
         return error.TestExpectedError;
     } else |err| try std.testing.expectEqual(error.SessionTooLarge, err);
+}
+
+test "spans a session could have recorded are valid; others are not" {
+    const span = PositionSpan{ .row = 2, .count = 6, .advance = 3, .columns = 2 };
+    try std.testing.expect(validSpans(&.{}, 0));
+    try std.testing.expect(validSpans(&.{span}, 8));
+    try std.testing.expect(!validSpans(&.{span}, 7));
+    try std.testing.expect(validSpans(&.{ span, .{ .row = 8, .count = 1, .advance = 1, .columns = 1 } }, 9));
+    try std.testing.expect(!validSpans(&.{ span, .{ .row = 7, .count = 1, .advance = 1, .columns = 1 } }, 9));
+    try std.testing.expect(!validSpans(&.{.{ .row = std.math.maxInt(usize), .count = 2, .advance = 1, .columns = 1 }}, 9));
 }

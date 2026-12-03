@@ -784,9 +784,16 @@ pub const Agent = struct {
                 call.id = self.next_id;
                 self.next_id += 1;
             };
-            // An answer ends the turn: its state is the boundary the next
-            // turn starts from, recorded with the entry so a resume finds it.
-            const boundary = if (!cancelled and calls.len == 0) self.model.checkpoint(self.model.context) else null;
+            // A step that ends the turn (an answer, or the last the step
+            // budget allows) leaves the state the next render starts from,
+            // recorded with the entry so a resume finds it.
+            const ends_turn = calls.len == 0 or self.steps_done >= self.turn_budget;
+            const kept: completer.Checkpoint = if (!cancelled and ends_turn) self.model.checkpoint(self.model.context) else .none;
+            const boundary = kept.boundary();
+            if (kept == .failed) {
+                var note: [160]u8 = undefined;
+                try self.events.send(self.events.context, .{ .notice = std.fmt.bufPrint(&note, "  — the turn's state was not saved ({s}): a resume reads the conversation again", .{@errorName(kept.failed)}) catch "  — the turn's state was not saved" });
+            }
             try self.events.record(self.events.context, .{ .assistant = .{
                 .thinking = self.thinking.written(),
                 .answer = self.answer.written(),
@@ -2068,6 +2075,8 @@ const Stub = struct {
     cut_at: ?usize = null,
     /// Turn ends the loop offered to the cache.
     checkpoints: usize = 0,
+    /// What `checkpoint` answers instead of a save, when set.
+    checkpoint_failure: ?anyerror = null,
     /// The window `compact` measures against; a zero ceiling compacts as
     /// far as the floors allow.
     window_now: Window = .{ .capacity = 0, .reserve = 0 },
@@ -2095,10 +2104,11 @@ const Stub = struct {
         }
         return total;
     }
-    fn checkpoint(context: *anyopaque) ?cache.Boundary {
+    fn checkpoint(context: *anyopaque) completer.Checkpoint {
         const self: *Stub = @ptrCast(@alignCast(context));
         self.checkpoints += 1;
-        return .{ .bytes = self.checkpoints, .digest = 7 };
+        if (self.checkpoint_failure) |err| return .{ .failed = err };
+        return .{ .saved = .{ .bytes = self.checkpoints, .digest = 7 } };
     }
     /// Four bytes per token: a fixed density the budget tests can compute.
     fn count(_: *anyopaque, text: []const u8) anyerror!usize {
@@ -2171,6 +2181,9 @@ const Capture = struct {
     /// same host ids the history does.
     recorded_calls: usize = 0,
     recorded_cuts: usize = 0,
+    /// `assistant` records that called tools and still carry a boundary:
+    /// a turn ended on its step budget.
+    bounded_calls: usize = 0,
     /// `cut` records: calls the profile dropped.
     dropped: usize = 0,
     compactions: usize = 0,
@@ -2249,6 +2262,7 @@ const Capture = struct {
             .assistant => |step| {
                 self.assistant_records += 1;
                 self.recorded_calls += step.calls.len;
+                if (step.calls.len > 0 and step.boundary != null) self.bounded_calls += 1;
                 if (step.reasoning_cut) self.recorded_cuts += 1;
             },
             .compaction => self.compactions += 1,
@@ -2745,6 +2759,26 @@ test "the step budget stops a model that keeps calling" {
     try testing.expectEqual(agent.budget, agent.steps_done);
     // A turn that stopped on a call has no answer to notify with.
     try testing.expect(agent.turnAnswer() == null);
+    // Its last step still ends the turn: its state is saved and recorded
+    // with the step, so a resume restores it.
+    try testing.expectEqual(@as(usize, 1), stub.checkpoints);
+    try testing.expectEqual(@as(usize, 1), capture.bounded_calls);
+}
+
+test "a save that fails says so once, and the turn goes on" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var stub: Stub = .{ .answers = &.{"Done."}, .checkpoint_failure = error.NoSpaceLeft };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+
+    try testing.expectEqual(Stop.done, try agent.turn("go", &.{}));
+    try testing.expectEqual(@as(usize, 1), capture.notices);
+    try testing.expectEqualStrings("  — the turn's state was not saved (NoSpaceLeft): a resume reads the conversation again", capture.last_notice.items);
+    try testing.expectEqualStrings("Done.", agent.turnAnswer().?);
 }
 
 test "a turn stopped at its budget continues with more steps and no new message" {
@@ -2764,6 +2798,7 @@ test "a turn stopped at its budget continues with more steps and no new message"
 
     try testing.expectEqual(Stop.budget, try agent.turn("go", &.{}));
     try testing.expectEqualStrings("  — step budget reached (2 steps) · Enter continues", capture.last_notice.items);
+    try testing.expectEqual(@as(usize, 1), stub.checkpoints);
     const users = agent.history.items.len;
     try testing.expect(agent.canProceed());
     try testing.expectEqual(Stop.done, try agent.proceed(2));
@@ -2772,6 +2807,8 @@ test "a turn stopped at its budget continues with more steps and no new message"
     try testing.expectEqual(@as(usize, 4), agent.steps_done);
     try testing.expectEqual(@as(usize, 4), agent.turn_budget);
     try testing.expectEqualStrings("Done.", agent.turnAnswer().?);
+    // The continued turn saves again only at its own end, the answer.
+    try testing.expectEqual(@as(usize, 2), stub.checkpoints);
     // Nothing but the two steps' own items joined the history.
     var added_users: usize = 0;
     for (agent.history.items[users..]) |item| added_users += @intFromBool(item.role == .user);

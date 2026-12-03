@@ -347,9 +347,9 @@ the longest one a render starts with, then prefills the rest. New tokens
 (a tool result, the user's message) are never cached; only re-prefill is
 removed.
 
-- **Boundaries.** The primed prefix, one per effort (the effort is part
-  of the system block), and the end of every turn that ends in an answer
-  (`Model.checkpoint`, called by the loop and by the server). A step whose
+- **Boundaries.** The primed prefix, one per effort (the effort is part of the system block), and the end
+  of every turn: its answer, or the last step its step budget allows (`Model.checkpoint`, called by the loop
+  and, on an answer, by the server). A step whose
   remainder holds the system block's end also keeps the state there, of at
   least 64 tokens, when the memory tier does not hold it: `complete` feeds
   the prompt in two segments and calls back between them
@@ -361,8 +361,8 @@ removed.
   matches on is the render with each placeholder run followed by its
   item's SHA-256 between two 0xFF bytes, never valid UTF-8 and so never in
   rendered text (`keyedRender`); the tokenizer reads it without them
-  (`plainText`). A state with media is then kept, restored, and moved back
-  to like any other, under the same media only. Speculation stays off
+  (`plainText`). A state with media is then kept, restored, and moved back to like any other, under the
+  same media only, its image position spans saved with it, on disk too (prefix-cache format 3). Speculation stays off
   while the consumed text holds media (the drafter's cache is stale over
   their rows), and a step that prefills media saves no state inside its
   prompt (`engine.Saves` refuses an image prefill).
@@ -406,13 +406,13 @@ removed.
   modified tree, since such builds share a commit (`cache.buildId`). A
   different build misses, never restores. `cache.disk_bytes` (8 GiB; 0
   disables) bounds the directory; a hit refreshes a file's modification
-  time and each save evicts the oldest beyond the budget.
+  time and each save evicts the oldest beyond the budget. A failed save (`Checkpoint.failed`) is a notice.
 - **Resume.** The turn's last `assistant` entry records its `boundary`
   (the text's byte length and digest). A resume (`Completer.resumeFrom`)
   tries the file's last boundary before the memory tier: when the render
   starts with it, the state is loaded from disk and the penalty history
-  is rebuilt from the text's encoding. The system block carries the date,
-  so a conversation resumed on another day misses and replays.
+  is rebuilt from the text's encoding. It renders under the session's own system block when only its
+  date or instructions differ (`Agent.adoptSystem`), so a later day still matches.
 - **Model switch.** `/model` unloads the engine, opens the chosen file,
   empties the memory tier, and re-opens the disk tier under the new
   model's key, so a model used before restores its primed prefix from disk. The

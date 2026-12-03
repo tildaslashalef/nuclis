@@ -6,8 +6,9 @@
 //! valid state to time or compare from, and a layout change misses by
 //! digest. Files are private and never committed.
 //!
-//! File: one `Header`, the snapshot's session bytes, then its carried floats
-//! (native byte order; the files never leave the machine that wrote them).
+//! File: one `Header`, the snapshot's position spans (an image's rows, four
+//! u64 each), its session bytes, then its carried floats (native byte order;
+//! the files never leave the machine that wrote them).
 const std = @import("std");
 const session = @import("session.zig");
 
@@ -24,7 +25,8 @@ pub const Key = struct {
 
 const magic = "NUCLSNAP".*;
 /// 2: a windowed layer's region and snapshot hold its window (`margin`).
-const version: u32 = 2;
+/// 3: position spans, so a state holding an image saves and restores.
+const version: u32 = 3;
 
 const Header = extern struct {
     magic: [8]u8 = magic,
@@ -38,9 +40,20 @@ const Header = extern struct {
     capacity: u64,
     memory_bytes: u64,
     carried_floats: u64,
-    /// Wyhash of the session bytes then the carried bytes.
+    /// Wyhash of the spans, the session bytes, then the carried bytes.
     content: u64,
+    span_count: u64 = 0,
 };
+
+/// A `PositionSpan` as the file holds it.
+const SpanRecord = extern struct { row: u64, count: u64, advance: u64, columns: u64 };
+
+fn spanRecords(snap: *const Snapshot, out: *[session.max_spans]SpanRecord) []const SpanRecord {
+    for (snap.spans[0..snap.span_count], out[0..snap.span_count]) |span, *record| {
+        record.* = .{ .row = span.row, .count = span.count, .advance = span.advance, .columns = span.columns };
+    }
+    return out[0..snap.span_count];
+}
 
 /// Bytes of each model file hashed with its size: the GGUF header and
 /// metadata, which name the tensors and their encodings. The weights
@@ -90,18 +103,20 @@ pub fn fileName(buffer: *[64]u8, key: Key) []const u8 {
 }
 
 fn contentDigest(snap: *const Snapshot) u64 {
+    var records: [session.max_spans]SpanRecord = undefined;
     var hasher = std.hash.Wyhash.init(0);
+    hasher.update(std.mem.sliceAsBytes(spanRecords(snap, &records)));
     hasher.update(snap.memory);
     hasher.update(std.mem.sliceAsBytes(snap.carried));
     return hasher.final();
 }
 
 /// Writes `snap` under `dir` by its key, through a temporary file renamed
-/// into place, so a reader never sees a partial file. A snapshot with
-/// position spans (an image prompt) is refused: the bench never makes one.
+/// into place, so a reader never sees a partial file.
 pub fn save(io: std.Io, dir: std.Io.Dir, key: Key, snap: *const Snapshot) !void {
-    if (snap.span_count != 0) return error.PrefixHasSpans;
     if (snap.layout_digest != key.layout) return error.PrefixMismatch;
+    var records: [session.max_spans]SpanRecord = undefined;
+    const spans = spanRecords(snap, &records);
     const header: Header = .{
         .model = key.model,
         .tokens = key.tokens,
@@ -112,11 +127,12 @@ pub fn save(io: std.Io, dir: std.Io.Dir, key: Key, snap: *const Snapshot) !void 
         .memory_bytes = snap.memory.len,
         .carried_floats = snap.carried.len,
         .content = contentDigest(snap),
+        .span_count = spans.len,
     };
     var name: [64]u8 = undefined;
     var atomic = try dir.createFileAtomic(io, fileName(&name, key), .{ .replace = true });
     defer atomic.deinit(io);
-    for ([_][]const u8{ std.mem.asBytes(&header), snap.memory, std.mem.sliceAsBytes(snap.carried) }) |bytes| {
+    for ([_][]const u8{ std.mem.asBytes(&header), std.mem.sliceAsBytes(spans), snap.memory, std.mem.sliceAsBytes(snap.carried) }) |bytes| {
         var rest = bytes;
         while (rest.len > 0) : (rest = rest[@min(rest.len, io_chunk)..]) {
             try atomic.file.writeStreamingAll(io, rest[0..@min(rest.len, io_chunk)]);
@@ -142,8 +158,9 @@ fn readAt(io: std.Io, file: std.Io.File, buffer: []u8, offset: u64) !usize {
 }
 
 /// The saved prefix for `key`, or null when none exists. A file whose header
-/// does not match the key or whose size does not match the header is
-/// `PrefixMismatch`; one whose content digest differs is `PrefixCorrupt`.
+/// does not match the key, whose size does not match the header, or whose
+/// spans `Session.addSpan` could not have recorded is `PrefixMismatch`; one
+/// whose content digest differs is `PrefixCorrupt`.
 /// The caller owns the snapshot (allocated from `gpa`) and restores it into
 /// a model whose layout digest is `key.layout`.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, key: Key) !?Snapshot {
@@ -158,15 +175,31 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, key: Key) !?Sna
     if (size < @sizeOf(Header) or try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.PrefixMismatch;
     if (!std.mem.eql(u8, &header.magic, &magic) or header.version != version) return error.PrefixMismatch;
     if (header.model != key.model or header.tokens != key.tokens or header.layout != key.layout) return error.PrefixMismatch;
+    if (header.span_count > session.max_spans) return error.PrefixMismatch;
+    const spans_bytes = header.span_count * @sizeOf(SpanRecord);
     const carried_bytes = std.math.mul(u64, header.carried_floats, @sizeOf(f32)) catch return error.PrefixMismatch;
-    const payload = std.math.add(u64, header.memory_bytes, carried_bytes) catch return error.PrefixMismatch;
+    const payload = std.math.add(u64, spans_bytes, std.math.add(u64, header.memory_bytes, carried_bytes) catch return error.PrefixMismatch) catch return error.PrefixMismatch;
     if (size - @sizeOf(Header) != payload or header.position > header.capacity or header.margin > session.window_margin) return error.PrefixMismatch;
+    var records: [session.max_spans]SpanRecord = undefined;
+    const span_records = records[0..@intCast(header.span_count)];
+    if (try readAt(io, file, std.mem.sliceAsBytes(span_records), @sizeOf(Header)) != spans_bytes) return error.PrefixMismatch;
+    var spans: [session.max_spans]session.PositionSpan = undefined;
+    for (span_records, spans[0..span_records.len]) |record, *span| {
+        span.* = .{
+            .row = std.math.cast(usize, record.row) orelse return error.PrefixMismatch,
+            .count = std.math.cast(usize, record.count) orelse return error.PrefixMismatch,
+            .advance = std.math.cast(usize, record.advance) orelse return error.PrefixMismatch,
+            .columns = std.math.cast(usize, record.columns) orelse return error.PrefixMismatch,
+        };
+    }
+    if (!session.validSpans(spans[0..span_records.len], @intCast(header.position))) return error.PrefixMismatch;
     const memory = try gpa.alloc(u8, @intCast(header.memory_bytes));
     errdefer gpa.free(memory);
     const carried = try gpa.alloc(f32, @intCast(header.carried_floats));
     errdefer gpa.free(carried);
-    if (try readAt(io, file, memory, @sizeOf(Header)) != memory.len) return error.PrefixMismatch;
-    if (try readAt(io, file, std.mem.sliceAsBytes(carried), @sizeOf(Header) + header.memory_bytes) != carried_bytes) return error.PrefixMismatch;
+    const memory_at = @sizeOf(Header) + spans_bytes;
+    if (try readAt(io, file, memory, memory_at) != memory.len) return error.PrefixMismatch;
+    if (try readAt(io, file, std.mem.sliceAsBytes(carried), memory_at + header.memory_bytes) != carried_bytes) return error.PrefixMismatch;
     const snap: Snapshot = .{
         .gpa = gpa,
         .memory = memory,
@@ -174,6 +207,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, key: Key) !?Sna
         .capacity = @intCast(header.capacity),
         .layout_digest = header.layout,
         .margin = header.margin,
+        .spans = spans,
+        .span_count = span_records.len,
         .carried = carried,
     };
     if (contentDigest(&snap) != header.content) return error.PrefixCorrupt;
@@ -238,5 +273,83 @@ test "a saved prefix whose size or content changed is refused" {
         defer file.close(io);
         try file.writePositionalAll(io, &.{0}, @sizeOf(Header) + memory.len);
     }
+    try std.testing.expectError(error.PrefixMismatch, load(a, io, tmp.dir, key));
+}
+
+test "a saved prefix keeps its position spans, and spans a session could not hold are refused" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Session = session.Session;
+    const layouts = [_]session.Layout{.{ .attention = .{ .key_row = 2, .value_row = 2, .precision = .f16 } }};
+    var s = try Session.init(a, &layouts, 32, false);
+    defer s.deinit();
+    // Two text rows, a 3x2 image (six rows advancing three), two more rows.
+    try s.beginChunk(2);
+    try s.commitChunk(2);
+    try s.addSpan(.{ .row = 2, .count = 6, .advance = 3, .columns = 2 });
+    try s.beginChunk(8);
+    try s.commitChunk(8);
+    var snap = try s.snapshot(a);
+    defer snap.deinit();
+    const key: Key = .{ .model = 5, .tokens = 6, .layout = s.layout_digest };
+    try save(io, tmp.dir, key, &snap);
+    {
+        var back = (try load(a, io, tmp.dir, key)).?;
+        defer back.deinit();
+        var fresh = try Session.init(a, &layouts, 32, false);
+        defer fresh.deinit();
+        try fresh.restore(&back);
+        try std.testing.expectEqual(@as(usize, 10), fresh.position);
+        try std.testing.expectEqualSlices(session.PositionSpan, s.positionSpans(), fresh.positionSpans());
+        // The text after the image sits three positions back, as before the save.
+        try std.testing.expectEqual(s.ropePosition(9), fresh.ropePosition(9));
+        try std.testing.expectEqual(@as(usize, 6), fresh.ropePosition(9));
+    }
+    // A span rewritten on disk: the digest covers it, and the shape check
+    // runs first for one no session could hold.
+    var name: [64]u8 = undefined;
+    const path = fileName(&name, key);
+    const cases = [_]SpanRecord{
+        .{ .row = 2, .count = 6, .advance = 3, .columns = 3 }, // well formed, other bytes
+        .{ .row = 8, .count = 6, .advance = 3, .columns = 2 }, // past the position
+        .{ .row = 2, .count = 0, .advance = 0, .columns = 2 }, // empty
+        .{ .row = 2, .count = 6, .advance = 7, .columns = 2 }, // advances past its rows
+        .{ .row = 2, .count = 6, .advance = 3, .columns = 0 }, // no grid
+    };
+    for (cases, [_]anyerror{ error.PrefixCorrupt, error.PrefixMismatch, error.PrefixMismatch, error.PrefixMismatch, error.PrefixMismatch }) |record, expected| {
+        const file = try tmp.dir.openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, std.mem.asBytes(&record), @sizeOf(Header));
+        try std.testing.expectError(expected, load(a, io, tmp.dir, key));
+    }
+    // More spans than a session holds.
+    {
+        const file = try tmp.dir.openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        var header: Header = undefined;
+        _ = try file.readPositionalAll(io, std.mem.asBytes(&header), 0);
+        header.span_count = session.max_spans + 1;
+        try file.writePositionalAll(io, std.mem.asBytes(&header), 0);
+    }
+    try std.testing.expectError(error.PrefixMismatch, load(a, io, tmp.dir, key));
+}
+
+test "a version 2 file is a miss" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const memory = try a.dupe(u8, &.{ 1, 2, 3, 4 });
+    var snap: Snapshot = .{ .gpa = a, .memory = memory, .position = 1, .capacity = 4, .layout_digest = 9 };
+    defer snap.deinit();
+    const key: Key = .{ .model = 2, .tokens = 3, .layout = 9 };
+    try save(io, tmp.dir, key, &snap);
+    var name: [64]u8 = undefined;
+    const file = try tmp.dir.openFile(io, fileName(&name, key), .{ .mode = .read_write });
+    defer file.close(io);
+    const old: u32 = 2;
+    try file.writePositionalAll(io, std.mem.asBytes(&old), @offsetOf(Header, "version"));
     try std.testing.expectError(error.PrefixMismatch, load(a, io, tmp.dir, key));
 }
