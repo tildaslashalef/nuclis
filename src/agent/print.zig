@@ -105,7 +105,7 @@ pub fn run(
     defer alloc.free(logits);
     const candidates = try alloc.alloc(inference.sampling.Candidate, eng.vocab.tokens.len);
     defer alloc.free(candidates);
-    const generated = try alloc.alloc(u32, limit);
+    const generated = try alloc.alloc(u32, @max(limit, config.max_output_tokens));
     defer alloc.free(generated);
     var history = try inference.sampling.History.init(alloc, eng.vocab.tokens.len);
     defer history.deinit();
@@ -153,6 +153,8 @@ pub fn run(
         .sampler = &sampler,
         .history = &history,
         .buffers = .{ .logits = logits, .candidates = candidates, .generated = generated, .effort = settings.think },
+        .max_tokens = limit,
+        .tool_grace = config.max_output_tokens -| limit,
         .thinking_budget = settings.thinking_budget,
         .observer = trace.observer(),
         .speculative = .{ .enabled = settings.speculative, .draft_length = settings.draft_length, .stop = settings.draft_stop, .max_position = settings.draft_max_depth },

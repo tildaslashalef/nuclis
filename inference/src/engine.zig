@@ -1400,6 +1400,10 @@ pub const Hooks = struct {
     /// A cancel abandons the step (`Model.abandon`) instead of resetting the
     /// session, for a caller that moves back to a state it kept.
     keep_cancelled: bool = false,
+    /// Extra tokens past `limit` the decode loop may grant while `extend_budget`
+    /// returns true (for example while an open tool call is still streaming).
+    grace: usize = 0,
+    extend_budget: ?*const fn (context: *anyopaque) bool = null,
 };
 
 /// Prompt offsets at which `runLoop` stops feeding and calls `save(context,
@@ -1463,6 +1467,55 @@ fn forcedToken(hooks: ?Hooks) ?u32 {
     return call(h.context);
 }
 
+/// Extends `ceiling` by `step` (capped at `hard_cap`) when `count` reached it
+/// and the caller's `extend_budget` hook asks to keep going (for an open tool
+/// call). Returns true while decoding may continue past `count`.
+fn extendLimit(count: usize, ceiling: *usize, hard_cap: usize, step: usize, hooks: ?Hooks) bool {
+    if (count < ceiling.*) return true;
+    if (ceiling.* >= hard_cap) return false;
+    const h = hooks orelse return false;
+    const ask = h.extend_budget orelse return false;
+    if (!ask(h.context)) return false;
+    ceiling.* = @min(hard_cap, ceiling.* + @max(step, 1));
+    return count < ceiling.*;
+}
+
+test "extendLimit extends up to hard_cap while the hook asks and stops once it declines" {
+    const State = struct {
+        open: bool = true,
+        tail: usize = 0,
+        fn ask(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.open) {
+                self.tail = 2;
+                return true;
+            }
+            if (self.tail > 0) {
+                self.tail -= 1;
+                return true;
+            }
+            return false;
+        }
+    };
+    var st: State = .{};
+    const hooks: Hooks = .{ .context = &st, .grace = 10, .extend_budget = State.ask };
+    var ceiling: usize = 8;
+    try std.testing.expect(extendLimit(7, &ceiling, 18, 1, hooks));
+    try std.testing.expectEqual(@as(usize, 8), ceiling);
+    // Open call at limit extends ceiling.
+    try std.testing.expect(extendLimit(8, &ceiling, 18, 4, hooks));
+    try std.testing.expectEqual(@as(usize, 12), ceiling);
+    // Call closes: allows the short EOS tail, then stops.
+    st.open = false;
+    try std.testing.expect(extendLimit(12, &ceiling, 18, 1, hooks));
+    try std.testing.expect(extendLimit(13, &ceiling, 18, 1, hooks));
+    try std.testing.expect(!extendLimit(14, &ceiling, 18, 1, hooks));
+    // Hard cap always stops.
+    st.open = true;
+    ceiling = 18;
+    try std.testing.expect(!extendLimit(18, &ceiling, 18, 4, hooks));
+}
+
 /// Caller-owned sampling scratch and request mode. The effort must match
 /// the prompt's render: off, the completion never starts in reasoning;
 /// otherwise the prompt's tail decides whether the channel is open.
@@ -1479,6 +1532,9 @@ pub const CompletionBuffers = struct {
     saves: ?Saves = null,
     /// See `Hooks.keep_cancelled`.
     keep_cancelled: bool = false,
+    /// Extra tokens past `limit` granted while an open tool call is streaming
+    /// (plus a short tail so the stop token can follow the closing marker).
+    tool_grace: usize = 0,
 };
 
 /// Completes a rendered prompt as semantic events. `sink.send(Event)` is a
@@ -1510,6 +1566,21 @@ pub fn complete(
         cut: bool = false,
         /// The token due right after a forced close (`Markers.close_trail`).
         trail: ?u32 = null,
+        /// Tokens still granted after an in-tool grace call closes so EOS can emit.
+        tool_grace_tail: usize = 0,
+
+        fn extendBudget(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.decoder.in_tool) {
+                self.tool_grace_tail = 8;
+                return true;
+            }
+            if (self.tool_grace_tail > 0) {
+                self.tool_grace_tail -= 1;
+                return true;
+            }
+            return false;
+        }
 
         fn token(context: *anyopaque, id: u32) !void {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -1542,7 +1613,15 @@ pub fn complete(
     };
     var bridge: Bridge = .{ .eng = eng, .decoder = try profile.decoder(eng.alloc, eng.vocab, buffers.effort, tokens), .sink = sink, .budget = buffers.thinking_budget };
     defer bridge.decoder.deinit();
-    var outcome = try runLoop(eng, tokens, limit, sampler, history, settings, images, buffers.logits, buffers.candidates, buffers.generated, observer, .{ .context = &bridge, .token = Bridge.token, .force = Bridge.force, .saves = buffers.saves, .keep_cancelled = buffers.keep_cancelled });
+    var outcome = try runLoop(eng, tokens, limit, sampler, history, settings, images, buffers.logits, buffers.candidates, buffers.generated, observer, .{
+        .context = &bridge,
+        .token = Bridge.token,
+        .force = Bridge.force,
+        .saves = buffers.saves,
+        .keep_cancelled = buffers.keep_cancelled,
+        .grace = buffers.tool_grace,
+        .extend_budget = if (buffers.tool_grace > 0) Bridge.extendBudget else null,
+    });
     outcome.reasoning_cut = bridge.cut;
     outcome.reasoning_tokens = bridge.reasoning;
     try bridge.decoder.end(outcome, sink);
@@ -1770,6 +1849,9 @@ pub fn runLoop(
     if (hooks) |h| if (h.prefill) |call| try call(h.context, logits);
     var decode_start = std.Io.Clock.awake.now(io);
     var count: usize = 0;
+    var ceiling = limit;
+    const hard_cap = @min(generated.len, limit +| (if (hooks) |h| h.grace else 0));
+    const grace_step: usize = if (spec != null) @max(settings.draft_length, 1) else 1;
     var stop: StopReason = .token_budget;
     // A batch's correction: already chosen and emitted, it seeds the next
     // batch without being sampled or emitted again. `next_proposed` carries
@@ -1777,7 +1859,7 @@ pub fn runLoop(
     // the fused `recoverCommitPropose` command buffer.
     var seed: ?u32 = null;
     var next_proposed: ?usize = null;
-    while (count < limit) {
+    while (count < ceiling) {
         var token: u32 = undefined;
         if (seed) |carried| {
             token = carried;
@@ -1803,12 +1885,12 @@ pub fn runLoop(
                 timing.first_token = prefill_start.durationTo(decode_start);
             }
             if (hooks) |h| if (h.token) |call| try call(h.context, token);
-            if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .decode, .position = count, .target = limit });
+            if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .decode, .position = count, .target = ceiling });
             if (eng.isStop(token)) {
                 stop = .eos;
                 break;
             }
-            if (count == limit) break;
+            if (!extendLimit(count, &ceiling, hard_cap, grace_step, hooks)) break;
             if (eng.model.session().position >= eng.model.session().capacity) {
                 stop = .context_limit;
                 break;
@@ -1817,7 +1899,7 @@ pub fn runLoop(
         const position = eng.model.session().position;
         if (spec) |s| if (position + 1 < eng.model.session().capacity) {
             const room = eng.model.session().capacity - position - 1;
-            const k = @min(settings.draft_length, @min(room, limit - count));
+            const k = @min(settings.draft_length, @min(room, ceiling - count));
             const pre_proposed = next_proposed;
             next_proposed = null;
             if (hooks) |h| if (h.before_step) |call| try call(h.context, position);
@@ -1863,14 +1945,14 @@ pub fn runLoop(
                 count += 1;
                 if (history) |h| try h.observe(extra);
                 if (hooks) |h| if (h.token) |call| try call(h.context, extra);
-                if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .decode, .position = count, .target = limit });
+                if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .decode, .position = count, .target = ceiling });
                 if (eng.isStop(extra)) {
                     stop = .eos;
                     kept = i;
                     broke = true;
                     break;
                 }
-                if (count == limit) {
+                if (!extendLimit(count, &ceiling, hard_cap, grace_step, hooks)) {
                     stop = .token_budget;
                     kept = i;
                     broke = true;
@@ -1882,7 +1964,7 @@ pub fn runLoop(
             const next_pos = position + kept_rows;
             const can_fuse_next = !broke and next_pos + 1 < eng.model.session().capacity and
                 eng.model.supportsRecoverCommitPropose() and eng.model.session().pending_rows > 0;
-            const next_k: usize = if (can_fuse_next) @min(settings.draft_length, @min(eng.model.session().capacity - next_pos - 1, limit - count)) else 0;
+            const next_k: usize = if (can_fuse_next) @min(settings.draft_length, @min(eng.model.session().capacity - next_pos - 1, ceiling - count)) else 0;
             if (can_fuse_next and next_k > 0) {
                 const rcp_start = std.Io.Clock.awake.now(eng.io);
                 next_proposed = try eng.model.recoverCommitPropose(kept_rows, result.correction, s.drafts[0..next_k], settings.stop);

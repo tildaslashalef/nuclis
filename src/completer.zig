@@ -111,7 +111,7 @@ pub const Open = struct {
         errdefer alloc.free(logits);
         const candidates = try alloc.alloc(inference.sampling.Candidate, vocab);
         errdefer alloc.free(candidates);
-        const generated = try alloc.alloc(u32, settings.max_tokens);
+        const generated = try alloc.alloc(u32, @max(settings.max_tokens, config.max_output_tokens));
         errdefer alloc.free(generated);
         var history = try inference.sampling.History.init(alloc, vocab);
         errdefer history.deinit();
@@ -472,6 +472,12 @@ pub const Completer = struct {
     /// session is.
     history: ?*inference.sampling.History,
     buffers: inference.engine.CompletionBuffers,
+    /// Nominal per-step output budget (`generation.max_tokens`); 0 uses
+    /// `buffers.generated.len`.
+    max_tokens: usize = 0,
+    /// Extra tokens past `max_tokens` granted while an open tool call streams,
+    /// capped by `buffers.generated.len` and remaining context capacity.
+    tool_grace: usize = 0,
     /// `agent.thinking_budget`: applied per step at the current effort.
     thinking_budget: usize = 0,
     /// Speculative decoding for this turn, resolved from the configuration
@@ -528,9 +534,13 @@ pub const Completer = struct {
         return .{ .context = self, .run = run, .count = count, .window = windowOf, .measure = measure, .encode_image = encodeImage, .encode_audio = encodeAudio, .checkpoint = checkpoint };
     }
 
+    fn stepLimit(self: *const Completer) usize {
+        return if (self.max_tokens != 0) @min(self.max_tokens, self.buffers.generated.len) else self.buffers.generated.len;
+    }
+
     /// The tokens `reserve` requires at the current effort and budget.
     pub fn reserveTokens(self: *const Completer) usize {
-        const slice = self.buffers.generated.len;
+        const slice = self.stepLimit();
         return switch (self.reserve) {
             .whole => slice,
             .clamp => 1,
@@ -1095,7 +1105,8 @@ pub const Completer = struct {
         const session = self.eng.model.session();
         const reused = session.position;
         const reserve = self.reserveTokens();
-        const limit = outputBudget(session.position, tokens.len, self.buffers.generated.len, session.capacity, reserve) orelse {
+        const step_cap = self.stepLimit();
+        const limit = outputBudget(session.position, tokens.len, step_cap, session.capacity, reserve) orelse {
             self.overflow = .{ .needed = session.position + tokens.len + reserve, .capacity = session.capacity };
             return error.ContextFull;
         };
@@ -1119,6 +1130,8 @@ pub const Completer = struct {
         buffers.thinking_budget = config.thinkingBudget(self.thinking_budget, self.effort, limit);
         buffers.saves = saving.saves();
         buffers.keep_cancelled = self.mark != null;
+        const grace_room = @min(self.buffers.generated.len -| limit, (session.capacity -| (reused + tokens.len)) -| limit);
+        buffers.tool_grace = @min(self.tool_grace, grace_room);
         const settings: inference.engine.Speculative = if (media_fed) .{ .enabled = false, .draft_length = self.speculative.draft_length } else self.speculative;
         const outcome = try inference.engine.complete(
             self.eng,
@@ -1144,8 +1157,8 @@ pub const Completer = struct {
         // A hybrid model's mark the prompt never reached has no copy.
         if (self.mark) |m| if (m.state == null and self.eng.model.hasRecurrentState()) self.dropMark();
         self.budget_stop = outcome.stop == .token_budget or outcome.stop == .context_limit;
-        const window_end = (outcome.stop == .token_budget or outcome.stop == .context_limit) and limit < self.buffers.generated.len;
-        if (window_end) self.overflow = .{ .needed = reused + tokens.len + self.buffers.generated.len, .capacity = session.capacity };
+        const window_end = outcome.stop == .context_limit or (outcome.stop == .token_budget and limit < step_cap);
+        if (window_end) self.overflow = .{ .needed = reused + tokens.len + step_cap, .capacity = session.capacity };
         const lost = if (conversation or replay != null) held_before -| reused else 0;
         const reuse: Reuse = if (replay) |r| .of(r.cause) else if (!conversation)
             .first
@@ -1251,6 +1264,8 @@ test "a step reserves its thinking cap and the answer, never more than the buffe
     var generated: [8192]u32 = undefined;
     var c: Completer = undefined;
     c.buffers = .{ .logits = &.{}, .candidates = &.{}, .generated = &generated, .effort = .low };
+    c.max_tokens = 0;
+    c.tool_grace = 0;
     c.thinking_budget = 1024;
     c.effort = .low;
     c.reserve = .{ .step = 2048 };

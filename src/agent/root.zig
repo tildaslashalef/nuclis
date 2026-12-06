@@ -2489,6 +2489,8 @@ fn bind(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, label: []con
     c.history = &open.history;
     c.effort = ui.effort;
     c.buffers = .{ .logits = open.logits, .candidates = open.candidates, .generated = open.generated, .effort = ui.effort };
+    c.max_tokens = settings.max_tokens;
+    c.tool_grace = config.max_output_tokens -| settings.max_tokens;
     c.thinking_budget = settings.thinking_budget;
     c.speculative = .{ .enabled = settings.speculative, .draft_length = settings.draft_length, .stop = settings.draft_stop, .max_position = settings.draft_max_depth };
     c.dropCache();
