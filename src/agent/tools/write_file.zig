@@ -114,14 +114,7 @@ fn commit(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const 
     const lines = countLines(content);
     const added = if (mode == .append) countLines(content[old.len..]) else lines;
     const plural = if (added == 1) "" else "s";
-    const text = switch (mode) {
-        .create => if (target.missing_parents.len != 0)
-            try alloc.print("created {s} ({d} line{s}; created director{s} {s}/)", .{ display, lines, plural, if (std.mem.indexOfScalar(u8, target.missing_parents, '/') == null) "y" else "ies", createdPath(workspace, target) })
-        else
-            try alloc.print("created {s} ({d} line{s})", .{ display, lines, plural }),
-        .replace => try alloc.print("replaced {s} ({d} line{s})", .{ display, lines, plural }),
-        .append => try alloc.print("appended {d} line{s} to {s} ({d} line{s} now)", .{ added, plural, display, lines, if (lines == 1) "" else "s" }),
-    };
+    const text = try resultText(workspace, alloc, display, target, content, mode, lines, added);
     errdefer alloc.free(text);
     const summary = switch (mode) {
         .create => try alloc.print("Wrote {d} line{s} to {s}", .{ lines, plural, display }),
@@ -159,6 +152,68 @@ fn removeCreated(workspace: root.Workspace, target: root.ResolvedTarget) void {
 
 fn countLines(content: []const u8) usize {
     return std.mem.count(u8, content, "\n") + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
+}
+
+/// Minimum lines for a newly created file to echo its trailing seam lines.
+const seam_create_lines: usize = 20;
+const seam_max_lines: usize = 3;
+const seam_max_bytes: usize = 120;
+
+fn resultText(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const u8, target: root.ResolvedTarget, content: []const u8, mode: Mode, lines: usize, added: usize) std.mem.Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    const plural = if (added == 1) "" else "s";
+    switch (mode) {
+        .create => if (target.missing_parents.len != 0)
+            try w.print("created {s} ({d} line{s}; created director{s} {s}/)", .{ display, lines, plural, if (std.mem.indexOfScalar(u8, target.missing_parents, '/') == null) "y" else "ies", createdPath(workspace, target) })
+        else
+            try w.print("created {s} ({d} line{s})", .{ display, lines, plural }),
+        .replace => try w.print("replaced {s} ({d} line{s})", .{ display, lines, plural }),
+        .append => try w.print("appended {d} line{s} to {s} ({d} line{s} now)", .{ added, plural, display, lines, if (lines == 1) "" else "s" }),
+    }
+    if (mode == .append or (mode == .create and lines >= seam_create_lines)) {
+        try appendTailSeam(w, content);
+    }
+    return try out.toOwnedSlice();
+}
+
+/// Appends the last `seam_max_lines` non-empty lines with 1-based line numbers
+/// so follow-up appends/edits see the exact closing seam of the file.
+fn appendTailSeam(w: *std.Io.Writer, content: []const u8) std.Io.Writer.Error!void {
+    if (content.len == 0) return;
+    const body = if (content[content.len - 1] == '\n') content[0 .. content.len - 1] else content;
+    var ring_num: [seam_max_lines]usize = undefined;
+    var ring_text: [seam_max_lines][]const u8 = undefined;
+    var count: usize = 0;
+    var line_no: usize = 0;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |raw| {
+        line_no += 1;
+        const trimmed = std.mem.trimEnd(u8, raw, " \t\r");
+        if (std.mem.trimStart(u8, trimmed, " \t").len == 0) continue;
+        if (count < seam_max_lines) {
+            ring_num[count] = line_no;
+            ring_text[count] = trimmed;
+            count += 1;
+        } else {
+            for (0..seam_max_lines - 1) |i| {
+                ring_num[i] = ring_num[i + 1];
+                ring_text[i] = ring_text[i + 1];
+            }
+            ring_num[seam_max_lines - 1] = line_no;
+            ring_text[seam_max_lines - 1] = trimmed;
+        }
+    }
+    if (count == 0) return;
+    try w.writeAll("\nends at:\n");
+    for (0..count) |i| {
+        var kept = ring_text[i][0..@min(ring_text[i].len, seam_max_bytes)];
+        while (kept.len > 0 and !std.unicode.utf8ValidateSlice(kept)) kept = kept[0 .. kept.len - 1];
+        try w.print("  {d}: {s}", .{ ring_num[i], kept });
+        if (kept.len < ring_text[i].len) try w.writeAll("…");
+        if (i + 1 < count) try w.writeByte('\n');
+    }
 }
 
 // ----- tests -----
@@ -316,7 +371,7 @@ test "write_file appends to an existing file and diffs only the added lines" {
     var result = try run(fixture.ws, alloc, "{\"path\":\"big.ts\",\"content\":\"three\\nfour\\n\",\"append\":true}");
     defer result.deinit(alloc);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("appended 2 lines to big.ts (4 lines now)", result.text);
+    try testing.expectEqualStrings("appended 2 lines to big.ts (4 lines now)\nends at:\n  2: two\n  3: three\n  4: four", result.text);
     try testing.expectEqualStrings("Appended 2 lines to big.ts", result.summary.?);
     const unified = result.change.?.diff.unified;
     try testing.expect(std.mem.indexOf(u8, unified, "+three") != null);
@@ -356,4 +411,19 @@ test "write_file append refuses a missing file and a result past the bound, writ
     const kept = try fixture.tmp.dir.readFileAlloc(testing.io, "part.txt", alloc, .limited(max_bytes + 1));
     defer alloc.free(kept);
     try testing.expectEqualSlices(u8, existing, kept);
+}
+
+test "write_file includes trailing seam lines on long create" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var body: std.Io.Writer.Allocating = .init(alloc);
+    defer body.deinit();
+    try body.writer.writeAll("{\"path\":\"long.html\",\"content\":\"");
+    for (1..21) |n| try body.writer.print("line {d}\\n", .{n});
+    try body.writer.writeAll("</script>\\n\"}");
+    var result = try run(fixture.ws, alloc, body.written());
+    defer result.deinit(alloc);
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.text, "created long.html (21 lines)\nends at:\n  19: line 19\n  20: line 20\n  21: </script>") != null);
 }
