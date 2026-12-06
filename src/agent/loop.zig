@@ -58,6 +58,9 @@ pub const budget_default: usize = 16;
 /// Consecutive steps of only dropped calls that end the turn: the model was
 /// told once why its call failed and wrote another that failed too.
 const max_cut_streak = 2;
+/// Consecutive steps whose every call repeated an earlier failing call: the
+/// model was nudged on the second failure and repeated it a third time.
+const max_repeat_fail_streak = 2;
 
 /// User turns kept in one conversation, mirroring the surface's own limit.
 pub const max_turns: usize = 256;
@@ -317,6 +320,11 @@ pub const Agent = struct {
     cut_calls: std.ArrayList(CutCall) = .empty,
     /// Consecutive steps whose only output was dropped calls.
     cut_streak: usize = 0,
+    /// Fingerprints (`callFingerprint`) of failed calls in the turn in progress,
+    /// cleared when a file mutation succeeds or a new turn begins.
+    failed_calls: std.ArrayList(u64) = .empty,
+    /// Consecutive steps where every call repeated an earlier failed call.
+    repeat_fail_streak: usize = 0,
     thinking_open: bool = false,
     thinking_ended: bool = false,
     /// Seconds the step's reasoning took, once it ended.
@@ -417,6 +425,7 @@ pub const Agent = struct {
         self.cut_calls.deinit(self.alloc);
         self.clearReads();
         self.reads.deinit(self.alloc);
+        self.failed_calls.deinit(self.alloc);
         self.clearLedger();
         self.asks.deinit(self.alloc);
         self.touched.deinit(self.alloc);
@@ -835,6 +844,10 @@ pub const Agent = struct {
             try self.deliverSteering();
             if (self.cut_streak >= max_cut_streak) {
                 try self.events.send(self.events.context, .{ .notice = "  — two steps in a row wrote only tool calls that did not parse; the turn stops" });
+                return .done;
+            }
+            if (self.repeat_fail_streak >= max_repeat_fail_streak) {
+                try self.events.send(self.events.context, .{ .notice = "  — the same failing tool call repeated three times; the turn stops" });
                 return .done;
             }
         }
@@ -1282,6 +1295,8 @@ pub const Agent = struct {
     /// last result the model reads (the budget's warning); the transcript
     /// shows the result without it.
     fn execute(self: *Agent, calls: []const Profile.ToolCall, note: ?[]const u8) !void {
+        var step_repeats: usize = 0;
+        var step_ran: usize = 0;
         for (calls, 0..) |call, index| {
             const id = call.id;
             // A cancel between calls answers the rest without running them:
@@ -1290,6 +1305,7 @@ pub const Agent = struct {
                 try self.answerUnrun(call);
                 continue;
             }
+            step_ran += 1;
             // The model names the tools; the transcript shows a humanized row.
             var described = try tools.describe(self.alloc, call.name, call.arguments);
             defer described.deinit(self.alloc);
@@ -1308,11 +1324,21 @@ pub const Agent = struct {
             // A failed edit means the model's picture of the file is wrong:
             // its next read must be the text, not a pointer to an earlier one.
             if (result.is_error and std.mem.eql(u8, call.name, "edit_file")) try self.forgetReads(call);
+            if (!result.is_error and (std.mem.eql(u8, call.name, "write_file") or std.mem.eql(u8, call.name, "edit_file"))) {
+                // Workspace changed: re-running a previously failing check is fresh.
+                self.failed_calls.clearRetainingCapacity();
+                self.repeat_fail_streak = 0;
+            }
             try self.noteResult(call, result);
             const ran = seconds(started.durationTo(std.Io.Clock.awake.now(self.io)));
             // A tool that honours the interrupt (bash, the web tools) fails
             // when it stops; that failure is the user's cancel, not the tool's.
             const cancelled = result.is_error and interrupt.requested();
+            const repeated_fail = if (result.is_error and !cancelled and self.cutMessage(index) == null)
+                try self.noteFailure(call)
+            else
+                false;
+            if (repeated_fail) step_repeats += 1;
             var model_text: []const u8 = result.text;
             var joined: ?[]u8 = null;
             defer if (joined) |bytes| self.alloc.free(bytes);
@@ -1383,10 +1409,12 @@ pub const Agent = struct {
             self.agg_tool_seconds += ran;
             var noted: ?[]u8 = null;
             defer if (noted) |bytes| self.alloc.free(bytes);
-            if (note) |text| if (index + 1 == calls.len) {
-                noted = try std.mem.concat(self.alloc, u8, &.{ model_text, text });
+            const repeat_nudge: []const u8 = if (repeated_fail) "\n[host: this exact call already failed earlier in this turn; inspect the error or try a different approach]" else "";
+            const step_note: []const u8 = if (note != null and index + 1 == calls.len) note.? else "";
+            if (repeat_nudge.len > 0 or step_note.len > 0) {
+                noted = try std.mem.concat(self.alloc, u8, &.{ model_text, repeat_nudge, step_note });
                 model_text = noted.?;
-            };
+            }
             try self.events.record(self.events.context, .{ .tool_result = .{
                 .call = id,
                 .name = call.name,
@@ -1400,6 +1428,7 @@ pub const Agent = struct {
             } });
             try self.appendItem(.tool, model_text, "", &.{}, id, &.{});
         }
+        self.repeat_fail_streak = if (step_ran > 0 and step_repeats == step_ran) self.repeat_fail_streak + 1 else 0;
     }
 
     /// The answer to a `bash` call that would author a workspace file's
@@ -1455,6 +1484,25 @@ pub const Agent = struct {
     fn clearReads(self: *Agent) void {
         for (self.reads.items) |read| self.alloc.free(read.path);
         self.reads.clearRetainingCapacity();
+        self.failed_calls.clearRetainingCapacity();
+        self.repeat_fail_streak = 0;
+    }
+
+    fn callFingerprint(call: Profile.ToolCall) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(call.name);
+        h.update("\x00");
+        h.update(call.arguments);
+        return h.final();
+    }
+
+    /// Records a failed call's fingerprint; returns true when the exact same
+    /// call already failed earlier in this turn without an intervening write.
+    fn noteFailure(self: *Agent, call: Profile.ToolCall) !bool {
+        const fp = callFingerprint(call);
+        for (self.failed_calls.items) |seen| if (seen == fp) return true;
+        try self.failed_calls.append(self.alloc, fp);
+        return false;
     }
 
     /// The earlier read of this turn whose result, still verbatim in the
@@ -3137,6 +3185,28 @@ test "a tool call cut at token_budget says the output limit was hit and mentions
     const told = capture.results.items[0];
     try testing.expect(std.mem.indexOf(u8, told, "write_file: the call (17168 bytes) hit the step's output token limit before it closed.") != null);
     try testing.expect(std.mem.indexOf(u8, told, "append: true") != null);
+}
+
+test "identical failing calls nudge on the second try and end the turn on the third" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit();
+    const bad_edit: Profile.ToolCall = .{ .id = 0, .name = "edit_file", .arguments = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" };
+    var stub: Stub = .{
+        .answers = &.{ "", "", "", "never reached" },
+        .calls = &.{ &.{bad_edit}, &.{bad_edit}, &.{bad_edit}, &.{} },
+    };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+
+    try testing.expectEqual(Stop.done, try agent.turn("go", &.{}));
+    try testing.expectEqual(@as(usize, 3), stub.index);
+    try testing.expect(std.mem.indexOf(u8, capture.last_notice.items, "repeated three times") != null);
+    // The second failure carried the host nudge in the model's history.
+    const second_result = agent.history.items[4].content;
+    try testing.expect(std.mem.indexOf(u8, second_result, "already failed earlier in this turn") != null);
 }
 
 test "a call naming no offered tool is answered as invalid_call; two steps of only dropped calls end the turn" {
