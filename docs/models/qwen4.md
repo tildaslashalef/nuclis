@@ -1,0 +1,89 @@
+<!-- kind: card -->
+# Qwen4 35B-A3B
+
+Qwen's hybrid sparse-attention mixture of experts (`general.architecture = qwen4exp`), a new family (`nuclis model inspect --against qwen3.8-27b` reports another architecture): 40 text layers plus one embedded MTP head (block 40), four-stream hyper-connections (Gated Residual) in place of layer norms, Qwen Sparse Attention (QSA) with a 4-token-block lightning indexer, a single-layer hashed n-gram engram (PLE) in a second GGUF shard, Gated DeltaNet with fused packing and a sigmoid output gate, and 256 routed experts (top 8) with a shared expert. Pinned two-shard GGUF (`unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q4_K_XL`, 36.24 GB across 2 shards) and BF16 vision projector (`mmproj-BF16.gguf`, 902.8 MB): commits and digests in [the catalogue record](../benchmarks/record/catalogue.md#pinned-commits-and-digests-2026-09-11), directory inventories in [qwen4.json](../../inference/src/models/fixtures/qwen4.json) and [qwen4-mmproj.json](../../inference/src/vision/fixtures/qwen4-mmproj.json).
+
+## Architecture
+
+From the 39 `qwen4exp.*` metadata keys (largest array length 41, within `gguf.retained_array_items = 64`) and `mmproj-BF16.gguf`:
+
+| Fact | Value |
+| --- | --- |
+| Blocks | 41 stored: 40 text layers (`0–39`) plus block 40 (MTP head); schedule `A · B · (A C A A) × 9 · A · C · D` (`A` DeltaNet, `B` Engram + DeltaNet, `C` QSA, `D` MTP) |
+| Layer pattern | `i mod 4 = 3` (10 layers) and block 40 are QSA (`compress_ratios = 4`); the other 30 are DeltaNet (`recurrent_layers = true`) |
+| Width & HC | embedding 2,048; 4 residual streams (`hyper_connection.count = 4`, width 8,192), bottleneck rank 256; RMS ε 1e-6 |
+| Sparse attention | 16 Q / 2 KV heads of 256; output gate in `attn_q`; RoPE 64/256 dims, base 1e7, interleaved M-RoPE `[11, 11, 10, 0]` |
+| Indexer (QSA) | 4 Q / 1 KV head of 128 (`indexer.{q,k}_proj` BF16); 4-token compressed blocks (`compress_ratios = 4`); budget `top_k = 2,048` |
+| Engram (PLE) | block 1 (`ple.layers = [1]`, card "layer 2"); `ngram_size = 3`, `heads_per_ngram = 8` (16 heads × 128 = 2,048); conv kernel 4, dilation 3 |
+| DeltaNet | inner 4,096, state 128, 16 K/Q groups, 32 V/time-step heads, conv kernel 4, **sigmoid** output gate (`output_gate_type = sigmoid`) |
+| Experts | 256 routed + 1 shared per layer, width 512, top-8 softmax router (renormalized), SwiGLU |
+| Vocabulary | 248,320 tokens (`gpt2` / `qwen4`, 247,587 merges); EOS 248046, pad 248044, no BOS; untied `output.weight` |
+| Context | 1,048,576 declared |
+| Vision projector | `clip` / `qwen3vl_merger`: 27 blocks, width 1,152, FFN 4,304, 16 heads, patch 16, merge 2, `projection_dim = 2,048`, no deepstack |
+
+## Forward pass
+
+Notation: `rms(x) = x / √(mean(x²) + 1e-6)`; `σ` is sigmoid. The GGUF stores `+1`-folded F32 norm weights (verified by `nuclis inspect --tensor`), so every norm computes `rms(x) · w` over the **raw** stored weight. Grouped norms (`hc_*_norm`, `output_hc_norm`, `ple_norm_*`, `nextn.hnorm`, `nextn.hc_head_norm`, length 8,192) apply `rms` independently to each of the 4 streams of 2,048 before multiplying by `w`.
+
+1. **Embedding.** `x = E[t] ∈ ℝ²⁰⁴⁸` (unscaled; `token_embd.weight` IQ4_NL), replicated across the 4 streams: `H = [x, x, x, x] ∈ ℝ⁴ˣ²⁰⁴⁸`.
+2. **Engram (block 1 only, before `attn_hyper_connection`).**
+   - **Hash (exact 64-bit integer arithmetic).** Maintain the last 2 token ids (`ngram_size − 1`), initialized to `[248044, 248044]` (`ple.eos_token_id`). A segment resets **after** `248044` (a token at `248044` still hashes with its preceding segment; the next position starts a fresh segment, substituting `248044` for any shift crossing the start or a prior `248044`). Image positions keep `ple.image_token_id = 248056` and hash identically to text tokens. Let `(t₀, t₁, t₂)` be the shifted ids at offsets `(0, 1, 2)` and `m = ple.layer_multipliers = [23703573157769, 20109073645365, 8052911324071]`. Every product `tⱼ · mⱼ < 5.9×10¹⁸ < 2⁶³−1` (no overflow; identical in `u64` and `i64`):
+     - bigrams (heads `h = 0..7`): `mix₂ = (t₀·m₀) ⊕ (t₁·m₁)`;
+     - trigrams (heads `h = 8..15`): `mix₃ = (t₀·m₀) ⊕ (t₁·m₁) ⊕ (t₂·m₂)`;
+     - table row: `row[h] = head_offsets[h] + (mixₙ mod head_vocab_sizes[h])`, where `head_vocab_sizes` are 16 primes `10,000,019..10,000,339` (sum `160,003,086`) and `head_offsets` their running sums.
+   - **Lookup, gate, and dilated conv.** Gather 16 rows of 128 from shard 2 (`per_layer_token_embd.weight`, IQ4_NL) in head order → `e ∈ ℝ²⁰⁴⁸`. Compute `K = ple_norm_key(ple_key · e) ∈ ℝ⁴ˣ²⁰⁴⁸`, `V = ple_value · e ∈ ℝ²⁰⁴⁸` (shared across streams), `Q = ple_norm_query(H) ∈ ℝ⁴ˣ²⁰⁴⁸`. Per stream `c ∈ 0..3`:
+     - `s_c = (Q[c] · K[c]) / √2048`, `g_c = σ(sign(s_c) · √max(|s_c|, 1e-6))`, `G[c] = g_c · V`.
+     - `C = silu(conv1d(ple_norm_conv(G), ple_conv1d))` — depthwise causal 1D conv (`ple_conv1d` F16 `4 × 8192`) with **kernel 4 and dilation 3** (taps at offsets `0, −3, −6, −9`; does not reset on EOS).
+     - Inject directly into the 4 streams: `H ← H + G + C`.
+3. **Hyper-connections (Gated Residual, twice per layer: `hc_attn_*`, `hc_ffn_*`).** No `attn_norm`, `post_attention_norm`, or `output_norm`. Each fused `hc_*_down_inject` (`8192 × 260`) stacks rows `[W_down (256) | W_inject (4)]`:
+   - **Read (4 streams → layer input):** `Ĥ = hc_norm(H)`, `w_down = silu((W_down · Ĥ) / 4) ∈ ℝ²⁵⁶`, `w_mix = σ(hc_up · w_down) ∈ ℝ⁴ˣ²⁰⁴⁸`, `u = (1/4) ∑_{c=0..3} (w_mix[c] ⊙ Ĥ[c]) ∈ ℝ²⁰⁴⁸`.
+   - **Write (layer output `y` → 4 streams):** `α = 2 · σ((W_inject · Ĥ) / 4) ∈ ℝ⁴`; `H'[c] = H[c] + α[c] · y` (added to unnormalized `H`).
+4. **Gated DeltaNet (`i mod 4 ≠ 3`, 30 layers).** `attn_qkv_gate` (`2048 × 12288`) stacks `[q(2048) | k(2048) | v(4096) | z(4096)]`; `ssm_beta_alpha` (`2048 × 64`) stacks `[β(32) | α(32)]`. Causal depthwise `ssm_conv1d` (kernel 4, dilation 1, `SiLU`) runs on `qkv`, then L2-norm (`ε = 1e-6`) on each 128-wide Q and K head, `β = σ(β_raw)`, `g = ssm_a · softplus(α + ssm_dt.bias)` (`ssm_a` stores `−exp(A_log)`), delta recurrence with `scale = 1/√128` and tiled broadcast `kh = h mod 16` (GGUF V-reordering, as [qwen3.8.md](qwen3.8.md)), per-head `ssm_norm` gated by **`σ(z)`** (not `silu(z)` as in Qwen3.8), then `ssm_out`.
+5. **Qwen Sparse Attention (`i mod 4 = 3`, 10 layers + block 40).**
+   - **Main attention.** `attn_q` (`2048 × 8192`) interleaves per head `[q_h(256), gate_h(256)]`; `attn_k`/`attn_v` (`2048 × 512`). Per-head `attn_q_norm` and `attn_k_norm`, then split-half interleaved M-RoPE on dims `0..63` (base `1e7`, sections `[11, 11, 10, 0]`, dims `64..255` unrotated). Causal attention at scale `1/16` over the selected indices below, gated by `σ(gate_h)`, then `attn_output`.
+   - **Indexer.** Queries: `q_idx = indexer.q_norm(indexer.q_proj · u)` (4 × 128), then the same 64-dim M-RoPE at query position `t`. Keys: raw `k_raw = indexer.k_proj · u ∈ ℝ¹²⁸` (no norm or RoPE yet) are grouped into non-overlapping 4-token blocks `[4b..4b+3]`; each complete block forms one stored index key by F32 mean of its 4 raw keys → `indexer.k_norm` → M-RoPE at the block's first token position (`4b`).
+   - **Selection.** For complete block `b < ⌊(t+1)/4⌋`, `score(t, b) = (1/√128) ∑_{h=0..3} ReLU(q_idx[t, h] · k_block[b])` in F32 (equal head weights). Select the top 512 (`top_k / 4`) complete blocks and **always append the incomplete trailing block** (`4·⌊(t+1)/4⌋ .. t`, 0–3 tokens, outside the 2,048 budget; up to 2,051 tokens). There is no separate local window: when `(t+1) mod 4 = 0`, the query's own block is complete and competes in top-512. For context `≤ 2,048` (up to `2,051`), every causal token is selected, so QSA equals dense causal attention exactly.
+6. **Experts (every layer).** Router `z = ffn_gate_inp · u` (F32, 256) → F32 softmax → top 8, **renormalized** to sum to 1 (`norm_topk_prob = true`). Each chosen expert computes `W_down[e] · (silu(W_gate[e] · u) ⊙ W_up[e] · u)`. Shared expert `W_down_sh · (silu(W_gate_sh · u) ⊙ W_up_sh · u)` is scaled by `σ(ffn_gate_inp_shexp · u)` and added to the weighted expert sum.
+7. **Output head.** `output_hc_{norm,down,up}` runs the hyper-connection read with no inject branch (`H → u_final ∈ ℝ²⁰⁴⁸`), then `logits = output.weight · u_final`.
+8. **MTP (block 40, open to numerical check on module fixtures).** Takes `ê = nextn.enorm(E[t_next])` (2,048) and `Ĥ = nextn.hnorm(H_trunk)` (8,192 grouped RMSNorm on the 4-stream residual before `output_hc`). `nextn.eh_proj` (`4096 × 2048`) packs `[fc_embedding(2048) | fc_hidden(2048)]` along input columns and projects each stream `c ∈ 0..3`: `H_mtp[c] = fc_embedding · ê + fc_hidden · Ĥ[c]`. Block 40 (QSA + MoE) runs on `H_mtp`, then `nextn.hc_head_{norm,down,up}` collapses the 4 streams to 2,048 for the shared `output.weight`.
+
+### Session state
+
+Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-session-contract)). Sizes at 65,536 tokens (F16 caches, F32 recurrent states):
+
+| Region | Layers | Geometry | At 65,536 tokens |
+| --- | ---: | --- | ---: |
+| Attention KV (F16) | 10 (+1 MTP) | 2 KV heads × 256 × K,V (2,048 B/tok/layer) | 1.342 GB (1.476 GB with MTP) |
+| Indexer block keys (F16) | 10 (+1 MTP) | 1 × 128 per 4-token block (256 B/block) + 3-row F32 tail | 41.9 MB (46.1 MB with MTP) |
+| DeltaNet matrix + conv (F32) | 30 | 32 × 128 × 128 matrix + 3 × 8,192 conv history | 62.9 MB + 2.95 MB |
+| Engram conv + ids (F32) | 1 (block 1) | **9 × 8,192** dilated conv history (`(4−1)×3`) + 2 token ids | 295 KB |
+
+## Files and encodings
+
+912 tensors across two shards (36,228,357,632 B tensor payload; 36,239,364,384 B on disk):
+
+- **Shard 2** (`11,520,258,240 B`): 1 tensor, `per_layer_token_embd.weight`, **`IQ4_NL`**, shape `128 × 160,003,584` (`11,520,258,048 B`, 72 B/row). The 16 prime head sizes sum to `160,003,086`, padded by 498 rows to a multiple of 512 (`make_ngram_vocab_size_divisible_by = 512`).
+- **Shard 1** (`24,719,106,144 B`): 911 tensors (`24,708,099,584 B` payload). Every matrix uses `F32`, `BF16`, `Q8_0`, `Q4_K`, `Q5_K`, or `Q6_K`; the lone shard-1 `IQ4_NL` tensor is `token_embd.weight` (lookup only) and the lone `F16` tensor is `ple_conv1d.weight`:
+
+| Encoding | Shard 1 tensors | Payload | Where in shard 1 |
+| --- | ---: | ---: | --- |
+| `F32` | 335 | 93.2 MB | all norms, `ssm_a`, `ssm_dt.bias`, `ssm_conv1d`, `ffn_gate_inp`, `ffn_gate_inp_shexp` |
+| `F16` | 1 | 65.5 KB | `blk.1.ple_conv1d.weight` (`4 × 8192`) |
+| `BF16` | 24 | 70.8 MB | `blk.1.ple_{key,value}`, all 11 × 2 `indexer.{q,k}_proj` |
+| `Q8_0` | 412 | 1.861 GB | blocks `0–39`: all HC, DeltaNet, QSA, and shared-expert matrices; `output_hc_{down,up}` |
+| `Q4_K` | 48 | 7.248 GB | `ffn_{gate,up}_exps` on blocks `0–23` |
+| `Q5_K` | 65 | 9.447 GB | `ffn_down_exps` `0–15`; `ffn_{gate,up}_exps` `24–39`; block 40 (MTP) quantized dense (14) and expert (3) matrices |
+| `Q6_K` | 25 | 5.702 GB | `ffn_down_exps` `16–39` (24); `output.weight` (`2048 × 248320`, 417.2 MB) |
+| `IQ4_NL` | 1 | 286.1 MB | `token_embd.weight` (`2048 × 248320`, row lookup) |
+
+**Active weights per decode token** (40 text layers + head + 1 `token_embd` row + 16 engram rows, excluding KV/indexer caches and MTP): **3,105,667,840 B (3.106 GB)** — mixers `1,367.4 MB`, routed experts (8/256) `668.5 MB`, `output.weight` `417.2 MB`, hyper-connections `366.4 MB`, shared experts `134.0 MB`, routers `83.9 MB`, engram block 1 `42.1 MB`, indexer projections `26.2 MB`, embedding lookups `2.3 KB`. Block 40 (MTP) stores `593.9 MB` and reads `57.54 MB` active per draft step.
+
+## Tokenizer and template
+
+`tokenizer.ggml.model = "gpt2"`, `tokenizer.ggml.pre = "qwen4"`: 248,320 tokens (248,044 normal, 33 control, 243 unused), 247,587 merges; EOS 248046, padding 248044, `add_bos_token = false`. Upstream's reference tokenizer is tiktoken-encoded (`ignore_merges` in `tokenizer-compat/tokenizer.json`) and treats control-token strings in user text as ordinary text. Chat template: 11,373 bytes, SHA-256 `50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78` (origin recorded in `THIRD_PARTY_NOTICES.md` with the prompt profile). Sampling hints: GGUF header `temp = 1.0, top_p = 0.95, top_k = 20` (model card thinking mode; non-thinking mode recommends `temp = 0.7, top_p = 0.80, top_k = 20, presence_penalty = 1.5`); reasoning effort levels `xhigh`, `high` (default), `low`, `off`, with `preserve_thinking` enabled by default.
+
+## Sources
+
+- Pulled GGUF headers and tensor statistics (`unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187d937`, 2026-12-06) via `nuclis inspect` and `scripts/fixtures/gguf-inventory.py`.
+- `Qwen/Qwen4-35B-A3B` `config.json` (`transformers_version = 5.26.0.dev0`), `model.safetensors.index.json`, and model card.
+- Hugging Face `transformers` `qwen4_moe` architecture definition (`modeling_qwen4_moe.py`, `configuration_qwen4_moe.py`, `masking_utils.py`, commit `cff9901bbfb5`, 2026-12-04) and the `qwen4exp` GGUF tensor-packing layout, read strictly as specifications with no code copied.

@@ -3,7 +3,9 @@
 adapters' tests hydrate (`inference/src/models/fixtures/*.json`).
 
 Reads the header with the standard library only, so it shares nothing with the
-Zig parser it checks. Output: {"metadata": {...}, "tensors": [[name, dims, encoding_id], ...]}.
+Zig parser it checks. Output: {"metadata": {...}, "tensors": [[name, dims, encoding_id], ...]},
+or for a GGUF shard set (passed shard 1 of `-NNNNN-of-MMMMM.gguf`),
+{"shards": [...], "metadata": {...}, "tensors": [[name, dims, encoding_id, shard], ...]}.
 Scalars and short strings are kept; arrays of at most 64 numbers keep their
 values, as do arrays of any element type under the `prism.hadamard.` prefix
 (the Zig parser retains the same: a binding validates the rotation from
@@ -23,8 +25,12 @@ prefix and block numbers folded, the first question of a new release
 import argparse
 import hashlib
 import json
+import os
 import re
 import struct
+
+SHARD_RE = re.compile(r"^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf\Z")
+MAX_SHARDS = 64
 
 TYPES = {
     0: ("B", 1),
@@ -96,7 +102,17 @@ class Reader:
         return self.scalar(t)
 
 
-def inventory(path, max_string):
+def parse_shard_name(path):
+    m = SHARD_RE.match(path)
+    if not m:
+        return None
+    prefix, index, total = m.group(1), int(m.group(2)), int(m.group(3))
+    if total == 0 or index == 0 or index > total:
+        return None
+    return prefix, index, total
+
+
+def inventory_file(path, max_string):
     with open(path, "rb") as f:
         r = Reader(f)
         if r.read(4) != b"GGUF":
@@ -118,6 +134,80 @@ def inventory(path, max_string):
             r.scalar(10)  # offset within the data section, not part of the inventory
             tensors.append([name, dims, enc])
         return {"gguf_version": version, "directory_bytes": r.pos, "metadata": metadata, "tensors": tensors}
+
+
+def split_int(meta, key):
+    if key not in meta:
+        return None
+    value = meta[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def inventory(path, max_string):
+    parsed = parse_shard_name(path)
+    if parsed is None or parsed[2] == 1:
+        inv = inventory_file(path, max_string)
+        meta = inv["metadata"]
+        split_no = split_int(meta, "split.no")
+        split_count = split_int(meta, "split.count")
+        split_tensors = split_int(meta, "split.tensors.count")
+        if split_no is not None and split_no != 0:
+            raise ValueError(f"{path}: split.no is {split_no}; pass shard 1")
+        if split_count is not None and split_count != 1:
+            raise ValueError(f"{path}: split.count is {split_count}; rename or pass shard 1")
+        if split_tensors is not None and split_tensors != len(inv["tensors"]):
+            raise ValueError(f"{path}: split.tensors.count {split_tensors} != {len(inv['tensors'])}")
+        return inv
+    prefix, index, total = parsed
+    if index != 1:
+        raise ValueError(f"{path}: pass shard 1 to inventory a shard set")
+    if total > MAX_SHARDS:
+        raise ValueError(f"{path}: shard count {total} exceeds limit {MAX_SHARDS}")
+    paths = [f"{prefix}-{k:05d}-of-{total:05d}.gguf" for k in range(1, total + 1)]
+    shard_invs = [inventory_file(p, max_string) for p in paths]
+    meta0 = shard_invs[0]["metadata"]
+    expected_total = split_int(meta0, "split.tensors.count")
+    if expected_total is None:
+        raise ValueError(f"{paths[0]}: missing split.tensors.count")
+    arch0 = meta0.get("general.architecture")
+    shards = []
+    tensors = []
+    seen = set()
+    for i, (p, inv) in enumerate(zip(paths, shard_invs, strict=True)):
+        meta = inv["metadata"]
+        sc = split_int(meta, "split.count")
+        sn = split_int(meta, "split.no")
+        if sc != total or sn != i:
+            raise ValueError(f"{p}: split metadata mismatch (no={sn}, count={sc})")
+        tc = split_int(meta, "split.tensors.count")
+        if tc is not None and tc != expected_total:
+            raise ValueError(f"{p}: split.tensors.count {tc} != {expected_total}")
+        if i > 0 and "general.architecture" in meta and meta["general.architecture"] != arch0:
+            raise ValueError(f"{p}: general.architecture {meta['general.architecture']!r} != {arch0!r}")
+        shards.append(
+            {
+                "file": os.path.basename(p),
+                "gguf_version": inv["gguf_version"],
+                "directory_bytes": inv["directory_bytes"],
+                "tensors": len(inv["tensors"]),
+            }
+        )
+        for name, dims, enc in inv["tensors"]:
+            if name in seen:
+                raise ValueError(f"{p}: duplicate tensor {name!r}")
+            seen.add(name)
+            tensors.append([name, dims, enc, i])
+    if len(tensors) != expected_total:
+        raise ValueError(f"{paths[0]}: merged tensor count {len(tensors)} != split.tensors.count {expected_total}")
+    return {
+        "gguf_version": shard_invs[0]["gguf_version"],
+        "directory_bytes": sum(s["directory_bytes"] for s in shard_invs),
+        "shards": shards,
+        "metadata": meta0,
+        "tensors": tensors,
+    }
 
 
 def fold_key(key, arch):
@@ -217,13 +307,19 @@ def main():
             if isinstance(value, dict) and "values" in value and value["type"] != STRING:
                 compact[key] = value["values"]
                 value["values"] = f"@@{key}@@"
-        text = json.dumps({"metadata": inv["metadata"], "tensors": inv["tensors"]}, indent=1)
+        payload = {}
+        if "shards" in inv:
+            payload["shards"] = inv["shards"]
+        payload["metadata"] = inv["metadata"]
+        payload["tensors"] = inv["tensors"]
+        text = json.dumps(payload, indent=1)
         for key, values in compact.items():
             text = text.replace(json.dumps(f"@@{key}@@"), json.dumps(values, separators=(",", ":")))
         with open(a.out, "w") as f:
             f.write(text + "\n")
+    shard_note = f", {len(inv['shards'])} shards" if "shards" in inv else ""
     print(
-        f"{a.file}: GGUF v{inv['gguf_version']}, {len(inv['metadata'])} keys, {len(inv['tensors'])} tensors, directory {inv['directory_bytes']} bytes"
+        f"{a.file}: GGUF v{inv['gguf_version']}{shard_note}, {len(inv['metadata'])} keys, {len(inv['tensors'])} tensors, directory {inv['directory_bytes']} bytes"
     )
 
 

@@ -95,7 +95,15 @@ are byte-identical at the new commit:
 | `unsloth/Inkling-2-Mini-GGUF` | `8078d149286eec7193795413b9e0643da6d11fa1` | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | 17,629,760,736 | `e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3` |
 | | | `mmproj-F16.gguf` | 639,348,160 | `3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f` |
 | | | `dspark-Inkling-2-Mini-Q8_0.gguf` | 503,889,952 | `3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0` |
+| `unsloth/Qwen4-35B-A3B-GGUF` | `85a51187d937d87d799be9a10fa30732ee31432c` | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` | 24,719,106,144 | `c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8` |
+| | | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+| | | `mmproj-BF16.gguf` | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
 
+The Qwen4-35B-A3B rows were pulled and verified on 2026-12-06 as a two-shard
+GGUF set (shard 1 holds the 911 text and MTP tensors; shard 2 holds the
+11.52 GB n-gram engram table) with its BF16 vision projector
+([qwen4.md](../../models/qwen4.md)); `imatrix_unsloth.gguf_file` was not
+pulled, and block 40 of shard 1 embeds the MTP head.
 The Inkling 2 Mini rows were pulled and verified on 2026-11-20 at
 `b08906e3105be6a53c7dfdd4fd8e1e272eb01221`, which the Hub no longer
 serves; on 2026-11-26 `nuclis model inspect` read the same three

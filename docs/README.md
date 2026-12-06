@@ -110,6 +110,7 @@ generated block.
 | [README.md](models/README.md) | Bringing a new model family in: the order of work, the gates, mistakes already made |
 | [catalogue.md](models/catalogue.md) | Where the files come from, quantization conventions, companion files, the models directory |
 | [qwen3.8.md](models/qwen3.8.md) | Qwen3.8-27B, the dense model the kernels were first tuned on: the architecture at a glance, where each of its facts lives, validation, the re-made file |
+| [qwen4.md](models/qwen4.md) | Qwen4 35B-A3B (`qwen4exp`): two-shard GGUF inventory, hyper-connections, sparse attention, engram, DeltaNet, MoE, and MTP forward pass |
 | [gemma4.md](models/gemma4.md) | Gemma 4 (E4B, and the archived 26B-A4B and 12B): artifact facts, forward pass, profile |
 | [muse-glimmer.md](models/muse-glimmer.md) | Muse Glimmer 30B (archived): artifact facts, the bring-up record |
 | [bonsai.md](models/bonsai.md) | Bonsai 2 27B: the ternary file and its fork |
