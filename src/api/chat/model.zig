@@ -106,10 +106,7 @@ pub const Language = struct {
         };
         errdefer self.close(io);
         self.sampler = try inference.sampling.Sampler.init(0, profile.samplingOptions(effort, settings.sampling));
-        bytes += open.eng.model.session().bytes();
-        if (open.eng.model.drafter() != null) if (open.draft_path) |draft| {
-            bytes += fileSize(io, draft);
-        };
+        bytes = open.eng.bytes() + settings.cache.memory_bytes;
         self.settings = settings;
         self.default_tokens = default_tokens;
         const owned = try self.gpa.dupe(u8, name);

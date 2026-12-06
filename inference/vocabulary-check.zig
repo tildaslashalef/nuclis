@@ -75,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
     var model = try inference.weights.Mapped.open(init.gpa, init.io, args[1]);
     defer model.deinit(init.io);
     const doc = model.document;
-    const directory = model.mapping.memory[0..@intCast(doc.directory_bytes)];
+    const directory = model.directory();
     const selection = try select(doc);
     const expect = selection.expect;
     var vocab = try inference.vocabulary.load(init.gpa, doc, directory, .{});

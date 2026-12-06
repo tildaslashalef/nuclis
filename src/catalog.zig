@@ -144,7 +144,7 @@ pub const Artifact = struct {
     repo: []const u8,
     /// The 40-character commit every digest below was read at.
     revision: []const u8,
-    /// `files[0]` is the main file.
+    /// The leading `.main` file(s) (one file, or a GGUF shard set in order).
     files: []const File,
     /// `general.architecture` of the main file (or its family's name).
     architecture: []const u8,
@@ -164,6 +164,21 @@ pub const Artifact = struct {
 
     pub fn main(self: *const Artifact) *const File {
         return &self.files[0];
+    }
+
+    /// All `.main` files of this artifact in shard order (length 1 for a single
+    /// file, N for an N-shard GGUF set).
+    pub fn mainFiles(self: *const Artifact) []const File {
+        var n: usize = 0;
+        while (n < self.files.len and self.files[n].role == .main) : (n += 1) {}
+        return self.files[0..n];
+    }
+
+    /// Summed byte size of the main artifact (every shard of a shard set).
+    pub fn mainSize(self: *const Artifact) u64 {
+        var total: u64 = 0;
+        for (self.mainFiles()) |f| total += f.size;
+        return total;
     }
 
     /// The first file of `role`; for `draft`, the default variant.
@@ -608,16 +623,27 @@ comptime {
         if (a.files.len == 0 or a.files[0].role != .main) @compileError(a.name ++ ": files[0] must be the main file");
         if (a.kind == .generation and a.defaults.profile == null) @compileError(a.name ++ ": a chat artifact pins its profile");
         const drafts = a.draftCount();
+        const mains = a.mainFiles();
         for (a.files, 0..) |f, j| {
             if (!isHex(f.sha256, 64)) @compileError(a.name ++ ": " ++ f.path ++ " digest is not 64 hex");
-            if (j > 0 and f.role == .main) @compileError(a.name ++ ": a second main file");
+            if (j >= mains.len and f.role == .main) @compileError(a.name ++ ": main shards must be contiguous at the start of files");
             if (f.repo != null and (f.revision == null or !isHex(f.revision.?, 40))) @compileError(a.name ++ ": " ++ f.path ++ " names a repository without its 40-hex commit");
             if ((f.remote != null) != (f.repo != null)) @compileError(a.name ++ ": " ++ f.path ++ " names a repository without its remote name, or the reverse");
             if (f.role == .draft and f.verdict == null) @compileError(a.name ++ ": " ++ f.path ++ " is a draft without its verdict");
             if (f.role == .draft and drafts > 1 and f.variant == null) @compileError(a.name ++ ": several drafts, each needs a variant");
-            // At most one file per role, except drafts told apart by variant.
-            for (a.files[j + 1 ..]) |g| if (g.role == f.role and f.role != .draft) @compileError(a.name ++ ": two files of one role");
+            // At most one file per role, except drafts told apart by variant and contiguous main shards.
+            for (a.files[j + 1 ..]) |g| if (g.role == f.role and f.role != .draft and f.role != .main) @compileError(a.name ++ ": two files of one role");
             for (a.files[j + 1 ..]) |g| if (g.role == .draft and f.role == .draft and std.mem.eql(u8, g.variant orelse "", f.variant orelse "")) @compileError(a.name ++ ": two drafts of one variant");
+        }
+        if (mains.len > 1) {
+            const first_sn = inference.gguf.parseShardName(mains[0].path) orelse @compileError(a.name ++ ": multi-file main artifact must use -NNNNN-of-MMMMM.gguf shard names");
+            if (first_sn.total != mains.len or first_sn.index != 1) @compileError(a.name ++ ": main shard 0 name does not match shard count");
+            for (mains, 0..) |f, j| {
+                if (f.repo != null) @compileError(a.name ++ ": main shards must live in the artifact's repository");
+                const sn = inference.gguf.parseShardName(f.path) orelse @compileError(a.name ++ ": main shard name must match -NNNNN-of-MMMMM.gguf");
+                if (sn.total != mains.len or sn.index != j + 1 or !std.mem.eql(u8, sn.prefix, first_sn.prefix))
+                    @compileError(a.name ++ ": main shard names must be ordered 1..N with one prefix");
+            }
         }
         if (a.defaults.draft) |v| if (a.draft(v) == null) @compileError(a.name ++ ": defaults.draft names no draft variant");
         if (drafts > 1 and a.defaults.draft == null) @compileError(a.name ++ ": several drafts need defaults.draft");
@@ -835,8 +861,8 @@ pub fn writeJson(out: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.objectField("artifacts");
     try w.beginArray();
     for (&artifacts) |*a| {
-        var files: [8]JsonFile = undefined;
-        var local: [8][256]u8 = undefined;
+        var files: [16]JsonFile = undefined;
+        var local: [16][256]u8 = undefined;
         for (a.files, 0..) |*f, i| files[i] = .{
             .role = f.role,
             .variant = f.variant,
@@ -911,7 +937,7 @@ comptime {
     @setEvalBranchQuota(200_000);
     if (ruleBroken(&artifacts)) |broken| @compileError(broken.name ++ ": " ++ broken.rule);
     for (artifacts) |a| {
-        if (a.files.len > 8) @compileError(a.name ++ ": writeJson holds at most 8 files");
+        if (a.files.len > 16) @compileError(a.name ++ ": writeJson holds at most 16 files");
         for (a.files) |f| if (a.repo.len + 1 + f.path.len > 256) @compileError(a.name ++ ": a local path over 256 bytes");
     }
 }
@@ -1170,4 +1196,26 @@ test "status derives from the sidecar without hashing" {
     try std.testing.expectEqual(Status.mismatch, try status(alloc, io, path, main_file.sha256, main_file.size));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sidecar_path, .data = "{" });
     try std.testing.expectEqual(Status.mismatch, try status(alloc, io, path, main_file.sha256, main_file.size));
+}
+
+test "a sharded artifact exposes all main shards and sums their sizes" {
+    const sharded: Artifact = .{
+        .name = "sharded-test",
+        .title = "Sharded Test",
+        .kind = .generation,
+        .summary = "two-shard main artifact",
+        .repo = "o/r",
+        .revision = "0123456789abcdef0123456789abcdef01234567",
+        .architecture = "test",
+        .quantization = "UD-Q4_K_XL",
+        .files = &.{
+            .{ .role = .main, .path = "Q/M-00001-of-00002.gguf", .size = 24_000, .sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+            .{ .role = .main, .path = "Q/M-00002-of-00002.gguf", .size = 11_000, .sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 900, .sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", .used_for = "image input" },
+        },
+    };
+    try std.testing.expectEqualStrings("Q/M-00001-of-00002.gguf", sharded.main().path);
+    try std.testing.expectEqual(@as(usize, 2), sharded.mainFiles().len);
+    try std.testing.expectEqual(@as(u64, 35_000), sharded.mainSize());
+    try std.testing.expectEqual(@as(u64, 35_000), sharded.totalSize());
 }

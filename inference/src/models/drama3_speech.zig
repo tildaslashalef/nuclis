@@ -109,7 +109,7 @@ pub const Voice = struct {
         self.mapped = try weights.Mapped.open(gpa, io, path);
         errdefer self.mapped.deinit(io);
         const doc = &self.mapped.document;
-        self.text = try text_mod.Text.init(gpa, doc.*, self.mapped.mapping.memory[0..@intCast(doc.directory_bytes)]);
+        self.text = try text_mod.Text.init(gpa, doc.*, self.mapped.directory());
         errdefer self.text.deinit();
         self.model = try runtime.Model.init(gpa, io, doc, self.mapped.view(), .{});
         errdefer self.model.deinit();

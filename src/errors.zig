@@ -102,6 +102,9 @@ pub fn describe(err: anyerror) []const u8 {
         error.InvalidUtf8 => "the text is not valid UTF-8",
         error.BrokenPipe => "the output was closed",
         error.Cancelled, error.Canceled => "interrupted",
+        error.ShardMissing => "a shard of this split GGUF file is missing",
+        error.NotFirstShard => "open shard 1 of a split GGUF, not a later shard",
+        error.ShardMismatch => "the shards of this split GGUF do not form one valid set",
         else => "",
     };
 }

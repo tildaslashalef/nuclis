@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var mapped = try inference.weights.Mapped.open(gpa, io, args[2]);
     defer mapped.deinit(io);
-    var vocab = try inference.vocabulary.load(gpa, mapped.document, mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)], .{});
+    var vocab = try inference.vocabulary.load(gpa, mapped.document, mapped.directory(), .{});
     defer vocab.deinit();
     var tokenizer = try Encoder.init(gpa, &vocab);
     defer tokenizer.deinit();

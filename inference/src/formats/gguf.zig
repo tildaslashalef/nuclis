@@ -16,6 +16,7 @@ pub const Limits = struct {
     tensor_count: u64 = 100_000,
     string_bytes: u64 = 1024 * 1024,
     array_items: u64 = 32_000_000,
+    shard_count: u64 = 64,
 };
 
 pub const Type = enum(u32) {
@@ -150,10 +151,12 @@ pub const Tensor = struct {
     name: []const u8,
     dimensions: []const u64,
     encoding_id: u32,
-    /// Relative to Document.data_offset, not to the file's beginning.
+    /// Relative to the owning shard's `data_offset`, not to the file's beginning.
     offset: u64,
     bytes: u64,
     elements: u64,
+    /// Zero-based shard index inside a `Set` (0 for a single file).
+    shard: u32 = 0,
 };
 
 pub const Document = struct {
@@ -204,6 +207,9 @@ pub const Error = Allocator.Error || std.Io.Reader.Error || error{
     UnsupportedTensorType,
     TensorOutOfBounds,
     OverlappingTensors,
+    ShardMismatch,
+    ShardMissing,
+    NotFirstShard,
 };
 
 const Cursor = struct {
@@ -447,14 +453,312 @@ pub fn parseDiagnosed(gpa: Allocator, reader: *std.Io.Reader, file_bytes: u64, l
 /// Thin I/O shell: closes the file before returning because the Document owns
 /// all of its directory data and contains no borrowed file-reader buffers.
 pub fn open(gpa: Allocator, io: std.Io, path: []const u8, limits: Limits) !Document {
+    return openDiagnosed(gpa, io, path, limits, null);
+}
+
+/// `open` with an optional `Rejection` that receives the first offending tensor.
+pub fn openDiagnosed(gpa: Allocator, io: std.Io, path: []const u8, limits: Limits, rejection: ?*Rejection) !Document {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.NotRegularFile;
     var buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    return parse(gpa, &reader.interface, stat.size, limits);
+    return parseDiagnosed(gpa, &reader.interface, stat.size, limits, rejection);
 }
+
+/// A standard GGUF split filename: `<prefix>-NNNNN-of-MMMMM.gguf`
+/// (1-based `index` in `1..total`, 5 ASCII decimal digits each).
+pub const ShardName = struct {
+    prefix: []const u8,
+    index: u32,
+    total: u32,
+};
+
+/// Parses `<prefix>-NNNNN-of-MMMMM.gguf`; null when `path` does not match.
+pub fn parseShardName(path: []const u8) ?ShardName {
+    if (!std.mem.endsWith(u8, path, ".gguf")) return null;
+    const stem = path[0 .. path.len - ".gguf".len];
+    if (stem.len < 15) return null;
+    const suffix = stem[stem.len - 15 ..];
+    if (suffix[0] != '-' or !std.mem.eql(u8, suffix[6..10], "-of-")) return null;
+    for (suffix[1..6]) |b| if (!std.ascii.isDigit(b)) return null;
+    for (suffix[10..15]) |b| if (!std.ascii.isDigit(b)) return null;
+    const index = std.fmt.parseInt(u32, suffix[1..6], 10) catch return null;
+    const total = std.fmt.parseInt(u32, suffix[10..15], 10) catch return null;
+    if (total == 0 or index == 0 or index > total) return null;
+    return .{ .prefix = stem[0 .. stem.len - 15], .index = index, .total = total };
+}
+
+/// Formats sibling shard `index` (1-based) into `buf`.
+pub fn shardPathBuf(buf: []u8, name: ShardName, index: u32) error{NoSpaceLeft}![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ name.prefix, index, name.total });
+}
+
+/// Formats sibling shard `index` (1-based). Caller owns the returned slice.
+pub fn shardPath(gpa: Allocator, name: ShardName, index: u32) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ name.prefix, index, name.total });
+}
+
+/// Names the missing shard file when `Set.openDiagnosed` or
+/// `weights.Mapped.openDiagnosed` returns `error.ShardMissing`.
+pub const Missing = struct {
+    buffer: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn path(self: *const Missing) ?[]const u8 {
+        return if (self.len == 0) null else self.buffer[0..self.len];
+    }
+
+    pub fn note(self: *Missing, file_path: []const u8) void {
+        self.len = @min(file_path.len, self.buffer.len);
+        @memcpy(self.buffer[0..self.len], file_path[0..self.len]);
+    }
+};
+
+/// Reads an optional non-negative integer split key (`split.no`, `split.count`,
+/// `split.tensors.count`); a wrong type or negative value is `error.ShardMismatch`.
+pub fn splitField(doc: Document, key: []const u8) error{ShardMismatch}!?u64 {
+    const value = doc.get(key) orelse return null;
+    return switch (value) {
+        .unsigned => |n| n,
+        .signed => |n| if (n >= 0) @intCast(n) else error.ShardMismatch, // checked: `n >= 0`, the same line
+        else => error.ShardMismatch,
+    };
+}
+
+/// Returns the first missing sibling shard path for shard-1 `path` on disk, or
+/// null when `path` is not a split name or every sibling exists. Caller owns it.
+pub fn firstMissingShard(gpa: Allocator, io: std.Io, path: []const u8, limits: Limits) !?[]u8 {
+    const sn = parseShardName(path) orelse return null;
+    if (sn.index != 1 or sn.total <= 1 or sn.total > limits.shard_count) return null;
+    for (2..@as(usize, sn.total) + 1) |k| {
+        const sibling = try shardPath(gpa, sn, @intCast(k)); // checked: `k <= sn.total <= limits.shard_count`
+        std.Io.Dir.cwd().access(io, sibling, .{}) catch |err| switch (err) {
+            error.FileNotFound => return sibling,
+            else => {
+                gpa.free(sibling);
+                return err;
+            },
+        };
+        gpa.free(sibling);
+    }
+    return null;
+}
+
+/// Per-shard directory metrics inside a `Set`.
+pub const ShardInfo = struct {
+    path: []const u8 = "",
+    file_bytes: u64,
+    directory_bytes: u64,
+    data_offset: u64,
+    alignment: u32,
+    tensor_count: usize,
+};
+
+/// A validated GGUF shard set (one or more shards). Owns every parsed shard
+/// document and exposes a merged `document` view: shard 0 holds the
+/// architecture and metadata, and `document.tensors` merges all shards in
+/// order with each tensor's `shard` index set. A single file is a set of one.
+/// Release with `deinit()`; never call `document.deinit()` directly.
+pub const Set = struct {
+    storage: std.heap.ArenaAllocator,
+    docs: []Document,
+    shards: []const ShardInfo,
+    document: Document,
+
+    pub fn deinit(self: *Set) void {
+        for (self.docs) |*doc| doc.deinit();
+        self.storage.deinit();
+        self.* = undefined;
+    }
+
+    /// Validates `docs` together as one shard set. On success, `Set` takes
+    /// ownership of every `Document` in `docs` (the caller still owns the
+    /// `docs` slice itself); on error, `docs` is left untouched for the caller
+    /// to clean up.
+    pub fn init(gpa: Allocator, docs: []const Document, limits: Limits) Error!Set {
+        return initWithPaths(gpa, docs, null, limits);
+    }
+
+    /// `init` that also records each shard's path in `shards[i].path`.
+    pub fn initWithPaths(gpa: Allocator, docs: []const Document, paths: ?[]const []const u8, limits: Limits) Error!Set {
+        if (docs.len == 0) return error.ShardMismatch;
+        if (docs.len > limits.shard_count) return error.LimitExceeded;
+        if (paths) |p| if (p.len != docs.len) return error.ShardMismatch;
+
+        // Validate split metadata and architecture across every shard before
+        // taking ownership of the documents.
+        const count0 = try splitField(docs[0], "split.count");
+        const no0 = try splitField(docs[0], "split.no");
+        const tensors0 = try splitField(docs[0], "split.tensors.count");
+        const arch0 = docs[0].string("general.architecture");
+
+        if (docs.len == 1) {
+            if (no0) |no| if (no > 0) return error.NotFirstShard;
+            if (count0) |c| if (c != 1) return error.ShardMismatch;
+            if (tensors0) |tc| if (tc != docs[0].tensors.len) return error.ShardMismatch;
+        } else {
+            const expected_total = tensors0 orelse return error.ShardMismatch;
+            for (docs, 0..) |doc, i| {
+                const sc = (try splitField(doc, "split.count")) orelse return error.ShardMismatch;
+                if (sc != docs.len) return error.ShardMismatch;
+                const sn = (try splitField(doc, "split.no")) orelse return error.ShardMismatch;
+                if (sn != i) return error.ShardMismatch;
+                if (i > 0) {
+                    if (try splitField(doc, "split.tensors.count")) |tc| {
+                        if (tc != expected_total) return error.ShardMismatch;
+                    }
+                    if (doc.get("general.architecture")) |arch_val| {
+                        const shard_arch = switch (arch_val) {
+                            .string => |s| s,
+                            else => return error.ShardMismatch,
+                        };
+                        if (arch0 == null or !std.mem.eql(u8, shard_arch, arch0.?)) return error.ShardMismatch; // checked: `arch0 != null`, the same line
+                    }
+                }
+            }
+        }
+
+        var total_tensors: usize = 0;
+        var total_file_bytes: u64 = 0;
+        for (docs) |doc| {
+            total_tensors = try std.math.add(usize, total_tensors, doc.tensors.len);
+            total_file_bytes = try std.math.add(u64, total_file_bytes, doc.file_bytes);
+        }
+        if (docs.len > 1) {
+            if (total_tensors != tensors0.?) return error.ShardMismatch; // checked: `tensors0` is unwrapped non-null above for `docs.len > 1`
+        }
+
+        var storage = std.heap.ArenaAllocator.init(gpa);
+        errdefer storage.deinit();
+        const alloc = storage.allocator();
+
+        const shards = try alloc.alloc(ShardInfo, docs.len);
+        for (docs, shards, 0..) |doc, *info, i| {
+            info.* = .{
+                .path = if (paths) |p| try alloc.dupe(u8, p[i]) else "",
+                .file_bytes = doc.file_bytes,
+                .directory_bytes = doc.directory_bytes,
+                .data_offset = doc.data_offset,
+                .alignment = doc.alignment,
+                .tensor_count = doc.tensors.len,
+            };
+        }
+
+        const merged_tensors: []const Tensor = if (docs.len == 1)
+            docs[0].tensors
+        else blk: {
+            const list = try alloc.alloc(Tensor, total_tensors);
+            var seen = std.StringHashMap(void).init(alloc);
+            var at: usize = 0;
+            for (docs, 0..) |doc, i| {
+                const shard_index: u32 = @intCast(i); // checked: `docs.len <= limits.shard_count`
+                for (doc.tensors) |t| {
+                    if ((try seen.getOrPut(t.name)).found_existing) return error.DuplicateTensor;
+                    var copy = t;
+                    copy.shard = shard_index;
+                    list[at] = copy;
+                    at += 1;
+                }
+            }
+            break :blk list;
+        };
+
+        const owned_docs = try alloc.dupe(Document, docs);
+        const merged: Document = .{
+            .storage = std.heap.ArenaAllocator.init(gpa),
+            .version = owned_docs[0].version,
+            .file_bytes = total_file_bytes,
+            .directory_bytes = owned_docs[0].directory_bytes,
+            .data_offset = owned_docs[0].data_offset,
+            .alignment = owned_docs[0].alignment,
+            .metadata = owned_docs[0].metadata,
+            .tensors = merged_tensors,
+        };
+        return .{
+            .storage = storage,
+            .docs = owned_docs,
+            .shards = shards,
+            .document = merged,
+        };
+    }
+
+    /// Opens a single GGUF or a complete shard set from shard 1's path.
+    /// Rejects non-first shards with `error.NotFirstShard` and missing
+    /// siblings with `error.ShardMissing`.
+    pub fn open(gpa: Allocator, io: std.Io, path: []const u8, limits: Limits) !Set {
+        return Set.openDiagnosed(gpa, io, path, limits, null, null);
+    }
+
+    /// `open` with optional per-tensor `Rejection` and `Missing` sibling path.
+    pub fn openDiagnosed(gpa: Allocator, io: std.Io, path: []const u8, limits: Limits, rejection: ?*Rejection, missing: ?*Missing) !Set {
+        const shard_name = parseShardName(path);
+        if (shard_name) |sn| if (sn.index > 1) return error.NotFirstShard;
+
+        var doc0 = try openDiagnosedDoc(gpa, io, path, limits, rejection);
+        var doc0_owned = true;
+        errdefer if (doc0_owned) doc0.deinit();
+
+        const no0 = try splitField(doc0, "split.no");
+        if (no0) |no| if (no > 0) return error.NotFirstShard;
+        const count0 = try splitField(doc0, "split.count");
+        const count: usize = if (count0) |c| blk: {
+            if (c == 0) return error.ShardMismatch;
+            if (c > limits.shard_count) return error.LimitExceeded;
+            if (shard_name) |sn| if (sn.total != c) return error.ShardMismatch;
+            break :blk @intCast(c); // checked: `c <= limits.shard_count`
+        } else blk: {
+            if (shard_name) |sn| if (sn.total > 1) return error.ShardMismatch;
+            break :blk 1;
+        };
+
+        if (count == 1) {
+            const one_doc = [_]Document{doc0};
+            const one_path = [_][]const u8{path};
+            const set = try initWithPaths(gpa, &one_doc, &one_path, limits);
+            doc0_owned = false;
+            return set;
+        }
+
+        const sn = shard_name orelse return error.ShardMissing;
+        const docs = try gpa.alloc(Document, count);
+        defer gpa.free(docs);
+        const paths = try gpa.alloc([]const u8, count);
+        defer gpa.free(paths);
+        var owned_paths = try gpa.alloc([]u8, count - 1);
+        var paths_built: usize = 0;
+        defer {
+            for (owned_paths[0..paths_built]) |p| gpa.free(p);
+            gpa.free(owned_paths);
+        }
+        docs[0] = doc0;
+        doc0_owned = false;
+        paths[0] = path;
+        var opened: usize = 1;
+        defer for (docs[0..opened]) |*d| d.deinit();
+
+        for (1..count) |i| {
+            const sibling = try shardPath(gpa, sn, @intCast(i + 1)); // checked: `i + 1 <= count <= limits.shard_count`
+            owned_paths[paths_built] = sibling;
+            paths_built += 1;
+            paths[i] = sibling;
+            docs[i] = openDiagnosedDoc(gpa, io, sibling, limits, rejection) catch |err| switch (err) {
+                error.FileNotFound => {
+                    if (missing) |m| m.note(sibling);
+                    return error.ShardMissing;
+                },
+                else => return err,
+            };
+            opened += 1;
+        }
+        const set = try initWithPaths(gpa, docs, paths, limits);
+        opened = 0;
+        return set;
+    }
+};
+
+const openDiagnosedDoc = openDiagnosed;
 
 // Fixtures are generated from the wire format, not from host struct layouts.
 // This intentionally exercises little-endian reads and unaligned string lengths.
@@ -863,4 +1167,201 @@ test "fuzz gguf: any file is a document or a typed error" {
         }
     };
     try std.testing.fuzz({}, Case.one, .{ .corpus = fuzz.corpus(&.{ seed, header, "GGUF" }) });
+}
+
+const ShardFixtureOptions = struct {
+    arch: ?[]const u8 = "fixture",
+    extra_key: ?[]const u8 = null,
+    split_no: ?u16 = null,
+    split_count: ?u16 = null,
+    split_tensors_count: ?i32 = null,
+    tensors: []const []const u8 = &.{"t0"},
+};
+
+fn shardFixture(options: ShardFixtureOptions) !std.Io.Writer.Allocating {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    var kv_count: u64 = 0;
+    if (options.arch != null) kv_count += 1;
+    if (options.extra_key != null) kv_count += 1;
+    if (options.split_no != null) kv_count += 1;
+    if (options.split_count != null) kv_count += 1;
+    if (options.split_tensors_count != null) kv_count += 1;
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, options.tensors.len, .little);
+    try w.writeInt(u64, kv_count, .little);
+    if (options.arch) |arch| {
+        try fixtureString(w, "general.architecture");
+        try w.writeInt(u32, 8, .little);
+        try fixtureString(w, arch);
+    }
+    if (options.extra_key) |k| {
+        try fixtureString(w, k);
+        try w.writeInt(u32, 8, .little);
+        try fixtureString(w, "v");
+    }
+    if (options.split_no) |no| {
+        try fixtureString(w, "split.no");
+        try w.writeInt(u32, 2, .little); // uint16
+        try w.writeInt(u16, no, .little);
+    }
+    if (options.split_count) |c| {
+        try fixtureString(w, "split.count");
+        try w.writeInt(u32, 2, .little); // uint16
+        try w.writeInt(u16, c, .little);
+    }
+    if (options.split_tensors_count) |tc| {
+        try fixtureString(w, "split.tensors.count");
+        try w.writeInt(u32, 5, .little); // int32
+        try w.writeInt(i32, tc, .little);
+    }
+    for (options.tensors, 0..) |name, i| {
+        try fixtureString(w, name);
+        try w.writeInt(u32, 1, .little);
+        try w.writeInt(u64, 4, .little);
+        try w.writeInt(u32, 0, .little);
+        try w.writeInt(u64, @as(u64, @intCast(i)) * 32, .little);
+    }
+    try w.splatByteAll(0, (32 - out.written().len % 32) % 32);
+    try w.splatByteAll(0, @max(options.tensors.len, 1) * 32);
+    return out;
+}
+
+fn parseShardFixture(alloc: Allocator, options: ShardFixtureOptions) !Document {
+    var raw = try shardFixture(options);
+    defer raw.deinit();
+    var reader: std.Io.Reader = .fixed(raw.written());
+    return parse(alloc, &reader, raw.written().len, .{});
+}
+
+test "parseShardName matches standard split filenames and derives siblings" {
+    const a = std.testing.allocator;
+    const s = parseShardName("/tmp/dir/Qwen4-UD-Q4_K_XL-00001-of-00002.gguf").?;
+    try std.testing.expectEqualStrings("/tmp/dir/Qwen4-UD-Q4_K_XL", s.prefix);
+    try std.testing.expectEqual(@as(u32, 1), s.index);
+    try std.testing.expectEqual(@as(u32, 2), s.total);
+    const second = try shardPath(a, s, 2);
+    defer a.free(second);
+    try std.testing.expectEqualStrings("/tmp/dir/Qwen4-UD-Q4_K_XL-00002-of-00002.gguf", second);
+    try std.testing.expect(parseShardName("model.gguf") == null);
+    try std.testing.expect(parseShardName("model-00000-of-00002.gguf") == null);
+    try std.testing.expect(parseShardName("model-00003-of-00002.gguf") == null);
+    try std.testing.expect(parseShardName("model-00001-of-00002.safetensors") == null);
+}
+
+test "Set merges validated shards and rejects every split mismatch" {
+    const a = std.testing.allocator;
+    // Valid two-shard set; shard 1 repeats metadata keys which are ignored.
+    {
+        var docs = [_]Document{
+            try parseShardFixture(a, .{ .arch = "fixture", .extra_key = "k0", .split_no = 0, .split_count = 2, .split_tensors_count = 3, .tensors = &.{ "a", "b" } }),
+            try parseShardFixture(a, .{ .arch = "fixture", .extra_key = "k1", .split_no = 1, .split_count = 2, .split_tensors_count = 3, .tensors = &.{"c"} }),
+        };
+        var set = try Set.init(a, &docs, .{});
+        defer set.deinit();
+        try std.testing.expectEqual(@as(usize, 2), set.shards.len);
+        try std.testing.expectEqual(@as(usize, 3), set.document.tensors.len);
+        try std.testing.expectEqual(@as(u32, 0), set.document.tensors[0].shard);
+        try std.testing.expectEqual(@as(u32, 0), set.document.tensors[1].shard);
+        try std.testing.expectEqual(@as(u32, 1), set.document.tensors[2].shard);
+        try std.testing.expectEqualStrings("c", set.document.tensors[2].name);
+        try std.testing.expect(set.document.get("k0") != null);
+        try std.testing.expect(set.document.get("k1") == null);
+    }
+    // Single unsplit file is a set of one.
+    {
+        var docs = [_]Document{try parseShardFixture(a, .{ .tensors = &.{"only"} })};
+        var set = try Set.init(a, &docs, .{});
+        defer set.deinit();
+        try std.testing.expectEqual(@as(usize, 1), set.shards.len);
+        try std.testing.expectEqual(@as(u32, 0), set.document.tensors[0].shard);
+    }
+    // Typed rejections on Set.init: count mismatch, split.no gap, duplicate
+    // tensor across shards, split.tensors.count mismatch, architecture mismatch.
+    const Case = struct {
+        d0: ShardFixtureOptions,
+        d1: ShardFixtureOptions,
+        expected: anyerror,
+    };
+    const cases = [_]Case{
+        .{
+            .d0 = .{ .split_no = 0, .split_count = 3, .split_tensors_count = 2, .tensors = &.{"a"} },
+            .d1 = .{ .split_no = 1, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"b"} },
+            .expected = error.ShardMismatch,
+        },
+        .{
+            .d0 = .{ .split_no = 0, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"a"} },
+            .d1 = .{ .split_no = 2, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"b"} },
+            .expected = error.ShardMismatch,
+        },
+        .{
+            .d0 = .{ .split_no = 0, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"dup"} },
+            .d1 = .{ .split_no = 1, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"dup"} },
+            .expected = error.DuplicateTensor,
+        },
+        .{
+            .d0 = .{ .split_no = 0, .split_count = 2, .split_tensors_count = 5, .tensors = &.{"a"} },
+            .d1 = .{ .split_no = 1, .split_count = 2, .split_tensors_count = 5, .tensors = &.{"b"} },
+            .expected = error.ShardMismatch,
+        },
+        .{
+            .d0 = .{ .arch = "qwen4exp", .split_no = 0, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"a"} },
+            .d1 = .{ .arch = "other", .split_no = 1, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"b"} },
+            .expected = error.ShardMismatch,
+        },
+    };
+    for (cases) |case| {
+        var docs = [_]Document{
+            try parseShardFixture(a, case.d0),
+            try parseShardFixture(a, case.d1),
+        };
+        defer for (&docs) |*d| d.deinit();
+        try std.testing.expectError(case.expected, Set.init(a, &docs, .{}));
+    }
+}
+
+test "Set.open opens a shard set, rejects missing or non-first shards, and survives allocation failures" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    var raw0 = try shardFixture(.{ .arch = "fixture", .split_no = 0, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"a"} });
+    defer raw0.deinit();
+    var raw1 = try shardFixture(.{ .arch = "fixture", .split_no = 1, .split_count = 2, .split_tensors_count = 2, .tensors = &.{"b"} });
+    defer raw1.deinit();
+
+    const p0 = try std.fs.path.join(a, &.{ dir, "m-00001-of-00002.gguf" });
+    defer a.free(p0);
+    const p1 = try std.fs.path.join(a, &.{ dir, "m-00002-of-00002.gguf" });
+    defer a.free(p1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m-00001-of-00002.gguf", .data = raw0.written() });
+
+    // Missing shard 2 names the missing sibling.
+    var missing: Missing = .{};
+    try std.testing.expectError(error.ShardMissing, Set.openDiagnosed(a, io, p0, .{}, null, &missing));
+    try std.testing.expectEqualStrings(p1, missing.path().?);
+
+    // Non-first shard opened by filename or by header is refused.
+    try tmp.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = raw1.written() });
+    try std.testing.expectError(error.NotFirstShard, Set.open(a, io, p1, .{}));
+    const renamed = try std.fs.path.join(a, &.{ dir, "renamed_shard2.gguf" });
+    defer a.free(renamed);
+    try tmp.dir.writeFile(io, .{ .sub_path = "renamed_shard2.gguf", .data = raw1.written() });
+    try std.testing.expectError(error.NotFirstShard, Set.open(a, io, renamed, .{}));
+
+    // Complete set opens cleanly and survives every allocation failure.
+    try alloc_check.checkAll(a, struct {
+        fn check(alloc: Allocator, path: []const u8) !void {
+            var set = try Set.open(alloc, std.testing.io, path, .{});
+            defer set.deinit();
+            try std.testing.expectEqual(@as(usize, 2), set.shards.len);
+            try std.testing.expectEqual(@as(usize, 2), set.document.tensors.len);
+            try std.testing.expectEqual(@as(u32, 1), set.document.tensors[1].shard);
+        }
+    }.check, .{p0});
 }

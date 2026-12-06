@@ -77,7 +77,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, effort:
     defer alloc.free(user);
     var mapped = try inference.weights.Mapped.open(alloc, io, model_path);
     defer mapped.deinit(io);
-    var vocab = try inference.vocabulary.load(alloc, mapped.document, mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)], .{});
+    var vocab = try inference.vocabulary.load(alloc, mapped.document, mapped.directory(), .{});
     defer vocab.deinit();
     // The same two paths as `Engine.prompt`: the text unchanged, or one user
     // turn through the pinned renderer (refused when the template differs,

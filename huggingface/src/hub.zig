@@ -496,6 +496,31 @@ test "exact selection, ambiguity, and split set" {
     try std.testing.expectError(error.NoModelFiles, select(a, &fixtureCatalog(&.{}, &.{}), null));
 }
 
+test "select expands a GGUF shard set in shard order and rejects incomplete sets" {
+    const a = std.testing.allocator;
+    const files = [_]File{
+        .{ .name = "mmproj-BF16.gguf", .size = 16, .sha256 = @splat(1) },
+        .{ .name = "UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf", .size = 64, .sha256 = @splat(2) },
+        .{ .name = "UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf", .size = 128, .sha256 = @splat(3) },
+        .{ .name = "Q8_0/M-Q8_0-00001-of-00002.gguf", .size = 256, .sha256 = @splat(4) },
+    };
+    const support = [_]File{.{ .name = "UD-Q4_K_XL/config.json", .size = 4 }};
+    const c = fixtureCatalog(&files, &support);
+    try std.testing.expect(try select(a, &c, null) == null);
+    for ([_][]const u8{
+        "UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+        "UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+    }) |picked| {
+        const set = (try select(a, &c, picked)).?;
+        defer a.free(set);
+        try expectNames(&.{
+            "UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+            "UD-Q4_K_XL/M-UD-Q4_K_XL-00002-of-00002.gguf",
+        }, set);
+    }
+    try std.testing.expectError(error.InvalidShardSet, select(a, &c, "Q8_0/M-Q8_0-00001-of-00002.gguf"));
+}
+
 test "a safetensors artifact takes its shards and its own support files" {
     const a = std.testing.allocator;
     // Laya's layout: three sets, one at the root and two in subdirectories.

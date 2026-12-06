@@ -158,7 +158,7 @@ pub const Embedder = struct {
         const doc = &self.mapped.document;
         if (!std.mem.eql(u8, doc.string("general.architecture") orelse "", model.architecture)) return error.NotAnEmbeddingModel;
         self.binding = try model.bind(gpa, doc);
-        self.vocab = try vocabulary.load(gpa, doc.*, self.mapped.mapping.memory[0..@intCast(doc.directory_bytes)], .{});
+        self.vocab = try vocabulary.load(gpa, doc.*, self.mapped.directory(), .{});
         errdefer self.vocab.deinit();
         self.encoder = try Encoder.init(gpa, &self.vocab);
         errdefer self.encoder.deinit();

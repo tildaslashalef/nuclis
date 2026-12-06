@@ -160,6 +160,18 @@ pub fn generate(gpa: Allocator, variant: *const Variant, encoding: u32, seed: u6
     return gguf_writer.image(gpa, builder.metadata.items, builder.tensors.items, context, fill);
 }
 
+/// The same generated model split across two GGUF shards at tensor index
+/// `split_at` (null splits in half). Caller owns both slices.
+pub fn generateSplit(gpa: Allocator, variant: *const Variant, encoding: u32, seed: u64, split_at: ?usize) Error![2][]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var builder: Builder = .{ .arena = arena.allocator(), .encoding = encoding, .cycle = variant.cycle };
+    try variant.emit(&builder, seed);
+    const context: FillContext = .{ .builder = &builder, .seed = seed };
+    const cut = split_at orelse builder.tensors.items.len / 2;
+    return gguf_writer.splitAt(gpa, builder.metadata.items, builder.tensors.items, cut, context, fill);
+}
+
 /// `variant`'s directory parsed, weights never generated: what the validators
 /// read of a file.
 fn directoryDocument(gpa: Allocator, variant: *const Variant, encoding: u32) !gguf.Document {

@@ -32,7 +32,7 @@ paths (§ 5.9–§ 5.11). Everything else is deferred (§ 10).
 
 | Term | Meaning |
 | --- | --- |
-| artifact | one GGUF file, identified by its SHA-256; or a safetensors set (weights and their configuration and tokenizer files), each file identified by its digest |
+| artifact | one GGUF file (or a `-NNNNN-of-MMMMM.gguf` shard set), each file identified by its SHA-256; or a safetensors set (weights and their configuration and tokenizer files), each file identified by its digest |
 | family | a language-model architecture the engine has an adapter for in `inference/src/models/root.zig`'s table (`qwen35`, `gemma4`, `muse_glimmer`) |
 | adapter | the family's binding, CPU runtime, and Metal plan |
 | profile | the prompt contract of a chat template: rendering, stop set, reasoning markers, tool grammar; selected by the template's digest |
@@ -119,11 +119,7 @@ init` and `config sync` register it, its profile chosen by template digest.
   reject an unsupported combination with a typed error naming the first
   offending tensor, and never dispatch from a display name or requantize
   ([engine/gguf.md](engine/gguf.md), [engine/safetensors.md](engine/safetensors.md)).
-- `model pull` **must** verify the digest before publishing a file
-  atomically, beside a provenance sidecar. `model inspect` **must** judge a
-  file from its directory alone: storable, executable, bindable,
-  supported. `model rm` **must** delete only under the models directory and
-  keep a file another entry uses.
+- `model pull` **must** verify every digest before publishing a file or GGUF shard set atomically beside a sidecar per file. `model inspect` **must** judge a file or set from its headers alone (storable, executable, bindable, supported). `model rm` **must** delete only under `models/` (every shard of a set) and keep a file another entry uses.
 - A companion is loaded only by the unit that consumes it; a missing or
   mismatched one is a typed load error, never an implicit download.
 - The user root is `~/.nuclis` (`NUCLIS_HOME`, an absolute path, overrides
@@ -199,9 +195,10 @@ Off **must** be the ordinary loop bit for bit; `bench` opens no drafter then.
 An additional family **must** cost a new adapter, its profile, its tests
 and fixtures, and any genuinely new mathematics (a `cpu.*` function with
 fixtures, a kernel with a `metal-check` entry), and no edit to the GGUF
-parser, sampling, the session, the loop, or the Metal lifecycle. A new
-encoding costs a CPU decoder arm, a bit-identical GPU decoder, specialized
-kernels where wanted, and the adapter's claim ([models](models/README.md)).
+parser, sampling, the session, the loop, or the Metal lifecycle; GGUF shard
+sets are a format capacity, not a family edit. A new encoding costs a CPU
+decoder arm, a bit-identical GPU decoder, specialized kernels where wanted,
+and the adapter's claim ([models](models/README.md)).
 
 ### 5.8 Configuration
 

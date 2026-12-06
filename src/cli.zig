@@ -1098,7 +1098,31 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                 break :blk {};
             }
             if (options.command == .inspect) if (options.detail.tensor) |name| {
-                var mapped = try inference.weights.Mapped.open(alloc, io, path);
+                const single_shard = if (inference.gguf.parseShardName(path)) |sn| sn.index > 1 else false;
+                if (single_shard) {
+                    var doc = try inference.gguf.open(alloc, io, path, .{});
+                    defer doc.deinit();
+                    const tensor = inspection.findTensor(doc, name) orelse {
+                        diag.set("{s}: no tensor named {s} (names match in full; --tensors lists them)", .{ path, name });
+                        break :blk error.TensorNotFound;
+                    };
+                    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+                    defer file.close(io);
+                    const count: usize = @intCast(inspection.firstRowBytes(tensor)); // checked: bounded by `peek_row_bytes` (1 MiB)
+                    var arena_state = std.heap.ArenaAllocator.init(alloc);
+                    defer arena_state.deinit();
+                    const row = try arena_state.allocator().alloc(u8, count);
+                    const start = try std.math.add(u64, doc.data_offset, tensor.offset);
+                    if (try file.readPositionalAll(io, row, start) != count) break :blk error.EndOfStream;
+                    const peek = try inspection.ggufPeek(arena_state.allocator(), doc, tensor, row);
+                    try peek.render(arena_state.allocator(), out, options.json, ui);
+                    break :blk {};
+                }
+                var missing: inference.gguf.Missing = .{};
+                var mapped = inference.weights.Mapped.openDiagnosed(alloc, io, path, &missing) catch |err| {
+                    if (err == error.ShardMissing) if (missing.path()) |mp| diag.set("{s}: missing shard {s}", .{ path, mp });
+                    break :blk err;
+                };
                 defer mapped.deinit(io);
                 const tensor = inspection.findTensor(mapped.document, name) orelse {
                     diag.set("{s}: no tensor named {s} (names match in full; --tensors lists them)", .{ path, name });
@@ -1107,19 +1131,14 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                 const bytes = try mapped.view().bytes(tensor);
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
                 defer arena_state.deinit();
-                const peek = try inspection.ggufPeek(arena_state.allocator(), mapped.document, tensor, bytes[0..@intCast(inspection.firstRowBytes(tensor))]);
+                const peek = try inspection.ggufPeekAt(arena_state.allocator(), mapped.set.shards[tensor.shard].data_offset, tensor, bytes[0..@intCast(inspection.firstRowBytes(tensor))]); // checked: bounded by `peek_row_bytes` and tensor byte length
                 try peek.render(arena_state.allocator(), out, options.json, ui);
                 break :blk {};
             };
-            var document = try inference.gguf.open(alloc, io, path, .{});
-            defer document.deinit();
-            if (options.command == .validate) {
-                const adapter = try selectAdapter(&document, diag);
-                const summary = try inference.models.registry.validate(adapter, alloc, &document);
-                var arena_state = std.heap.ArenaAllocator.init(alloc);
-                defer arena_state.deinit();
-                try validation.render(arena_state.allocator(), path, summary, out, options.json, ui);
-            } else {
+            const inspect_single_shard = options.command == .inspect and (if (inference.gguf.parseShardName(path)) |sn| sn.index > 1 else false);
+            if (inspect_single_shard) {
+                var document = try inference.gguf.open(alloc, io, path, .{});
+                defer document.deinit();
                 var histogram: [32]inspection.EncodingCount = undefined;
                 var result = try inspection.snapshot(document, path, &histogram);
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -1132,6 +1151,38 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                     const x = try model.extrasFor(a, try compare.fromGguf(a, document), result.tensor_bytes, options.detail, there, diag);
                     result.layout = x.layout;
                     result.memory = x.memory;
+                    result.against = x.against;
+                }
+                try result.render(arena_state.allocator(), out, options.json, ui);
+                break :blk {};
+            }
+            var missing: inference.gguf.Missing = .{};
+            var set = inference.gguf.Set.openDiagnosed(alloc, io, path, .{}, null, &missing) catch |err| {
+                if (err == error.ShardMissing) if (missing.path()) |mp| diag.set("{s}: missing shard {s}", .{ path, mp });
+                break :blk err;
+            };
+            defer set.deinit();
+            const document = set.document;
+            if (options.command == .validate) {
+                const adapter = try selectAdapter(&document, diag);
+                const summary = try inference.models.registry.validate(adapter, alloc, &document);
+                var arena_state = std.heap.ArenaAllocator.init(alloc);
+                defer arena_state.deinit();
+                try validation.render(arena_state.allocator(), path, summary, out, options.json, ui);
+            } else {
+                var histogram: [32]inspection.EncodingCount = undefined;
+                var arena_state = std.heap.ArenaAllocator.init(alloc);
+                defer arena_state.deinit();
+                var result = try inspection.snapshotSet(arena_state.allocator(), &set, path, &histogram);
+                if (options.detail.metadata) result.metadata = try inspection.metadataRows(arena_state.allocator(), document, try readDirectory(arena_state.allocator(), io, path, document));
+                if (options.detail.tensors) result.tensors = try inspection.tensorRowsSet(arena_state.allocator(), &set);
+                if (model.wantsExtras(options.detail)) {
+                    const a = arena_state.allocator();
+                    const there = if (options.detail.against) |text| try model.loadReference(a, alloc, io, environ, root, text, diag) else null;
+                    const x = try model.extrasFor(a, try compare.fromGguf(a, document), result.tensor_bytes, options.detail, there, diag);
+                    result.layout = x.layout;
+                    result.memory = x.memory;
+                    if (result.memory) |*m| m.shards = @intCast(set.shards.len); // checked: `set.shards.len <= Limits.shard_count`
                     result.against = x.against;
                 }
                 try result.render(arena_state.allocator(), out, options.json, ui);
@@ -1153,6 +1204,18 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                 diag.set("no saved session for this workspace yet (`nuclis agent ls` lists them under {s})", .{root orelse "~/.nuclis"})
             else
                 diag.set("no saved session {s} for this workspace (`nuclis agent ls` and /resume list the sessions under {s})", .{ id, root orelse "~/.nuclis" });
+            return err;
+        },
+        error.ShardMissing => {
+            if (diag.len == 0) {
+                if (paths.modelPath(alloc, options.model orelse "", loaded.config.engine.model, root, loaded.config.models) catch null) |mp| {
+                    defer alloc.free(mp);
+                    if (inference.gguf.firstMissingShard(alloc, io, mp, .{}) catch null) |missing_file| {
+                        defer alloc.free(missing_file);
+                        diag.set("{s}: missing shard {s}", .{ mp, missing_file });
+                    }
+                }
+            }
             return err;
         },
         else => return err,

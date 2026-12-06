@@ -291,8 +291,8 @@ def render(name, arg, source, facts, manifests):
         for a in catalog["artifacts"]:
             if arg and a["kind"] != arg:
                 continue
-            main = next((f for f in a["files"] if f["role"] == "main"), a["files"][0])
-            rows.append([f"`{a['name']}`", a["kind"], a["role"], a["support"], a["quantization"], size(main["size"])])
+            main_size = sum(f["size"] for f in a["files"] if f["role"] == "main")
+            rows.append([f"`{a['name']}`", a["kind"], a["role"], a["support"], a["quantization"], size(main_size)])
         if not rows:
             raise ValueError(f"no artifacts of kind {arg}")
         return table(["Name", "Kind", "Role", "Support", "Encoding", "Main file"], rows)

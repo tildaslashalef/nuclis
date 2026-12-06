@@ -91,7 +91,7 @@ pub const Model = struct {
         }
         const bound = try parakeet.bindDiagnosed(alloc, doc, refusal);
         self.default_prompt = bound.default_prompt;
-        const directory = file.mapping.memory[0..@intCast(doc.directory_bytes)];
+        const directory = file.directory();
         const prompts = parakeet.readPrompts(self.arena.allocator(), doc, directory, .{}) catch |err| {
             if (err != error.OutOfMemory) refusal.set(parakeet.locales_key);
             return err;

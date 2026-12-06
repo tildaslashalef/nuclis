@@ -265,8 +265,21 @@ pub fn toEdits(arena: Allocator, refreshed: []const Refresh) ![]const config.Ent
 /// `skipped`. The entry locates it the way `model pull --register` would
 /// when its sidecar names the pull (so `model pull <name>` works on it),
 /// else by `path`.
+/// Non-first shards (`-00002-of-…` or header `split.no > 0`) are part of
+/// shard 1's set, never standalone models to register or report as skipped.
+fn isNonFirstShard(gpa: Allocator, io: std.Io, path: []const u8) bool {
+    if (inference.gguf.parseShardName(path)) |sn| if (sn.index > 1) return true;
+    if (!std.mem.endsWith(u8, path, ".gguf")) return false;
+    var doc = inference.gguf.open(gpa, io, path, .{}) catch return false;
+    defer doc.deinit();
+    const no = inference.gguf.splitField(doc, "split.no") catch return false;
+    return no != null and no.? > 0; // checked: `no != null`, the same line
+}
+
 fn judgeRow(arena: Allocator, gpa: Allocator, io: std.Io, models: []const u8, row: model.Installed, skipped: *std.ArrayList(Skipped)) !?Candidate {
     const main = row.files[0];
+    const absolute = try std.fs.path.join(arena, &.{ models, main.path });
+    if (isNonFirstShard(gpa, io, absolute)) return null;
     var entry: config.ModelEntry = .{ .path = main.path };
     if (sidecarOf(arena, io, models, main.path)) |s| if (s.revision != null and std.mem.eql(u8, main.path, try std.fs.path.join(arena, &.{ s.repo, s.file }))) {
         entry = .{ .repo = s.repo, .file = s.file, .revision = s.revision };
@@ -285,12 +298,15 @@ fn judgeRow(arena: Allocator, gpa: Allocator, io: std.Io, models: []const u8, ro
         // The weights of a safetensors checkpoint locate its directory.
         return .{ .name = "", .path = main.path, .kind = kind, .architecture = row.architecture, .entry = entry };
     }
-    const absolute = try std.fs.path.join(arena, &.{ models, main.path });
-    var doc = inference.gguf.open(gpa, io, absolute, .{}) catch |err| {
-        try skipped.append(arena, .{ .path = main.path, .reason = try arena.print("the GGUF directory does not parse: {s}", .{@errorName(err)}) });
-        return null;
+    var set = inference.gguf.Set.open(gpa, io, absolute, .{}) catch |err| switch (err) {
+        error.NotFirstShard => return null,
+        else => {
+            try skipped.append(arena, .{ .path = main.path, .reason = try arena.print("the GGUF directory does not parse: {s}", .{@errorName(err)}) });
+            return null;
+        },
     };
-    defer doc.deinit();
+    defer set.deinit();
+    const doc = set.document;
     const architecture = try arena.dupe(u8, doc.string("general.architecture") orelse "");
     const adapter = switch (try judge(arena, gpa, &doc, architecture)) {
         .adapter => |a| a,
@@ -590,4 +606,40 @@ test "sync refreshes what an index entry states and the index now says otherwise
     try testing.expectEqualStrings(a.revision, report.behind[0].index);
     const edits = try toEdits(arena, report.refreshed);
     try testing.expectEqualStrings("true", edits[0].value);
+}
+
+test "discover skips non-first GGUF shards cleanly without reporting them as skipped" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Write a minimal valid shard-2 GGUF (`split.no = 1, split.count = 2`),
+    // both under a standard split filename and under a non-split filename.
+    var raw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer raw.deinit();
+    const w = &raw.writer;
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 2, .little);
+    for ([_]struct { []const u8, u16 }{ .{ "split.no", 1 }, .{ "split.count", 2 } }) |kv| {
+        try w.writeInt(u64, kv[0].len, .little);
+        try w.writeAll(kv[0]);
+        try w.writeInt(u32, 2, .little); // uint16
+        try w.writeInt(u16, kv[1], .little);
+    }
+    try w.splatByteAll(0, (32 - raw.written().len % 32) % 32);
+
+    try tmp.dir.createDirPath(io, "models/acme/Sharded-GGUF");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/Sharded-GGUF/M-00002-of-00002.gguf", .data = raw.written() });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/Sharded-GGUF/renamed-part2.gguf", .data = raw.written() });
+
+    const report = try plan(arena, testing.allocator, io, root, .{}, null);
+    try testing.expectEqual(@as(usize, 0), report.registered.len);
+    try testing.expectEqual(@as(usize, 0), report.skipped.len);
 }

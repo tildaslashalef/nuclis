@@ -11,6 +11,7 @@
 //! the files never leave the machine that wrote them).
 const std = @import("std");
 const session = @import("session.zig");
+const gguf = @import("../formats/gguf.zig");
 
 const Snapshot = session.Snapshot;
 
@@ -61,34 +62,50 @@ fn spanRecords(snap: *const Snapshot, out: *[session.max_spans]SpanRecord) []con
 /// catalogue pins the files by SHA-256 and they are never edited in place.
 const head_bytes = 1024 * 1024;
 
-/// Digest of the target file and, when a drafter is loaded, the entry's
-/// draft companion: each file's size and first MiB. A companion that does
-/// not exist (a family that loaded its embedded block) hashes as missing.
+fn hashFileHead(io: std.Io, hasher: *std.hash.Wyhash, path: []const u8, head: *[4096]u8) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const size = (try file.stat(io)).size;
+    hasher.update(std.mem.asBytes(&size));
+    var offset: u64 = 0;
+    while (offset < @min(size, head_bytes)) {
+        const got = try file.readPositionalAll(io, head, offset);
+        if (got == 0) break;
+        hasher.update(head[0..got]);
+        offset += got;
+    }
+}
+
+/// Digest of the target file (or shard set) and, when a drafter is loaded, the
+/// entry's draft companion: each shard's size and first MiB. A companion that
+/// does not exist (a family that loaded its embedded block) hashes as missing.
 pub fn modelDigest(io: std.Io, model_path: []const u8, draft_path: ?[]const u8) !u64 {
     var hasher = std.hash.Wyhash.init(0);
     var head: [4096]u8 = undefined;
+    const limits: gguf.Limits = .{};
     for ([_]?[]const u8{ model_path, draft_path }, 0..) |maybe, i| {
         const path = maybe orelse {
             hasher.update("none");
             continue;
         };
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        hashFileHead(io, &hasher, path, &head) catch |err| switch (err) {
             error.FileNotFound => if (i == 1) {
                 hasher.update("missing");
                 continue;
             } else return err,
             else => return err,
         };
-        defer file.close(io);
-        const size = (try file.stat(io)).size;
-        hasher.update(std.mem.asBytes(&size));
-        var offset: u64 = 0;
-        while (offset < @min(size, head_bytes)) {
-            const got = try file.readPositionalAll(io, &head, offset);
-            if (got == 0) break;
-            hasher.update(head[0..got]);
-            offset += got;
-        }
+        if (gguf.parseShardName(path)) |sn| if (sn.index == 1 and sn.total > 1) {
+            if (sn.total > limits.shard_count) return error.LimitExceeded;
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            for (2..@as(usize, sn.total) + 1) |k| {
+                const sibling = gguf.shardPathBuf(&path_buf, sn, @intCast(k)) catch return error.LimitExceeded; // checked: `k <= sn.total <= limits.shard_count`
+                hashFileHead(io, &hasher, sibling, &head) catch |err| switch (err) {
+                    error.FileNotFound => return error.ShardMissing,
+                    else => return err,
+                };
+            }
+        };
     }
     return hasher.final();
 }
@@ -352,4 +369,24 @@ test "a version 2 file is a miss" {
     const old: u32 = 2;
     try file.writePositionalAll(io, std.mem.asBytes(&old), @offsetOf(Header, "version"));
     try std.testing.expectError(error.PrefixMismatch, load(a, io, tmp.dir, key));
+}
+
+test "modelDigest hashes every shard so a change in shard 2 changes the digest" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    const p0 = try std.fs.path.join(a, &.{ dir, "m-00001-of-00002.gguf" });
+    defer a.free(p0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m-00001-of-00002.gguf", .data = "GGUFshard1" });
+    try std.testing.expectError(error.ShardMissing, modelDigest(io, p0, null));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = "GGUFshard2-v1" });
+    const d1 = try modelDigest(io, p0, null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = "GGUFshard2-v2" });
+    const d2 = try modelDigest(io, p0, null);
+    try std.testing.expect(d1 != d2);
 }

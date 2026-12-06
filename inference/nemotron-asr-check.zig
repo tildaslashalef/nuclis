@@ -908,7 +908,7 @@ fn pinTokens(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, model
     const model = try asr.Model.open(gpa, io, model_path);
     defer model.close();
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(model.source.mapping.memory, &digest, .{});
+    std.crypto.hash.sha2.Sha256.hash(model.source.view().file, &digest, .{});
     const index_text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, "index.json" }), arena, .limited(1 << 20));
     const index = try std.json.parseFromSliceLeaky(Index, arena, index_text, .{ .ignore_unknown_fields = true });
     var runs: std.ArrayList(Pins.Run) = .empty;

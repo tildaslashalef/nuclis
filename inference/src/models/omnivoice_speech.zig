@@ -78,7 +78,7 @@ pub const Voice = struct {
         self.mapped = try weights.Mapped.open(gpa, io, path);
         errdefer self.mapped.deinit(io);
         const doc = &self.mapped.document;
-        const directory = self.mapped.mapping.memory[0..@intCast(doc.directory_bytes)];
+        const directory = self.mapped.directory();
 
         try model.verifyTensorNames(gpa, doc, directory);
         const embedded = try model.EmbeddedFiles.extract(doc, directory);
@@ -131,7 +131,7 @@ pub const Voice = struct {
     pub fn encodeReference(self: *Voice, gpa: Allocator, samples: []const f32) !struct { codes: []Frame, rms: f32 } {
         if (samples.len == 0 or samples.len > hce.max_samples) return error.InvalidLength;
         if (self.encoder == null) {
-            const directory = self.mapped.mapping.memory[0..@intCast(self.mapped.document.directory_bytes)];
+            const directory = self.mapped.directory();
             self.encoder = try hce.Encoder.init(self.gpa, self.io, self.mapped.document, directory, self.mapped.view());
         }
         var sum_sq: f64 = 0;

@@ -8,7 +8,9 @@ const encoding = @import("../tensor/encoding.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Value = union(enum) {
+    uint16: u16,
     uint32: u32,
+    int32: i32,
     float32: f32,
     boolean: bool,
     string: []const u8,
@@ -44,9 +46,17 @@ fn writeArrayHeader(w: *std.Io.Writer, element: gguf.Type, count: usize) std.Io.
 
 fn writeValue(w: *std.Io.Writer, value: Value) std.Io.Writer.Error!void {
     switch (value) {
+        .uint16 => |n| {
+            try writeTag(w, .uint16);
+            try w.writeInt(u16, n, .little);
+        },
         .uint32 => |n| {
             try writeTag(w, .uint32);
             try w.writeInt(u32, n, .little);
+        },
+        .int32 => |n| {
+            try writeTag(w, .int32);
+            try w.writeInt(i32, n, .little);
         },
         .float32 => |x| {
             try writeTag(w, .float32);
@@ -149,6 +159,56 @@ pub fn directory(gpa: Allocator, metadata: []const Entry, tensors: []const Tenso
     return .{ .bytes = try gpa.dupe(u8, out.written()), .file_bytes = data_offset + data_bytes };
 }
 
+/// Two-shard GGUF image split at tensor index `split_at`: `tensors[0..split_at]`
+/// go to shard 0 with `metadata` and `split.{no,count,tensors.count}`, and
+/// `tensors[split_at..]` go to shard 1 with `general.architecture` (when
+/// present) and its split keys. `fill` receives the original index into
+/// `tensors`, so shard bytes match `image` bit for bit. Caller owns both slices.
+pub fn splitAt(
+    gpa: Allocator,
+    metadata: []const Entry,
+    tensors: []const Tensor,
+    split_at: usize,
+    context: anytype,
+    comptime fill: fn (@TypeOf(context), index: usize, bytes: []u8) void,
+) Error![2][]u8 {
+    if (split_at > tensors.len) return error.InvalidShape;
+    const total_tensors: i32 = std.math.cast(i32, tensors.len) orelse return error.Overflow;
+
+    var meta0 = try gpa.alloc(Entry, metadata.len + 3);
+    defer gpa.free(meta0);
+    @memcpy(meta0[0..metadata.len], metadata);
+    meta0[metadata.len] = .{ .key = "split.no", .value = .{ .uint16 = 0 } };
+    meta0[metadata.len + 1] = .{ .key = "split.count", .value = .{ .uint16 = 2 } };
+    meta0[metadata.len + 2] = .{ .key = "split.tensors.count", .value = .{ .int32 = total_tensors } };
+
+    var meta1_buf: [4]Entry = undefined;
+    var meta1_len: usize = 0;
+    for (metadata) |entry| {
+        if (std.mem.eql(u8, entry.key, "general.architecture")) {
+            meta1_buf[meta1_len] = entry;
+            meta1_len += 1;
+            break;
+        }
+    }
+    meta1_buf[meta1_len] = .{ .key = "split.no", .value = .{ .uint16 = 1 } };
+    meta1_buf[meta1_len + 1] = .{ .key = "split.count", .value = .{ .uint16 = 2 } };
+    meta1_buf[meta1_len + 2] = .{ .key = "split.tensors.count", .value = .{ .int32 = total_tensors } };
+    meta1_len += 3;
+
+    const shard0 = try image(gpa, meta0, tensors[0..split_at], context, fill);
+    errdefer gpa.free(shard0);
+
+    const OffsetCtx = struct { inner: @TypeOf(context), offset: usize };
+    const offsetFill = struct {
+        fn f(ctx: OffsetCtx, index: usize, bytes: []u8) void {
+            fill(ctx.inner, ctx.offset + index, bytes);
+        }
+    }.f;
+    const shard1 = try image(gpa, meta1_buf[0..meta1_len], tensors[split_at..], OffsetCtx{ .inner = context, .offset = split_at }, offsetFill);
+    return .{ shard0, shard1 };
+}
+
 fn parsed(bytes: []const u8) !gguf.Document {
     var reader: std.Io.Reader = .fixed(bytes);
     return gguf.parse(std.testing.allocator, &reader, bytes.len, .{});
@@ -230,4 +290,34 @@ test "an image survives allocation failure without leaks" {
             alloc.free(bytes);
         }
     }.check, .{});
+}
+
+test "splitAt writes a two-shard set that parses cleanly through gguf.Set" {
+    const gpa = std.testing.allocator;
+    const parts = try splitAt(gpa, &.{
+        .{ .key = "general.architecture", .value = .{ .string = "x" } },
+        .{ .key = "n", .value = .{ .uint32 = 7 } },
+    }, &.{
+        .{ .name = "a", .dimensions = &.{ 3, 2 }, .encoding = 0 },
+        .{ .name = "b", .dimensions = &.{ 256, 2 }, .encoding = 12 },
+        .{ .name = "c", .dimensions = &.{32}, .encoding = 8 },
+    }, 1, {}, counting);
+    defer gpa.free(parts[0]);
+    defer gpa.free(parts[1]);
+
+    var docs = [_]gguf.Document{ try parsed(parts[0]), try parsed(parts[1]) };
+    var set = try gguf.Set.init(gpa, &docs, .{});
+    defer set.deinit();
+    try std.testing.expectEqual(@as(usize, 2), set.shards.len);
+    try std.testing.expectEqual(@as(usize, 3), set.document.tensors.len);
+    try std.testing.expectEqual(@as(u32, 0), set.document.tensors[0].shard);
+    try std.testing.expectEqual(@as(u32, 1), set.document.tensors[1].shard);
+    try std.testing.expectEqual(@as(u32, 1), set.document.tensors[2].shard);
+    // Verify tensor bytes match the original fill indices (1, 2, 3).
+    for (set.document.tensors, [_]u8{ 1, 2, 3 }) |tensor, mark| {
+        const raw = parts[tensor.shard];
+        const start: usize = @intCast(set.shards[tensor.shard].data_offset + tensor.offset);
+        for (raw[start..][0..@intCast(tensor.bytes)]) |byte| try std.testing.expectEqual(mark, byte);
+    }
+    try std.testing.expectError(error.InvalidShape, splitAt(gpa, &.{}, &.{}, 1, {}, counting));
 }

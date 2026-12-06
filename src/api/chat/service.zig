@@ -134,7 +134,7 @@ pub const Service = struct {
         // The catalogue's language models not on disk, so a client can offer the pull.
         for (&catalog.artifacts) |*entry| {
             if (entry.kind != .generation or !entry.listed(false) or listing.find(entry.name) != null or loaded.config.models.find(entry.name) != null) continue;
-            const about: About = .{ .name = entry.title, .architecture = entry.architecture, .quantization = entry.quantization, .size_bytes = entry.main().size };
+            const about: About = .{ .name = entry.title, .architecture = entry.architecture, .quantization = entry.quantization, .size_bytes = entry.mainSize() };
             const details = try self.languageDetails(arena, io, entry.name, about, false);
             try out.append(arena, .{ .id = entry.name, .owned_by = "nuclis", .details = .{ .object = details.* } });
         }
@@ -153,7 +153,7 @@ pub const Service = struct {
         const projector = mmproj != null;
         // A registry entry naming a catalogue file pulls what the catalogue pins.
         const catalogue_file = if (settings.entry) |e| if (e.repo != null and e.file != null) catalog.findFile(e.repo.?, e.file.?) else null else null; // checked: both checked non-null in the same line
-        const download: ?u64 = if (pinned_entry != null and !registered) pinned_entry.?.main().size else if (catalogue_file) |m| if (m.file.role == .main) m.file.size else null else null; // checked: checked non-null in the same line
+        const download: ?u64 = if (pinned_entry != null and !registered) pinned_entry.?.mainSize() else if (catalogue_file) |m| if (m.file.role == .main) m.artifact.mainSize() else null else null; // checked: checked non-null in the same line
         const details = try arena.create(std.json.ObjectMap);
         details.* = .empty;
         try details.put(arena, "kind", .{ .string = "language" });
@@ -164,11 +164,12 @@ pub const Service = struct {
         try details.put(arena, "size_bytes", .{ .integer = @intCast(about.size_bytes) }); // checked: a file's size, below 2^63
         try details.put(arena, "present", .{ .bool = present });
         try details.put(arena, "loaded", .{ .bool = present and self.language.isOpen(io, name) });
-        const file_bytes: u64 = if (present) blk: {
-            const path = paths.modelPath(arena, name, "", self.language.root, loaded.config.models) catch break :blk about.size_bytes;
+        // Memory budget counts resident bytes (shard 1 pre-open, never off-GPU shards).
+        const resident_bytes: u64 = if (present) blk: {
+            const path = paths.modelPath(arena, name, "", self.language.root, loaded.config.models) catch break :blk if (pinned_entry) |e| e.main().size else about.size_bytes;
             break :blk language_mod.fileSize(io, path);
-        } else about.size_bytes;
-        try models.putMemory(arena, io, details, self.language.budget, name, language_mod.basis(settings, file_bytes), language_mod.openingBytes(settings, file_bytes));
+        } else if (pinned_entry) |e| e.main().size else about.size_bytes;
+        try models.putMemory(arena, io, details, self.language.budget, name, language_mod.basis(settings, resident_bytes), language_mod.openingBytes(settings, resident_bytes));
         try details.put(arena, "default", .{ .bool = std.mem.eql(u8, name, loaded.config.engine.model) });
         try details.put(arena, "source", .{ .string = if (registered) "registry" else "catalogue" });
         // What `nuclis model pull <name>` fetches: the model alone.
@@ -293,13 +294,24 @@ const About = struct {
     size_bytes: u64 = 0,
 };
 
+fn shardSetDiskSize(arena: std.mem.Allocator, io: std.Io, path: []const u8) u64 {
+    var total = language_mod.fileSize(io, path);
+    const sn = inference.gguf.parseShardName(path) orelse return total;
+    if (sn.index != 1 or sn.total <= 1 or sn.total > (inference.gguf.Limits{}).shard_count) return total;
+    for (2..@as(usize, sn.total) + 1) |k| {
+        const sibling = inference.gguf.shardPath(arena, sn, @intCast(k)) catch break; // checked: `k <= sn.total <= Limits.shard_count`
+        total += language_mod.fileSize(io, sibling);
+    }
+    return total;
+}
+
 /// A language model's name, architecture, quantization, and size: the
 /// catalogue's when it pins the file, else its GGUF header's (the
 /// quantization being the encoding that holds the most tensor bytes, the
 /// name `general.name` or the file's).
 fn describe(arena: std.mem.Allocator, io: std.Io, root: []const u8, registry: config.Models, name: []const u8) About {
     const path = paths.modelPath(arena, name, "", root, registry) catch return .{ .name = name };
-    const size = if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| stat.size else |_| 0;
+    const size = shardSetDiskSize(arena, io, path);
     if (pinned(arena, root, path) orelse catalog.find(name)) |entry| return .{
         .name = entry.title,
         .architecture = entry.architecture,
@@ -307,7 +319,16 @@ fn describe(arena: std.mem.Allocator, io: std.Io, root: []const u8, registry: co
         .size_bytes = size,
     };
     const stem = std.fs.path.stem(path);
-    var doc = inference.gguf.open(arena, io, path, .{}) catch return .{ .name = stem, .size_bytes = size };
+    var set = inference.gguf.Set.open(arena, io, path, .{}) catch {
+        var single = inference.gguf.open(arena, io, path, .{}) catch return .{ .name = stem, .size_bytes = size };
+        defer single.deinit();
+        return describeDocument(arena, single, stem, size);
+    };
+    defer set.deinit();
+    return describeDocument(arena, set.document, stem, size);
+}
+
+fn describeDocument(arena: std.mem.Allocator, doc: inference.gguf.Document, stem: []const u8, size: u64) About {
     var best_id: ?u32 = null;
     var best_bytes: u64 = 0;
     var totals: std.AutoHashMapUnmanaged(u32, u64) = .empty;
@@ -322,8 +343,8 @@ fn describe(arena: std.mem.Allocator, io: std.Io, root: []const u8, registry: co
     // A converter's leftover ("Hf") is no name: shorter than 4 is the file's.
     const general = doc.string("general.name");
     return .{
-        .name = if (general) |g| if (g.len >= 4) g else stem else stem,
-        .architecture = doc.string("general.architecture"),
+        .name = if (general) |g| if (g.len >= 4) (arena.dupe(u8, g) catch stem) else stem else stem,
+        .architecture = if (doc.string("general.architecture")) |a| (arena.dupe(u8, a) catch null) else null,
         .quantization = if (best_id) |id| if (inference.encoding.layout(id)) |l| l.name else null else null,
         .size_bytes = size,
     };

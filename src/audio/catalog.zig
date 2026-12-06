@@ -371,7 +371,7 @@ fn fileLanguages(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]con
     var mapped = try inference.weights.Mapped.open(arena, io, path);
     defer mapped.deinit(io);
     const doc = &mapped.document;
-    const directory = mapped.mapping.memory[0..@intCast(doc.directory_bytes)]; // checked: the parser read the directory from this file
+    const directory = mapped.directory();
     switch (ofArchitecture(doc.string("general.architecture") orelse return null) orelse return null) {
         .cohere_transcribe => {
             const names = try inference.audio.cohere.Names.read(doc, directory, .{});

@@ -744,13 +744,10 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
         }
     }
 
-    // 3. Transfer, one package call per job (a split file expands to its
-    //    shard set inside the package). The package verifies existing
-    //    files, overwrites only under `--force` (`replace`), removes its
-    //    partial file on failure and Ctrl-C, and keeps it on SIGTERM for
-    //    the next pull to continue. 4. Provenance, only once a file is
-    //    verified, so an interrupted multi-file pull keeps the sidecars of
-    //    what it finished.
+    // 3. Transfer. Multi-shard main GGUF sets stage downloaded shards to
+    //    `<path>.staged`, verify every shard's digest and header before
+    //    publishing any shard, and then rename every staged shard into place
+    //    with its sidecar. Single files and companions publish directly.
     request.replace = options.force;
     var report: std.ArrayList(PulledFile) = .empty;
     // What `--register` records: filled per verified file by its role.
@@ -763,9 +760,56 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
     request.exact = true;
     display.count = jobs.items.len;
     for (jobs.items) |job| display.total += job.size;
+
+    var main_gguf_shards: usize = 0;
+    for (jobs.items) |job| {
+        if ((job.role == null or job.role == .main) and inference.gguf.parseShardName(job.name) != null) main_gguf_shards += 1;
+    }
+    const stage_shards = main_gguf_shards > 1;
+    const StagedShard = struct {
+        job: Job,
+        staged_path: ?[]const u8,
+        final_path: []const u8,
+        size: u64,
+        digest: []const u8,
+        transport: []const u8,
+        resumed_bytes: u64,
+        role: Role,
+        git_blob: ?[]const u8,
+    };
+    var staged_shards: std.ArrayList(StagedShard) = .empty;
+    var keep_staged = false;
+    errdefer if (!keep_staged) for (staged_shards.items) |s| {
+        if (s.staged_path) |sp| deleteIfPresent(io, sp) catch {};
+    };
+
     for (jobs.items, 0..) |job, index| {
+        const is_main_shard = stage_shards and (job.role == null or job.role == .main) and inference.gguf.parseShardName(job.name) != null;
+        var final_request = request;
+        final_request.destination = job.destination;
+        const final_path = try client.localPath(final_request, job.name);
+        defer gpa.free(final_path);
+
+        // If a multi-shard set's shard is already verified in place (and not
+        // forced), reuse it directly; otherwise stage it until all shards verify.
+        var staged_dest: ?[]const u8 = null;
+        if (is_main_shard) {
+            const already_verified = !options.force and blk: {
+                const sidecar = try sidecarPath(arena, final_path);
+                const recorded = readSidecar(arena, io, .cwd(), sidecar) catch null;
+                if (recorded) |r| {
+                    const same = if (job.sha256) |sha| std.mem.eql(u8, r.sha256, sha) else false;
+                    if (same and r.size == job.size and (exists(io, final_path) catch false)) break :blk true;
+                }
+                break :blk false;
+            };
+            if (!already_verified) {
+                staged_dest = try std.mem.concat(arena, u8, &.{ final_path, ".staged" });
+            }
+        }
+
         request.filename = job.name;
-        request.destination = job.destination;
+        request.destination = staged_dest orelse job.destination;
         display.index = index;
         display.file = job.name;
         display.file_size = job.size;
@@ -777,6 +821,7 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
                 return error.Cancelled;
             },
             error.Paused => {
+                keep_staged = true;
                 display.fail();
                 diag.set("stopped; the partial download of {s} was kept, and pulling again continues it", .{job.name});
                 return error.Cancelled;
@@ -808,29 +853,46 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
         };
         for (files) |file| {
             const digest = try arena.dupe(u8, &std.fmt.bytesToHex(file.sha256, .lower));
-            const sidecar = try sidecarPath(arena, file.path);
+            const target_path = if (staged_dest != null) try arena.dupe(u8, final_path) else try arena.dupe(u8, file.path);
+            const sidecar = try sidecarPath(arena, target_path);
             // The Hub at the pinned commit must agree with the catalogue;
             // otherwise the table is wrong, and the file stays without a
             // sidecar so it is never taken for verified (a replaced file's
             // old sidecar goes too).
             if (job.pinned and !std.mem.eql(u8, digest, job.sha256.?)) {
-                if (options.force) try deleteIfPresent(io, sidecar);
-                diag.set("{s}: the Hub's digest at commit {s} is {s}…, the index pins {s}…; the index entry needs updating", .{ file.path, revision[0..12], digest[0..12], job.sha256.?[0..12] });
+                if (staged_dest) |sp| deleteIfPresent(io, sp) catch {};
+                if (options.force and staged_dest == null) try deleteIfPresent(io, sidecar);
+                diag.set("{s}: the Hub's digest at commit {s} is {s}…, the index pins {s}…; the index entry needs updating", .{ target_path, revision[0..12], digest[0..12], job.sha256.?[0..12] });
                 return error.CatalogMismatch;
             }
-            const header = if (hf.format(file.path) == .gguf) try roleFromHeader(gpa, io, file.path) else null;
+            const header = if (hf.format(target_path) == .gguf) try roleFromHeader(gpa, io, file.path) else null;
             const role = resolveRole(header, job.role) catch |err| {
-                if (options.force) try deleteIfPresent(io, sidecar);
-                diag.set("{s}: the header says its role is {s}; --role {s} contradicts it (no sidecar written)", .{ file.path, @tagName(header.?), @tagName(job.role.?) });
+                if (staged_dest) |sp| deleteIfPresent(io, sp) catch {};
+                if (options.force and staged_dest == null) try deleteIfPresent(io, sidecar);
+                diag.set("{s}: the header says its role is {s}; --role {s} contradicts it (no sidecar written)", .{ target_path, @tagName(header.?), @tagName(job.role.?) });
                 return err;
             };
+            if (is_main_shard) {
+                try staged_shards.append(arena, .{
+                    .job = job,
+                    .staged_path = staged_dest,
+                    .final_path = target_path,
+                    .size = file.size,
+                    .digest = digest,
+                    .transport = @tagName(file.transport),
+                    .resumed_bytes = file.resumed_bytes,
+                    .role = role,
+                    .git_blob = try hexOrNull(arena, file.remote.git_oid),
+                });
+                continue;
+            }
             // The Hub name of a published file (a shard set returns
             // several): the path below the repository directory, without
             // the separator `join` leaves in front of it.
             const repo_dir = try std.fs.path.join(arena, &.{ models, request.repo_id });
             try writeSidecar(arena, io, .cwd(), sidecar, .{
                 .repo = request.repo_id,
-                .file = if (job.destination == null and std.mem.startsWith(u8, file.path, repo_dir)) std.mem.trimStart(u8, file.path[repo_dir.len..], "/") else job.name,
+                .file = if (job.destination == null and std.mem.startsWith(u8, target_path, repo_dir)) std.mem.trimStart(u8, target_path[repo_dir.len..], "/") else job.name,
                 .revision = revision,
                 .sha256 = digest,
                 .size = file.size,
@@ -841,17 +903,56 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
                 .nuclis_version = version,
                 .git_blob = try hexOrNull(arena, file.remote.git_oid),
             });
-            try report.append(arena, .{ .path = try arena.dupe(u8, file.path), .size = file.size, .sha256 = digest, .transport = @tagName(file.transport), .resumed_bytes = file.resumed_bytes, .role = role, .sidecar = sidecar });
+            try report.append(arena, .{ .path = target_path, .size = file.size, .sha256 = digest, .transport = @tagName(file.transport), .resumed_bytes = file.resumed_bytes, .role = role, .sidecar = sidecar });
             // A repository's GGUF registers as what its header says it is.
-            if (role == .main and options.register != null and model_kind == null and hf.format(file.path) == .gguf and try isEmbeddingFile(gpa, io, file.path)) registration.kind = .embedding;
+            if (role == .main and options.register != null and model_kind == null and hf.format(target_path) == .gguf and try isEmbeddingFile(gpa, io, target_path)) registration.kind = .embedding;
             switch (role) {
                 .main => {
-                    registration.file = job.name;
-                    main_path = try arena.dupe(u8, file.path);
+                    if (registration.file == null) registration.file = job.name;
+                    if (main_path == null) main_path = target_path;
                 },
                 .mmproj => registration.mmproj = job.name,
                 .draft => registration.draft = job.name,
                 .imatrix, .support, .codec => {},
+            }
+        }
+    }
+    // Atomically publish staged multi-shard GGUF files now that every shard
+    // has verified against the Hub and catalogue digests.
+    if (staged_shards.items.len > 0) {
+        const cwd = std.Io.Dir.cwd();
+        const repo_dir = try std.fs.path.join(arena, &.{ models, request.repo_id });
+        for (staged_shards.items) |*s| {
+            if (s.staged_path) |sp| {
+                if (options.force)
+                    try cwd.rename(sp, cwd, s.final_path, io)
+                else
+                    try cwd.renamePreserve(sp, cwd, s.final_path, io);
+                s.staged_path = null;
+            }
+        }
+        for (staged_shards.items) |s| {
+            const sidecar = try sidecarPath(arena, s.final_path);
+            try writeSidecar(arena, io, cwd, sidecar, .{
+                .repo = request.repo_id,
+                .file = if (s.job.destination == null and std.mem.startsWith(u8, s.final_path, repo_dir)) std.mem.trimStart(u8, s.final_path[repo_dir.len..], "/") else s.job.name,
+                .revision = revision,
+                .sha256 = s.digest,
+                .size = s.size,
+                .role = s.role,
+                .artifact = if (plan) |p| p.artifact.name else null,
+                .variant = s.job.variant,
+                .downloaded_at = downloaded_at,
+                .nuclis_version = version,
+                .git_blob = s.git_blob,
+            });
+            try report.append(arena, .{ .path = s.final_path, .size = s.size, .sha256 = s.digest, .transport = s.transport, .resumed_bytes = s.resumed_bytes, .role = s.role, .sidecar = sidecar });
+            if (s.role == .main) {
+                if (registration.file == null) registration.file = s.job.name;
+                if (main_path == null) {
+                    main_path = s.final_path;
+                    if (options.register != null and model_kind == null and try isEmbeddingFile(gpa, io, s.final_path)) registration.kind = .embedding;
+                }
             }
         }
     }
@@ -1749,8 +1850,9 @@ fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8
         if (try exists(io, try std.fs.path.join(arena, &.{ dir, "speech_tokenizer", "model.safetensors" }))) return .{ .kind = .speech, .architecture = null, .runnable = true };
         return .{ .kind = null, .architecture = null, .runnable = false };
     }
-    var doc = inference.gguf.open(arena, io, absolute, .{}) catch return .{ .kind = null, .architecture = null, .runnable = false };
-    defer doc.deinit();
+    var set = inference.gguf.Set.open(arena, io, absolute, .{}) catch return .{ .kind = null, .architecture = null, .runnable = false };
+    defer set.deinit();
+    const doc = set.document;
     const arch = try arena.dupe(u8, doc.string("general.architecture") orelse "");
     const file_type: ?u64 = if (doc.get("general.file_type")) |v| switch (v) {
         .unsigned => |n| n,
@@ -1821,7 +1923,8 @@ fn fileTypeName(file_type: u64) ?[]const u8 {
 /// declares no `general.file_type` this reads.
 fn quantizationOf(path: []const u8) []const u8 {
     if (hf.format(path) == .safetensors) return "safetensors";
-    const stem = std.fs.path.stem(std.fs.path.basename(path));
+    const base = std.fs.path.basename(path);
+    const stem = if (inference.gguf.parseShardName(base)) |sn| sn.prefix else std.fs.path.stem(base);
     return if (std.mem.lastIndexOfScalar(u8, stem, '-')) |i| stem[i + 1 ..] else stem;
 }
 
@@ -1857,7 +1960,8 @@ pub fn list(arena: Allocator, io: std.Io, root: []const u8, registry: config.Mod
         var present: std.ArrayList(InstalledFile) = .empty;
         var avail_files: std.ArrayList(AvailableFile) = .empty;
         var warnings: std.ArrayList([]const u8) = .empty;
-        var main_present = false;
+        const main_expected = a.mainFiles().len;
+        var main_found: usize = 0;
         var size: u64 = 0;
         for (a.files) |*f| {
             const local = try std.fs.path.join(arena, &.{ a.repo, f.path });
@@ -1869,29 +1973,51 @@ pub fn list(arena: Allocator, io: std.Io, root: []const u8, registry: config.Mod
                 if (recorded) |r| if (r.size != listed.size) try warnings.append(arena, try arena.print("{s}: the size differs from its sidecar's", .{local}));
                 if (status == .mismatch) try warnings.append(arena, try arena.print("{s}: its sidecar records other content than the index pins (`nuclis model pull {s} --force` replaces it)", .{ local, a.name }));
                 if (status == .unverified) try warnings.append(arena, try arena.print("{s}: no sidecar (`nuclis model adopt {s}` verifies it)", .{ local, local }));
-                if (f.role == .main) main_present = true;
+                if (f.role == .main) main_found += 1;
                 size += listed.size;
                 try present.append(arena, .{ .role = f.role, .variant = f.variant, .path = local, .size = listed.size, .status = status, .revision = if (recorded) |r| r.revision else null, .sha256 = if (recorded) |r| r.sha256 else null });
                 break;
             };
             try avail_files.append(arena, .{ .role = f.role, .variant = f.variant, .local = local, .repo = a.origin(f), .revision = a.originRevision(f), .remote = catalog.Artifact.hubName(f), .size = f.size, .sha256 = f.sha256, .used_for = f.used_for, .status = status });
         }
-        if (!main_present and present.items.len > 0) try warnings.append(arena, try arena.print("only companions are present; `nuclis model pull {s}` fetches the model", .{a.name}));
+        const main_present = main_found == main_expected;
+        if (main_found == 0 and present.items.len > 0)
+            try warnings.append(arena, try arena.print("only companions are present; `nuclis model pull {s}` fetches the model", .{a.name}))
+        else if (main_found > 0 and !main_present)
+            try warnings.append(arena, try arena.print("{d} of {d} main shards are present; `nuclis model pull {s}` fetches the set", .{ main_found, main_expected, a.name }));
         if (main_present or present.items.len > 0) {
-            try installed.append(arena, .{ .name = a.name, .kind = a.kind, .artifact = a.name, .role = a.role, .support = a.support, .architecture = a.architecture, .quantization = a.quantization, .runnable = true, .size = size, .files = present.items, .defaults = runDefaults(a), .warnings = warnings.items });
+            try installed.append(arena, .{ .name = a.name, .kind = a.kind, .artifact = a.name, .role = a.role, .support = a.support, .architecture = a.architecture, .quantization = a.quantization, .runnable = main_present, .size = size, .files = present.items, .defaults = runDefaults(a), .warnings = warnings.items });
         } else if (a.listed(false)) available += 1;
         try index.append(arena, .{ .name = a.name, .title = a.title, .kind = a.kind, .role = a.role, .support = a.support, .summary = a.summary, .base = a.base, .reason = a.reason, .promote_when = a.promote_when, .repo = a.repo, .revision = a.revision, .architecture = a.architecture, .quantization = a.quantization, .size = a.totalSize(), .installed = main_present, .files = avail_files.items, .defaults = runDefaults(a) });
     }
-    // Files outside the index: each main file a row, its companions with it.
+    // Files outside the index: each main file (or GGUF shard set) a row, its companions with it.
     var without: std.ArrayList([]const u8) = .empty;
     for (files.items) |f| if (f.sidecar == null) try without.append(arena, f.path);
     for (files.items, claimed) |f, *taken| {
         if (taken.* or companionRole(f) != null) continue;
+        if (inference.gguf.parseShardName(f.path)) |sn| if (sn.index > 1) continue;
         taken.* = true;
         const dir = std.fs.path.dirname(f.path) orelse "";
         var row_files: std.ArrayList(InstalledFile) = .empty;
         try row_files.append(arena, localFile(f, .main));
         var size: u64 = f.size;
+        var warnings: std.ArrayList([]const u8) = .empty;
+        if (f.sidecar) |s| if (s.size != f.size) try warnings.append(arena, try arena.print("{s}: the size differs from its sidecar's", .{f.path}));
+        if (inference.gguf.parseShardName(f.path)) |sn| if (sn.index == 1 and sn.total > 1) {
+            var found_shards: usize = 1;
+            for (files.items, claimed) |sib, *sib_taken| {
+                if (sib_taken.*) continue;
+                const sib_sn = inference.gguf.parseShardName(sib.path) orelse continue;
+                if (sib_sn.total == sn.total and sib_sn.index > 1 and std.mem.eql(u8, sib_sn.prefix, sn.prefix)) {
+                    sib_taken.* = true;
+                    found_shards += 1;
+                    size += sib.size;
+                    try row_files.append(arena, localFile(sib, .main));
+                    if (sib.sidecar) |s| if (s.size != sib.size) try warnings.append(arena, try arena.print("{s}: the size differs from its sidecar's", .{sib.path}));
+                }
+            }
+            if (found_shards < sn.total) try warnings.append(arena, try arena.print("{d} of {d} shards present", .{ found_shards, sn.total }));
+        };
         for (files.items, claimed) |c, *c_taken| {
             if (c_taken.* or !besideOrBelow(dir, c.path)) continue;
             const role = companionRole(c) orelse continue;
@@ -1900,14 +2026,21 @@ pub fn list(arena: Allocator, io: std.Io, root: []const u8, registry: config.Mod
             try row_files.append(arena, localFile(c, role));
         }
         const judged = try judgeLocal(arena, io, models, f.path);
-        var warnings: std.ArrayList([]const u8) = .empty;
-        if (f.sidecar) |s| if (s.size != f.size) try warnings.append(arena, try arena.print("{s}: the size differs from its sidecar's", .{f.path}));
         if (judged.warning) |w| try warnings.append(arena, w);
         try installed.append(arena, .{ .name = f.path, .kind = judged.kind, .architecture = judged.architecture, .quantization = judged.quantization orelse quantizationOf(f.path), .runnable = judged.runnable, .size = size, .files = row_files.items, .warnings = warnings.items });
     }
-    // A companion with no main file beside it is a row of its own.
+    // A companion or non-first shard with no main file beside it is a row of its own.
     for (files.items, claimed) |f, taken| if (!taken) {
-        try installed.append(arena, .{ .name = f.path, .kind = null, .quantization = quantizationOf(f.path), .runnable = false, .size = f.size, .files = try arena.dupe(InstalledFile, &.{localFile(f, companionRole(f) orelse .main)}), .warnings = try arena.dupe([]const u8, &.{"a companion without its model beside it"}) });
+        const orphan_shard = if (inference.gguf.parseShardName(f.path)) |sn| sn.index > 1 else false;
+        try installed.append(arena, .{
+            .name = f.path,
+            .kind = null,
+            .quantization = quantizationOf(f.path),
+            .runnable = false,
+            .size = f.size,
+            .files = try arena.dupe(InstalledFile, &.{localFile(f, companionRole(f) orelse .main)}),
+            .warnings = try arena.dupe([]const u8, &.{if (orphan_shard) "a non-first shard without shard 1 beside it" else "a companion without its model beside it"}),
+        });
     };
     // Rows outside the index are named by repository when it holds one main file.
     for (installed.items) |*row| if (row.artifact == null and row.files[0].role == .main) {
@@ -2066,6 +2199,13 @@ pub fn ls(gpa: Allocator, io: std.Io, root: []const u8, registry: config.Models,
 
 // ---- adopt -----------------------------------------------------------------
 
+pub const AdoptShard = struct {
+    path: []const u8,
+    sidecar: []const u8,
+    size: u64,
+    sha256: []const u8,
+};
+
 pub const AdoptReport = struct {
     schema_version: u32 = 1,
     path: []const u8,
@@ -2079,6 +2219,8 @@ pub const AdoptReport = struct {
     /// The pinned origin, when the digest matched.
     repo: []const u8,
     revision: ?[]const u8,
+    /// Present when a multi-shard GGUF set was adopted together.
+    shards: ?[]const AdoptShard = null,
 
     pub fn render(self: AdoptReport, arena: Allocator, out: *std.Io.Writer, json: bool, ui: kit.Ui) !void {
         if (json) {
@@ -2090,13 +2232,19 @@ pub const AdoptReport = struct {
             .{ .key = "  Matches", .value = if (self.artifact) |a| try std.fmt.allocPrint(arena, "{s} of {s}, from {s} @ {s}", .{ try roleLabel(arena, self.role, self.variant), a, self.repo, self.revision.?[0..12] }) else "no pinned file: the sidecar keeps the local digest", .role = if (self.artifact != null) .id else .muted },
             .{ .key = "  Sidecar", .value = try kit.text.clean(arena, self.sidecar), .role = .muted },
         } }});
+        if (self.shards) |shards| {
+            for (shards) |s| {
+                try out.print("  {s}{s}{s}  {f} {s} sha256 {s}\n", .{ ui.on(.muted), try kit.text.clean(arena, s.path), ui.off(.muted), kit.values.size(s.size), ui.glyphs.dot, s.sha256[0..12] });
+            }
+        }
     }
 };
 
-/// `model adopt <path>`: hashes a file under `<root>/models`, finds the
-/// index file with that size and SHA-256, and writes its sidecar (role,
-/// variant, origin, `adopted_at`); with no match, a sidecar with the local
-/// digest and no commit. A file that already has a valid sidecar is
+/// `model adopt <path>`: hashes a file (or a GGUF shard set from shard 1)
+/// under `<root>/models`, finds the index file with that size and SHA-256, and
+/// writes its sidecar (role, variant, origin, `adopted_at`); with no match, a
+/// sidecar with the local digest and no commit. Non-first shards are refused
+/// with `error.NotFirstShard`. A file that already has a valid sidecar is
 /// refused unless `force`.
 pub fn adopt(gpa: Allocator, io: std.Io, root: []const u8, path: []const u8, force: bool, json: bool, out: *std.Io.Writer, ui: kit.Ui, diag: *config.Diagnostic) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2117,45 +2265,165 @@ pub fn adopt(gpa: Allocator, io: std.Io, root: []const u8, path: []const u8, for
         diag.set("{s} is not a model file (.gguf or .safetensors)", .{relative});
         return error.NotAModelFile;
     }
-    const sidecar_path = try sidecarPath(arena, absolute);
-    if (!force) if (readSidecar(arena, io, .cwd(), sidecar_path) catch null) |_| {
-        diag.set("{s} already has a sidecar; pass --force to write it again", .{relative});
-        return error.AlreadyAdopted;
+    if (inference.gguf.parseShardName(relative)) |sn| if (sn.index > 1) {
+        diag.set("{s} is shard {d} of {d}; adopt shard 1 instead", .{ relative, sn.index, sn.total });
+        return error.NotFirstShard;
     };
-    const stat = std.Io.Dir.cwd().statFile(io, absolute, .{}) catch |err| switch (err) {
+    const stat0 = std.Io.Dir.cwd().statFile(io, absolute, .{}) catch |err| switch (err) {
         error.FileNotFound => {
             diag.set("{s}: no such file", .{relative});
             return error.FileNotFound;
         },
         else => return err,
     };
-    const digest = try fileDigest(arena, io, absolute);
+
+    // Detect whether this is a GGUF shard set (or a non-first shard renamed
+    // without the `-NNNNN-of-MMMMM` suffix).
+    var shard_paths: []const []const u8 = &.{absolute};
+    if (hf.format(relative) == .gguf) {
+        var missing: inference.gguf.Missing = .{};
+        if (inference.gguf.Set.openDiagnosed(gpa, io, absolute, .{}, null, &missing)) |opened| {
+            var set = opened;
+            defer set.deinit();
+            if (set.shards.len > 1) {
+                const shard_list = try arena.alloc([]const u8, set.shards.len);
+                for (set.shards, shard_list) |s, *dst| dst.* = try arena.dupe(u8, s.path);
+                shard_paths = shard_list;
+            }
+        } else |err| switch (err) {
+            error.NotFirstShard => {
+                diag.set("{s} is a non-first shard of a split GGUF; adopt shard 1 instead", .{relative});
+                return error.NotFirstShard;
+            },
+            error.ShardMissing => {
+                if (missing.path()) |mp|
+                    diag.set("{s}: missing shard {s}", .{ relative, mp })
+                else
+                    diag.set("{s}: missing a sibling shard", .{relative});
+                return error.ShardMissing;
+            },
+            error.ShardMismatch => {
+                diag.set("{s}: shards do not form one valid GGUF set", .{relative});
+                return error.ShardMismatch;
+            },
+            error.OutOfMemory => return err,
+            else => {
+                // Single-file catalog match check below still allows pinned files
+                // even if a format limit differs; non-pinned invalid GGUFs fail below.
+            },
+        }
+    }
+
+    // Refuse if any target shard already has a valid sidecar without `--force`.
+    for (shard_paths) |sp| {
+        const sc = try sidecarPath(arena, sp);
+        if (!force) if (readSidecar(arena, io, .cwd(), sc) catch null) |_| {
+            const rel = if (inside(models, sp)) sp[models.len + 1 ..] else sp;
+            diag.set("{s} already has a sidecar; pass --force to write it again", .{rel});
+            return error.AlreadyAdopted;
+        };
+    }
+
     var stamp: [20]u8 = undefined;
     const adopted_at = rfc3339(&stamp, std.Io.Timestamp.now(io, .real).toSeconds());
-    const match = catalog.findDigest(digest, stat.size);
-    // A file the index pins needs no header; another must at least parse.
-    const header = if (match == null and hf.format(relative) == .gguf) roleFromHeader(gpa, io, absolute) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => {
-            diag.set("{s}: not a GGUF file nuclis reads ({s}); nothing written", .{ relative, @errorName(err) });
-            return error.NotAModelFile;
-        },
-    } else null;
-    const role: Role = if (match) |m| m.file.role else header orelse companionRoleOfName(std.fs.path.basename(relative)) orelse .main;
-    const sidecar: Sidecar = if (match) |m| .{
-        .repo = m.artifact.origin(m.file),
-        .file = catalog.Artifact.hubName(m.file),
-        .revision = m.artifact.originRevision(m.file),
-        .sha256 = digest,
-        .size = stat.size,
-        .role = role,
-        .artifact = m.artifact.name,
-        .variant = m.file.variant,
-        .adopted_at = adopted_at,
-        .nuclis_version = version,
-    } else .{ .repo = repo, .file = relative[repo.len + 1 ..], .revision = null, .sha256 = digest, .size = stat.size, .role = role, .adopted_at = adopted_at, .nuclis_version = version };
-    try writeSidecar(arena, io, .cwd(), sidecar_path, sidecar);
-    try (AdoptReport{ .path = relative, .sidecar = sidecar_path, .size = stat.size, .sha256 = digest, .artifact = if (match) |m| m.artifact.name else null, .role = role, .variant = sidecar.variant, .repo = sidecar.repo, .revision = sidecar.revision }).render(arena, out, json, ui);
+
+    if (shard_paths.len == 1) {
+        const sidecar_path = try sidecarPath(arena, absolute);
+        const digest = try fileDigest(arena, io, absolute);
+        const match = catalog.findDigest(digest, stat0.size);
+        // A file the index pins needs no header; another must at least parse.
+        const header = if (match == null and hf.format(relative) == .gguf) roleFromHeader(gpa, io, absolute) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                diag.set("{s}: not a GGUF file nuclis reads ({s}); nothing written", .{ relative, @errorName(err) });
+                return error.NotAModelFile;
+            },
+        } else null;
+        const role: Role = if (match) |m| m.file.role else header orelse companionRoleOfName(std.fs.path.basename(relative)) orelse .main;
+        const sidecar: Sidecar = if (match) |m| .{
+            .repo = m.artifact.origin(m.file),
+            .file = catalog.Artifact.hubName(m.file),
+            .revision = m.artifact.originRevision(m.file),
+            .sha256 = digest,
+            .size = stat0.size,
+            .role = role,
+            .artifact = m.artifact.name,
+            .variant = m.file.variant,
+            .adopted_at = adopted_at,
+            .nuclis_version = version,
+        } else .{ .repo = repo, .file = relative[repo.len + 1 ..], .revision = null, .sha256 = digest, .size = stat0.size, .role = role, .adopted_at = adopted_at, .nuclis_version = version };
+        try writeSidecar(arena, io, .cwd(), sidecar_path, sidecar);
+        return (AdoptReport{ .path = relative, .sidecar = sidecar_path, .size = stat0.size, .sha256 = digest, .artifact = if (match) |m| m.artifact.name else null, .role = role, .variant = sidecar.variant, .repo = sidecar.repo, .revision = sidecar.revision }).render(arena, out, json, ui);
+    }
+
+    // Multi-shard GGUF set: hash all shards first, then write all sidecars together.
+    const Pending = struct { abs: []const u8, rel: []const u8, sidecar_path: []const u8, size: u64, digest: []const u8, match: ?catalog.FileMatch };
+    const pending = try arena.alloc(Pending, shard_paths.len);
+    var total_size: u64 = 0;
+    for (shard_paths, pending) |sp, *p| {
+        const st = try std.Io.Dir.cwd().statFile(io, sp, .{});
+        const digest = try fileDigest(arena, io, sp);
+        const rel = if (inside(models, sp)) sp[models.len + 1 ..] else sp;
+        total_size = try std.math.add(u64, total_size, st.size);
+        p.* = .{
+            .abs = sp,
+            .rel = rel,
+            .sidecar_path = try sidecarPath(arena, sp),
+            .size = st.size,
+            .digest = digest,
+            .match = catalog.findDigest(digest, st.size),
+        };
+    }
+    // Every shard must match the same index artifact for the set to count as matched.
+    const set_artifact: ?*const catalog.Artifact = blk: {
+        const first = pending[0].match orelse break :blk null;
+        for (pending[1..]) |p| {
+            const m = p.match orelse break :blk null;
+            if (m.artifact != first.artifact) break :blk null;
+        }
+        break :blk first.artifact;
+    };
+    const shards_report = try arena.alloc(AdoptShard, pending.len);
+    for (pending, shards_report) |p, *sr| {
+        const sidecar: Sidecar = if (set_artifact != null) blk: {
+            const m = p.match.?;
+            break :blk .{
+                .repo = m.artifact.origin(m.file),
+                .file = catalog.Artifact.hubName(m.file),
+                .revision = m.artifact.originRevision(m.file),
+                .sha256 = p.digest,
+                .size = p.size,
+                .role = m.file.role,
+                .artifact = m.artifact.name,
+                .variant = m.file.variant,
+                .adopted_at = adopted_at,
+                .nuclis_version = version,
+            };
+        } else .{
+            .repo = repo,
+            .file = p.rel[repo.len + 1 ..],
+            .revision = null,
+            .sha256 = p.digest,
+            .size = p.size,
+            .role = .main,
+            .adopted_at = adopted_at,
+            .nuclis_version = version,
+        };
+        try writeSidecar(arena, io, .cwd(), p.sidecar_path, sidecar);
+        sr.* = .{ .path = p.rel, .sidecar = p.sidecar_path, .size = p.size, .sha256 = p.digest };
+    }
+    try (AdoptReport{
+        .path = relative,
+        .sidecar = pending[0].sidecar_path,
+        .size = total_size,
+        .sha256 = pending[0].digest,
+        .artifact = if (set_artifact) |a| a.name else null,
+        .role = .main,
+        .variant = null,
+        .repo = if (set_artifact) |a| a.repo else repo,
+        .revision = if (set_artifact) |a| a.revision else null,
+        .shards = shards_report,
+    }).render(arena, out, json, ui);
 }
 
 /// The SHA-256 of a whole file as 64 lowercase hex digits.
@@ -2417,6 +2685,12 @@ fn registryFiles(arena: Allocator, io: std.Io, models: []const u8, name: []const
         try addFile(arena, &files, models, &.{ entry.repo.?, entry.file.? });
     } else return &.{};
     const main = files.items[0];
+    if (inference.gguf.parseShardName(main)) |sn| if (sn.index == 1 and sn.total > 1 and sn.total <= (inference.gguf.Limits{}).shard_count) {
+        for (2..@as(usize, sn.total) + 1) |k| {
+            const sibling = try inference.gguf.shardPath(arena, sn, @intCast(k)); // checked: `k <= sn.total <= Limits.shard_count`
+            try addFile(arena, &files, models, &.{sibling});
+        }
+    };
     if (hf.format(main) == .safetensors) {
         const recorded = readSidecar(arena, io, .cwd(), try sidecarPath(arena, main)) catch null;
         if (entry.repo orelse if (recorded) |r| r.repo else null) |repo| try discoverSupport(arena, io, models, main, repo, &files);
@@ -2662,16 +2936,39 @@ pub fn inspect(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.M
         try renderInspect(arena, out, report, json, ui);
         return judgedOf(gpa, report);
     };
+    // `--file` naming a non-first GGUF shard (`index > 1`) inspects that
+    // shard's own header alone instead of expanding to the whole set.
+    const explicit_non_first = if (entry == null) if (options.file) |f| if (inference.gguf.parseShardName(f)) |sn| sn.index > 1 else false else false else false;
+    const revision = try arena.dupe(u8, &remote.revision);
+    request.revision = revision;
+    if (explicit_non_first) {
+        const wanted = options.file.?; // checked: `explicit_non_first` requires `options.file != null`
+        const file = for (remote.files) |f| {
+            if (std.mem.eql(u8, f.name, wanted)) break f;
+        } else return hubFailure(error.FileNotFound, options.repo, diag);
+        request.filename = file.name;
+        var reader: HubRange = .{ .client = client, .request = request };
+        const report = try inspectDirectory(arena, gpa, &reader, .{
+            .name = null,
+            .repo = request.repo_id,
+            .file = try arena.dupe(u8, file.name),
+            .requested_revision = options.revision orelse "main",
+            .revision = revision,
+            .size = file.size,
+            .sha256 = try arena.dupe(u8, &std.fmt.bytesToHex(file.sha256.?, .lower)),
+        }, detail, against, diag);
+        var shown = report;
+        shown.card = try ownCard(arena, remote.card);
+        try renderInspect(arena, out, shown, json, ui);
+        return judgedOf(gpa, shown);
+    }
     const selected = (hf.select(arena, &remote, request.filename) catch |err| return hubFailure(err, options.repo, diag)) orelse {
         try renderSelection(arena, out, .{ .repo = options.repo, .revision = &remote.revision, .card = remote.card, .selection_required = try choices(arena, remote.files) }, json, ui);
         try out.flush();
         diag.set("{s} has {d} model files; pass --file <name>", .{ options.repo, remote.files.len });
         return error.SelectionRequired;
     };
-    // A split file's directory is in its first shard.
     const file = selected[0];
-    const revision = try arena.dupe(u8, &remote.revision);
-    request.revision = revision;
     request.filename = file.name;
     if (hf.format(file.name) == .safetensors) {
         if (detail.metadata or detail.tensors) {
@@ -2691,6 +2988,35 @@ pub fn inspect(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.M
         report.verdict = try safetensorsVerdict(arena, report.card);
         try renderInspect(arena, out, report, json, ui);
         return judgedOf(gpa, report);
+    }
+    if (selected.len > 1) {
+        if (selected.len > max_remote_shards) {
+            diag.set("{s}: more than {d} shards; pull the set and `nuclis inspect --model` it", .{ file.name, max_remote_shards });
+            return error.TooManyShards;
+        }
+        var total_size: u64 = 0;
+        const shards = try arena.alloc(RemoteShard, selected.len);
+        for (selected, shards) |f, *s| {
+            total_size = try std.math.add(u64, total_size, f.size);
+            s.* = .{
+                .file = try arena.dupe(u8, f.name),
+                .size = f.size,
+                .sha256 = try arena.dupe(u8, &std.fmt.bytesToHex(f.sha256.?, .lower)),
+            };
+        }
+        var hub_set: HubShardReaders = .{ .client = client, .request = request };
+        var shown = try inspectDirectorySet(arena, gpa, &hub_set, shards, .{
+            .name = if (entry) |e| e.name else null,
+            .repo = request.repo_id,
+            .file = shards[0].file,
+            .requested_revision = options.revision orelse (if (entry) |e| e.revision else "main"),
+            .revision = revision,
+            .size = total_size,
+            .sha256 = shards[0].sha256,
+        }, detail, against, diag);
+        shown.card = try ownCard(arena, remote.card);
+        try renderInspect(arena, out, shown, json, ui);
+        return judgedOf(gpa, shown);
     }
     var reader: HubRange = .{ .client = client, .request = request };
     const report = try inspectDirectory(arena, gpa, &reader, .{
@@ -2954,6 +3280,41 @@ fn remoteReference(arena: Allocator, gpa: Allocator, io: std.Io, environ: *const
         const set = try readSafetensorsSet(arena, gpa, client, pinned, selected, file.name, diag);
         return .{ .label = label, .inventory = try set.inventory(arena) };
     }
+    if (selected.len > 1) {
+        if (selected.len > max_remote_shards) {
+            diag.set("--against {s}: more than {d} shards", .{ label, max_remote_shards });
+            return error.TooManyShards;
+        }
+        const docs = try gpa.alloc(inference.gguf.Document, selected.len);
+        var parsed: usize = 0;
+        defer {
+            for (docs[0..parsed]) |*d| d.deinit();
+            gpa.free(docs);
+        }
+        const shard_names = try arena.alloc([]const u8, selected.len);
+        for (selected, 0..) |f, i| {
+            var shard_req = pinned;
+            shard_req.filename = f.name;
+            var reader: HubRange = .{ .client = client, .request = shard_req };
+            var head: std.ArrayList(u8) = .empty;
+            defer head.deinit(gpa);
+            var requests: usize = 0;
+            var rejection: inference.gguf.Rejection = .{};
+            docs[i] = fetchHead(gpa, &reader, f.name, f.size, &head, &requests, &rejection, diag) catch |err| {
+                if (diag.len == 0) diag.set("--against {s}: not a GGUF nuclis reads ({s})", .{ label, @errorName(err) });
+                return err;
+            };
+            parsed += 1;
+            shard_names[i] = try arena.dupe(u8, f.name);
+        }
+        var set = inference.gguf.Set.initWithPaths(gpa, docs, shard_names, .{}) catch |err| {
+            if (diag.len == 0) diag.set("--against {s}: invalid GGUF shard set ({s})", .{ label, @errorName(err) });
+            return err;
+        };
+        parsed = 0;
+        defer set.deinit();
+        return .{ .label = label, .inventory = try compare.fromGguf(arena, set.document) };
+    }
     var reader: HubRange = .{ .client = client, .request = pinned };
     var head: std.ArrayList(u8) = .empty;
     defer head.deinit(gpa);
@@ -2967,8 +3328,8 @@ fn remoteReference(arena: Allocator, gpa: Allocator, io: std.Io, environ: *const
     return .{ .label = label, .inventory = try compare.fromGguf(arena, doc) };
 }
 
-/// A local GGUF file, or a safetensors file, index, or directory with the
-/// `config.json` beside it.
+/// A local GGUF file (or shard set), or a safetensors file, index, or directory
+/// with the `config.json` beside it.
 pub fn localInventory(arena: Allocator, gpa: Allocator, io: std.Io, path: []const u8, diag: *config.Diagnostic) !compare.Inventory {
     const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
     if (stat.kind == .directory or std.mem.endsWith(u8, path, ".safetensors") or std.mem.endsWith(u8, path, ".safetensors.index.json")) {
@@ -2983,12 +3344,22 @@ pub fn localInventory(arena: Allocator, gpa: Allocator, io: std.Io, path: []cons
         const rows = localConfig(arena, io, dir) catch &.{};
         return compare.fromSafetensors(arena, docs, rows);
     }
-    var doc = inference.gguf.open(gpa, io, path, .{}) catch |err| {
-        diag.set("{s}: not a GGUF nuclis reads ({s})", .{ path, @errorName(err) });
-        return err;
+    var set = inference.gguf.Set.open(gpa, io, path, .{}) catch |err| switch (err) {
+        error.NotFirstShard => {
+            var single = inference.gguf.open(gpa, io, path, .{}) catch |inner| {
+                diag.set("{s}: not a GGUF nuclis reads ({s})", .{ path, @errorName(inner) });
+                return inner;
+            };
+            defer single.deinit();
+            return compare.fromGguf(arena, single);
+        },
+        else => {
+            diag.set("{s}: not a GGUF nuclis reads ({s})", .{ path, @errorName(err) });
+            return err;
+        },
     };
-    defer doc.deinit();
-    return compare.fromGguf(arena, doc);
+    defer set.deinit();
+    return compare.fromGguf(arena, set.document);
 }
 
 fn localConfig(arena: Allocator, io: std.Io, dir: []const u8) ![]const inspection.ConfigRow {
@@ -3142,6 +3513,23 @@ const HubRange = struct {
     }
 };
 
+const RemoteShard = struct {
+    file: []const u8,
+    size: u64,
+    sha256: []const u8,
+};
+
+const HubShardReaders = struct {
+    client: hf.Client,
+    request: hf.Request,
+    fn readerFor(self: *HubShardReaders, index: usize, file: []const u8) HubRange {
+        _ = index;
+        var req = self.request;
+        req.filename = file;
+        return .{ .client = self.client, .request = req };
+    }
+};
+
 /// Fetches the head of the file in `max_range_bytes` steps until the
 /// directory parses or is rejected, then judges it. `reader` has
 /// `fn read(self, start: u64, count: usize) ![]u8` returning bytes owned
@@ -3248,6 +3636,135 @@ fn inspectDirectory(arena: Allocator, gpa: Allocator, reader: anytype, id: Ident
         report.tensor = try inspection.ggufPeek(arena, doc, tensor, row);
     }
     return report;
+}
+
+/// Inspects a multi-shard GGUF set remotely (header-only per shard), validates
+/// the set through `gguf.Set`, renders the `SHARDS` table and `SHARD` column,
+/// and judges the merged set.
+fn inspectDirectorySet(
+    arena: Allocator,
+    gpa: Allocator,
+    readers: anytype,
+    shards: []const RemoteShard,
+    id: Identity,
+    detail: inspection.Detail,
+    against: ?Reference,
+    diag: *config.Diagnostic,
+) !InspectReport {
+    const docs = try gpa.alloc(inference.gguf.Document, shards.len);
+    var parsed: usize = 0;
+    defer {
+        for (docs[0..parsed]) |*d| d.deinit();
+        gpa.free(docs);
+    }
+    const paths = try arena.alloc([]const u8, shards.len);
+    var head0: std.ArrayList(u8) = .empty;
+    defer head0.deinit(gpa);
+    var bytes_read: u64 = 0;
+    var requests: usize = 0;
+
+    for (shards, 0..) |shard, i| {
+        var r = readers.readerFor(i, shard.file);
+        var head: std.ArrayList(u8) = .empty;
+        defer head.deinit(gpa);
+        var rejection: inference.gguf.Rejection = .{};
+        const doc = fetchHead(gpa, &r, shard.file, shard.size, &head, &requests, &rejection, diag) catch |err| switch (err) {
+            error.UnsupportedTensorType, error.InvalidShape, error.Overflow => {
+                bytes_read += head.items.len;
+                const tensor = rejection.tensor() orelse {
+                    diag.set("{s}: not a GGUF nuclis reads ({s})", .{ shard.file, @errorName(err) });
+                    return error.InvalidGguf;
+                };
+                const encoding = try encodingLabel(arena, rejection.encoding_id.?);
+                const reason = if (err == error.UnsupportedTensorType)
+                    try arena.print("tensor {s} uses encoding {s}, which nuclis does not store", .{ tensor, encoding })
+                else
+                    try arena.print("tensor {s} has a shape encoding {s} cannot store", .{ tensor, encoding });
+                return finish(id, bytes_read, requests, null, .{ .status = .not_runnable, .reason = reason, .tensor = try arena.dupe(u8, tensor), .encoding = encoding });
+            },
+            error.DirectoryTooLarge, error.UnexpectedEndOfFile, error.OutOfMemory => return err,
+            else => {
+                if (diag.len == 0) diag.set("{s}: not a GGUF nuclis reads ({s})", .{ shard.file, @errorName(err) });
+                return error.InvalidGguf;
+            },
+        };
+        bytes_read += head.items.len;
+        if (i == 0) try head0.appendSlice(gpa, head.items);
+        docs[i] = doc;
+        parsed += 1;
+        paths[i] = shard.file;
+    }
+
+    var set = inference.gguf.Set.initWithPaths(gpa, docs, paths, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            diag.set("{s}: shards do not form one valid GGUF set ({s})", .{ id.file, @errorName(err) });
+            return error.InvalidGguf;
+        },
+    };
+    parsed = 0;
+    defer set.deinit();
+
+    var snapshot = try inspection.snapshotSet(arena, &set, try arena.print("{s}/{s}", .{ id.repo, id.file }), try arena.alloc(inspection.EncodingCount, 32));
+    if (snapshot.architecture) |a| snapshot.architecture = try arena.dupe(u8, a);
+    if (snapshot.name) |n| snapshot.name = try arena.dupe(u8, n);
+    if (detail.metadata) snapshot.metadata = try inspection.metadataRows(arena, set.document, head0.items);
+    if (detail.tensors) snapshot.tensors = try inspection.tensorRowsSet(arena, &set);
+    if (wantsExtras(detail)) {
+        const x = try extrasFor(arena, try compare.fromGguf(arena, set.document), snapshot.tensor_bytes, detail, against, diag);
+        snapshot.layout = x.layout;
+        snapshot.memory = x.memory;
+        if (snapshot.memory) |*m| m.shards = @intCast(set.shards.len); // checked: `set.shards.len <= max_remote_shards`
+        snapshot.against = x.against;
+    }
+    var report = finish(id, bytes_read, requests, snapshot, try judgeSet(arena, gpa, &set, id, shards));
+    if (detail.tensor) |name| {
+        const tensor = inspection.findTensor(set.document, name) orelse {
+            diag.set("{s}: no tensor named {s} (names match in full; --tensors lists them)", .{ id.file, name });
+            return error.TensorNotFound;
+        };
+        const shard = shards[tensor.shard];
+        const data_offset = set.shards[tensor.shard].data_offset;
+        const start = try std.math.add(u64, data_offset, tensor.offset);
+        const count: usize = @intCast(inspection.firstRowBytes(tensor)); // checked: bounded by `peek_row_bytes` (1 MiB)
+        if (start > shard.size or count > shard.size - start) return error.UnexpectedEndOfFile;
+        const row = try arena.alloc(u8, count);
+        var r = readers.readerFor(tensor.shard, shard.file);
+        var filled: usize = 0;
+        while (filled < count) {
+            const chunk = try r.read(start + filled, @min(count - filled, hf.max_range_bytes));
+            defer gpa.free(chunk);
+            if (chunk.len == 0) return error.UnexpectedEndOfFile;
+            const n = @min(chunk.len, count - filled);
+            @memcpy(row[filled..][0..n], chunk[0..n]);
+            filled += n;
+            requests += 1;
+        }
+        report.bytes_read += count;
+        report.requests = requests;
+        report.tensor = try inspection.ggufPeekAt(arena, data_offset, tensor, row);
+    }
+    return report;
+}
+
+/// Judges a merged shard set: checks that every shard's digest matches the
+/// catalogue's pinned main shards when the first shard matches an index entry.
+fn judgeSet(arena: Allocator, gpa: Allocator, set: *const inference.gguf.Set, id: Identity, shards: []const RemoteShard) !Verdict {
+    var set_id = id;
+    if (catalog.findFile(id.repo, id.file)) |pinned| {
+        const mains = pinned.artifact.mainFiles();
+        var all_match = mains.len == shards.len;
+        if (all_match) {
+            for (mains, shards) |mf, sf| {
+                if (!std.mem.eql(u8, catalog.Artifact.hubName(&mf), sf.file) or !std.mem.eql(u8, mf.sha256, sf.sha256)) {
+                    all_match = false;
+                    break;
+                }
+            }
+        }
+        if (!all_match) set_id.sha256 = "";
+    }
+    return judge(arena, gpa, &set.document, set_id);
 }
 
 fn finish(id: Identity, bytes_read: u64, requests: usize, directory: ?inspection.Snapshot, verdict: Verdict) InspectReport {
@@ -4415,4 +4932,131 @@ test "inspect --pull refuses what does not run, before any request" {
         defer seen.deinit();
         try std.testing.expectError(error.NotRunnable, pullJudged(std.testing.allocator, std.testing.io, &environ, "/nonexistent", .{}, null, seen, false, &discard.writer, .plain, &diag));
     }
+}
+
+fn writeTestShard(alloc: Allocator, arch: []const u8, split_no: u16, split_count: u16, total_tensors: i32, tensor_name: []const u8, fill_f32: f32) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 1, .little);
+    try w.writeInt(u64, 4, .little);
+    try writeGgufString(w, "general.architecture");
+    try w.writeInt(u32, 8, .little);
+    try writeGgufString(w, arch);
+    try writeGgufString(w, "split.no");
+    try w.writeInt(u32, 2, .little);
+    try w.writeInt(u16, split_no, .little);
+    try writeGgufString(w, "split.count");
+    try w.writeInt(u32, 2, .little);
+    try w.writeInt(u16, split_count, .little);
+    try writeGgufString(w, "split.tensors.count");
+    try w.writeInt(u32, 5, .little);
+    try w.writeInt(i32, total_tensors, .little);
+    try writeGgufString(w, tensor_name);
+    try w.writeInt(u32, 1, .little);
+    try w.writeInt(u64, 4, .little);
+    try w.writeInt(u32, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.splatByteAll(0, (32 - out.written().len % 32) % 32);
+    for (0..4) |_| try w.writeInt(u32, @bitCast(fill_f32), .little);
+    try w.splatByteAll(0, 16);
+    return out.toOwnedSlice();
+}
+
+test "adopt, list, and rm handle a two-shard GGUF set as one model" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: config.Diagnostic = .{};
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+
+    const s0 = try writeTestShard(alloc, "testarch", 0, 2, 2, "w0", 1.0);
+    defer alloc.free(s0);
+    const s1 = try writeTestShard(alloc, "testarch", 1, 2, 2, "w1", 2.0);
+    defer alloc.free(s1);
+
+    try tmp.dir.createDirPath(io, "models/acme/Split-GGUF");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/Split-GGUF/M-Q4-00001-of-00002.gguf", .data = s0 });
+    // Missing shard 2 is rejected before any sidecar is written.
+    try std.testing.expectError(error.ShardMissing, adopt(alloc, io, root, "acme/Split-GGUF/M-Q4-00001-of-00002.gguf", false, true, &out.writer, .plain, &diag));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/Split-GGUF/M-Q4-00002-of-00002.gguf", .data = s1 });
+    // Non-first shard is refused.
+    try std.testing.expectError(error.NotFirstShard, adopt(alloc, io, root, "acme/Split-GGUF/M-Q4-00002-of-00002.gguf", false, true, &out.writer, .plain, &diag));
+
+    // Adopting shard 1 writes sidecars for both shards and sums their sizes.
+    try adopt(alloc, io, root, "acme/Split-GGUF/M-Q4-00001-of-00002.gguf", false, true, &out.writer, .plain, &diag);
+    try tmp.dir.access(io, "models/acme/Split-GGUF/M-Q4-00001-of-00002.gguf.nuclis.json", .{});
+    try tmp.dir.access(io, "models/acme/Split-GGUF/M-Q4-00002-of-00002.gguf.nuclis.json", .{});
+
+    // `list` groups both shards into one row with summed size and both files under `-l`.
+    const listing = try list(arena, io, root, .{}, null);
+    try std.testing.expectEqual(@as(usize, 1), listing.installed.len);
+    try std.testing.expectEqual(@as(usize, 2), listing.installed[0].files.len);
+    try std.testing.expectEqual(@as(u64, s0.len + s1.len), listing.installed[0].size);
+
+    // `rm` on a registry entry pointing at shard 1 deletes both shards and both sidecars.
+    const entries = [_]config.NamedModel{.{ .name = "split", .entry = .{ .path = "acme/Split-GGUF/M-Q4-00001-of-00002.gguf" } }};
+    const removed = try remove(arena, io, root, .{ .entries = &entries }, "split", .{}, &diag);
+    try std.testing.expectEqual(@as(usize, 4), removed.removed.len);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models/acme/Split-GGUF/M-Q4-00002-of-00002.gguf", .{}));
+}
+
+test "remote GGUF shard-set inspect renders SHARDS table, SHARD column, and peeks shard 2" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: config.Diagnostic = .{};
+
+    const s0 = try writeTestShard(alloc, "testarch", 0, 2, 2, "w0", 1.5);
+    defer alloc.free(s0);
+    const s1 = try writeTestShard(alloc, "testarch", 1, 2, 2, "engram.weight", 3.25);
+    defer alloc.free(s1);
+
+    const StubSet = struct {
+        gpa: Allocator,
+        buffers: [2][]const u8,
+        fn readerFor(self: *@This(), index: usize, _: []const u8) StubRange {
+            return .{ .gpa = self.gpa, .bytes = self.buffers[index], .chunk = 64 };
+        }
+    };
+    var stub: StubSet = .{ .gpa = alloc, .buffers = .{ s0, s1 } };
+    const shards = [_]RemoteShard{
+        .{ .file = "Q/M-00001-of-00002.gguf", .size = s0.len, .sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        .{ .file = "Q/M-00002-of-00002.gguf", .size = s1.len, .sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+    };
+    const report = try inspectDirectorySet(arena, alloc, &stub, &shards, .{
+        .name = null,
+        .repo = "o/r",
+        .file = shards[0].file,
+        .requested_revision = "main",
+        .revision = "0123456789abcdef0123456789abcdef01234567",
+        .size = s0.len + s1.len,
+        .sha256 = shards[0].sha256,
+    }, .{ .tensors = true, .tensor = "engram.weight", .context = "512" }, null, &diag);
+
+    const dir = report.directory.?;
+    try std.testing.expectEqual(@as(usize, 2), dir.shards.?.len);
+    try std.testing.expectEqual(@as(usize, 2), dir.tensor_count);
+    try std.testing.expectEqual(@as(u32, 1), dir.tensors.?[0].shard.?);
+    try std.testing.expectEqual(@as(u32, 2), dir.tensors.?[1].shard.?);
+    try std.testing.expectEqual(@as(f32, 3.25), report.tensor.?.first.?[0]);
+    try std.testing.expectEqual(@as(u32, 2), dir.memory.?.shards);
+
+    var rendered: std.Io.Writer.Allocating = .init(alloc);
+    defer rendered.deinit();
+    try renderInspect(arena, &rendered.writer, report, false, .plain);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), "SHARDS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), "SHARD") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), "sum of all 2 shards") != null);
 }

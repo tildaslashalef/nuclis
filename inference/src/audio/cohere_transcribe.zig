@@ -69,7 +69,7 @@ pub const Model = struct {
         const arch = doc.string("general.architecture") orelse "";
         if (!std.mem.eql(u8, arch, cohere.architecture)) return error.NotCohereTranscribe;
         self.binding = try cohere.bind(gpa, doc);
-        const directory = self.mapped.mapping.memory[0..@intCast(doc.directory_bytes)];
+        const directory = self.mapped.directory();
         self.names = try cohere.Names.read(doc, directory, .{});
         self.table = try readTable(gpa, doc, directory);
         return self;
@@ -102,7 +102,7 @@ pub const Model = struct {
     /// What times words for a `Transcriber` of this model; the caller owns it.
     pub fn timing(self: *const Model, gpa: std.mem.Allocator, io: std.Io) heads_mod.Error!heads_mod.Timing {
         const doc = &self.mapped.document;
-        return .init(gpa, io, doc, self.mapped.mapping.memory[0..@intCast(doc.directory_bytes)], self.view(), &self.binding);
+        return .init(gpa, io, doc, self.mapped.directory(), self.view(), &self.binding);
     }
 
     /// The decoder prompt's six ids.

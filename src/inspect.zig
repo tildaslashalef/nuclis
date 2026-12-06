@@ -16,6 +16,13 @@ pub const EncodingCount = struct {
 };
 
 pub const Snapshot = struct {
+    pub const Shard = struct {
+        file: []const u8,
+        header_bytes: u64,
+        tensors: usize,
+        file_bytes: u64,
+    };
+
     schema_version: u32 = 2,
     model_path: []const u8,
     gguf_version: u32,
@@ -31,6 +38,8 @@ pub const Snapshot = struct {
     tensor_count: usize,
     stored_elements: u64,
     tensor_bytes: u64,
+    /// Present for a multi-shard GGUF set, in shard order; null for a single file.
+    shards: ?[]const Shard = null,
     encodings: []const EncodingCount,
     /// Every metadata key, with `--metadata`.
     metadata: ?[]const MetadataRow = null,
@@ -70,10 +79,29 @@ pub const Snapshot = struct {
         if (self.declared_block_count) |n| try fields.append(arena, .{ .key = "Blocks", .value = try std.fmt.allocPrint(arena, "{f}", .{v.grouped(n)}) });
         if (self.declared_context_length) |n| try fields.append(arena, .{ .key = "Context", .value = try std.fmt.allocPrint(arena, "{f} tokens", .{v.grouped(n)}) });
         if (self.embedding_length) |n| try fields.append(arena, .{ .key = "Embedding", .value = try std.fmt.allocPrint(arena, "{f}", .{v.grouped(n)}) });
-        try fields.append(arena, .{ .key = "GGUF", .value = try std.fmt.allocPrint(arena, "v{d} · {f} · {f}", .{ self.gguf_version, v.count(self.metadata_count, "metadata key"), v.count(self.tensor_count, "tensor") }) });
+        try fields.append(arena, .{ .key = "GGUF", .value = if (self.shards) |shards|
+            try std.fmt.allocPrint(arena, "v{d} · {f} · {f} · {f}", .{ self.gguf_version, v.count(shards.len, "shard"), v.count(self.metadata_count, "metadata key"), v.count(self.tensor_count, "tensor") })
+        else
+            try std.fmt.allocPrint(arena, "v{d} · {f} · {f}", .{ self.gguf_version, v.count(self.metadata_count, "metadata key"), v.count(self.tensor_count, "tensor") }) });
         try fields.append(arena, .{ .key = "Size", .value = try std.fmt.allocPrint(arena, "{f} · directory {f} · data at byte {f}", .{ v.size(self.file_bytes), v.size(self.directory_bytes), v.grouped(self.data_offset) }) });
         try fields.append(arena, .{ .key = "Tensors", .value = try std.fmt.allocPrint(arena, "{f} elements · {f}", .{ v.grouped(self.stored_elements), v.size(self.tensor_bytes) }) });
         try kit.blocks.detail(out, ui, &.{.{ .fields = fields.items }});
+        if (self.shards) |shards| {
+            try out.writeByte('\n');
+            const shard_rows = try arena.alloc([]const kit.table.Cell, shards.len);
+            for (shards, shard_rows) |shard, *row| row.* = try arena.dupe(kit.table.Cell, &.{
+                .{ .text = try kit.text.clean(arena, shard.file), .role = .id },
+                .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.size(shard.header_bytes)}) },
+                .{ .text = try std.fmt.allocPrint(arena, "{d}", .{shard.tensors}) },
+                .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.size(shard.file_bytes)}) },
+            });
+            try kit.table.render(out, ui, arena, 0, &.{
+                .{ .title = "SHARDS" },
+                .{ .title = "HEADER", .alignment = .right, .drop = 1 },
+                .{ .title = "TENSORS", .alignment = .right },
+                .{ .title = "SIZE", .alignment = .right },
+            }, shard_rows);
+        }
         if (self.encodings.len == 0) return;
         try out.writeByte('\n');
         const columns = [_]kit.table.Column{
@@ -151,9 +179,11 @@ pub const MetadataRow = struct {
     value: MetadataValue,
 };
 
-/// A tensor's descriptor; `offset` is from the start of the file.
+/// A tensor's descriptor; `offset` is from the start of its owning shard file.
 pub const TensorRow = struct {
     name: []const u8,
+    /// 1-based shard number in a multi-shard set; null for a single file.
+    shard: ?u32 = null,
     encoding: []const u8,
     shape: []const u64,
     elements: u64,
@@ -225,6 +255,23 @@ pub fn tensorRows(arena: std.mem.Allocator, doc: inference.gguf.Document) ![]con
     return rows;
 }
 
+/// `tensorRows` over a GGUF shard set: records each tensor's 1-based shard
+/// number (when `set.shards.len > 1`) and resolves `offset` against its own shard.
+pub fn tensorRowsSet(arena: std.mem.Allocator, set: *const inference.gguf.Set) ![]const TensorRow {
+    const multi = set.shards.len > 1;
+    const rows = try arena.alloc(TensorRow, set.document.tensors.len);
+    for (set.document.tensors, rows) |t, *row| row.* = .{
+        .name = try arena.dupe(u8, t.name),
+        .shard = if (multi) t.shard + 1 else null,
+        .encoding = inference.encoding.layout(t.encoding_id).?.name,
+        .shape = try arena.dupe(u64, t.dimensions),
+        .elements = t.elements,
+        .bytes = t.bytes,
+        .offset = try std.math.add(u64, set.shards[t.shard].data_offset, t.offset),
+    };
+    return rows;
+}
+
 pub fn findTensor(doc: inference.gguf.Document, name: []const u8) ?*const inference.gguf.Tensor {
     for (doc.tensors) |*t| if (std.mem.eql(u8, t.name, name)) return t;
     return null;
@@ -243,6 +290,11 @@ pub const peek_row_bytes = 1 << 20;
 /// row's bytes, `firstRowBytes` long) decoded to f32; null when nuclis has
 /// no decoder for the encoding or the row is cut by `peek_row_bytes`.
 pub fn ggufPeek(arena: std.mem.Allocator, doc: inference.gguf.Document, tensor: *const inference.gguf.Tensor, row: []const u8) !TensorPeek {
+    return ggufPeekAt(arena, doc.data_offset, tensor, row);
+}
+
+/// `ggufPeek` with an explicit shard `data_offset`.
+pub fn ggufPeekAt(arena: std.mem.Allocator, data_offset: u64, tensor: *const inference.gguf.Tensor, row: []const u8) !TensorPeek {
     const columns: usize = @intCast(if (tensor.dimensions.len > 0) tensor.dimensions[0] else 1);
     const decoded = try arena.alloc(f32, columns);
     const ok = if (inference.quant.row(tensor.encoding_id, row, decoded)) true else |_| false;
@@ -254,7 +306,7 @@ pub fn ggufPeek(arena: std.mem.Allocator, doc: inference.gguf.Document, tensor: 
         .shape = try arena.dupe(u64, tensor.dimensions),
         .elements = tensor.elements,
         .bytes = tensor.bytes,
-        .offset = try std.math.add(u64, doc.data_offset, tensor.offset),
+        .offset = try std.math.add(u64, data_offset, tensor.offset),
         .first = first,
     };
 }
@@ -314,6 +366,29 @@ fn renderMetadata(arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, row
 fn renderTensors(arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, rows: []const TensorRow) !void {
     const v = kit.values;
     try out.writeByte('\n');
+    const has_shards = for (rows) |r| {
+        if (r.shard != null) break true;
+    } else false;
+    if (has_shards) {
+        const columns = [_]kit.table.Column{
+            .{ .title = "TENSOR", .truncate = false },
+            .{ .title = "SHARD", .alignment = .right },
+            .{ .title = "ENCODING", .truncate = false },
+            .{ .title = "SHAPE", .truncate = false },
+            .{ .title = "SIZE", .alignment = .right },
+            .{ .title = "OFFSET", .alignment = .right },
+        };
+        const cells = try arena.alloc([]const kit.table.Cell, rows.len);
+        for (rows, cells) |r, *row| row.* = try arena.dupe(kit.table.Cell, &.{
+            .{ .text = try kit.text.clean(arena, r.name), .role = .id },
+            .{ .text = if (r.shard) |s| try std.fmt.allocPrint(arena, "{d}", .{s}) else "" },
+            .{ .text = r.encoding },
+            .{ .text = try shapeText(arena, r.shape) },
+            .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.size(r.bytes)}) },
+            .{ .text = try std.fmt.allocPrint(arena, "{d}", .{r.offset}), .role = .muted },
+        });
+        return kit.table.render(out, ui, arena, 0, &columns, cells);
+    }
     const columns = [_]kit.table.Column{
         .{ .title = "TENSOR", .truncate = false },
         .{ .title = "ENCODING", .truncate = false },
@@ -730,6 +805,22 @@ pub fn snapshot(doc: inference.gguf.Document, path: []const u8, histogram: []Enc
         .tensor_bytes = bytes,
         .encodings = histogram[0..count],
     };
+}
+
+/// `snapshot` over a GGUF shard set; populates `shards` when `set.shards.len > 1`.
+pub fn snapshotSet(arena: std.mem.Allocator, set: *const inference.gguf.Set, path: []const u8, histogram: []EncodingCount) !Snapshot {
+    var snap = try snapshot(set.document, path, histogram);
+    if (set.shards.len > 1) {
+        const shards = try arena.alloc(Snapshot.Shard, set.shards.len);
+        for (set.shards, shards) |s, *dst| dst.* = .{
+            .file = try arena.dupe(u8, std.fs.path.basename(s.path)),
+            .header_bytes = s.directory_bytes,
+            .tensors = s.tensor_count,
+            .file_bytes = s.file_bytes,
+        };
+        snap.shards = shards;
+    }
+    return snap;
 }
 
 // These are common GGUF key suffixes, not Qwen equations. "Declared" values

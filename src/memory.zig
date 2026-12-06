@@ -1,12 +1,13 @@
 //! `inspect --context`: the memory a file needs at a context length, from
-//! its tensors alone. Weights are the tensors' bytes; the cache is, per
-//! token, the output widths of each block's own K and V projections,
-//! stored at the engine's cache precisions (`inference.session.Precision`).
-//! A block without its own K/V (shared KV) adds nothing; a recurrent block's
-//! state is constant per sequence and is not counted. A declared sliding
-//! window is not applied (which blocks slide is the adapter's knowledge),
-//! so the cache is an upper bound whenever one is declared. Pure, except
-//! `machineMemory`.
+//! its tensors alone. Weights are the sum of every tensor's bytes across all
+//! shards (family-agnostic: a family that keeps a shard off-GPU still has all
+//! shards summed here); the cache is, per token, the output widths of each
+//! block's own K and V projections, stored at the engine's cache precisions
+//! (`inference.session.Precision`). A block without its own K/V (shared KV)
+//! adds nothing; a recurrent block's state is constant per sequence and is not
+//! counted. A declared sliding window is not applied (which blocks slide is
+//! the adapter's knowledge), so the cache is an upper bound whenever one is
+//! declared. Pure, except `machineMemory`.
 const std = @import("std");
 const builtin = @import("builtin");
 const inference = @import("inference");
@@ -25,6 +26,8 @@ pub const Row = struct {
 
 pub const Memory = struct {
     weights: u64,
+    /// Number of weight shards summed into `weights` (1 for a single file).
+    shards: u32 = 1,
     /// Blocks with their own K and V projections, and the values one token
     /// adds to all of them together.
     cache_blocks: u32,
@@ -157,7 +160,10 @@ pub fn machineMemory() ?u64 {
 pub fn render(m: Memory, arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui) !void {
     const v = kit.values;
     var fields: std.ArrayList(kit.blocks.Field) = .empty;
-    try fields.append(arena, .{ .key = "Weights", .value = try std.fmt.allocPrint(arena, "{f}", .{v.size(m.weights)}) });
+    try fields.append(arena, .{ .key = "Weights", .value = if (m.shards > 1)
+        try std.fmt.allocPrint(arena, "{f} (sum of all {d} shards; family-agnostic)", .{ v.size(m.weights), m.shards })
+    else
+        try std.fmt.allocPrint(arena, "{f}", .{v.size(m.weights)}) });
     try fields.append(arena, .{ .key = "Cache", .value = if (m.cache_blocks == 0)
         "no block has its own K and V projections"
     else
@@ -182,7 +188,10 @@ pub fn render(m: Memory, arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.
         .{ .title = "CACHE Q8_0", .alignment = .right, .drop = 1 },
         .{ .title = "TOTAL Q8_0", .alignment = .right, .drop = 1 },
     }, rows);
-    try out.print("{s}estimate from the tensors: weights plus K/V; activations and scratch buffers not included{s}\n", .{ ui.on(.muted), ui.off(.muted) });
+    if (m.shards > 1)
+        try out.print("{s}estimate from the tensors: family-agnostic weight total sums all {d} shards' tensors (some families keep a shard off-GPU), plus K/V; activations and scratch buffers not included{s}\n", .{ ui.on(.muted), m.shards, ui.off(.muted) })
+    else
+        try out.print("{s}estimate from the tensors: weights plus K/V; activations and scratch buffers not included{s}\n", .{ ui.on(.muted), ui.off(.muted) });
 }
 
 fn total(arena: std.mem.Allocator, bytes: u64, machine: ?u64) ![]const u8 {

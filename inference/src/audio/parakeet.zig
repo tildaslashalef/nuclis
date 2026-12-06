@@ -491,7 +491,7 @@ test "the weights view the file's tensors at the configuration's shapes, in its 
     try std.testing.expectEqual(enc.hidden * enc.kernel, w.blocks[1].depthwise.len);
     try std.testing.expectEqual(enc.hidden, w.blocks[1].bias_u.len);
     // Borrowed, not copied.
-    const at = @intFromPtr(w.blocks[1].depthwise.ptr) - @intFromPtr(file.mapping.memory.ptr);
+    const at = @intFromPtr(w.blocks[1].depthwise.ptr) - @intFromPtr(file.directory().ptr);
     try std.testing.expectEqual(file.document.data_offset + b.blocks[1].depthwise.offset, at);
 
     var t = try transducerWeights(gpa, file.view(), &b);

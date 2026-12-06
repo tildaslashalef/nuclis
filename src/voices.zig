@@ -261,7 +261,7 @@ pub const OmniVoiceEncoding = struct {
         self.io = io;
         self.mapped = try .open(gpa, io, path);
         errdefer self.mapped.deinit(io);
-        const directory = self.mapped.mapping.memory[0..@intCast(self.mapped.document.directory_bytes)];
+        const directory = self.mapped.directory();
         self.encoder = try .init(gpa, io, self.mapped.document, directory, self.mapped.view());
         return self;
     }

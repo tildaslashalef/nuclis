@@ -133,8 +133,8 @@ fn relRms(got: []const f32, want: []const f32) struct { rel: f64, max_abs: f64 }
 }
 
 fn runVocab(gpa: std.mem.Allocator, mapped: *const weights.Mapped) !bool {
-    const directory = mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)];
-    const data = mapped.mapping.memory[@intCast(mapped.document.data_offset)..];
+    const directory = mapped.directory();
+    const data = mapped.view().shards[0].file[@intCast(mapped.document.data_offset)..];
 
     const binding = try omnivoice.bind(gpa, &mapped.document);
     try omnivoice.verifyTensorNames(gpa, &mapped.document, directory);
@@ -253,7 +253,7 @@ const DecRec = struct {
 };
 
 fn runCodecEncode(gpa: std.mem.Allocator, io: std.Io, mapped: *const weights.Mapped, fixtures_dir: []const u8, bound: f64) !bool {
-    const directory = mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)];
+    const directory = mapped.directory();
     var enc = try hce.Encoder.init(gpa, io, mapped.document, directory, mapped.view());
     defer enc.deinit();
 
@@ -283,7 +283,7 @@ fn runCodecEncode(gpa: std.mem.Allocator, io: std.Io, mapped: *const weights.Map
 }
 
 fn runCodecDecode(gpa: std.mem.Allocator, io: std.Io, mapped: *const weights.Mapped, fixtures_dir: []const u8, bound: f64) !bool {
-    const directory = mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)];
+    const directory = mapped.directory();
     var dec = try hc.Runtime.init(gpa, io, mapped.document, directory, mapped.view());
     defer dec.deinit();
 
@@ -300,7 +300,7 @@ fn runCodecDecode(gpa: std.mem.Allocator, io: std.Io, mapped: *const weights.Map
 }
 
 fn runCodecMetal(gpa: std.mem.Allocator, io: std.Io, mapped: *const weights.Mapped, fixtures_dir: []const u8, rel_bound: f64, abs_bound: f64) !bool {
-    const directory = mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)];
+    const directory = mapped.directory();
     var cpu_dec = try hc.Runtime.init(gpa, io, mapped.document, directory, mapped.view());
     defer cpu_dec.deinit();
 

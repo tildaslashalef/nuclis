@@ -101,6 +101,33 @@ The storage table follows the primary
 These references specify layouts; no external implementation was copied.
 Value decoding and its fixtures are in [quantization.md](quantization.md).
 
+## Shard sets
+
+A GGUF model may be split across N files following the standard
+`<prefix>-NNNNN-of-MMMMM.gguf` pattern (`00001` through `MMMMM`). Opening shard
+1 (`gguf.Set.open`, `weights.Mapped.open`) derives every sibling path in the
+same directory and validates the set together before exposing a merged view:
+
+- `split.count` is equal in every shard and equals N (capped by
+  `Limits.shard_count`, default 64);
+- `split.no` runs `0..N-1` in order;
+- tensor names across all shards are unique and total exactly
+  `split.tensors.count`;
+- shard 0 owns the architecture and metadata; later shards may repeat metadata
+  keys (ignored), except a conflicting `general.architecture` fails with
+  `ShardMismatch`.
+
+Each merged `Tensor` records its zero-based `shard` index, and `weights.View`
+(`bytes`, `matrix`, `expertMatrix`, `row`, `scalar`, `vector`) resolves every
+tensor against its owning shard's mapping and `data_offset`. A single unsplit
+file is a set of one. Opening a non-first shard fails with `NotFirstShard`; a
+missing sibling fails with `ShardMissing` naming the missing file.
+
+`nuclis model inspect` and `nuclis inspect` show the merged view with a
+`SHARDS` table (file, header size, tensor count, size) and a `SHARD` column
+under `--tensors` when opened on a set; passing `--file` for shard k > 1
+inspects shard k's own header alone.
+
 ## Validation
 
 Root tests cover malformed and truncated input, duplicate entries, arithmetic

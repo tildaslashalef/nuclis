@@ -1665,7 +1665,7 @@ fn draftStats(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped:
     var companion: ?inference.weights.Mapped = null;
     defer if (companion) |*c| c.deinit(io);
     const binding = try bindDraftSource(Family, alloc, io, mapped, draft_model, &companion);
-    var vocab = try inference.vocabulary.load(alloc, mapped.document, mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)], .{});
+    var vocab = try inference.vocabulary.load(alloc, mapped.document, mapped.directory(), .{});
     defer vocab.deinit();
     var encoder = try inference.tokenizer.Encoder.init(alloc, &vocab);
     defer encoder.deinit();
@@ -3117,7 +3117,7 @@ fn sparkStats(alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.M
     defer if (companion) |*c| c.deinit(io);
     const binding = try bindDraftSource(inkling2.family, alloc, io, mapped, draft_model, &companion);
     if (binding.dspark == null) return error.DraftSourceMismatch;
-    var vocab = try inference.vocabulary.load(alloc, mapped.document, mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)], .{});
+    var vocab = try inference.vocabulary.load(alloc, mapped.document, mapped.directory(), .{});
     defer vocab.deinit();
     var encoder = try inference.tokenizer.Encoder.init(alloc, &vocab);
     defer encoder.deinit();

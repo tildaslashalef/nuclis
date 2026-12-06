@@ -564,7 +564,7 @@ pub const Model = struct {
         errdefer head.deinit();
         if (binding.shape.hidden != head.config.hidden_size) return error.HeadDoesNotFitBackbone;
         const vocab = try arena.create(vocabulary.Vocabulary);
-        vocab.* = try vocabulary.load(gpa, mapped.document, mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)], .{});
+        vocab.* = try vocabulary.load(gpa, mapped.document, mapped.directory(), .{});
         errdefer vocab.deinit();
         const tokens = try arena.create(Encoder);
         tokens.* = try Encoder.init(gpa, vocab);

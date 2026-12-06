@@ -839,7 +839,7 @@ fn writePins(check: *Check, index: Index, transcriber: *transcribe.Transcriber, 
             try words.append(arena, .{ .clip = clip.name, .run = try givenName(arena, i), .times = try pairs(arena, try timing.alignText(arena, given.text, true)) });
         }
     }
-    const file = model.mapped.mapping.memory;
+    const file = model.mapped.view().file;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(file, &digest, .{});
     var buffer: [4096]u8 = undefined;

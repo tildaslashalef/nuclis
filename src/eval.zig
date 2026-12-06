@@ -92,9 +92,10 @@ fn rounded(x: f64, comptime places: comptime_int) f64 {
     return @round(x * scale) / scale;
 }
 
-/// The model file's size and SHA-256: its sidecar's when the sidecar
-/// records this size (a pull verified it), else hashed here.
-fn modelIdentity(arena: std.mem.Allocator, io: std.Io, path: []const u8) !struct { bytes: u64, sha256: []const u8 } {
+const identity_head_bytes: u64 = 1024 * 1024;
+const ModelIdentity = struct { bytes: u64, sha256: []const u8 };
+
+fn singleFileIdentity(arena: std.mem.Allocator, io: std.Io, path: []const u8) !ModelIdentity {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const size = (try file.stat(io)).size;
@@ -114,6 +115,44 @@ fn modelIdentity(arena: std.mem.Allocator, io: std.Io, path: []const u8) !struct
     }
     const digest = hasher.finalResult();
     return .{ .bytes = size, .sha256 = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) };
+}
+
+/// The model's size and SHA-256: for a single file, its sidecar's when the
+/// sidecar records this size (a pull verified it), else hashed here; for a
+/// GGUF shard set, the summed size and a combined SHA-256 over every shard's
+/// size, digest, and first MiB header so any change in shard 2 changes it.
+fn modelIdentity(arena: std.mem.Allocator, io: std.Io, path: []const u8) !ModelIdentity {
+    const sn = inference.gguf.parseShardName(path) orelse return singleFileIdentity(arena, io, path);
+    if (sn.index != 1 or sn.total <= 1) return singleFileIdentity(arena, io, path);
+    const limits: inference.gguf.Limits = .{};
+    if (sn.total > limits.shard_count) return error.LimitExceeded;
+
+    var combined: std.crypto.hash.sha2.Sha256 = .init(.{});
+    var total_bytes: u64 = 0;
+    var head: [4096]u8 = undefined;
+    for (1..@as(usize, sn.total) + 1) |k| {
+        const shard_path = if (k == 1) path else try inference.gguf.shardPath(arena, sn, @intCast(k)); // checked: `k <= sn.total <= limits.shard_count`
+        const part = singleFileIdentity(arena, io, shard_path) catch |err| switch (err) {
+            error.FileNotFound => return error.ShardMissing,
+            else => return err,
+        };
+        total_bytes = try std.math.add(u64, total_bytes, part.bytes);
+        var size_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &size_le, part.bytes, .little);
+        combined.update(&size_le);
+        combined.update(part.sha256);
+        const file = try std.Io.Dir.cwd().openFile(io, shard_path, .{});
+        defer file.close(io);
+        var offset: u64 = 0;
+        while (offset < @min(part.bytes, identity_head_bytes)) {
+            const got = try file.readPositionalAll(io, &head, offset);
+            if (got == 0) break;
+            combined.update(head[0..got]);
+            offset += got;
+        }
+    }
+    const digest = combined.finalResult();
+    return .{ .bytes = total_bytes, .sha256 = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) };
 }
 
 fn writeReference(arena: std.mem.Allocator, io: std.Io, target: []const u8, report: Report, text_path: []const u8) !void {

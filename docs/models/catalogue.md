@@ -40,7 +40,12 @@ correctness fixture and benchmark record cites the pinned file.
 
 The index pins every file by commit, size, and SHA-256 in
 `src/catalog.json`; `nuclis model ls -l` shows them for what is installed,
-and `nuclis model inspect <name>` compares them with the Hub's. The
+and `nuclis model inspect <name>` compares them with the Hub's. An entry's main
+artifact may be a single file or a `-NNNNN-of-MMMMM.gguf` shard set (contiguous
+`main` entries in shard order, each with its own size, SHA-256, and sidecar,
+verified and published atomically as one set; `model ls` sums their sizes into
+one row and `-l` lists every shard; `model rm` removes every shard; `model
+adopt` adopts the set from shard 1 and refuses non-first shards). The
 pins that earlier records cite, files outside the index included, are in
 [the record](../benchmarks/record/catalogue.md#pinned-commits-and-digests-2026-09-11).
 

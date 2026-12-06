@@ -965,7 +965,7 @@ pub const Engine = struct {
         if (declaredContext(&mapped.document)) |declared| if (capacity > declared) return error.ContextBeyondModel;
         const vocab = try alloc.create(inference.vocabulary.Vocabulary);
         errdefer alloc.destroy(vocab);
-        vocab.* = try inference.vocabulary.load(alloc, mapped.document, mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)], .{});
+        vocab.* = try inference.vocabulary.load(alloc, mapped.document, mapped.directory(), .{});
         errdefer vocab.deinit();
         const detected = profiles.forDocument(mapped.document);
         const profile = forced orelse detected;
@@ -1136,9 +1136,9 @@ pub const Engine = struct {
     }
     /// Preprocesses and encodes an image's bytes through the loaded projector.
     /// Caller owns `PreparedImage.features`.
-    pub fn encodeImage(self: *Engine, bytes: []const u8) !PreparedImage {
+    pub fn encodeImage(self: *Engine, data: []const u8) !PreparedImage {
         const v = self.vision orelse return error.NoVision;
-        var decoded = try inference.vision.image.decode(self.alloc, bytes);
+        var decoded = try inference.vision.image.decode(self.alloc, data);
         defer decoded.deinit(self.alloc);
         const grid = v.projector.grid(.{ .width = decoded.width, .height = decoded.height });
         var patches = try v.projector.prepare(self.alloc, decoded, grid);
@@ -1173,9 +1173,9 @@ pub const Engine = struct {
     /// encodes it through the loaded audio encoder. `AudioTooLong` over
     /// `max_audio_seconds`, `AudioTooShort` under one mel frame. Caller owns
     /// `PreparedAudio.features`.
-    pub fn encodeAudio(self: *Engine, bytes: []const u8) !PreparedAudio {
+    pub fn encodeAudio(self: *Engine, data: []const u8) !PreparedAudio {
         const a = self.audio orelse return error.NoAudio;
-        var pcm = try inference.audio.audio.decode(self.alloc, bytes, max_audio_seconds * mel.sample_rate);
+        var pcm = try inference.audio.audio.decode(self.alloc, data, max_audio_seconds * mel.sample_rate);
         defer pcm.deinit(self.alloc);
         if (pcm.total > pcm.samples.len) return error.AudioTooLong;
         const frames = mel.Spec.gemma.frameCount(pcm.samples.len);
@@ -1317,6 +1317,17 @@ pub const Engine = struct {
 
     pub fn gpuSeconds(self: *const Engine) ?f64 {
         return if (self.model.gpu()) |gpu| gpu.gpuSeconds() else null;
+    }
+
+    /// Resident bytes held by the open engine: shard 1 of the model weights
+    /// (never off-GPU shards), the active session, and any loaded draft
+    /// companion's shard 1.
+    pub fn bytes(self: *const Engine) u64 {
+        var total: u64 = self.mapped.shardBytes(0) + self.model.session().bytes();
+        if (self.draft_mapped) |*m| {
+            total += m.shardBytes(0);
+        }
+        return total;
     }
 };
 

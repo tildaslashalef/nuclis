@@ -7,7 +7,7 @@
 //! what it is packed with, bit for bit.
 //!
 //! Matrices are the mapping's Q8_0, BF16 or F32 bytes wrapped in place and
-//! read by the generic F32 matmul tile (`matmulTile`; no half operands, the
+//! read by the generic F32 matmul tile (`matmulKernel(.matmul, ...)`; no half operands, the
 //! card's f16 warning); residual, activations and attention are F32. Token
 //! rows are decoded and pooling done on the host with the CPU's own
 //! functions. The plan owns its `Backend`; the mapping and binding must
@@ -260,9 +260,9 @@ pub const Plan = struct {
             const rope = if (l.kind == .global) self.rope_global else self.rope_sliding;
             // Attention.
             try b.rmsNorm(self.x, l.attention_norm, self.h, norm);
-            try b.matmulTile(l.query.buffer, l.query.matrix, self.h, d, self.q, qw, n);
-            try b.matmulTile(l.key.buffer, l.key.matrix, self.h, d, self.k, kvw, n);
-            try b.matmulTile(l.value.buffer, l.value.matrix, self.h, d, self.v, kvw, n);
+            try b.matmulKernel(.matmul, l.query.buffer, l.query.matrix, self.h, d, self.q, qw, n);
+            try b.matmulKernel(.matmul, l.key.buffer, l.key.matrix, self.h, d, self.k, kvw, n);
+            try b.matmulKernel(.matmul, l.value.buffer, l.value.matrix, self.h, d, self.v, kvw, n);
             try b.rmsNorm(self.q, l.query_norm, self.q, .{ .rows = n * heads, .width = hd, .in_stride = hd, .out_stride = hd, .eps = eps });
             try b.rmsNorm(self.k, l.key_norm, self.k, .{ .rows = n * kvh, .width = hd, .in_stride = hd, .out_stride = hd, .eps = eps });
             try b.rmsNorm(self.v, self.ones, self.v, .{ .rows = n * kvh, .width = hd, .in_stride = hd, .out_stride = hd, .eps = eps });
@@ -283,29 +283,29 @@ pub const Plan = struct {
                     .window = if (l.kind == .sliding) model.config.half_window else null,
                 });
             }
-            try b.matmulTile(l.output.buffer, l.output.matrix, self.attended, qw, self.h, d, n);
+            try b.matmulKernel(.matmul, l.output.buffer, l.output.matrix, self.attended, qw, self.h, d, n);
             try b.rmsNormAdd(self.x, self.h, l.post_attention_norm, 1, norm);
             // Feed-forward: the gate in `q`, the up projection in `attended`.
             try b.rmsNorm(self.x, l.ffn_norm, self.h, norm);
-            try b.matmulTile(l.ffn_gate.buffer, l.ffn_gate.matrix, self.h, d, self.q, ff, n);
-            try b.matmulTile(l.ffn_up.buffer, l.ffn_up.matrix, self.h, d, self.attended, ff, n);
+            try b.matmulKernel(.matmul, l.ffn_gate.buffer, l.ffn_gate.matrix, self.h, d, self.q, ff, n);
+            try b.matmulKernel(.matmul, l.ffn_up.buffer, l.ffn_up.matrix, self.h, d, self.attended, ff, n);
             try b.geluMul(self.q, self.attended, n * ff);
-            try b.matmulTile(l.ffn_down.buffer, l.ffn_down.matrix, self.q, ff, self.h, d, n);
+            try b.matmulKernel(.matmul, l.ffn_down.buffer, l.ffn_down.matrix, self.q, ff, self.h, d, n);
             try b.rmsNormAdd(self.x, self.h, l.post_ffn_norm, 1, norm);
             // Per-layer input: ple = rmsnorm(P[l] · x0 / √d) · per_layer_norm.
-            try b.matmulTile(l.per_layer_input.buffer, l.per_layer_input.matrix, self.x0, d, self.ple, w, n);
+            try b.matmulKernel(.matmul, l.per_layer_input.buffer, l.per_layer_input.matrix, self.x0, d, self.ple, w, n);
             try b.scale(self.ple, n * w, 1 / @sqrt(@as(f32, d)));
             try b.rmsNorm(self.ple, self.per_layer_norm, self.ple, .{ .rows = n, .width = w, .in_stride = w, .out_stride = w, .eps = eps });
             try self.stage(observer, .{ .per_layer = il }, self.ple, w, inputs);
-            try b.matmulTile(l.per_layer_gate.buffer, l.per_layer_gate.matrix, self.x, d, self.pe, w, n);
+            try b.matmulKernel(.matmul, l.per_layer_gate.buffer, l.per_layer_gate.matrix, self.x, d, self.pe, w, n);
             try b.geluMul(self.pe, self.ple, n * w);
-            try b.matmulTile(l.per_layer_projection.buffer, l.per_layer_projection.matrix, self.pe, w, self.h, d, n);
+            try b.matmulKernel(.matmul, l.per_layer_projection.buffer, l.per_layer_projection.matrix, self.pe, w, self.h, d, n);
             try b.rmsNormAdd(self.x, self.h, l.per_layer_post_norm, l.output_scale, norm);
             try self.stage(observer, .{ .layer = il }, self.x, d, inputs);
         }
         try b.rmsNorm(self.x, self.output_norm, self.h, norm);
         try self.stage(observer, .final_norm, self.h, d, inputs);
-        try b.matmulTile(self.output.buffer, self.output.matrix, self.h, d, self.projected, out_width, n);
+        try b.matmulKernel(.matmul, self.output.buffer, self.output.matrix, self.h, d, self.projected, out_width, n);
         try b.commit();
         if (observer) |o| o.record(o.context, .projected, self.projected.floats()[0 .. inputs[0].tokens.len * out_width]);
 

@@ -253,6 +253,48 @@ test "a tiny file is a function of its seed" {
     try std.testing.expect(!std.mem.eql(u8, a, c));
 }
 
+test "a two-shard qwen35 tiny model matches the single file bit for bit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(prefix);
+
+    const variant = tiny.find("qwen35").?;
+    const single_bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
+    defer gpa.free(single_bytes);
+    const split_bytes = try tiny.generateSplit(gpa, variant, variant.encodings[0], default_seed, null);
+    defer gpa.free(split_bytes[0]);
+    defer gpa.free(split_bytes[1]);
+
+    const single_path = try writeFile(gpa, io, tmp.dir, prefix, "qwen35.gguf", single_bytes);
+    defer gpa.free(single_path);
+    const shard1_path = try writeFile(gpa, io, tmp.dir, prefix, "qwen35-00001-of-00002.gguf", split_bytes[0]);
+    defer gpa.free(shard1_path);
+    const shard2_path = try writeFile(gpa, io, tmp.dir, prefix, "qwen35-00002-of-00002.gguf", split_bytes[1]);
+    defer gpa.free(shard2_path);
+
+    var eng_single = try Engine.open(gpa, io, single_path, .cpu, capacity, .f32, null, .none);
+    defer eng_single.deinit();
+    var eng_split = try Engine.open(gpa, io, shard1_path, .cpu, capacity, .f32, null, .none);
+    defer eng_split.deinit();
+
+    const tokens = try promptTokens(gpa, &eng_single);
+    defer gpa.free(tokens);
+    const logits_single = try gpa.alloc(f32, eng_single.vocab.tokens.len);
+    defer gpa.free(logits_single);
+    const logits_split = try gpa.alloc(f32, eng_split.vocab.tokens.len);
+    defer gpa.free(logits_split);
+
+    for (tokens[0..4]) |tok| {
+        try eng_single.model.step(tok, logits_single, null, null, null, null);
+        try eng_split.model.step(tok, logits_split, null, null, null, null);
+        try expectFinite(logits_single);
+        try std.testing.expect(same(logits_single, logits_split));
+    }
+}
+
 /// A generated file's vocabulary and encoder, the path `Engine.open` takes.
 const Tokenizer = struct {
     vocabulary: inference.vocabulary.Vocabulary,
