@@ -428,7 +428,9 @@ pub fn describe(alloc: Allocator, name: []const u8, arguments: []const u8) !Desc
         return .{ .summary = try alloc.print("{s}({s})", .{ tool.display, arguments }) };
     defer parsed.deinit();
     if (parsed.value != .object) return .{ .summary = try alloc.print("{s}({s})", .{ tool.display, arguments }) };
-    const subject = parsed.value.object.get(tool.subject) orelse return .{ .summary = try alloc.print("{s}()", .{tool.display}) };
+    const subject = parsed.value.object.get(tool.subject) orelse
+        (if (std.mem.eql(u8, name, "grep")) parsed.value.object.get("patterns") else null) orelse
+        return .{ .summary = try alloc.print("{s}()", .{tool.display}) };
     // A script or a heredoc is named by its first line and its length: the
     // body flattened onto one row is unreadable, and Ctrl-O shows the output.
     if (subject == .string) if (std.mem.indexOfScalar(u8, std.mem.trimEnd(u8, subject.string, "\n"), '\n')) |nl| {

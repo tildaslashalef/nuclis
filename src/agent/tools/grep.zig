@@ -1,4 +1,4 @@
-//! `grep` — literal, case-sensitive search across the workspace.
+//! `grep` — literal search across the workspace.
 //!
 //! Native Zig, bounded. Results are grouped by file (the path once, then
 //! `line: text`, context lines as `line- text`), at most `max_shown` matches
@@ -18,8 +18,8 @@ const ignore = @import("ignore.zig");
 
 pub const tool: root.Tool = .{
     .name = "grep",
-    .description = "Search workspace files for a literal, case-sensitive string. `path` narrows it to a directory, a file, or a glob (`src/**/*.py`); `context` adds up to 5 lines around each match. Output is grouped by file: the path, then `line: text` (context `line- text`); at most 50 matches, the total stated. Files .gitignore excludes are skipped.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Literal text, not a regular expression.\"},\"path\":{\"type\":\"string\",\"description\":\"A directory, a file, or a glob to search in; the whole workspace when absent.\"},\"context\":{\"type\":\"integer\",\"description\":\"Lines around each match, up to 5.\"}},\"required\":[\"pattern\"]}",
+    .description = "Search workspace files for a literal string (`pattern`) or up to 8 literal strings (`patterns`, any match). Case-sensitive by default; set `ignore_case: true` for ASCII case-insensitive matching. `path` narrows it to a directory, a file, or a glob (`src/**/*.py`); `context` adds up to 5 lines around each match. Output is grouped by file: the path, then `line: text` (context `line- text`); at most 50 matches, the total stated. Files .gitignore excludes are skipped.",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Literal text, not a regular expression. Supply either pattern or patterns.\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Up to 8 literal strings; a line matches if it contains any of them. Supply either pattern or patterns.\"},\"path\":{\"type\":\"string\",\"description\":\"A directory, a file, or a glob to search in; the whole workspace when absent.\"},\"context\":{\"type\":\"integer\",\"description\":\"Lines around each match, up to 5.\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Match ASCII letters regardless of case.\"}}}",
     .label = "Searching",
     .display = "Grep",
     .subject = "pattern",
@@ -28,6 +28,7 @@ pub const tool: root.Tool = .{
 
 const max_shown: usize = 50;
 const max_context: usize = 5;
+const max_patterns: usize = 8;
 const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_line: usize = 500;
 /// A search reads at most this many files, for at most `max_seconds`, then
@@ -41,23 +42,48 @@ const sniff_bytes: usize = 8000;
 const skip_dirs = [_][]const u8{ "node_modules", "target", "zig-out", "vendor", "dist", "__pycache__" };
 
 const Args = struct {
-    pattern: []const u8,
+    pattern: ?[]const u8 = null,
+    patterns: ?[]const []const u8 = null,
     path: ?[]const u8 = null,
     context: ?i64 = null,
+    ignore_case: ?bool = null,
 };
 
 fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u8) std.mem.Allocator.Error!root.Result {
     const parsed = std.json.parseFromSlice(Args, alloc, arguments, .{ .ignore_unknown_fields = true }) catch {
-        return root.fail(alloc, "grep: arguments must be a JSON object with a \"pattern\" string", .{});
+        return root.fail(alloc, "grep: arguments must be a JSON object with a \"pattern\" string or \"patterns\" array", .{});
     };
     defer parsed.deinit();
-    const pattern = parsed.value.pattern;
-    if (pattern.len == 0) return root.fail(alloc, "grep: pattern is empty", .{});
-    if (!std.unicode.utf8ValidateSlice(pattern)) return root.fail(alloc, "grep: pattern is not valid UTF-8", .{});
-    if (std.mem.indexOfScalar(u8, pattern, '\n') != null) return root.fail(alloc, "grep: pattern spans lines; search for one line of it", .{});
+    if (parsed.value.pattern != null and parsed.value.patterns != null) {
+        return root.fail(alloc, "grep: pass either \"pattern\" or \"patterns\", not both", .{});
+    }
+    var single: [1][]const u8 = undefined;
+    const patterns: []const []const u8 = if (parsed.value.pattern) |p| blk: {
+        single = .{p};
+        break :blk &single;
+    } else if (parsed.value.patterns) |ps| blk: {
+        if (ps.len == 0) return root.fail(alloc, "grep: patterns is empty", .{});
+        if (ps.len > max_patterns) return root.fail(alloc, "grep: at most {d} patterns per call", .{max_patterns});
+        break :blk ps;
+    } else {
+        return root.fail(alloc, "grep: supply either \"pattern\" or \"patterns\"", .{});
+    };
+    for (patterns) |pattern| {
+        if (pattern.len == 0) return root.fail(alloc, "grep: pattern is empty", .{});
+        if (!std.unicode.utf8ValidateSlice(pattern)) return root.fail(alloc, "grep: pattern is not valid UTF-8", .{});
+        if (std.mem.indexOfScalar(u8, pattern, '\n') != null) return root.fail(alloc, "grep: pattern spans lines; search for one line of it", .{});
+    }
     const context: usize = @intCast(std.math.clamp(parsed.value.context orelse 0, 0, max_context)); // checked: clamped to `[0, max_context]`
 
-    var walker: Walker = .{ .alloc = alloc, .io = workspace.io, .dir = workspace.dir, .pattern = pattern, .context = context, .rules = .{ .alloc = alloc } };
+    var walker: Walker = .{
+        .alloc = alloc,
+        .io = workspace.io,
+        .dir = workspace.dir,
+        .patterns = patterns,
+        .ignore_case = parsed.value.ignore_case orelse false,
+        .context = context,
+        .rules = .{ .alloc = alloc },
+    };
     defer walker.deinit();
 
     const scope = std.mem.trim(u8, parsed.value.path orelse "", " ");
@@ -144,7 +170,8 @@ const Walker = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    pattern: []const u8,
+    patterns: []const []const u8,
+    ignore_case: bool = false,
     context: usize,
     rules: ignore.Rules,
     /// A glob a file's workspace-relative path must match; null for all.
@@ -245,7 +272,7 @@ const Walker = struct {
         defer matches.deinit(self.alloc);
         var it = std.mem.splitScalar(u8, content, '\n');
         while (it.next()) |line| {
-            if (std.mem.indexOf(u8, line, self.pattern) != null) try matches.append(self.alloc, lines.items.len);
+            if (self.lineMatches(line)) try matches.append(self.alloc, lines.items.len);
             try lines.append(self.alloc, line);
         }
         if (matches.items.len == 0) return;
@@ -263,11 +290,22 @@ const Walker = struct {
             const to = @min(lines.items.len, hit + self.context + 1);
             if (i > 0 and from > next) try self.out.appendSlice(self.alloc, "\n--");
             for (from..to) |index| {
-                const is_match = index == hit or std.mem.indexOf(u8, lines.items[index], self.pattern) != null;
+                const is_match = index == hit or self.lineMatches(lines.items[index]);
                 try self.renderLine(index + 1, is_match, lines.items[index]);
             }
             next = to;
         }
+    }
+
+    fn lineMatches(self: *const Walker, line: []const u8) bool {
+        for (self.patterns) |needle| {
+            if (self.ignore_case) {
+                if (containsIgnoreCase(line, needle)) return true;
+            } else {
+                if (std.mem.indexOf(u8, line, needle) != null) return true;
+            }
+        }
+        return false;
     }
 
     fn renderLine(self: *Walker, number: usize, is_match: bool, line: []const u8) std.mem.Allocator.Error!void {
@@ -280,6 +318,18 @@ const Walker = struct {
         try self.out.print(self.alloc, "\n{d}{s} {s}", .{ number, if (is_match) ":" else "-", text });
     }
 };
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    const first = std.ascii.toLower(needle[0]);
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.toLower(haystack[i]) != first) continue;
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
 
 fn skipped(name: []const u8) bool {
     for (skip_dirs) |dir| if (std.mem.eql(u8, name, dir)) return true;
@@ -412,7 +462,7 @@ test "grep stops at its file bound and says so" {
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     for ([_][]const u8{ "a.txt", "b.txt", "c.txt" }) |name| try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "hit\n" });
-    var walker: Walker = .{ .alloc = alloc, .io = testing.io, .dir = fixture.tmp.dir, .pattern = "hit", .context = 0, .rules = .{ .alloc = alloc }, .file_limit = 2 };
+    var walker: Walker = .{ .alloc = alloc, .io = testing.io, .dir = fixture.tmp.dir, .patterns = &.{"hit"}, .context = 0, .rules = .{ .alloc = alloc }, .file_limit = 2 };
     defer walker.deinit();
     try walker.enter("");
     try testing.expectEqual(@as(usize, 2), walker.total);
@@ -450,4 +500,34 @@ test "grep shows the first matches and states the total" {
     try testing.expectEqual(max_shown, std.mem.count(u8, result.text, ": needle"));
     try testing.expect(std.mem.indexOf(u8, result.text, "more.txt") == null);
     try testing.expect(std.mem.endsWith(u8, result.text, "\n[251 matches in 2 files · first 50 shown; narrow the pattern or the path for the rest]"));
+}
+
+test "grep supports ignore_case and multi-literal patterns" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "game.js", .data = "function resetLevel() {}\nconst LAUNCH_SPEED = 12;\nfunction fireShot() {}\n" });
+
+    var ci = try run(fixture.ws, alloc, "{\"pattern\":\"launch_speed\",\"ignore_case\":true}");
+    defer ci.deinit(alloc);
+    try testing.expect(!ci.is_error);
+    try testing.expectEqualStrings("game.js\n2: const LAUNCH_SPEED = 12;", ci.text);
+
+    var multi = try run(fixture.ws, alloc, "{\"patterns\":[\"resetLevel\",\"fireShot\"]}");
+    defer multi.deinit(alloc);
+    try testing.expect(!multi.is_error);
+    try testing.expectEqualStrings("game.js\n1: function resetLevel() {}\n3: function fireShot() {}", multi.text);
+
+    // Passing both pattern and patterns, or more than max_patterns, is a typed error.
+    var both = try run(fixture.ws, alloc, "{\"pattern\":\"a\",\"patterns\":[\"b\"]}");
+    defer both.deinit(alloc);
+    try testing.expect(both.is_error);
+
+    var too_many = try run(fixture.ws, alloc, "{\"patterns\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}");
+    defer too_many.deinit(alloc);
+    try testing.expect(too_many.is_error);
+
+    var empty_list = try run(fixture.ws, alloc, "{\"patterns\":[]}");
+    defer empty_list.deinit(alloc);
+    try testing.expect(empty_list.is_error);
 }
