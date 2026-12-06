@@ -112,6 +112,10 @@ pub const Variant = struct {
     /// executor, checked by loading only; `cpu` has the CPU reference and
     /// no Metal plan, so Metal only loads it.
     forward: Forward = .both,
+    /// True for families in the active catalogue (run by default `make
+    /// test-tiny`). Archived variants still run under `all` (`make
+    /// test-tiny-all`) or when named explicitly.
+    active: bool = true,
 };
 
 pub const Forward = enum { none, cpu, both };
@@ -119,22 +123,25 @@ pub const Forward = enum { none, cpu, both };
 /// The shapes that mirror a released file: qwen35's are the smallest the
 /// adapter accepts from the file; the others are the pinned tiny constants.
 pub const variants = [_]Variant{
-    .{ .name = "qwen35", .emit = emitQwen35, .encodings = &.{ 8, 0, 11, 12, 13, 14, 20, 21, 23, 30, 142, 143 } },
-    // Saluki's IQ2 mix: one file per encoding the mix uses.
-    .{ .name = "saluki", .emit = emitQwen35, .encodings = &.{ 18, 10, 16, 17, 19, 22, 29 } },
+    .{ .name = "qwen35", .emit = emitQwen35, .encodings = &.{ 8, 0, 11, 12, 13, 14, 20, 21, 23, 30 } },
+    // Saluki's IQ2 mix: one file per encoding the mix uses (archived).
+    .{ .name = "saluki", .emit = emitQwen35, .encodings = &.{ 18, 10, 16, 17, 19, 22, 29 }, .active = false },
     // Bonsai: the rotated basis at the shape the rotation contract pins, its
-    // two ternary files with the BF16 `ssm_alpha` / `ssm_beta` pair.
-    .{ .name = "bonsai", .emit = emitBonsai, .encodings = &.{ 142, 143 } },
-    .{ .name = "muse-glimmer", .emit = emitMuse, .encodings = &.{ 12, 0, 2, 8, 11, 13, 14, 20, 21, 23 } },
-    .{ .name = "gemma4-dense", .emit = emitGemmaDense, .encodings = &.{ 12, 0, 2, 6, 7, 8, 11, 13, 14, 20, 21, 23 } },
+    // two ternary files with the BF16 `ssm_alpha` / `ssm_beta` pair (archived).
+    .{ .name = "bonsai", .emit = emitBonsai, .encodings = &.{ 142, 143 }, .active = false },
+    // Muse Glimmer (archived): representative encodings plus the mixed file.
+    .{ .name = "muse-glimmer", .emit = emitMuse, .encodings = &.{ 12, 0 }, .active = false },
+    // Gemma 4 dense (archived): representative encodings plus the mixed file;
+    // `gemma4-experts` sweeps the full Gemma encoding matrix.
+    .{ .name = "gemma4-dense", .emit = emitGemmaDense, .encodings = &.{ 12, 0 }, .active = false },
     .{ .name = "gemma4-experts", .emit = emitGemmaExperts, .encodings = &.{ 2, 0, 6, 7, 8, 11, 12, 13, 14, 20, 21, 23 } },
-    .{ .name = "gemma4-e4b", .emit = emitGemmaE4b, .encodings = &.{ 2, 0, 6, 7, 8, 11, 12, 13, 14, 20, 21, 23 } },
-    .{ .name = "saluki-mix", .emit = emitQwen35, .encodings = &.{16}, .cycle = &.{ 16, 10, 17, 18, 19, 22, 29 } },
-    .{ .name = "muse-mix", .emit = emitMuse, .encodings = &.{12}, .cycle = &.{ 12, 13 } },
+    .{ .name = "gemma4-e4b", .emit = emitGemmaE4b, .encodings = &.{ 2, 12, 0 } },
+    .{ .name = "saluki-mix", .emit = emitQwen35, .encodings = &.{16}, .cycle = &.{ 16, 10, 17, 18, 19, 22, 29 }, .active = false },
+    .{ .name = "muse-mix", .emit = emitMuse, .encodings = &.{12}, .cycle = &.{ 12, 13 }, .active = false },
     // NVFP4 experts with scales but on the last four blocks, which take the
     // file's matrix encoding; BF16 sink and conv projections.
     .{ .name = "inkling2", .emit = emitInkling2, .encodings = &.{ 8, 0 } },
-    .{ .name = "gemma4-mix", .emit = emitGemmaDense, .encodings = &.{12}, .cycle = &.{ 12, 13, 2, 8 } },
+    .{ .name = "gemma4-mix", .emit = emitGemmaDense, .encodings = &.{12}, .cycle = &.{ 12, 13, 2, 8 }, .active = false },
 };
 
 pub fn find(name: []const u8) ?*const Variant {

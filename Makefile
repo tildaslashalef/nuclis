@@ -34,7 +34,7 @@ LINUX_PREFIX ?= .zig-cache/linux
 METAL    := -Dmetal=true -Doptimize=$(OPT)
 
 .DEFAULT_GOAL := build
-.PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny fuzz input-safety check watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
+.PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny test-tiny-all fuzz input-safety check watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
         fmt fmt-check fmt-py lint-py inspect validate generate bench bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-hadamard bench-experts bench-attention \
         workload workloads-list workloads-validate speed speed-base spec-matrix \
         agent agent-eval api-check shot playground model-ls eval-corpus speech-corpus trace capture clean clean-cache distclean hf-downloader test-hf version release-draft release tag site-check site-serve docs-check docs-gen docs-facts-bin docs-facts-check
@@ -85,8 +85,11 @@ test: ## Default unit tests (no model, no GPU)
 test-metal: ## GPU kernel fixture/lifecycle checks (needs a Metal device, no model)
 	$(ZIG) build test-metal $(METAL)
 
-test-tiny: ## Metal against the CPU reference on generated models (needs a Metal device, no download)
+test-tiny: ## Metal against the CPU reference on active generated models (needs a Metal device, no download)
 	$(ZIG) build test-tiny $(METAL)
+
+test-tiny-all: ## Metal against the CPU reference on every generated model, archived families included
+	$(ZIG) build test-tiny $(METAL) -- all
 
 watch: ## Compile errors on every save, in about 0.25 s (Ctrl-C to stop; docs/guide/code.md § Toolchain)
 	$(ZIG) build check -fincremental --watch $(ARGS)

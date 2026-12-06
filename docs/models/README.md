@@ -414,8 +414,9 @@ builds a GGUF per variant at test time (`formats/gguf_writer.zig`,
   in each variant's first encoding: finite, the right shapes, same seed same
   logits; tokenizer round trips, GPT-4o's cuts on Muse. A family with no
   executor (`forward = .none`) loads up to it, which must refuse. Adds 2 s.
-- **`zig build test-tiny -Dmetal=true -- [variant] [seed]`** (`make test-tiny`,
-  2.5 minutes): every variant in every encoding against the CPU reference,
+- **`zig build test-tiny -Dmetal=true -- [variant|all] [seed]`** (`make test-tiny`
+  for active catalogue families; `make test-tiny-all` adds archived variants):
+  each selected variant in its encodings against the CPU reference,
   stepped and chunked, the F16 and Q8_0 caches on the first encoding, and a
   control corrupting 64 bytes of one matrix, which must leave the stepped bound.
 
@@ -437,14 +438,14 @@ vocabulary, and production refuses a shape only the tiny build pins).
 
 | Variant | Shape (tiny build) | Encodings |
 | --- | --- | --- |
-| `qwen35` | 4 layers, 256 wide, DeltaNet and attention | F32, BF16, Q8_0, Q3_K to Q6_K, IQ3_S, IQ4_NL, IQ4_XS, PQ2_0, PTQ1_0 |
-| `saluki`, `saluki-mix` | the same, a file per encoding and a mixed file | Q2_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS |
-| `bonsai` | 4 layers, 1024 wide, rotated with BF16 `ssm_alpha` and `ssm_beta` | PQ2_0, PTQ1_0 |
-| `muse-glimmer`, `muse-mix` | 4 layers, 256 wide, real attention geometry, GPT-4o tokenizer | F32, Q4_0, Q8_0, Q3_K to Q6_K, IQ3_S, IQ4_NL, IQ4_XS |
-| `gemma4-dense`, `gemma4-mix` | 6 layers | F32, Q4_0, Q5_0, Q5_1, Q8_0, Q3_K to Q6_K, IQ3_S, IQ4_NL, IQ4_XS | <!-- ok: tiny-build variants, not gates -->
-| `gemma4-experts` | 7 layers, 16 experts of 64 | the same, `ffn_down_exps` in Q5_0 under a 256-block file | <!-- ok: tiny-build variant, not a gate -->
-| `gemma4-e4b` | 12 layers, per-layer embedding | the same, its projection BF16 under Q4_K |
-| `inkling2` | 18 stored blocks as 24 applications, 256 wide, 16 experts of 64; the CPU forward and its hybrid session, the Metal plan stepped and chunked | Q8_0, F32, with NVFP4 experts and BF16 projections |
+| `qwen35` | 4 layers, 256 wide, DeltaNet and attention (active) | F32, BF16, Q8_0, Q3_K to Q6_K, IQ3_S, IQ4_NL, IQ4_XS |
+| `saluki`, `saluki-mix` | the same, a file per encoding and a mixed file (`all`) | Q2_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS |
+| `bonsai` | 4 layers, 1024 wide, rotated with BF16 `ssm_alpha` and `ssm_beta` (`all`) | PQ2_0, PTQ1_0 |
+| `muse-glimmer`, `muse-mix` | 4 layers, 256 wide, real attention geometry, GPT-4o tokenizer (`all`) | Q4_K, F32, plus mixed Q4_K/Q5_K |
+| `gemma4-dense`, `gemma4-mix` | 6 layers (`all`) | Q4_K, F32, plus mixed Q4_K/Q5_K/Q4_0/Q8_0 | <!-- ok: tiny-build variants, not gates -->
+| `gemma4-experts` | 7 layers, 16 experts of 64 (active) | F32, Q4_0, Q5_0, Q5_1, Q8_0, Q3_K to Q6_K, IQ3_S, IQ4_NL, IQ4_XS; `ffn_down_exps` in Q5_0 under a 256-block file | <!-- ok: tiny-build variant, not a gate -->
+| `gemma4-e4b` | 12 layers, per-layer embedding (active) | Q4_0, Q4_K, F32; its projection BF16 under Q4_K |
+| `inkling2` | 18 stored blocks as 24 applications, 256 wide, 16 experts of 64 (active); the CPU forward and its hybrid session, the Metal plan stepped and chunked | Q8_0, F32, with NVFP4 experts and BF16 projections |
 
 That is every encoding each adapter accepts. Bounds are about three times the
 worst of three seeds over every encoding on the M4 Pro, in absolute logit

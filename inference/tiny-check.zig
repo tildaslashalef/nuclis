@@ -6,9 +6,9 @@
 //! with no GPU, and its forward is finite and deterministic; a family with
 //! no executor loads and is refused at the executor; a hybrid family's
 //! session splits, restores, rewinds, and resets bit for bit.
-//! As an executable (`zig build test-tiny -Dmetal=true -- [variant] [seed]`):
-//! every variant in every encoding its Metal plan executes, against the CPU
-//! reference, with a negative control per variant.
+//! As an executable (`zig build test-tiny -Dmetal=true -- [variant|all] [seed]`):
+//! active catalogue variants by default (or every variant under `all`, or one
+//! named variant), against the CPU reference, with a negative control per variant.
 const std = @import("std");
 const inference = @import("inference");
 const check_stats = @import("check_stats.zig");
@@ -625,7 +625,9 @@ pub fn main(init: std.process.Init) !void {
     var passed = true;
     var checked: usize = 0;
     for (&tiny.variants) |*variant| {
-        if (only) |name| if (!std.mem.eql(u8, name, "all") and !std.mem.eql(u8, name, variant.name)) continue;
+        if (only) |name| {
+            if (!std.mem.eql(u8, name, "all") and !std.mem.eql(u8, name, variant.name)) continue;
+        } else if (!variant.active) continue;
         checked += 1;
         if (variant.forward != .both) {
             // Nothing runs on Metal: the file loads up to the executor.
