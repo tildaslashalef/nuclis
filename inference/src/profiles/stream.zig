@@ -82,6 +82,10 @@ pub const header_limit = 256;
 /// Tokens past its budget a reasoning may still write so a cut lands after
 /// text rather than inside trailing whitespace the render would trim.
 pub const cut_grace = 32;
+/// Tokens past its budget a reasoning may still write while looking for a
+/// sentence or line boundary so a cut does not land mid-thought. Scaled to
+/// zero for tiny budgets (< 32) so tight budgets stay exact.
+pub const boundary_grace = 64;
 
 /// The whitespace the profiles' renders trim from reasoning.
 fn isSpace(byte: u8) bool {
@@ -201,20 +205,46 @@ pub const Decoder = struct {
     /// again after every reopen, so a model that resumes thinking past its
     /// budget writes an empty block instead of unbounded thought.
     ///
+    /// For budgets of at least 32 tokens, a non-empty block waits up to
+    /// `min(boundary_grace, budget / 4)` tokens past `budget` for a sentence
+    /// or line boundary (relaxing to clause endings in the second half) before
+    /// cutting mid-thought.
+    ///
     /// With `close_lead`, the cut writes what the history renders: text
     /// then the lead newline then the close. A reasoning that ends in one
     /// newline after text closes at once; one that ends in other whitespace,
     /// which the render trims, waits up to `cut_grace` tokens for text.
     pub fn cutToken(self: *const Decoder, reasoning: usize, budget: usize) ?u32 {
         if (!self.thinking or self.in_tool or self.in_header or self.header or reasoning < budget) return null;
+        const grace = if (budget < 32) 0 else @min(boundary_grace, budget / 4);
+        if (self.reasoning_seen > 0 and reasoning < budget + grace) {
+            if (!self.atReasoningBoundary(reasoning >= budget + grace / 2)) return null;
+        }
         if (self.markers.channel) |channel| return channel.eom;
         const lead = self.markers.close_lead orelse return self.markers.close;
         if (self.reasoning_seen == 0) return lead;
         const last = self.reasoning_tail[1];
         if (!isSpace(last)) return lead;
         if (last == '\n' and (self.reasoning_seen == 1 or !isSpace(self.reasoning_tail[0]))) return self.markers.close;
-        if (reasoning < budget + cut_grace) return null;
+        if (reasoning < budget + grace + cut_grace) return null;
         return self.markers.close;
+    }
+
+    /// Whether the reasoning tail is at a clean break: sentence punctuation
+    /// or a newline after text (and in the second half of the grace window,
+    /// clause punctuation as well).
+    fn atReasoningBoundary(self: *const Decoder, relaxed: bool) bool {
+        const last = self.reasoning_tail[1];
+        const prev = self.reasoning_tail[0];
+        if (last == '.' or last == '?' or last == '!') return true;
+        if (last == '\n') {
+            if (self.markers.close_lead == null) return true;
+            return self.reasoning_seen == 1 or !isSpace(prev);
+        }
+        if (relaxed) {
+            if (last == ';' or last == ':' or last == ')' or last == ']' or last == '}') return true;
+        }
+        return false;
     }
 
     fn noteReasoning(self: *Decoder, bytes: []const u8) void {
@@ -438,6 +468,7 @@ pub const Decoder = struct {
                 }
                 self.header_buf.clearRetainingCapacity();
                 self.thinking = thinks;
+                if (thinks) self.reasoning_seen = 0;
                 self.in_tool = calls;
                 self.tool_buf.clearRetainingCapacity();
                 return;
@@ -475,6 +506,7 @@ pub const Decoder = struct {
         self.channel_tool_name.clearRetainingCapacity();
         if (std.mem.eql(u8, header, "to=self")) {
             self.thinking = true;
+            self.reasoning_seen = 0;
         } else if (header.len != 0 and !std.mem.eql(u8, header, "to=user") and std.mem.startsWith(u8, header, "to=") and channel.parse != null) {
             self.in_tool = true;
             self.tool_buf.clearRetainingCapacity();
@@ -1176,6 +1208,37 @@ test "with a lead token the cut writes the render's own ending: text, newline, c
     try d.feed(2, "</think>", &r);
     try d.feed(1, "<think>", &r);
     try std.testing.expectEqual(@as(?u32, 50), d.cutToken(14, 10));
+}
+
+test "a reasoning cut waits within boundary_grace for a sentence or line break" {
+    var r = Recorder.init(std.testing.allocator);
+    defer r.deinit();
+    const markers: Markers = .{ .open = 1, .close = 2, .close_lead = 50, .close_trail = 51 };
+    const budget: usize = 256;
+    var d = Decoder.init(std.testing.allocator, markers, true);
+    defer d.deinit();
+    // Mid-sentence at budget: waits inside boundary_grace.
+    try d.feed(3, "splitting the file into", &r);
+    try std.testing.expectEqual(@as(?u32, null), d.cutToken(budget, budget));
+    try std.testing.expectEqual(@as(?u32, null), d.cutToken(budget + 10, budget));
+    // Once a sentence ends, emits lead then close immediately.
+    try d.feed(3, " modules.", &r);
+    try std.testing.expectEqual(@as(?u32, 50), d.cutToken(budget + 11, budget));
+    try d.feed(50, "\n", &r);
+    try std.testing.expectEqual(@as(?u32, 2), d.cutToken(budget + 12, budget));
+    // A reopened empty block past budget closes at once without waiting.
+    try d.feed(2, "</think>", &r);
+    try d.feed(1, "<think>", &r);
+    try std.testing.expectEqual(@as(?u32, 50), d.cutToken(budget + 13, budget));
+
+    // Without punctuation, the cut fires once boundary_grace is exhausted.
+    var raw = Decoder.init(std.testing.allocator, .{ .open = 0, .close = 2, .channel = .{ .start = 0, .message = 1, .eom = 2, .thinking = 4 } }, false);
+    defer raw.deinit();
+    try raw.feed(0, "<|start|>", &r);
+    try raw.feed(4, "<|think|>", &r);
+    try raw.feed(3, "still thinking", &r);
+    try std.testing.expectEqual(@as(?u32, null), raw.cutToken(budget, budget));
+    try std.testing.expectEqual(@as(?u32, 2), raw.cutToken(budget + boundary_grace, budget));
 }
 
 fn allocationPaths(alloc: std.mem.Allocator) !void {
