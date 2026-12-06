@@ -1318,6 +1318,8 @@ pub const Agent = struct {
                 refusal
             else if (try self.shellDiscardRefusal(call)) |refusal|
                 refusal
+            else if (try self.staleWriteRefusal(call)) |refusal|
+                refusal
             else
                 try self.runTool(call);
             defer result.deinit(self.alloc);
@@ -1325,7 +1327,9 @@ pub const Agent = struct {
             // its next read must be the text, not a pointer to an earlier one.
             if (result.is_error and std.mem.eql(u8, call.name, "edit_file")) try self.forgetReads(call);
             if (!result.is_error and (std.mem.eql(u8, call.name, "write_file") or std.mem.eql(u8, call.name, "edit_file"))) {
-                // Workspace changed: re-running a previously failing check is fresh.
+                // Workspace changed: re-running a previously failing check is fresh,
+                // and earlier read digests of this path no longer match disk.
+                try self.forgetReads(call);
                 self.failed_calls.clearRetainingCapacity();
                 self.repeat_fail_streak = 0;
             }
@@ -1455,6 +1459,34 @@ pub const Agent = struct {
         const parsed = std.json.parseFromSlice(struct { command: []const u8 }, self.alloc, call.arguments, .{ .ignore_unknown_fields = true }) catch return null;
         defer parsed.deinit();
         return tools.bash.discardRefusal(self.alloc, self.workspace, parsed.value.command);
+    }
+
+    /// Refuses a full-file `write_file` replacement when the target file was
+    /// read earlier in this turn and its on-disk content changed externally
+    /// since then (for example by a shell command or the user).
+    fn staleWriteRefusal(self: *Agent, call: Profile.ToolCall) !?tools.Result {
+        if (!std.mem.eql(u8, call.name, "write_file")) return null;
+        const Args = struct { path: []const u8, append: bool = false };
+        const parsed = std.json.parseFromSlice(Args, self.alloc, call.arguments, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        if (parsed.value.append or parsed.value.path.len == 0) return null;
+        const abs = self.workspace.resolve(self.alloc, parsed.value.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer self.alloc.free(abs);
+        var recorded: ?u64 = null;
+        for (self.reads.items) |read| {
+            if (std.mem.eql(u8, read.path, abs)) recorded = read.digest;
+        }
+        const expected = recorded orelse return null;
+        const current_bytes = self.workspace.dir.readFileAlloc(self.workspace.io, abs, self.alloc, .limited(1024 * 1024 + 1)) catch return null;
+        defer self.alloc.free(current_bytes);
+        if (current_bytes.len > 1024 * 1024) return null;
+        const actual = std.hash.Wyhash.hash(0, current_bytes);
+        if (actual == expected) return null;
+        try self.forgetReads(call);
+        return try tools.fail(self.alloc, "write_file: {s} changed on disk since you last read it; read it again before replacing it", .{parsed.value.path});
     }
 
     /// The typed result of a call the user cancelled before it ran.
@@ -3207,6 +3239,37 @@ test "identical failing calls nudge on the second try and end the turn on the th
     // The second failure carried the host nudge in the model's history.
     const second_result = agent.history.items[4].content;
     try testing.expect(std.mem.indexOf(u8, second_result, "already failed earlier in this turn") != null);
+}
+
+test "write_file full replacement is refused when the file changed on disk since read_file" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    const mutate: Profile.ToolCall = .{ .id = 0, .name = "bash", .arguments = "{\"command\":\"printf 'v2\\\\n' > /tmp/ignored || true\"}" };
+    _ = mutate;
+    const write_a: Profile.ToolCall = .{ .id = 0, .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"v3\\n\"}" };
+    var stub: Stub = .{
+        .answers = &.{ "", "", "ok" },
+        .calls = &.{ &.{read_a}, &.{write_a}, &.{} },
+    };
+    // Modify a.txt between step 1 and step 2 via a custom model wrapper? Simpler:
+    // invoke `staleWriteRefusal` directly after recording a read, then check disk untouched.
+    _ = &stub;
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var one: Stub = .{ .answers = &.{ "", "done" }, .calls = &.{ &.{read_a}, &.{} } };
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, one.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+    try testing.expectEqual(Stop.done, try agent.turn("read", &.{}));
+    // External change after read_file.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "external\n" });
+    var refusal = (try agent.staleWriteRefusal(write_a)).?;
+    defer refusal.deinit(alloc);
+    try testing.expect(refusal.is_error);
+    try testing.expect(std.mem.indexOf(u8, refusal.text, "changed on disk since you last read it") != null);
+    // Calling again after reads were cleared lets a fresh write proceed once re-read.
+    try testing.expect((try agent.staleWriteRefusal(write_a)) == null);
 }
 
 test "a call naming no offered tool is answered as invalid_call; two steps of only dropped calls end the turn" {

@@ -46,7 +46,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     const count = @min(parsed.value.count orelse default_lines, max_lines);
     if (offset == 0) return root.fail(alloc, "read_file: offset is 1-based", .{});
     const syntax: ?Syntax = if (parsed.value.outline) syntaxOf(path) orelse
-        return root.fail(alloc, "read_file: no outline for {s} (markdown and Python, Zig, JS/TS, Go, Rust, C-family, shell sources have one); use grep to find its definitions", .{path}) else null;
+        return root.fail(alloc, "read_file: no outline for {s} (markdown, HTML, and Python, Zig, JS/TS, Go, Rust, C-family, shell sources have one); use grep to find its definitions", .{path}) else null;
 
     const abs = workspace.resolve(alloc, path) catch |err| switch (err) {
         error.OutsideWorkspace => return root.fail(alloc, "read_file: {s} is outside the workspace and the temp directory, so it was not read; tell the user rather than working around it", .{path}),
@@ -154,13 +154,15 @@ fn rowSummary(alloc: std.mem.Allocator, out: *std.ArrayList(u8), offset: usize, 
     if (file_size) |size| try out.print(alloc, " · first {f} of {f} bytes only; use bash (head, wc, grep) for the rest", .{ values.grouped(max_bytes), values.grouped(size) });
 }
 
-/// What an outline lists: markdown headings, or one family's definitions.
-const Syntax = enum { markdown, python, zig, script, go, rust, c, shell };
+/// What an outline lists: markdown headings, HTML sections/scripts, or one
+/// family's definitions.
+const Syntax = enum { markdown, html, python, zig, script, go, rust, c, shell };
 
 fn syntaxOf(path: []const u8) ?Syntax {
     const table = [_]struct { ext: []const u8, syntax: Syntax }{
         .{ .ext = ".md", .syntax = .markdown },  .{ .ext = ".markdown", .syntax = .markdown },
-        .{ .ext = ".mdx", .syntax = .markdown }, .{ .ext = ".py", .syntax = .python },
+        .{ .ext = ".mdx", .syntax = .markdown }, .{ .ext = ".html", .syntax = .html },
+        .{ .ext = ".htm", .syntax = .html },     .{ .ext = ".py", .syntax = .python },
         .{ .ext = ".zig", .syntax = .zig },      .{ .ext = ".js", .syntax = .script },
         .{ .ext = ".mjs", .syntax = .script },   .{ .ext = ".cjs", .syntax = .script },
         .{ .ext = ".jsx", .syntax = .script },   .{ .ext = ".ts", .syntax = .script },
@@ -185,6 +187,7 @@ fn outline(alloc: std.mem.Allocator, body: []const u8, total: usize, syntax: Syn
     var entries: usize = 0;
     var shown: usize = 0;
     var fence: ?u8 = null;
+    var in_script = false;
     var number: usize = 0;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |raw| {
@@ -200,7 +203,8 @@ fn outline(alloc: std.mem.Allocator, body: []const u8, total: usize, syntax: Syn
             }
             if (fence != null) continue;
         }
-        if (!isEntry(syntax, text)) continue;
+        const matched = if (syntax == .html) htmlEntry(text, &in_script) else isEntry(syntax, text);
+        if (!matched) continue;
         entries += 1;
         if (shown == max_outline) continue;
         shown += 1;
@@ -231,6 +235,7 @@ fn isEntry(syntax: Syntax, line: []const u8) bool {
             const hashes = std.mem.indexOfNone(u8, lead, "#") orelse lead.len;
             break :blk hashes <= 6 and (hashes == lead.len or lead[hashes] == ' ');
         },
+        .html => false,
         .python => startsWithAny(lead, &.{ "def ", "async def ", "class " }),
         .zig => startsWithAny(lead, &.{ "fn ", "pub fn ", "export fn ", "inline fn ", "pub inline fn ", "test " }) or
             (startsWithAny(lead, &.{ "const ", "pub const " }) and zigContainer(lead)),
@@ -247,6 +252,37 @@ fn isEntry(syntax: Syntax, line: []const u8) bool {
 
 fn startsWithAny(text: []const u8, prefixes: []const []const u8) bool {
     for (prefixes) |prefix| if (std.mem.startsWith(u8, text, prefix)) return true;
+    return false;
+}
+
+/// HTML structural landmarks: `<style>`/`</style>`, `<script>`/`</script>`
+/// (always listed so stray or unclosed script tags stand out), plus JS
+/// definitions and banner comments while inside `<script>`.
+fn htmlEntry(line: []const u8, in_script: *bool) bool {
+    const lead = std.mem.trimStart(u8, line, " \t");
+    if (lead.len == 0) return false;
+    const opens_script = containsAsciiInsensitive(lead, "<script");
+    const closes_script = containsAsciiInsensitive(lead, "</script>");
+    const style_tag = containsAsciiInsensitive(lead, "<style") or containsAsciiInsensitive(lead, "</style>");
+    if (opens_script or closes_script) {
+        if (opens_script and !closes_script) in_script.* = true;
+        if (closes_script) in_script.* = false;
+        return true;
+    }
+    if (style_tag) return true;
+    if (in_script.*) {
+        if (isEntry(.script, line)) return true;
+        if (std.mem.startsWith(u8, lead, "// ====") or std.mem.startsWith(u8, lead, "// ----")) return true;
+    }
+    return false;
+}
+
+fn containsAsciiInsensitive(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
     return false;
 }
 
@@ -460,4 +496,10 @@ test "outline lists markdown headings outside fences and code definitions, with 
     defer none.deinit(alloc);
     try testing.expect(none.is_error);
     try testing.expect(std.mem.indexOf(u8, none.text, "use grep") != null);
+
+    try w.tmp.dir.writeFile(testing.io, .{ .sub_path = "app.html", .data = "<style>\nbody {}\n</style>\n<script>\n// ==== ENGINE ====\nfunction tick() {}\n</script>\nfunction strayOutsideScript() {}\n" });
+    var html = try run(w.ws, alloc, "{\"path\":\"app.html\",\"outline\":true}");
+    defer html.deinit(alloc);
+    try testing.expect(!html.is_error);
+    try testing.expectEqualStrings("1: <style>\n3: </style>\n4: <script>\n5: // ==== ENGINE ====\n6: function tick() {}\n7: </script>\n[outline: 6 definitions in 8 lines; read a part with offset and count]", html.text);
 }
