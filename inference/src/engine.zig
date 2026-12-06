@@ -1405,14 +1405,57 @@ pub const Hooks = struct {
 /// Prompt offsets at which `runLoop` stops feeding and calls `save(context,
 /// i)` with the session standing after `offsets[i]` prompt tokens, the
 /// penalty history holding exactly those. Offsets ascend inside
-/// `(0, tokens.len)`; refused with images (`InvalidSaves`). A saved segment
-/// is fed by `prefill` (`commitPrompt` when speculating), so the per-step
-/// hooks do not see its steps. A save cannot fail the run: it keeps what it can.
+/// `(0, tokens.len]`; an offset at `tokens.len` fires after the whole prompt
+/// prefills and before the first generated token is fed. Refused with images
+/// (`InvalidSaves`). A saved inner segment is fed by `prefill` (`commitPrompt`
+/// when speculating), so the per-step hooks do not see its steps. A save
+/// cannot fail the run: it keeps what it can.
 pub const Saves = struct {
     offsets: []const usize,
     context: *anyopaque,
     save: *const fn (*anyopaque, usize) void,
+
+    const Split = struct { inner: []const usize, end: ?usize };
+
+    /// Validates `offsets` against `prompt_len` and separates an optional
+    /// trailing save at `prompt_len` from inner segments that split prefill.
+    fn split(self: Saves, prompt_len: usize) error{InvalidSaves}!Split {
+        var prev: usize = 0;
+        for (self.offsets, 0..) |offset, i| {
+            if (offset <= prev or offset > prompt_len) return error.InvalidSaves;
+            if (offset == prompt_len) {
+                if (i + 1 != self.offsets.len) return error.InvalidSaves;
+                return .{ .inner = self.offsets[0..i], .end = i };
+            }
+            prev = offset;
+        }
+        return .{ .inner = self.offsets, .end = null };
+    }
 };
+
+test "Saves.split accepts ascending offsets in (0, prompt_len] and separates a prompt-end save" {
+    const noop = struct {
+        fn call(_: *anyopaque, _: usize) void {}
+    }.call;
+    var dummy: u8 = 0;
+    const end_only = try (Saves{ .offsets = &.{10}, .context = &dummy, .save = noop }).split(10);
+    try std.testing.expectEqual(@as(usize, 0), end_only.inner.len);
+    try std.testing.expectEqual(@as(?usize, 0), end_only.end);
+
+    const both = try (Saves{ .offsets = &.{ 4, 10 }, .context = &dummy, .save = noop }).split(10);
+    try std.testing.expectEqualSlices(usize, &.{4}, both.inner);
+    try std.testing.expectEqual(@as(?usize, 1), both.end);
+
+    const inner_only = try (Saves{ .offsets = &.{ 4, 7 }, .context = &dummy, .save = noop }).split(10);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 7 }, inner_only.inner);
+    try std.testing.expectEqual(@as(?usize, null), inner_only.end);
+
+    try std.testing.expectError(error.InvalidSaves, (Saves{ .offsets = &.{0}, .context = &dummy, .save = noop }).split(10));
+    try std.testing.expectError(error.InvalidSaves, (Saves{ .offsets = &.{11}, .context = &dummy, .save = noop }).split(10));
+    try std.testing.expectError(error.InvalidSaves, (Saves{ .offsets = &.{ 5, 5 }, .context = &dummy, .save = noop }).split(10));
+    try std.testing.expectError(error.InvalidSaves, (Saves{ .offsets = &.{ 10, 10 }, .context = &dummy, .save = noop }).split(10));
+    try std.testing.expectError(error.InvalidSaves, (Saves{ .offsets = &.{ 7, 4 }, .context = &dummy, .save = noop }).split(10));
+}
 
 fn forcedToken(hooks: ?Hooks) ?u32 {
     const h = hooks orelse return null;
@@ -1635,11 +1678,13 @@ pub fn runLoop(
     const spec: ?*SpeculativeScratch = if (can_speculate and images == null) &(eng.spec orelse return error.NoSpeculativeScratch) else null;
     // The saved segments first; the rest is the prompt the paths below feed.
     var tokens = prompt;
+    var end_save: ?usize = null;
     if (hooks) |h| if (h.saves) |saves| {
         if (images != null and saves.offsets.len != 0) return error.InvalidSaves;
+        const plan = try saves.split(prompt.len);
+        end_save = plan.end;
         var start: usize = 0;
-        for (saves.offsets, 0..) |offset, i| {
-            if (offset <= start or offset >= prompt.len) return error.InvalidSaves;
+        for (plan.inner, 0..) |offset, i| {
             const segment = prompt[start..offset];
             if (history) |hist| for (segment) |token| try hist.observe(token);
             const fed = if (spec != null) commitPrompt(eng, segment, null, observer) else eng.model.prefill(segment, null, null, null, null, null, observer);
@@ -1721,6 +1766,7 @@ pub fn runLoop(
         if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .prefill, .position = i + 1, .target = tokens.len });
     }
     timing.prefill = prefill_start.durationTo(std.Io.Clock.awake.now(io));
+    if (end_save) |i| if (hooks) |h| if (h.saves) |saves| saves.save(saves.context, i);
     if (hooks) |h| if (h.prefill) |call| try call(h.context, logits);
     var decode_start = std.Io.Clock.awake.now(io);
     var count: usize = 0;

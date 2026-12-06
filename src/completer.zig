@@ -958,14 +958,21 @@ pub const Completer = struct {
             const c = self.completer;
             const start = c.seen.items.len;
             const after = if (self.count > 0) self.bytes[self.count - 1] else start;
-            if (end <= after or end >= self.full.len) return;
+            if (end <= after or end > self.full.len) return;
+            // Only a prompt-end recurrent mark may sit at `full.len` (profiles
+            // with no generation prompt, or a turn resumed after tool results).
+            if (kind == .snapshot and end == self.full.len) return;
             if (kind == .snapshot and c.cache.exact(self.full[0..end]) != null) return;
-            const head = try c.eng.encode(self.full[start..end]);
-            defer c.alloc.free(head);
-            if (head.len == 0 or head.len >= tokens.len or !std.mem.eql(u32, head, tokens[0..head.len])) return;
-            if (kind == .snapshot and reused + head.len < min_save_tokens) return;
-            if (self.count > 0 and head.len <= self.offsets[self.count - 1]) return;
-            self.offsets[self.count] = head.len;
+            const head_len = if (end == self.full.len) tokens.len else blk: {
+                const head = try c.eng.encode(self.full[start..end]);
+                defer c.alloc.free(head);
+                if (head.len == 0 or head.len >= tokens.len or !std.mem.eql(u32, head, tokens[0..head.len])) return;
+                break :blk head.len;
+            };
+            if (head_len == 0) return;
+            if (kind == .snapshot and reused + head_len < min_save_tokens) return;
+            if (self.count > 0 and head_len <= self.offsets[self.count - 1]) return;
+            self.offsets[self.count] = head_len;
             self.bytes[self.count] = end;
             self.kinds[self.count] = kind;
             self.count += 1;
@@ -1256,4 +1263,19 @@ test "a step reserves its thinking cap and the answer, never more than the buffe
     c.reserve = .clamp;
     try testing.expectEqual(@as(usize, 1), c.reserveTokens());
     try testing.expectEqual(@as(usize, 13312), (Window{ .capacity = 16384, .reserve = 3072 }).ceiling());
+}
+
+test "Saving.add schedules a prompt-end recurrent mark at full.len while rejecting a full-prompt snapshot" {
+    var c: Completer = undefined;
+    c.seen = .empty;
+    var saving: Completer.Saving = .{ .completer = &c, .full = "prompt" };
+    const tokens = [_]u32{ 1, 2, 3 };
+    // A snapshot never sits at full.len; a mark does when the profile has no generation prompt.
+    try saving.add(saving.full.len, &tokens, 0, .snapshot);
+    try testing.expectEqual(@as(usize, 0), saving.count);
+    try saving.add(saving.full.len, &tokens, 0, .mark);
+    try testing.expectEqual(@as(usize, 1), saving.count);
+    try testing.expectEqual(@as(usize, tokens.len), saving.offsets[0]);
+    try testing.expectEqual(saving.full.len, saving.bytes[0]);
+    try testing.expectEqual(Completer.Saving.Kind.mark, saving.kinds[0]);
 }
