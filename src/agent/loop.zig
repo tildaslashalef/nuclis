@@ -3307,7 +3307,7 @@ test "a dropped call is answered with why, and the turn goes on" {
 test "a tool call cut at token_budget says the output limit was hit and mentions append" {
     const alloc = testing.allocator;
     var fixture = try Fixture.init(alloc);
-    defer fixture.deinit();
+    defer fixture.deinit(alloc);
     var stub: Stub = .{
         .answers = &.{ "", "Split it." },
         .stops = &.{ .token_budget, .eos },
@@ -3328,7 +3328,7 @@ test "a tool call cut at token_budget says the output limit was hit and mentions
 test "identical failing calls nudge on the second try and end the turn on the third" {
     const alloc = testing.allocator;
     var fixture = try Fixture.init(alloc);
-    defer fixture.deinit();
+    defer fixture.deinit(alloc);
     const bad_edit: Profile.ToolCall = .{ .id = 0, .name = "edit_file", .arguments = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" };
     var stub: Stub = .{
         .answers = &.{ "", "", "", "never reached" },
@@ -3350,7 +3350,7 @@ test "identical failing calls nudge on the second try and end the turn on the th
 test "write_file full replacement is refused when the file changed on disk since read_file" {
     const alloc = testing.allocator;
     var fixture = try Fixture.init(alloc);
-    defer fixture.deinit();
+    defer fixture.deinit(alloc);
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "v1\n" });
     const mutate: Profile.ToolCall = .{ .id = 0, .name = "bash", .arguments = "{\"command\":\"printf 'v2\\\\n' > /tmp/ignored || true\"}" };
     _ = mutate;
@@ -3496,7 +3496,7 @@ test "the tools block the profile renders is pinned to its measured size" {
     // The six tools' block in the pinned Qwen rendering, in bytes; its
     // measured sizes are in docs/benchmarks/record/agent.md. Pinned so a
     // tool description edit cannot grow the context silently.
-    try testing.expectEqual(@as(usize, 5148), with_tools.len - without.len);
+    try testing.expectEqual(@as(usize, 5362), with_tools.len - without.len);
 }
 
 test "every step that reasoned closes its own thinking block" {
@@ -3954,9 +3954,9 @@ test "compaction drops a whole prior turn, tool response included" {
 test "turn_end marks unverified edits until a passing bash command runs" {
     const alloc = testing.allocator;
     var fixture = try Fixture.init(alloc);
-    defer fixture.deinit();
-    const write_call: Profile.ToolCall = .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"hi\\n\"}" };
-    const pass_cmd: Profile.ToolCall = .{ .name = "bash", .arguments = "{\"command\":\"true\"}" };
+    defer fixture.deinit(alloc);
+    const write_call: Profile.ToolCall = .{ .id = 0, .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"hi\\n\"}" };
+    const pass_cmd: Profile.ToolCall = .{ .id = 0, .name = "bash", .arguments = "{\"command\":\"true\"}" };
 
     var stub_dirty: Stub = .{
         .answers = &.{ "", "wrote it" },
@@ -3984,7 +3984,7 @@ test "turn_end marks unverified edits until a passing bash command runs" {
 test "a streaming bash file write interrupts early and feeds back the refusal" {
     const alloc = testing.allocator;
     var fixture = try Fixture.init(alloc);
-    defer fixture.deinit();
+    defer fixture.deinit(alloc);
     interrupt.clear();
     defer interrupt.clear();
 

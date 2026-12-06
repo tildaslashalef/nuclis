@@ -18,8 +18,8 @@ const ignore = @import("ignore.zig");
 
 pub const tool: root.Tool = .{
     .name = "grep",
-    .description = "Search workspace files for a literal string (`pattern`) or up to 8 literal strings (`patterns`, any match). Case-sensitive by default; set `ignore_case: true` for ASCII case-insensitive matching. `path` narrows it to a directory, a file, or a glob (`src/**/*.py`); `context` adds up to 5 lines around each match. Output is grouped by file: the path, then `line: text` (context `line- text`); at most 50 matches, the total stated. Files .gitignore excludes are skipped.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Literal text, not a regular expression. Supply either pattern or patterns.\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Up to 8 literal strings; a line matches if it contains any of them. Supply either pattern or patterns.\"},\"path\":{\"type\":\"string\",\"description\":\"A directory, a file, or a glob to search in; the whole workspace when absent.\"},\"context\":{\"type\":\"integer\",\"description\":\"Lines around each match, up to 5.\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Match ASCII letters regardless of case.\"}}}",
+    .description = "Search workspace files for a literal string (`pattern`) or up to 8 (`patterns`, any match); `ignore_case` ignores ASCII case. `path` narrows to a directory, file, or glob (`src/**/*.py`); `context` adds up to 5 lines. Grouped by file (`line: text`, context `line- text`); at most 50 matches. Skips .gitignore.",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Literal text, not a regex.\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Up to 8 literal strings (any match).\"},\"path\":{\"type\":\"string\",\"description\":\"Directory, file, or glob; whole workspace when absent.\"},\"context\":{\"type\":\"integer\",\"description\":\"Lines around each match, up to 5.\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive ASCII match.\"}}}",
     .label = "Searching",
     .display = "Grep",
     .subject = "pattern",
@@ -516,7 +516,7 @@ test "grep supports ignore_case and multi-literal patterns" {
     var multi = try run(fixture.ws, alloc, "{\"patterns\":[\"resetLevel\",\"fireShot\"]}");
     defer multi.deinit(alloc);
     try testing.expect(!multi.is_error);
-    try testing.expectEqualStrings("game.js\n1: function resetLevel() {}\n3: function fireShot() {}", multi.text);
+    try testing.expectEqualStrings("game.js\n1: function resetLevel() {}\n--\n3: function fireShot() {}", multi.text);
 
     // Passing both pattern and patterns, or more than max_patterns, is a typed error.
     var both = try run(fixture.ws, alloc, "{\"pattern\":\"a\",\"patterns\":[\"b\"]}");

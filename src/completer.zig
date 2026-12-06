@@ -1315,7 +1315,7 @@ test "an Inkling 2 call with unsorted argument keys misses increment but matches
         .{ .role = .user, .content = "read it" },
     }, &tools, .medium, .{});
     defer alloc.free(prompt1);
-    const mark_bytes = Profile.inkling2.promptEnd(prompt1);
+    const mark_bytes = Profile.Profile.inkling2.promptEnd(prompt1);
     try testing.expectEqual(prompt1.len, mark_bytes);
 
     // Model emitted keys in unsorted order (`path` before `count`).

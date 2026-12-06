@@ -369,9 +369,9 @@ fn parseToolStrict(alloc: std.mem.Allocator, text: []const u8, repaired: bool) s
 }
 
 /// Deterministic repair for minor JSON slips: escapes raw `\n`/`\r`/`\t` inside
-/// string literals, strips trailing commas before `}` or `]`, and closes a
-/// single missing outer `}` when quotes and arrays are balanced. Returns null
-/// when nothing changed or the body is genuinely truncated (unclosed string).
+/// string literals and strips trailing commas before `}` or `]`. Refuses
+/// unbalanced braces/brackets or unclosed strings so genuinely truncated calls
+/// are never fabricated into partial arguments.
 fn repairJson(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?[]u8 {
     if (text.len == 0 or text[0] != '{') return null;
     var out: std.ArrayList(u8) = .empty;
@@ -448,18 +448,7 @@ fn repairJson(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Erro
             else => try out.append(alloc, byte),
         }
     }
-    if (in_string or brackets != 0) {
-        out.deinit(alloc);
-        return null;
-    }
-    if (braces == 1) {
-        try out.append(alloc, '}');
-        changed = true;
-    } else if (braces != 0) {
-        out.deinit(alloc);
-        return null;
-    }
-    if (!changed) {
+    if (in_string or braces != 0 or brackets != 0 or !changed) {
         out.deinit(alloc);
         return null;
     }
@@ -470,6 +459,10 @@ fn repairJson(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Erro
 /// it was written before the cut and locates the first JSON syntax error.
 pub fn diagnoseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!profiles.stream.Diagnosis {
     const name = extractName(body);
+    const trimmed = std.mem.trimStart(u8, body, " \t\r\n");
+    if (name.len == 0 and (trimmed.len == 0 or trimmed[0] != '{')) {
+        return .{ .reason = .no_name, .at = 0, .name = "" };
+    }
     var scanner = std.json.Scanner.initCompleteInput(alloc, body);
     defer scanner.deinit();
     while (true) {
@@ -477,7 +470,7 @@ pub fn diagnoseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocato
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 const at = @min(scanner.cursor, body.len);
-                return .{ .reason = if (name.len == 0 and at == 0) .no_name else .malformed, .at = at, .name = name };
+                return .{ .reason = .malformed, .at = at, .name = name };
             },
         };
         if (tok == .end_of_document) break;
@@ -871,10 +864,10 @@ test "diagnoseTool extracts the tool name from a truncated JSON call body" {
     try std.testing.expectEqual(@import("../events.zig").CutReason.no_name, no_name.reason);
 }
 
-test "parseTool repairs minor JSON slips and marks repaired while refusing truncated strings" {
+test "parseTool repairs minor JSON slips and marks repaired while refusing truncated bodies" {
     const alloc = std.testing.allocator;
-    // Trailing comma + raw newline inside string + one missing closing brace.
-    const raw = "{\"name\":\"write_file\",\"args\":{\"path\":\"a.txt\",\"content\":\"line1\nline2\",}";
+    // Trailing comma + raw newline inside string.
+    const raw = "{\"name\":\"write_file\",\"args\":{\"path\":\"a.txt\",\"content\":\"line1\nline2\",}}";
     const call = (try parseTool(alloc, raw)).?;
     defer {
         alloc.free(call.name);
@@ -884,8 +877,9 @@ test "parseTool repairs minor JSON slips and marks repaired while refusing trunc
     try std.testing.expectEqualStrings("write_file", call.name);
     try std.testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"line1\\nline2\"}", call.arguments);
 
-    // Genuinely truncated string is never repaired.
+    // Genuinely truncated strings or missing closing braces are never fabricated.
     try std.testing.expect(try parseTool(alloc, "{\"name\":\"write_file\",\"args\":{\"content\":\"cut off") == null);
+    try std.testing.expect(try parseTool(alloc, "{\"name\":\"write_file\",\"args\":{\"path\":\"a.txt\"}") == null);
     // Clean JSON stays unrepaired.
     const clean = (try parseTool(alloc, "{\"name\":\"bash\",\"args\":{\"command\":\"ls\"}}")).?;
     defer {

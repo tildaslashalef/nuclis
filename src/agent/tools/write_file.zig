@@ -160,27 +160,26 @@ const seam_max_lines: usize = 3;
 const seam_max_bytes: usize = 120;
 
 fn resultText(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const u8, target: root.ResolvedTarget, content: []const u8, mode: Mode, lines: usize, added: usize) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    const w = &out.writer;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
     const plural = if (added == 1) "" else "s";
     switch (mode) {
         .create => if (target.missing_parents.len != 0)
-            try w.print("created {s} ({d} line{s}; created director{s} {s}/)", .{ display, lines, plural, if (std.mem.indexOfScalar(u8, target.missing_parents, '/') == null) "y" else "ies", createdPath(workspace, target) })
+            try out.print(alloc, "created {s} ({d} line{s}; created director{s} {s}/)", .{ display, lines, plural, if (std.mem.indexOfScalar(u8, target.missing_parents, '/') == null) "y" else "ies", createdPath(workspace, target) })
         else
-            try w.print("created {s} ({d} line{s})", .{ display, lines, plural }),
-        .replace => try w.print("replaced {s} ({d} line{s})", .{ display, lines, plural }),
-        .append => try w.print("appended {d} line{s} to {s} ({d} line{s} now)", .{ added, plural, display, lines, if (lines == 1) "" else "s" }),
+            try out.print(alloc, "created {s} ({d} line{s})", .{ display, lines, plural }),
+        .replace => try out.print(alloc, "replaced {s} ({d} line{s})", .{ display, lines, plural }),
+        .append => try out.print(alloc, "appended {d} line{s} to {s} ({d} line{s} now)", .{ added, plural, display, lines, if (lines == 1) "" else "s" }),
     }
     if (mode == .append or (mode == .create and lines >= seam_create_lines)) {
-        try appendTailSeam(w, content);
+        try appendTailSeam(alloc, &out, content);
     }
-    return try out.toOwnedSlice();
+    return try out.toOwnedSlice(alloc);
 }
 
 /// Appends the last `seam_max_lines` non-empty lines with 1-based line numbers
 /// so follow-up appends/edits see the exact closing seam of the file.
-fn appendTailSeam(w: *std.Io.Writer, content: []const u8) std.Io.Writer.Error!void {
+fn appendTailSeam(alloc: std.mem.Allocator, out: *std.ArrayList(u8), content: []const u8) std.mem.Allocator.Error!void {
     if (content.len == 0) return;
     const body = if (content[content.len - 1] == '\n') content[0 .. content.len - 1] else content;
     var ring_num: [seam_max_lines]usize = undefined;
@@ -206,13 +205,13 @@ fn appendTailSeam(w: *std.Io.Writer, content: []const u8) std.Io.Writer.Error!vo
         }
     }
     if (count == 0) return;
-    try w.writeAll("\nends at:\n");
+    try out.appendSlice(alloc, "\nends at:\n");
     for (0..count) |i| {
         var kept = ring_text[i][0..@min(ring_text[i].len, seam_max_bytes)];
         while (kept.len > 0 and !std.unicode.utf8ValidateSlice(kept)) kept = kept[0 .. kept.len - 1];
-        try w.print("  {d}: {s}", .{ ring_num[i], kept });
-        if (kept.len < ring_text[i].len) try w.writeAll("…");
-        if (i + 1 < count) try w.writeByte('\n');
+        try out.print(alloc, "  {d}: {s}", .{ ring_num[i], kept });
+        if (kept.len < ring_text[i].len) try out.appendSlice(alloc, "…");
+        if (i + 1 < count) try out.append(alloc, '\n');
     }
 }
 

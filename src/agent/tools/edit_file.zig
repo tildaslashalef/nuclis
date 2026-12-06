@@ -183,7 +183,7 @@ fn resultText(alloc: Allocator, path: []const u8, applied: []const Applied) Allo
         if (one.tier != .exact)
             try out.print(alloc, " (matched {s}{s})", .{ one.tier.phrase(), if (one.stripped_numbers) " after stripping line numbers" else "" })
         else if (one.stripped_numbers)
-            try out.writeAll(" (matched after stripping line numbers)");
+            try out.appendSlice(alloc, " (matched after stripping line numbers)");
     } else {
         try out.print(alloc, "edited {s}: {d} replacements:", .{ path, applied.len });
         for (applied, 1..) |one, i| {
@@ -192,7 +192,7 @@ fn resultText(alloc: Allocator, path: []const u8, applied: []const Applied) Allo
             if (one.tier != .exact)
                 try out.print(alloc, " (matched {s}{s})", .{ one.tier.phrase(), if (one.stripped_numbers) " after stripping line numbers" else "" })
             else if (one.stripped_numbers)
-                try out.writeAll(" (matched after stripping line numbers)");
+                try out.appendSlice(alloc, " (matched after stripping line numbers)");
         }
     }
     return out.toOwnedSlice(alloc);

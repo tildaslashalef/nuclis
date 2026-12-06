@@ -14,7 +14,7 @@ const values = @import("../../ui/values.zig");
 pub const tool: root.Tool = .{
     .name = "read_file",
     .description = "Read a UTF-8 text file in the workspace a page at a time: `offset` is a 1-based line, `count` the number of lines (default 120, at most 2000); a partial page ends with its range and where to continue. `outline: true` instead lists a markdown file's headings or a source file's definitions with their line numbers.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file, relative to the workspace.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\"},\"count\":{\"type\":\"integer\",\"description\":\"Lines to read (default 120, at most 2000).\"},\"outline\":{\"type\":\"boolean\",\"description\":\"List the headings or definitions with their line numbers instead.\"},\"line_numbers\":{\"type\":\"boolean\",\"description\":\"Prefix each line with its 1-based line number (N| text).\"}},\"required\":[\"path\"]}",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file, relative to the workspace.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\"},\"count\":{\"type\":\"integer\",\"description\":\"Lines to read (default 120, at most 2000).\"},\"outline\":{\"type\":\"boolean\",\"description\":\"List the headings or definitions with their line numbers instead.\"},\"line_numbers\":{\"type\":\"boolean\",\"description\":\"Prefix lines with 1-based numbers (N| text).\"}},\"required\":[\"path\"]}",
     .label = "Reading",
     .display = "Read",
     .subject = "path",
@@ -198,7 +198,7 @@ pub fn summaryForHandoff(alloc: std.mem.Allocator, workspace: root.Workspace, pa
     defer file.close(workspace.io);
     const stat = file.stat(workspace.io) catch return null;
     if (stat.kind == .directory) return null;
-    const size: usize = @intCast(stat.size);
+    const size: usize = @intCast(stat.size); // checked: a file's size; `usize` is 64 bits on every target
     const byte_truncated = size > max_bytes;
     const bytes = try alloc.alloc(u8, @min(size, max_bytes));
     defer alloc.free(bytes);
@@ -229,7 +229,7 @@ pub fn summaryForHandoff(alloc: std.mem.Allocator, workspace: root.Workspace, pa
             if (syntax == .markdown) {
                 const lead = std.mem.trimStart(u8, text, " ");
                 if (std.mem.startsWith(u8, lead, "```") or std.mem.startsWith(u8, lead, "~~~")) {
-                    if (fence == null) fence = lead[0] else if (fence.? == lead[0]) fence = null;
+                    if (fence == null) fence = lead[0] else if (fence.? == lead[0]) fence = null; // checked: checked non-null in the same line
                     continue;
                 }
                 if (fence != null) continue;
