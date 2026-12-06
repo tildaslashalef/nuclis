@@ -59,6 +59,9 @@ pub const TurnStats = struct {
     turns_dropped: usize = 0,
     /// Model steps the turn took (its continuation's, after a budget stop).
     steps: usize = 0,
+    /// True when the turn mutated files and ran no passing command after the
+    /// last mutation.
+    unverified_edits: bool = false,
 
     /// The dim row under an answer that rests on partial reads, written into
     /// `buf`; null when nothing was cut, elided, or dropped.

@@ -351,6 +351,9 @@ pub const Agent = struct {
     /// The last completed step's stop, so a turn that ended because its
     /// step ran out of output budget says so.
     last_stop: inference.engine.StopReason = .eos,
+    /// True after a successful file mutation until a passing `bash` command
+    /// runs in the same turn.
+    dirty_since_check: bool = false,
 
     /// Reusable `Profile.Message` scratch for one step.
     messages: std.ArrayList(Profile.Message) = .empty,
@@ -676,6 +679,7 @@ pub const Agent = struct {
         self.agg_replay_prefilled = 0;
         self.turn_clipped = 0;
         self.turn_cuts = .{};
+        self.dirty_since_check = false;
 
         self.turn_budget = self.budget;
         self.run_from = 0;
@@ -1347,11 +1351,15 @@ pub const Agent = struct {
             var joined: ?[]u8 = null;
             defer if (joined) |bytes| self.alloc.free(bytes);
             if (result.change) |*change| {
+                self.dirty_since_check = true;
                 try self.events.send(self.events.context, .{ .diff = .{ .path = change.path, .rows = change.diff.rows } });
                 if (change.echo) {
                     joined = try self.alloc.print("{s}\n{s}", .{ result.text, change.diff.unified });
                     model_text = joined.?;
                 }
+            }
+            if (!result.is_error and std.mem.eql(u8, call.name, "bash") and result.exit_code == 0) {
+                self.dirty_since_check = false;
             }
 
             // The tool's own bounds are host ceilings; this cut is the one
@@ -1998,6 +2006,7 @@ pub const Agent = struct {
                     .results_elided = self.turn_cuts.results,
                     .turns_dropped = self.turn_cuts.turns,
                     .steps = self.steps_done - self.run_from,
+                    .unverified_edits = self.dirty_since_check,
                 },
             },
         });
@@ -3843,4 +3852,34 @@ test "compaction drops a whole prior turn, tool response included" {
     try testing.expectEqualStrings("second", agent.history.items[1].content);
     // The drop is in the session file, not only on the screen.
     try testing.expectEqual(@as(usize, 1), capture.compactions);
+}
+
+test "turn_end marks unverified edits until a passing bash command runs" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit();
+    const write_call: Profile.ToolCall = .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"hi\\n\"}" };
+    const pass_cmd: Profile.ToolCall = .{ .name = "bash", .arguments = "{\"command\":\"true\"}" };
+
+    var stub_dirty: Stub = .{
+        .answers = &.{ "", "wrote it" },
+        .calls = &.{&.{write_call}},
+    };
+    var cap_dirty = Capture.init(alloc);
+    defer cap_dirty.deinit();
+    var agent_dirty = try Agent.init(alloc, testing.io, fixture.ws, stub_dirty.model(), cap_dirty.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent_dirty.deinit();
+    try testing.expectEqual(Stop.done, try agent_dirty.turn("write", &.{}));
+    try testing.expect(cap_dirty.last_turn_stats.unverified_edits);
+
+    var stub_checked: Stub = .{
+        .answers = &.{ "", "", "checked" },
+        .calls = &.{ &.{write_call}, &.{pass_cmd} },
+    };
+    var cap_checked = Capture.init(alloc);
+    defer cap_checked.deinit();
+    var agent_checked = try Agent.init(alloc, testing.io, fixture.ws, stub_checked.model(), cap_checked.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent_checked.deinit();
+    try testing.expectEqual(Stop.done, try agent_checked.turn("write and check", &.{}));
+    try testing.expect(!cap_checked.last_turn_stats.unverified_edits);
 }

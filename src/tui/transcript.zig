@@ -457,6 +457,7 @@ pub const Transcript = struct {
                 try view.safe(w, std.fs.path.basename(p));
             }
             if (count > shown) try w.print(" (+{d})", .{count - shown});
+            if (stats.unverified_edits) try w.writeAll(" · not checked");
         }
         const full = try std.mem.concat(self.alloc, u8, &.{ head.written(), times.written(), out.written() });
         errdefer self.alloc.free(full);
@@ -2071,4 +2072,13 @@ test "a turn of several steps ends with what it took and the files it changed" {
     try one.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 1, .wall_seconds = 3 } } });
     const quiet = try texts(a, try one.takeClosed(a, options));
     try testing.expect(std.mem.indexOf(u8, quiet, "steps") == null);
+
+    // Unverified edits are called out beside the changed-files list.
+    var unchecked = transcript();
+    defer unchecked.deinit();
+    try unchecked.apply(.{ .user = "edit it" });
+    try unchecked.apply(.{ .diff = .{ .path = "src/app.js", .rows = &rows } });
+    try unchecked.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 2, .wall_seconds = 5, .unverified_edits = true } } });
+    const unchecked_text = try texts(a, try unchecked.takeClosed(a, options));
+    try testing.expect(std.mem.indexOf(u8, unchecked_text, "1 file changed: app.js · not checked") != null);
 }
