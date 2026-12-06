@@ -1058,12 +1058,38 @@ pub const Agent = struct {
         }
         const request = if (self.in_turn) self.request else "";
         const touched = try self.alloc.alloc(handoff_mod.Touched, self.touched.items.len);
-        defer self.alloc.free(touched);
-        for (self.touched.items, touched) |t, *out| out.* = .{ .path = t.path, .summary = t.summary };
+        @memset(touched, .{ .path = "", .summary = "" });
+        defer {
+            for (touched) |t| if (t.on_disk.len > 0) self.alloc.free(t.on_disk);
+            self.alloc.free(touched);
+        }
+        var disk_budget: usize = handoff_mod.max_disk_bytes;
+        for (self.touched.items, touched) |t, *out| {
+            var on_disk: []const u8 = "";
+            if (disk_budget > 0) {
+                if (try tools.read_file.summaryForHandoff(self.alloc, self.workspace, t.path, 12)) |info| {
+                    if (info.len <= disk_budget) {
+                        on_disk = info;
+                        disk_budget -= info.len;
+                    } else {
+                        self.alloc.free(info);
+                    }
+                }
+            }
+            out.* = .{ .path = t.path, .summary = t.summary, .on_disk = on_disk };
+        }
+        const git_status = try tools.bash.gitStatusShort(self.alloc, self.workspace);
+        defer if (git_status) |gs| self.alloc.free(gs);
         const asks = try self.alloc.alloc([]const u8, self.asks.items.len);
         defer self.alloc.free(asks);
         for (self.asks.items, asks) |a, *out| out.* = a;
-        const text = try handoff_mod.write(self.alloc, .{ .asks = asks, .agreed = self.agreed, .touched = touched, .failing = self.failing }, summary, request);
+        const text = try handoff_mod.write(self.alloc, .{
+            .asks = asks,
+            .agreed = self.agreed,
+            .touched = touched,
+            .git_status = git_status orelse "",
+            .failing = self.failing,
+        }, summary, request);
         defer self.alloc.free(text);
 
         self.clearHistory();

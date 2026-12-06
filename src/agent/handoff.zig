@@ -30,6 +30,11 @@ const first_asks = 4;
 pub const agreed_bytes = 4096;
 /// Files the ledger lists, most recent last.
 pub const max_touched = 64;
+/// Total bytes of on-disk file summaries (line counts and compact outlines)
+/// attached to `touched` entries in the hand-off ledger.
+pub const max_disk_bytes = 2048;
+/// Maximum bytes of `git status --short` kept in the hand-off ledger.
+pub const max_git_status_bytes = 1024;
 /// Lines of the last failing command's output the ledger keeps.
 pub const failing_lines = 40;
 /// The condensed conversation's bound in tokens; the window may lower it.
@@ -47,14 +52,16 @@ pub const stub_min_bytes = 512;
 /// What a shortened argument says, so a later pass knows it is done.
 pub const stub_marker = "[shortened to fit the context: ";
 
-/// A file the session wrote or edited, and the last result's summary line.
-pub const Touched = struct { path: []const u8, summary: []const u8 };
+/// A file the session wrote or edited, the last result's summary line, and
+/// optionally its current on-disk line count and compact outline.
+pub const Touched = struct { path: []const u8, summary: []const u8, on_disk: []const u8 = "" };
 
 /// What the host observed, for `write`. Borrowed.
 pub const Ledger = struct {
     asks: []const []const u8 = &.{},
     agreed: []const u8 = "",
     touched: []const Touched = &.{},
+    git_status: []const u8 = "",
     failing: []const u8 = "",
 };
 
@@ -140,7 +147,21 @@ pub fn write(alloc: Allocator, ledger: Ledger, summary: []const u8, request: []c
     }
     if (ledger.touched.len > 0) {
         try w.writeAll("\n## Files written or edited\n");
-        for (ledger.touched) |t| try w.print("- {s}: {s}\n", .{ t.path, t.summary });
+        for (ledger.touched) |t| {
+            if (t.on_disk.len > 0) {
+                if (std.mem.indexOfScalar(u8, t.on_disk, '\n')) |nl| {
+                    try w.print("- {s}: {s} (on disk: {s})\n{s}\n", .{ t.path, t.summary, t.on_disk[0..nl], t.on_disk[nl + 1 ..] });
+                } else {
+                    try w.print("- {s}: {s} (on disk: {s})\n", .{ t.path, t.summary, t.on_disk });
+                }
+            } else {
+                try w.print("- {s}: {s}\n", .{ t.path, t.summary });
+            }
+        }
+    }
+    if (ledger.git_status.len > 0) {
+        const kept = cut(ledger.git_status, max_git_status_bytes);
+        try w.print("\n## Workspace git status\n```\n{s}\n```\n", .{std.mem.trimEnd(u8, kept, "\r\n")});
     }
     if (ledger.failing.len > 0) try w.print("\n## The last command that failed (its end)\n```\n{s}\n```\n", .{ledger.failing});
     try w.print("\n## Summary\n{s}\n", .{std.mem.trim(u8, summary, " \t\r\n")});
@@ -208,4 +229,20 @@ test "asks keep the first few and the latest; cuts land on a code point" {
     try testing.expectEqualStrings("18", asks.items[max_asks - 1]);
     try testing.expectEqualStrings("a", cut("aé", 2));
     try testing.expectEqualStrings("c\nd", tailLines("a\nb\nc\nd\n", 2));
+}
+
+test "the hand-off ledger renders on-disk summaries and git status when present" {
+    const alloc = testing.allocator;
+    const text = try write(alloc, .{
+        .asks = &.{"build a game"},
+        .touched = &.{
+            .{ .path = "index.html", .summary = "Appended 120 lines", .on_disk = "340 lines\n  L12: <script>\n  L40: function resetLevel()" },
+            .{ .path = "notes.txt", .summary = "Wrote 5 lines", .on_disk = "5 lines" },
+        },
+        .git_status = " M index.html\n?? notes.txt\n",
+    }, "Done so far.", "");
+    defer alloc.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "- index.html: Appended 120 lines (on disk: 340 lines)\n  L12: <script>\n  L40: function resetLevel()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "- notes.txt: Wrote 5 lines (on disk: 5 lines)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "## Workspace git status\n```\n M index.html\n?? notes.txt\n```\n") != null);
 }

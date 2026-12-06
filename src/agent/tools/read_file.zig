@@ -179,6 +179,72 @@ fn syntaxOf(path: []const u8) ?Syntax {
     return null;
 }
 
+/// Disk summary of one workspace file for the hand-off ledger: its current
+/// line count and, when its extension has an outline grammar, up to
+/// `max_entries` compact outline lines. Null if the file is missing, outside
+/// the workspace, not UTF-8 text, or unreadable. Caller owns the result.
+pub fn summaryForHandoff(alloc: std.mem.Allocator, workspace: root.Workspace, path: []const u8, max_entries: usize) std.mem.Allocator.Error!?[]u8 {
+    const abs = workspace.resolve(alloc, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer alloc.free(abs);
+    const file = workspace.dir.openFile(workspace.io, abs, .{}) catch return null;
+    defer file.close(workspace.io);
+    const stat = file.stat(workspace.io) catch return null;
+    if (stat.kind == .directory) return null;
+    const size: usize = @intCast(stat.size);
+    const byte_truncated = size > max_bytes;
+    const bytes = try alloc.alloc(u8, @min(size, max_bytes));
+    defer alloc.free(bytes);
+    var buffer: [8 * 1024]u8 = undefined;
+    var reader = file.reader(workspace.io, &buffer);
+    const read_len = reader.interface.readSliceShort(bytes) catch return null;
+    var content = bytes[0..read_len];
+    if (byte_truncated) content = if (std.mem.lastIndexOfScalar(u8, content, '\n')) |nl| content[0..nl] else scalarPrefix(content);
+    if (!std.unicode.utf8ValidateSlice(content)) return null;
+    if (std.mem.indexOfScalar(u8, content[0..@min(content.len, 8000)], 0) != null) return null;
+
+    const body = if (content.len > 0 and content[content.len - 1] == '\n') content[0 .. content.len - 1] else content;
+    const total = if (content.len == 0) 0 else std.mem.count(u8, body, "\n") + 1;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.print(alloc, "{d}{s} line{s}", .{ total, if (byte_truncated) "+" else "", if (total == 1) "" else "s" });
+
+    if (max_entries > 0) if (syntaxOf(path)) |syntax| {
+        var shown: usize = 0;
+        var fence: ?u8 = null;
+        var in_script = false;
+        var number: usize = 0;
+        var it = std.mem.splitScalar(u8, body, '\n');
+        while (it.next()) |raw| {
+            number += 1;
+            if (body.len == 0) break;
+            const text = std.mem.trimEnd(u8, raw, " \t\r");
+            if (syntax == .markdown) {
+                const lead = std.mem.trimStart(u8, text, " ");
+                if (std.mem.startsWith(u8, lead, "```") or std.mem.startsWith(u8, lead, "~~~")) {
+                    if (fence == null) fence = lead[0] else if (fence.? == lead[0]) fence = null;
+                    continue;
+                }
+                if (fence != null) continue;
+            }
+            const matched = if (syntax == .html) htmlEntry(text, &in_script) else isEntry(syntax, text);
+            if (!matched) continue;
+            if (shown == max_entries) {
+                try out.appendSlice(alloc, "\n  ...");
+                break;
+            }
+            shown += 1;
+            const trimmed = std.mem.trimStart(u8, text, " \t");
+            var kept = trimmed[0..@min(trimmed.len, 80)];
+            while (!std.unicode.utf8ValidateSlice(kept)) kept = kept[0 .. kept.len - 1];
+            try out.print(alloc, "\n  L{d}: {s}", .{ number, kept });
+        }
+    };
+    return try out.toOwnedSlice(alloc);
+}
+
 /// The outline as `line: text`, each entry's own indentation kept so nesting
 /// shows, followed by a note of what it covers. Not a line-addressed read.
 fn outline(alloc: std.mem.Allocator, body: []const u8, total: usize, syntax: Syntax, file_size: ?usize) std.mem.Allocator.Error!root.Result {

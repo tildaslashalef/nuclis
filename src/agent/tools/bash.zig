@@ -440,6 +440,22 @@ fn somethingToLose(alloc: std.mem.Allocator, workspace: root.Workspace, env: *co
     return std.mem.trim(u8, result.stdout, " \t\r\n").len > 0;
 }
 
+/// Compact `git status --short` output for the hand-off ledger when the
+/// workspace root is a git repository, or null if not a repository, clean,
+/// or git fails. Caller owns the returned slice.
+pub fn gitStatusShort(alloc: std.mem.Allocator, workspace: root.Workspace) std.mem.Allocator.Error!?[]u8 {
+    _ = workspace.dir.statFile(workspace.io, ".git", .{}) catch return null;
+    var env = try childEnv(alloc, workspace);
+    defer env.deinit();
+    const result = gitProbe(alloc, workspace, &env, &.{ "git", "status", "--short" }) catch return null;
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return null;
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return try alloc.dupe(u8, trimmed);
+}
+
 /// One bounded git question in the workspace (`git_probe_max`,
 /// `git_probe_timeout_ms`); the caller frees both outputs.
 fn gitProbe(alloc: std.mem.Allocator, workspace: root.Workspace, env: *const std.process.Environ.Map, argv: []const []const u8) std.process.RunError!std.process.RunResult {
