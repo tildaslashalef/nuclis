@@ -1,0 +1,47 @@
+{
+  "module": "Qwen4MoeTextAttention",
+  "block": 3,
+  "dtype": "f32",
+  "data_file": "sparse-attn.f32",
+  "data_sha256": "a229c3efdc9311ff387d8dd35d00acfca07e1dcbaa576602d651b2f14d9dd5a7",
+  "input_spec": {
+    "generator": "splitmix64_dyadic_f32",
+    "seed": 89435266744325,
+    "shape": [
+      3000,
+      2048
+    ],
+    "sha256": "7c1982d896fc76938a9100c6ae5c7ecfe71ab31f10d8d18b65ba9cb8e3006f34"
+  },
+  "probe_positions": [
+    500,
+    2100,
+    2600,
+    2602,
+    2999
+  ],
+  "pos_500_full_forward_max_abs_diff": 0.0,
+  "pos_500_dense_causal_max_abs_diff": 2.1457672119140625e-06,
+  "tensors": {
+    "attn_out": {
+      "offset_bytes": 0,
+      "bytes": 40960,
+      "shape": [
+        5,
+        2048
+      ],
+      "elements": 10240,
+      "sha256": "6ba54019ae85f988c86d97276854910019c44a795247481f371abb0ff07989ba"
+    },
+    "attn_out_dense_500": {
+      "offset_bytes": 40960,
+      "bytes": 8192,
+      "shape": [
+        1,
+        2048
+      ],
+      "elements": 2048,
+      "sha256": "658c34950f333da071e56a70bcee252f35b8909c84e954b5a3fbddb9a00fc547"
+    }
+  }
+}

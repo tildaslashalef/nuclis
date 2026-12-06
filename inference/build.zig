@@ -44,6 +44,15 @@ pub fn build(b: *std.Build) void {
     });
     configure(b, bench_mod, metal, .{ .bench_kernels = true, .max_context = max_context });
 
+    const tensor_dump_root = b.createModule(.{
+        .root_source_file = b.path("tensor-dump.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "inference", .module = mod }},
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tensor_dump_root })).step);
+    b.installArtifact(b.addExecutable(.{ .name = "tensor-dump", .root_module = tensor_dump_root }));
+
     // The check executables. The root declares every step that runs them
     // (AGENTS.md § Repository architecture); this file only builds them.
     const checks = [_][]const u8{

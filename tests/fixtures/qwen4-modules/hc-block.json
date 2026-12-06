@@ -1,0 +1,114 @@
+{
+  "module": "Qwen4MoeTextGatedResidual",
+  "block": 0,
+  "dtype": "f32",
+  "data_file": "hc-block.f32",
+  "data_sha256": "75430b5a2ef7a0b81b322e58eefd8fdff51e8bd9f7bfcea26ddfceb50480a9d3",
+  "seeds": {
+    "hidden_in": 89435266744322,
+    "attn_layer_out": 89435266744323,
+    "ffn_layer_out": 89435266744324
+  },
+  "tensors": {
+    "hidden_in": {
+      "offset_bytes": 0,
+      "bytes": 131072,
+      "shape": [
+        4,
+        8192
+      ],
+      "elements": 32768,
+      "sha256": "ee5be7d867c1c9a451e393ee2012081ad32eae94c658116718e6a68c22c3c672"
+    },
+    "attn_layer_out": {
+      "offset_bytes": 131072,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "11d73bfadaacebda9130274bbbe6b66db7ec09874e8e62a54e13c456077e24d2"
+    },
+    "ffn_layer_out": {
+      "offset_bytes": 163840,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "5d6d3aeb36b5b6f0977d710469a9258710e879e5c80d4fd6f7413f81fdd39132"
+    },
+    "attn_mixed_in": {
+      "offset_bytes": 196608,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "3c505e45b6cc78d5234584e165c9db3e4778cd28af90878bafa7516902adab83"
+    },
+    "attn_inject_alpha": {
+      "offset_bytes": 229376,
+      "bytes": 64,
+      "shape": [
+        4,
+        4
+      ],
+      "elements": 16,
+      "sha256": "405de4dd13c00ca3dfb565cbd59df611dc041002c582abad07d3bd9e1be52b92"
+    },
+    "after_attn_streams": {
+      "offset_bytes": 229440,
+      "bytes": 131072,
+      "shape": [
+        4,
+        8192
+      ],
+      "elements": 32768,
+      "sha256": "c77805f60b8ca1e03e73c5821441d4c813c0aadd5659f5027b15ebca688b523f"
+    },
+    "ffn_mixed_in": {
+      "offset_bytes": 360512,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "362ba34d636216c72733a58e635b3cb5890d5741d9906ead818566a63e0c8775"
+    },
+    "ffn_inject_alpha": {
+      "offset_bytes": 393280,
+      "bytes": 64,
+      "shape": [
+        4,
+        4
+      ],
+      "elements": 16,
+      "sha256": "ea45f1a7543740384548922257e510c282cc5a90faafad895067aff5e84a3444"
+    },
+    "after_ffn_streams": {
+      "offset_bytes": 393344,
+      "bytes": 131072,
+      "shape": [
+        4,
+        8192
+      ],
+      "elements": 32768,
+      "sha256": "f7c88afc9a80ca0927e246de453a5d2f5e9bf7b0e3bdfce70ac876bc549ca4e9"
+    },
+    "head_input": {
+      "offset_bytes": 524416,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "d16a5f036ba8a266810543d6cab2e45d77434af0059b210bca2a3adc9707641d"
+    }
+  }
+}

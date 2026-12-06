@@ -136,6 +136,9 @@ pub fn build(b: *std.Build) void {
     const cross_encoding_check = b.addRunArtifact(inference.artifact("cross-encoding-check"));
     cross_encoding_check.addPassthruArgs();
     b.step("test-cross-encoding", "Compare one model's matrices across two files' encodings (-- NEW VALIDATED [--rows n] [--min-mean ENC=x])").dependOn(&cross_encoding_check.step);
+    const dump_tensor = b.addRunArtifact(inference.artifact("tensor-dump"));
+    dump_tensor.addPassthruArgs();
+    b.step("dump-tensor", "Decode GGUF tensors (or selected rows) to little-endian F32 (-- MODEL.gguf --tensor NAME --out FILE [--rows ...]|--manifest FILE)").dependOn(&dump_tensor.step);
     // Compiles the check tools without running them, so the gate runner
     // can time the build apart from the checks.
     const check_tools = b.step("check-tools", "Install the vocabulary, Laya, clef, EmbeddingGemma, Qwen3-TTS, Drama 3, OmniVoice, Nemotron ASR, generation, and cross-encoding check tools");

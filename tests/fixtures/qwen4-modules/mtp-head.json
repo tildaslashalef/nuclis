@@ -1,0 +1,94 @@
+{
+  "module": "Qwen4MTPHead",
+  "block": 40,
+  "dtype": "f32",
+  "data_file": "mtp-head.f32",
+  "data_sha256": "639132fd92059a3ef2b8c10e0833c081ab58952cf8bacd9ea3de3f0d9db94d35",
+  "hnorm_grouped": false,
+  "hc_head_norm_grouped": true,
+  "eh_proj_packing": "[fc_embedding(0:2048) | fc_hidden(2048:4096)]",
+  "stream_scales": [
+    0.5,
+    1.0,
+    2.0,
+    4.0
+  ],
+  "split_vs_fused_max_abs_diff": 3.933906555175781e-06,
+  "seeds": {
+    "embed_in": 89435266744328,
+    "trunk_hidden_in": 89435266744329,
+    "post_block_hidden_in": 89435266744330
+  },
+  "tensors": {
+    "embed_in": {
+      "offset_bytes": 0,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "8f6b8b3040883750570119055c0a0fbba42ad126e979e6ebec1dcd13ba95fba2"
+    },
+    "trunk_hidden_in": {
+      "offset_bytes": 32768,
+      "bytes": 131072,
+      "shape": [
+        4,
+        8192
+      ],
+      "elements": 32768,
+      "sha256": "3341e73f9fbc7400a852973fe17aef202bf31382d7c10300449b07265899adc6"
+    },
+    "enorm_out": {
+      "offset_bytes": 163840,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "827998dfe02fa78e2ddd5a56e0074712548d64b373948fe57ad6d29ea2cc6699"
+    },
+    "hnorm_out": {
+      "offset_bytes": 196608,
+      "bytes": 131072,
+      "shape": [
+        4,
+        8192
+      ],
+      "elements": 32768,
+      "sha256": "9e5d957bb0fde65fe2c9a58ad8a4b8ede70a36762faa67f68305ef27734ce237"
+    },
+    "block_input": {
+      "offset_bytes": 327680,
+      "bytes": 131072,
+      "shape": [
+        4,
+        8192
+      ],
+      "elements": 32768,
+      "sha256": "90a20b72a2aeac6c8d4e219438da524b9791fd16e826e92cc337f417ecbb8fdc"
+    },
+    "post_block_hidden_in": {
+      "offset_bytes": 458752,
+      "bytes": 131072,
+      "shape": [
+        4,
+        8192
+      ],
+      "elements": 32768,
+      "sha256": "3e6cf16027cdcf7dc8b80ea6930269ca464ab847277b5cbb6ad76661fc286d80"
+    },
+    "head_input": {
+      "offset_bytes": 589824,
+      "bytes": 32768,
+      "shape": [
+        4,
+        2048
+      ],
+      "elements": 8192,
+      "sha256": "9127b58cf401faa7d4b46c02b3ad404eb2e1e2e548816e478891ae1733d9c68a"
+    }
+  }
+}
