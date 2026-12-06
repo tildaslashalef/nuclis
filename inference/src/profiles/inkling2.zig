@@ -60,6 +60,8 @@ pub const stream_markers: profiles.StreamMarkers = .{
     .open = model,
     .close = end,
     .tool_parse = parseTool,
+    .tool_diagnose = diagnoseTool,
+    .tool_cut_hint = "A call is one JSON object {\"name\":NAME,\"args\":{...}}.",
     .channel = .{ .start = model, .message = text_part, .eom = end, .thinking = thinking_part, .tool = call_part },
 };
 /// The file adds no BOS and the template writes none.
@@ -355,6 +357,47 @@ pub fn parseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.E
     }
     const name_owned = try alloc.dupe(u8, name);
     return .{ .id = 0, .name = name_owned, .arguments = arguments };
+}
+
+/// Diagnoses a truncated or malformed JSON call body: extracts `"name"` when
+/// it was written before the cut and locates the first JSON syntax error.
+pub fn diagnoseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!profiles.stream.Diagnosis {
+    const name = extractName(body);
+    var scanner = std.json.Scanner.initCompleteInput(alloc, body);
+    defer scanner.deinit();
+    while (true) {
+        const tok = scanner.next() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const at = @min(scanner.cursor, body.len);
+                return .{ .reason = if (name.len == 0 and at == 0) .no_name else .malformed, .at = at, .name = name };
+            },
+        };
+        if (tok == .end_of_document) break;
+    }
+    return .{ .reason = if (name.len == 0) .no_name else .malformed, .at = body.len, .name = name };
+}
+
+/// Reads the raw string value of `"name":"..."` from `body` without allocating;
+/// returns empty if absent, escaped, or carrying a control marker.
+fn extractName(body: []const u8) []const u8 {
+    const needle = "\"name\"";
+    const key = std.mem.indexOf(u8, body, needle) orelse return "";
+    const after_key = std.mem.trimStart(u8, body[key + needle.len ..], " \t\r\n");
+    if (after_key.len == 0 or after_key[0] != ':') return "";
+    const after_colon = std.mem.trimStart(u8, after_key[1..], " \t\r\n");
+    if (after_colon.len < 2 or after_colon[0] != '"') return "";
+    const value = after_colon[1..];
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        if (value[i] == '\\') return "";
+        if (value[i] == '"') {
+            const candidate = value[0..i];
+            checkName(candidate) catch return "";
+            return candidate;
+        }
+    }
+    return "";
 }
 
 /// The length of the control text `<|name|>` (name of `[a-z0-9_]`) at the
@@ -708,4 +751,15 @@ test "the decoder delivers a call named in its header and releases a malformed o
     try e.end(outcome, &bad);
     try std.testing.expectEqual(@as(usize, 0), bad.calls.items.len);
     try std.testing.expectEqualStrings("not a call", bad.answer.written());
+}
+
+test "diagnoseTool extracts the tool name from a truncated JSON call body" {
+    const alloc = std.testing.allocator;
+    const d = try diagnoseTool(alloc, "{\"name\":\"write_file\",\"args\":{\"path\":\"index.html\",\"content\":\"cut off");
+    try std.testing.expectEqualStrings("write_file", d.name);
+    try std.testing.expectEqual(@import("../events.zig").CutReason.malformed, d.reason);
+
+    const no_name = try diagnoseTool(alloc, "not json");
+    try std.testing.expectEqualStrings("", no_name.name);
+    try std.testing.expectEqual(@import("../events.zig").CutReason.no_name, no_name.reason);
 }

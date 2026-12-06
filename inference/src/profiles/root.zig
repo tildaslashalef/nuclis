@@ -229,6 +229,8 @@ pub const Profile = enum {
                         .message = vocab.tokenId(c.message) orelse return error.MissingReasoningToken,
                         .eom = vocab.tokenId(c.eom) orelse return error.MissingReasoningToken,
                         .parse = m.tool_parse,
+                        .diagnose = m.tool_diagnose,
+                        .cut_hint = m.tool_cut_hint,
                         .thinking = if (c.thinking) |t| vocab.tokenId(t) orelse return error.MissingReasoningToken else null,
                         .tool = if (c.tool) |t| vocab.tokenId(t) orelse return error.MissingToolToken else null,
                     };

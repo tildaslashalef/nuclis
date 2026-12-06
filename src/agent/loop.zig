@@ -203,6 +203,7 @@ const CutCall = struct {
     /// Its substitute's place in the step's calls.
     index: usize = 0,
     name: []u8 = &.{},
+    hint: []u8 = &.{},
     message: []u8 = &.{},
     reason: inference.events.CutReason,
     at: usize,
@@ -212,6 +213,7 @@ const CutCall = struct {
 
     fn deinit(self: CutCall, alloc: Allocator) void {
         alloc.free(self.name);
+        alloc.free(self.hint);
         alloc.free(self.message);
         alloc.free(self.head);
         alloc.free(self.tail);
@@ -772,7 +774,7 @@ pub const Agent = struct {
             // learns why; a run of steps that only drop calls ends the turn.
             const decoded = self.calls.items.len;
             if (!cancelled) {
-                try self.substituteCuts();
+                try self.substituteCuts(reply.outcome.stop);
                 const only_cuts = decoded == 0 and self.cut_calls.items.len > 0 and self.answer.written().len == 0;
                 self.cut_streak = if (only_cuts) self.cut_streak + 1 else 0;
             }
@@ -1716,40 +1718,56 @@ pub const Agent = struct {
         self.cut_calls.clearRetainingCapacity();
     }
 
-    /// Keeps a dropped call for `substituteCuts`, with the result text the
-    /// model will read.
+    /// Keeps a dropped call for `substituteCuts`, which formats the result
+    /// text once the step's stop reason is known.
     fn keepCut(self: *Agent, cut: inference.events.ToolCut) !void {
-        var message: std.Io.Writer.Allocating = .init(self.alloc);
-        defer message.deinit();
-        const w = &message.writer;
-        try w.print("{s}: the call ({d} bytes) did not parse: ", .{ if (cut.name.len > 0) cut.name else "a tool call", cut.bytes });
-        switch (cut.reason) {
-            .unclosed => try w.writeAll("the output stopped before the call was closed."),
-            .no_name => try w.writeAll("no tool name could be read."),
-            .invalid_escape => try w.print("an invalid escape at byte {d}", .{cut.at}),
-            // Reading ran off the end: a list or object was never closed.
-            .malformed => if (cut.at >= cut.bytes)
-                try w.print("it ended (byte {d}) with a `[` or `{{` left open", .{cut.at})
-            else
-                try w.print("its syntax broke at byte {d}", .{cut.at}),
-        }
-        switch (cut.reason) {
-            .invalid_escape, .malformed => if (cutExcerpt(cut)) |near|
-                try w.print(", here: \"{s}<<HERE>>{s}\".", .{ near.before, near.after })
-            else
-                try w.writeByte('.'),
-            else => {},
-        }
-        if (cut.hint.len > 0) try w.print(" {s}", .{cut.hint});
-        if (cut.bytes > large_call_bytes) try w.writeAll(" A call this large is fragile: split the file into smaller files (markup, style, script, modules), each its own write_file.");
-        try w.writeAll(" Nothing ran.");
         var kept: CutCall = .{ .reason = cut.reason, .at = cut.at, .bytes = cut.bytes };
         errdefer kept.deinit(self.alloc);
         kept.name = try self.alloc.dupe(u8, cut.name);
+        kept.hint = try self.alloc.dupe(u8, cut.hint);
         kept.head = try self.alloc.dupe(u8, cut.head);
         kept.tail = try self.alloc.dupe(u8, cut.tail);
-        kept.message = try message.toOwnedSlice();
         try self.cut_calls.append(self.alloc, kept);
+    }
+
+    fn formatCutMessage(self: *Agent, cut: *const CutCall, stop: inference.engine.StopReason) ![]u8 {
+        var message: std.Io.Writer.Allocating = .init(self.alloc);
+        defer message.deinit();
+        const w = &message.writer;
+        const label = if (cut.name.len > 0) cut.name else "a tool call";
+        if (cut.reason == .unclosed and stop == .token_budget) {
+            try w.print("{s}: the call ({d} bytes) hit the step's output token limit before it closed.", .{ label, cut.bytes });
+        } else {
+            try w.print("{s}: the call ({d} bytes) did not parse: ", .{ label, cut.bytes });
+            switch (cut.reason) {
+                .unclosed => try w.writeAll("the output stopped before the call was closed."),
+                .no_name => try w.writeAll("no tool name could be read."),
+                .invalid_escape => try w.print("an invalid escape at byte {d}", .{cut.at}),
+                // Reading ran off the end: a list or object was never closed.
+                .malformed => if (cut.at >= cut.bytes)
+                    try w.print("it ended (byte {d}) with a `[` or `{{` left open", .{cut.at})
+                else
+                    try w.print("its syntax broke at byte {d}", .{cut.at}),
+            }
+            switch (cut.reason) {
+                .invalid_escape, .malformed => if (cutExcerpt(.{
+                    .bytes = cut.bytes,
+                    .reason = cut.reason,
+                    .at = cut.at,
+                    .name = cut.name,
+                    .head = cut.head,
+                    .tail = cut.tail,
+                })) |near|
+                    try w.print(", here: \"{s}<<HERE>>{s}\".", .{ near.before, near.after })
+                else
+                    try w.writeByte('.'),
+                else => {},
+            }
+        }
+        if (cut.hint.len > 0) try w.print(" {s}", .{cut.hint});
+        if (cut.bytes > large_call_bytes) try w.writeAll(" A call this large is fragile: split the file into smaller files (markup, style, script, modules), or write a large single file in parts with write_file (append: true).");
+        try w.writeAll(" Nothing ran.");
+        return try message.toOwnedSlice();
     }
 
     /// The line of a dropped call around where reading stopped, at most
@@ -1775,8 +1793,9 @@ pub const Agent = struct {
     /// model named an offered tool, else `invalid_call`, with no arguments:
     /// the body never enters the history. `execute` answers it with the
     /// kept message instead of running it.
-    fn substituteCuts(self: *Agent) !void {
+    fn substituteCuts(self: *Agent, stop: inference.engine.StopReason) !void {
         for (self.cut_calls.items) |*cut| {
+            cut.message = try self.formatCutMessage(cut, stop);
             const offered = cut.name.len > 0 and tools.findOffered(self.workspace.webTier(), cut.name) != null;
             const name = try self.alloc.dupe(u8, if (offered) cut.name else "invalid_call");
             errdefer self.alloc.free(name);
@@ -3097,6 +3116,27 @@ test "a dropped call is answered with why, and the turn goes on" {
     try testing.expectEqual(@as(usize, 1), step.tool_calls.len);
     try testing.expectEqualStrings("write_file", step.tool_calls[0].name);
     try testing.expectEqualStrings("{}", step.tool_calls[0].arguments);
+}
+
+test "a tool call cut at token_budget says the output limit was hit and mentions append" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit();
+    var stub: Stub = .{
+        .answers = &.{ "", "Split it." },
+        .stops = &.{ .token_budget, .eos },
+        .cuts = &.{&.{.{ .bytes = 17168, .reason = .unclosed, .at = 17168, .name = "write_file", .head = "{\"name\":\"write_file\"", .hint = "HINT" }}},
+    };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+
+    try testing.expectEqual(Stop.done, try agent.turn("go", &.{}));
+    try testing.expectEqual(@as(usize, 1), capture.results.items.len);
+    const told = capture.results.items[0];
+    try testing.expect(std.mem.indexOf(u8, told, "write_file: the call (17168 bytes) hit the step's output token limit before it closed.") != null);
+    try testing.expect(std.mem.indexOf(u8, told, "append: true") != null);
 }
 
 test "a call naming no offered tool is answered as invalid_call; two steps of only dropped calls end the turn" {

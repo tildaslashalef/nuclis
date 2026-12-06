@@ -68,6 +68,11 @@ pub const Channel = struct {
     message: u32,
     eom: u32,
     parse: ?ParseTool = null,
+    /// Explains a refused or truncated body; without it a cut falls back to
+    /// the channel header name and `malformed`.
+    diagnose: ?Diagnose = null,
+    /// The profile's one-line reminder of its call syntax, sent with a cut.
+    cut_hint: []const u8 = "",
     thinking: ?u32 = null,
     tool: ?u32 = null,
 };
@@ -156,6 +161,9 @@ pub const Decoder = struct {
     /// start of the completion, since the prompt ends inside one).
     in_header: bool = false,
     header_buf: std.ArrayList(u8) = .empty,
+    /// Tool name read from the channel header when entering `in_tool`, kept
+    /// so a cut call still names its tool after `header_buf` is cleared.
+    channel_tool_name: std.ArrayList(u8) = .empty,
     /// The last bytes of the reasoning written since it last opened, and
     /// how many there were (at most two): where a cut can close it so the
     /// text matches the trimmed render (`cutToken`).
@@ -174,6 +182,7 @@ pub const Decoder = struct {
         self.tool_open_text.deinit(self.alloc);
         self.tool_close_text.deinit(self.alloc);
         self.header_buf.deinit(self.alloc);
+        self.channel_tool_name.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -222,7 +231,10 @@ pub const Decoder = struct {
     fn endTool(self: *Decoder, eos: bool, sink: anytype) !void {
         self.in_tool = false;
         if (eos and self.markers.channel != null) return self.finishChannelTool(sink);
-        defer self.tool_buf.clearRetainingCapacity();
+        defer {
+            self.tool_buf.clearRetainingCapacity();
+            self.channel_tool_name.clearRetainingCapacity();
+        }
         if (eos) {
             if (try self.markers.tool.?.parse(self.alloc, self.tool_buf.items)) |call| { // checked: `in_tool` is set without a channel only under `markers.tool`
                 defer {
@@ -258,23 +270,35 @@ pub const Decoder = struct {
     /// stopped inside it, else the profile's diagnosis of why it is no call.
     fn sendCut(self: *Decoder, sink: anytype, unclosed: bool) !void {
         const body = self.tool_buf.items;
-        const tool = self.markers.tool;
+        const hint: []const u8 = if (self.markers.tool) |t|
+            t.cut_hint
+        else if (self.markers.channel) |c|
+            c.cut_hint
+        else
+            "";
+        const diagnose_fn: ?Diagnose = if (self.markers.tool) |t|
+            t.diagnose
+        else if (self.markers.channel) |c|
+            c.diagnose
+        else
+            null;
         var cut: events.ToolCut = .{
             .bytes = body.len,
             .reason = if (unclosed) .unclosed else .malformed,
             .at = if (unclosed) body.len else 0,
             .head = body[0..sampleEnd(body)],
             .tail = body[sampleStart(body)..],
-            .hint = if (tool) |t| t.cut_hint else "",
+            .hint = hint,
         };
-        if (tool) |t| if (t.diagnose) |diagnose| {
+        if (diagnose_fn) |diagnose| {
             const d = try diagnose(self.alloc, body);
             cut.name = d.name;
             if (!unclosed) {
                 cut.reason = d.reason;
                 cut.at = d.at;
             }
-        };
+        }
+        if (cut.name.len == 0 and self.channel_tool_name.items.len > 0) cut.name = self.channel_tool_name.items;
         try sink.send(.{ .tool_cut = cut });
     }
 
@@ -400,13 +424,18 @@ pub const Decoder = struct {
         if (self.in_header) {
             if (token == channel.message) {
                 self.in_header = false;
-                self.route(channel);
+                try self.route(channel);
                 return;
             }
             const thinks = if (channel.thinking) |t| token == t else false;
             const calls = if (channel.tool) |t| token == t and channel.parse != null else false;
             if (thinks or calls) {
                 self.in_header = false;
+                self.channel_tool_name.clearRetainingCapacity();
+                if (calls) {
+                    const header_name = std.mem.trim(u8, self.header_buf.items, " \t\r\n");
+                    if (header_name.len > 0) try self.channel_tool_name.appendSlice(self.alloc, header_name);
+                }
                 self.header_buf.clearRetainingCapacity();
                 self.thinking = thinks;
                 self.in_tool = calls;
@@ -438,16 +467,19 @@ pub const Decoder = struct {
     /// The header decides the body's channel: `assistant to=self` is
     /// thinking, `assistant` and `assistant to=user` the answer, any other
     /// recipient a tool body when the profile parses one, else the answer.
-    fn route(self: *Decoder, channel: Channel) void {
+    fn route(self: *Decoder, channel: Channel) !void {
         var header = std.mem.trim(u8, self.header_buf.items, " \t\r\n");
         if (std.mem.startsWith(u8, header, "assistant")) header = std.mem.trimStart(u8, header["assistant".len..], " \t\r\n");
         self.thinking = false;
         self.in_tool = false;
+        self.channel_tool_name.clearRetainingCapacity();
         if (std.mem.eql(u8, header, "to=self")) {
             self.thinking = true;
         } else if (header.len != 0 and !std.mem.eql(u8, header, "to=user") and std.mem.startsWith(u8, header, "to=") and channel.parse != null) {
             self.in_tool = true;
             self.tool_buf.clearRetainingCapacity();
+            const recipient = std.mem.trim(u8, header["to=".len..], " \t\r\n");
+            if (recipient.len > 0) try self.channel_tool_name.appendSlice(self.alloc, recipient);
         }
         self.header_buf.clearRetainingCapacity();
     }
@@ -480,6 +512,7 @@ pub const Decoder = struct {
             try self.text(self.tool_buf.items, sink);
         }
         self.tool_buf.clearRetainingCapacity();
+        self.channel_tool_name.clearRetainingCapacity();
     }
 
     /// One complete call: parse the collected body and emit it; otherwise
@@ -501,6 +534,7 @@ pub const Decoder = struct {
             try self.text(self.tool_close_text.items, sink);
         }
         self.tool_buf.clearRetainingCapacity();
+        self.channel_tool_name.clearRetainingCapacity();
     }
 
     fn text(self: *Decoder, bytes: []const u8, sink: anytype) !void {
@@ -785,18 +819,20 @@ const ToolSink = struct {
     progress: usize = 0,
     progress_events: usize = 0,
     cut: ?usize = null,
+    cut_name: std.Io.Writer.Allocating,
     cut_reason: ?events.CutReason = null,
     cut_at: usize = 0,
     cut_hint: []const u8 = "",
     stops: usize = 0,
 
     fn init(alloc: std.mem.Allocator) ToolSink {
-        return .{ .alloc = alloc, .answer = .init(alloc), .name = .init(alloc), .arguments = .init(alloc) };
+        return .{ .alloc = alloc, .answer = .init(alloc), .name = .init(alloc), .arguments = .init(alloc), .cut_name = .init(alloc) };
     }
     fn deinit(self: *ToolSink) void {
         self.answer.deinit();
         self.name.deinit();
         self.arguments.deinit();
+        self.cut_name.deinit();
     }
     fn send(self: *ToolSink, event: Event) !void {
         switch (event) {
@@ -814,6 +850,8 @@ const ToolSink = struct {
             },
             .tool_cut => |c| {
                 self.cut = c.bytes;
+                self.cut_name.clearRetainingCapacity();
+                try self.cut_name.writer.writeAll(c.name);
                 self.cut_reason = c.reason;
                 self.cut_at = c.at;
                 self.cut_hint = c.hint;
@@ -996,6 +1034,35 @@ test "a cut says why: unclosed at a stop, else the profile's diagnosis, with its
     try stopped.end(.{ .stop = .cancelled, .timing = .{} }, &r);
     try std.testing.expectEqual(@as(?events.CutReason, .unclosed), r.cut_reason);
     try std.testing.expectEqual(@as(usize, 4), r.cut_at);
+    _ = engine;
+}
+
+test "a channel-grammar cut preserves the header tool name and hint" {
+    const engine = @import("../engine.zig");
+    const markers: Markers = .{
+        .open = 0,
+        .close = 2,
+        .channel = .{
+            .start = 0,
+            .message = 1,
+            .eom = 2,
+            .tool = 5,
+            .parse = ToolFixture.parse,
+            .cut_hint = "JSON_HINT",
+        },
+    };
+    var r = ToolSink.init(std.testing.allocator);
+    defer r.deinit();
+    var d = Decoder.init(std.testing.allocator, markers, false);
+    defer d.deinit();
+    try d.feed(0, "<|start|>", &r);
+    try d.feed(11, "write_file", &r);
+    try d.feed(5, "<|call|>", &r);
+    try d.feed(11, "{\"name\":\"write_file\",\"args\":{\"content\":\"half", &r);
+    try d.end(.{ .stop = .token_budget, .timing = .{} }, &r);
+    try std.testing.expectEqual(@as(?events.CutReason, .unclosed), r.cut_reason);
+    try std.testing.expectEqualStrings("write_file", r.cut_name.written());
+    try std.testing.expectEqualStrings("JSON_HINT", r.cut_hint);
     _ = engine;
 }
 
