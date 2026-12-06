@@ -62,6 +62,8 @@ pub const TurnStats = struct {
     /// True when the turn mutated files and ran no passing command after the
     /// last mutation.
     unverified_edits: bool = false,
+    /// Compaction or hand-off passes that ran during this turn.
+    compactions: usize = 0,
 
     /// The dim row under an answer that rests on partial reads, written into
     /// `buf`; null when nothing was cut, elided, or dropped.

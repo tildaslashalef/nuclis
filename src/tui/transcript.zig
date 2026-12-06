@@ -459,6 +459,10 @@ pub const Transcript = struct {
             if (count > shown) try w.print(" (+{d})", .{count - shown});
             if (stats.unverified_edits) try w.writeAll(" · not checked");
         }
+        if (stats.compactions == 1)
+            try w.writeAll(" · compacted")
+        else if (stats.compactions > 1)
+            try w.print(" · compacted ×{d}", .{stats.compactions});
         const full = try std.mem.concat(self.alloc, u8, &.{ head.written(), times.written(), out.written() });
         errdefer self.alloc.free(full);
         const short = try std.mem.concat(self.alloc, u8, &.{ head.written(), out.written() });
@@ -511,8 +515,12 @@ pub const Transcript = struct {
             if (!block.closed()) {
                 // An open answer still flushes the markdown blocks that have
                 // closed inside it; everything after it waits its turn.
-                if (block.* == .answer) try self.flushAnswer(a, &out, &block.answer, options);
+                if (block.* == .answer) try self.flushAnswer(a, &out, self.written, &block.answer, options);
                 break;
+            }
+            if (self.written > 0 and needsGap(self.blocks.items[self.written - 1], block.*)) {
+                const already_started = block.* == .answer and (block.answer.flushed > 0 or block.answer.text.items.len == 0);
+                if (!already_started) try out.append(a, .{ .text = "" });
             }
             try self.render(a, &out, block.*, options, .remainder);
             if (block.* == .answer) block.answer.flushed = block.answer.text.items.len;
@@ -524,10 +532,13 @@ pub const Transcript = struct {
 
     /// The stable part of an answer that is still being written: the one
     /// place a streaming answer moves to the scrollback.
-    fn flushAnswer(self: *Transcript, a: Allocator, out: *std.ArrayList(Row), answer: *Block.Answer, options: Render) !void {
+    fn flushAnswer(self: *Transcript, a: Allocator, out: *std.ArrayList(Row), index: usize, answer: *Block.Answer, options: Render) !void {
         const rest = answer.text.items[answer.flushed..];
         const stable = markdown.split(rest, answer.carry).closed;
         if (stable.len == 0) return;
+        if (answer.flushed == 0 and index > 0 and needsGap(self.blocks.items[index - 1], self.blocks.items[index])) {
+            try out.append(a, .{ .text = "" });
+        }
         try self.pushMarkdown(a, out, stable, options, &answer.carry);
         answer.flushed += stable.len;
     }
@@ -537,8 +548,12 @@ pub const Transcript = struct {
         var out: std.ArrayList(Row) = .empty;
         var budget = options.budget;
         const shape: Render = .{ .width = options.width, .th = options.th };
-        for (self.blocks.items[self.written..]) |block| {
+        for (self.blocks.items[self.written..], self.written..) |block, idx| {
             var produced: std.ArrayList(Row) = .empty;
+            if (idx > 0 and needsGap(self.blocks.items[idx - 1], block)) {
+                const skip_gap = block == .answer and (block.answer.flushed > 0 or block.answer.text.items.len == 0);
+                if (!skip_gap) try produced.append(a, .{ .text = "" });
+            }
             switch (block) {
                 .thinking => |t| {
                     // The open label animates, so it is the caller's; a block
@@ -582,11 +597,20 @@ pub const Transcript = struct {
     /// old one to `Screen.replaceAbove` and this becomes the new height.
     pub fn replayRows(self: *Transcript, a: Allocator, options: Render) ![]const Row {
         var out: std.ArrayList(Row) = .empty;
-        for (self.blocks.items[0..self.written]) |block| try self.render(a, &out, block, options, .written);
+        for (self.blocks.items[0..self.written], 0..) |block, idx| {
+            if (idx > 0 and needsGap(self.blocks.items[idx - 1], block)) {
+                const empty_answer = block == .answer and block.answer.text.items.len == 0;
+                if (!empty_answer) try out.append(a, .{ .text = "" });
+            }
+            try self.render(a, &out, block, options, .written);
+        }
         // A partially flushed answer is written up to `flushed` and no further.
         if (self.written < self.blocks.items.len) {
             const block = self.blocks.items[self.written];
             if (block == .answer and block.answer.flushed > 0) {
+                if (self.written > 0 and needsGap(self.blocks.items[self.written - 1], block)) {
+                    try out.append(a, .{ .text = "" });
+                }
                 var carry: markdown.Carry = .{};
                 try self.pushMarkdown(a, &out, block.answer.text.items[0..block.answer.flushed], options, &carry);
             }
@@ -701,7 +725,13 @@ pub const Transcript = struct {
                 }
             },
             .diff => |d| try self.renderDiff(a, out, d, options),
-            .notice => |text| try pushWrapped(a, out, text, options.width, .dim),
+            .notice => |text| {
+                if (isBanner(text)) {
+                    try pushBanner(a, out, gl, text[banner_prefix.len..], options.width);
+                } else {
+                    try pushWrapped(a, out, text, options.width, .dim);
+                }
+            },
             .info => |text| {
                 try pushWrapped(a, out, text, options.width, null);
                 try out.append(a, .{ .text = "" });
@@ -788,6 +818,56 @@ fn renderUnified(a: Allocator, out: *std.ArrayList(Row), rows: []const diff.Row,
         try w.writer.writeAll(theme.reset);
         try writeBanded(&w.writer, a, row, cells, th);
         try out.append(a, .{ .text = w.written(), .raw = true });
+    }
+}
+
+const banner_prefix = "── ";
+
+fn isBanner(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, banner_prefix);
+}
+
+fn isBannerBlock(block: Block) bool {
+    return block == .notice and isBanner(block.notice);
+}
+
+/// Whether one blank row separates `prev` from `cur`: keeps tool calls, their
+/// results/diffs, and their `ops` summary tight as one burst while giving
+/// breathing room between thinking, answer text, tool bursts, and banners.
+fn needsGap(prev: Block, cur: Block) bool {
+    switch (prev) {
+        .user, .info, .turn_end => return false,
+        else => {},
+    }
+    switch (cur) {
+        .turn_end, .turn_summary => return false,
+        else => {},
+    }
+    if (isBannerBlock(cur) or isBannerBlock(prev)) return true;
+    return switch (prev) {
+        .tool_call, .tool_result, .diff => cur == .thinking or cur == .answer or cur == .notice,
+        .ops => cur == .thinking or cur == .answer or cur == .notice or cur == .tool_call,
+        .thinking => cur == .answer or cur == .tool_call or cur == .notice or cur == .thinking,
+        .answer => cur == .tool_call or cur == .thinking,
+        .notice => cur == .thinking or cur == .answer or cur == .tool_call,
+        else => false,
+    };
+}
+
+/// Renders a high-visibility divider notice (`── <label> ────`) padded to the
+/// terminal width with `gl.rule` in the warning accent; wraps on narrow widths.
+fn pushBanner(a: Allocator, out: *std.ArrayList(Row), gl: theme.Glyphs, label: []const u8, width: usize) !void {
+    const head = try a.print("{s}{s} {s}", .{ gl.rule, gl.rule, label });
+    const head_w = view.width(head);
+    if (width > head_w + 2) {
+        var w: std.Io.Writer.Allocating = .init(a);
+        try w.writer.writeAll(head);
+        try w.writer.writeByte(' ');
+        const pad = width - head_w - 1;
+        for (0..pad) |_| try w.writer.writeAll(gl.rule);
+        try out.append(a, .{ .text = w.written(), .style = .warning });
+    } else {
+        try pushWrapped(a, out, head, width, .warning);
     }
 }
 
@@ -2081,4 +2161,57 @@ test "a turn of several steps ends with what it took and the files it changed" {
     try unchecked.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 2, .wall_seconds = 5, .unverified_edits = true } } });
     const unchecked_text = try texts(a, try unchecked.takeClosed(a, options));
     try testing.expect(std.mem.indexOf(u8, unchecked_text, "1 file changed: app.js · not checked") != null);
+
+    // Compaction count is surfaced in the turn summary too.
+    var compacted_turn = transcript();
+    defer compacted_turn.deinit();
+    try compacted_turn.apply(.{ .user = "work" });
+    try compacted_turn.apply(.{ .answer_delta = "Done." });
+    try compacted_turn.apply(.{ .turn_end = .{ .stop = .eos, .stats = .{ .steps = 8, .wall_seconds = 30, .compactions = 1 } } });
+    const comp_text = try texts(a, try compacted_turn.takeClosed(a, options));
+    try testing.expect(std.mem.indexOf(u8, comp_text, "— 8 steps · 30s · compacted\n") != null);
+}
+
+test "phase spacing separates thinking, answer, tool bursts, and compaction banners consistently across live, closed, and replay" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = transcript();
+    defer tr.deinit();
+    const options: Render = .{ .width = 80, .th = .{ .kind = .plain } };
+
+    try tr.apply(.{ .user = "build" });
+    try tr.apply(.{ .thinking_delta = "plan it" });
+    try tr.apply(.{ .thinking_end = 1.2 });
+    try tr.apply(.{ .answer_delta = "Running check." });
+    try tr.apply(.{ .tool_call = .{ .id = 1, .name = "bash", .summary = "Bash(ls)" } });
+    try tr.apply(.{ .tool_result = .{ .id = 1, .text = "ok", .truncated = false, .is_error = false, .summary = "exit 0" } });
+    try tr.apply(.{ .tool_call = .{ .id = 2, .name = "bash", .summary = "Bash(pwd)" } });
+    try tr.apply(.{ .tool_result = .{ .id = 2, .text = "ok", .truncated = false, .is_error = false, .summary = "exit 0" } });
+    try tr.apply(.{ .notice = "── context compacted · 59,000 → 20,000 tokens (20 earlier thoughts dropped)" });
+    try tr.apply(.{ .thinking_delta = "next step" });
+    try tr.apply(.{ .thinking_end = 0.8 });
+    try tr.apply(.{ .answer_delta = "All set." });
+    try tr.apply(.{ .turn_end = .{ .stop = .eos } });
+
+    const closed = try tr.takeClosed(a, options);
+    const closed_text = try texts(a, closed);
+    const replayed_text = try texts(a, try tr.replayRows(a, options));
+    try testing.expectEqualStrings(closed_text, replayed_text);
+
+    // Blank line between folded thinking and prose, prose and first tool call,
+    // and around the compaction banner; consecutive tool calls stay tight.
+    try testing.expect(std.mem.indexOf(u8, closed_text, "(Tab to unfold)\n\nRunning check.\n\n● Bash(ls)") != null);
+    try testing.expect(std.mem.indexOf(u8, closed_text, "└ exit 0\n● Bash(pwd)") != null);
+    try testing.expect(std.mem.indexOf(u8, closed_text, "└ exit 0\nRan 2 shell commands\n\n── context compacted · 59,000 → 20,000 tokens") != null);
+    try testing.expect(std.mem.indexOf(u8, closed_text, "────\n\n▸ Thought for 0.8s") != null);
+    // Banner row carries the warning style.
+    var saw_banner = false;
+    for (closed) |row| {
+        if (std.mem.startsWith(u8, row.text, "── context compacted")) {
+            try testing.expectEqual(theme.Style.warning, row.style.?);
+            saw_banner = true;
+        }
+    }
+    try testing.expect(saw_banner);
 }

@@ -355,6 +355,8 @@ pub const Agent = struct {
     /// True after a successful file mutation until a passing `bash` command
     /// runs in the same turn.
     dirty_since_check: bool = false,
+    /// Compaction or hand-off passes announced during the current turn.
+    turn_compactions: usize = 0,
 
     /// Reusable `Profile.Message` scratch for one step.
     messages: std.ArrayList(Profile.Message) = .empty,
@@ -686,6 +688,7 @@ pub const Agent = struct {
         self.turn_clipped = 0;
         self.turn_cuts = .{};
         self.dirty_since_check = false;
+        self.turn_compactions = 0;
 
         self.turn_budget = self.budget;
         self.run_from = 0;
@@ -941,13 +944,16 @@ pub const Agent = struct {
         }
     }
 
-    /// Sends one notice per kind of cut tallied in `cuts`, then clears it.
+    /// Sends one consolidated banner notice for the cuts tallied in `cuts`,
+    /// including before → after token counts when known, then clears `cuts`.
     fn announce(self: *Agent, cuts: *Cuts) !void {
-        var note: [96]u8 = undefined;
-        if (cuts.turns > 0) try self.events.send(self.events.context, .{ .notice = countNotice(&note, cuts.turns, "older turn", "older turns", "dropped from context to fit") });
-        if (cuts.results > 0) try self.events.send(self.events.context, .{ .notice = countNotice(&note, cuts.results, "earlier tool result of this turn", "earlier tool results of this turn", "elided from context to fit") });
-        if (cuts.reasoning > 0) try self.events.send(self.events.context, .{ .notice = countNotice(&note, cuts.reasoning, "earlier step's reasoning", "earlier steps' reasoning", "dropped from context to fit") });
-        if (cuts.arguments > 0) try self.events.send(self.events.context, .{ .notice = countNotice(&note, cuts.arguments, "earlier file write", "earlier file writes", "shortened in context to fit") });
+        if (cuts.turns + cuts.results + cuts.reasoning + cuts.arguments == 0) {
+            cuts.* = .{};
+            return;
+        }
+        var note: [256]u8 = undefined;
+        try self.events.send(self.events.context, .{ .notice = formatCompactionNotice(&note, cuts.*) });
+        self.turn_compactions += 1;
         self.turn_cuts.turns += cuts.turns;
         self.turn_cuts.results += cuts.results;
         cuts.* = .{};
@@ -966,6 +972,7 @@ pub const Agent = struct {
     fn compact(self: *Agent, cuts: *Cuts) !bool {
         const target = self.model.window(self.model.context).ceiling() * low_water_percent / 100;
         var tokens = try self.measured();
+        const before = tokens;
         // The cheap cuts first: what the model wrote earlier and no longer
         // needs verbatim. Then a hand-off, which keeps every request; turns
         // and results are dropped only when it cannot run.
@@ -986,6 +993,10 @@ pub const Agent = struct {
             cheap = cheap or after < tokens;
             tokens = after;
         }
+        if (cheap) {
+            if (cuts.before == 0) cuts.before = before;
+            cuts.after = tokens;
+        }
         if (tokens <= target) return cheap;
         if (self.handoff_enabled) {
             try self.announce(cuts);
@@ -997,8 +1008,13 @@ pub const Agent = struct {
             tokens = try self.measured();
         }
         const elided = if (tokens > target) try self.elideResults(tokens - target) else 0;
+        if (elided > 0) tokens = try self.measured();
         cuts.turns += dropped;
         cuts.results += elided;
+        if (dropped + elided > 0) {
+            if (cuts.before == 0) cuts.before = before;
+            cuts.after = tokens;
+        }
         return cheap or dropped + elided > 0;
     }
 
@@ -1061,6 +1077,11 @@ pub const Agent = struct {
         try self.announce(&cuts);
     }
 
+    /// Notice emitted when a hand-off summary begins; interactive TUI turns
+    /// this into an animated live row rather than leaving a static line above
+    /// the finished hand-off banner.
+    pub const handoff_start_notice = "  — writing a hand-off of the session so far, to continue from it";
+
     /// Replaces the conversation with one hand-off message: the host's
     /// ledger, a summary the model writes over a condensed render (one
     /// step, no tools; `focus` is added to its instruction), and, inside a
@@ -1083,7 +1104,7 @@ pub const Agent = struct {
             .{ .role = .system, .content = handoff_mod.system },
             .{ .role = .user, .content = prompt },
         };
-        try self.events.send(self.events.context, .{ .notice = "  — writing a hand-off of the session so far, to continue from it" });
+        try self.events.send(self.events.context, .{ .notice = handoff_start_notice });
         var collector: Collector = .{ .answer = .init(self.alloc) };
         defer collector.answer.deinit();
         var sink: completer.Sink = .{ .context = &collector, .call = Collector.event };
@@ -1140,13 +1161,14 @@ pub const Agent = struct {
         self.clearReads();
         try self.appendItem(.user, text, "", &.{}, null, &.{});
         try self.events.record(self.events.context, .{ .handoff = .{ .text = text } });
+        self.turn_compactions += 1;
         var note: [128]u8 = undefined;
         const after = self.measured() catch 0;
         const row = if (before > 0 and after > 0)
-            std.fmt.bufPrint(&note, "  — compacted {f} → {f} tokens", .{ values.grouped(before), values.grouped(after) })
+            std.fmt.bufPrint(&note, "── session handed off · {f} → {f} tokens", .{ values.grouped(before), values.grouped(after) })
         else
-            std.fmt.bufPrint(&note, "  — compacted to a summary of {f} tokens", .{values.grouped(self.model.count(self.model.context, text) catch 0)});
-        try self.events.send(self.events.context, .{ .notice = row catch "  — compacted" });
+            std.fmt.bufPrint(&note, "── session handed off · summary of {f} tokens", .{values.grouped(self.model.count(self.model.context, text) catch 0)});
+        try self.events.send(self.events.context, .{ .notice = row catch "── session handed off" });
         return true;
     }
 
@@ -2110,6 +2132,7 @@ pub const Agent = struct {
                     .turns_dropped = self.turn_cuts.turns,
                     .steps = self.steps_done - self.run_from,
                     .unverified_edits = self.dirty_since_check,
+                    .compactions = self.turn_compactions,
                 },
             },
         });
@@ -2137,6 +2160,9 @@ const Cuts = struct {
     reasoning: usize = 0,
     /// Write and edit calls shortened to a stub.
     arguments: usize = 0,
+    /// Measured conversation tokens before and after the compaction pass.
+    before: usize = 0,
+    after: usize = 0,
 };
 
 /// A file in the hand-off ledger. Owned strings.
@@ -2177,11 +2203,33 @@ const near_full_percent = 85;
 /// ones are cut: the model's latest work.
 const keep_steps: usize = 2;
 
-/// `  — N <noun> <rest>`, the noun singular for one; a count too long for
-/// `buf` falls back to the plural without the number.
-fn countNotice(buf: []u8, count: usize, comptime singular: []const u8, comptime plural: []const u8, comptime rest: []const u8) []const u8 {
-    if (count == 1) return "  — 1 " ++ singular ++ " " ++ rest;
-    return std.fmt.bufPrint(buf, "  — {d} " ++ plural ++ " " ++ rest, .{count}) catch "  — " ++ plural ++ " " ++ rest;
+/// Consolidated compaction banner: `── context compacted · before → after
+/// tokens (details)` when the token delta is known, else `── context compacted
+/// · details`; falls back to `── context compacted` if `buf` is too small.
+fn formatCompactionNotice(buf: []u8, cuts: Cuts) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    writeCompactionNotice(&w, cuts) catch return "── context compacted";
+    return w.buffered();
+}
+
+fn writeCompactionNotice(w: *std.Io.Writer, cuts: Cuts) std.Io.Writer.Error!void {
+    try w.writeAll("── context compacted · ");
+    const has_tokens = cuts.before > cuts.after and cuts.after > 0;
+    if (has_tokens) {
+        try w.print("{f} → {f} tokens (", .{ values.grouped(cuts.before), values.grouped(cuts.after) });
+    }
+    var sep: []const u8 = "";
+    const parts = [_]struct { n: usize, singular: []const u8, plural: []const u8 }{
+        .{ .n = cuts.reasoning, .singular = "earlier thought dropped", .plural = "earlier thoughts dropped" },
+        .{ .n = cuts.arguments, .singular = "earlier file write shortened", .plural = "earlier file writes shortened" },
+        .{ .n = cuts.turns, .singular = "older turn dropped", .plural = "older turns dropped" },
+        .{ .n = cuts.results, .singular = "earlier tool result elided", .plural = "earlier tool results elided" },
+    };
+    for (parts) |part| if (part.n > 0) {
+        try w.print("{s}{d} {s}", .{ sep, part.n, if (part.n == 1) part.singular else part.plural });
+        sep = ", ";
+    };
+    if (has_tokens) try w.writeByte(')');
 }
 
 /// What an elided tool result becomes: one line naming the call and the
@@ -3594,7 +3642,9 @@ test "a full window first elides the turn's older tool results, keeping the last
     try testing.expectEqual(agent.history.items[1].tool_calls[0].id, agent.history.items[2].tool_call_id.?);
     try testing.expectEqual(@as(usize, 1), capture.compactions);
     try testing.expectEqual(@as(usize, 1), capture.notices);
-    try testing.expectEqualStrings("  — 2 earlier tool results of this turn elided from context to fit", capture.last_notice.items);
+    try testing.expect(std.mem.startsWith(u8, capture.last_notice.items, "── context compacted · "));
+    try testing.expect(std.mem.indexOf(u8, capture.last_notice.items, "2 earlier tool results elided") != null);
+    try testing.expectEqual(@as(usize, 1), capture.last_turn_stats.compactions);
     // No earlier turn existed to drop; the turn's own results were enough.
     try testing.expectEqual(@as(usize, 0), agent.turn_start);
 }
@@ -3709,7 +3759,7 @@ test "a hand-off's row says the conversation's tokens before and after" {
     const before = try agent.measured();
     try testing.expect(try agent.handoff(""));
     const after = try agent.measured();
-    const expected = try std.fmt.allocPrint(alloc, "  — compacted {f} → {f} tokens", .{ values.grouped(before), values.grouped(after) });
+    const expected = try std.fmt.allocPrint(alloc, "── session handed off · {f} → {f} tokens", .{ values.grouped(before), values.grouped(after) });
     defer alloc.free(expected);
     try testing.expectEqualStrings(expected, capture.last_notice.items);
 }
@@ -3745,7 +3795,8 @@ test "compaction drops earlier turns before it elides the turn's own results" {
     for ([_]usize{ 2, 4, 6 }) |i| try testing.expectEqualStrings("one\ntwo\nthree", agent.history.items[i].content);
     try testing.expectEqual(@as(usize, 1), capture.compactions);
     try testing.expectEqual(@as(usize, 1), capture.notices);
-    try testing.expectEqualStrings("  — 1 older turn dropped from context to fit", capture.last_notice.items);
+    try testing.expect(std.mem.startsWith(u8, capture.last_notice.items, "── context compacted · "));
+    try testing.expect(std.mem.indexOf(u8, capture.last_notice.items, "1 older turn dropped") != null);
 }
 
 test "several turns dropped in one step are one notice and one record each" {
@@ -3766,8 +3817,10 @@ test "several turns dropped in one step are one notice and one record each" {
     // The session replays each drop; the transcript says it once.
     try testing.expectEqual(@as(usize, 3), capture.compactions);
     try testing.expectEqual(@as(usize, 1), capture.notices);
-    try testing.expectEqualStrings("  — 3 older turns dropped from context to fit", capture.last_notice.items);
+    try testing.expect(std.mem.startsWith(u8, capture.last_notice.items, "── context compacted · "));
+    try testing.expect(std.mem.indexOf(u8, capture.last_notice.items, "3 older turns dropped") != null);
     try testing.expectEqual(@as(usize, 3), capture.last_turn_stats.turns_dropped);
+    try testing.expectEqual(@as(usize, 1), capture.last_turn_stats.compactions);
 }
 
 test "the turn end counts the results cut and elided, and the next turn starts at zero" {
@@ -3806,12 +3859,18 @@ test "the turn end counts the results cut and elided, and the next turn starts a
     try testing.expectEqual(@as(usize, 0), capture.last_turn_stats.results_cut + capture.last_turn_stats.results_elided + capture.last_turn_stats.turns_dropped);
 }
 
-test "a count notice is singular for one" {
-    var buf: [96]u8 = undefined;
-    try testing.expectEqualStrings("  — 1 older turn dropped", countNotice(&buf, 1, "older turn", "older turns", "dropped"));
-    try testing.expectEqualStrings("  — 12 older turns dropped", countNotice(&buf, 12, "older turn", "older turns", "dropped"));
+test "compaction notice combines cuts and before/after tokens with singular and plural nouns" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "── context compacted · 59,366 → 20,860 tokens (20 earlier thoughts dropped, 1 earlier file write shortened)",
+        formatCompactionNotice(&buf, .{ .before = 59366, .after = 20860, .reasoning = 20, .arguments = 1 }),
+    );
+    try testing.expectEqualStrings(
+        "── context compacted · 1 older turn dropped",
+        formatCompactionNotice(&buf, .{ .turns = 1 }),
+    );
     var tiny: [4]u8 = undefined;
-    try testing.expectEqualStrings("  — older turns dropped", countNotice(&tiny, 12, "older turn", "older turns", "dropped"));
+    try testing.expectEqualStrings("── context compacted", formatCompactionNotice(&tiny, .{ .turns = 12 }));
 }
 
 test "a step that reaches the window's end compacts and runs once more" {

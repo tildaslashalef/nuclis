@@ -327,6 +327,7 @@ const Ui = struct {
             bar.steering = self.agent.pendingSteering();
             bar.budget = self.agent.turn_budget;
             if (self.live_phase == .running) bar.running = .{ .name = self.tool_name_buf[0..self.tool_name_len], .seconds = self.phaseSeconds() };
+            if (self.live_phase == .compacting) bar.running = .{ .name = "Compact", .seconds = self.phaseSeconds() };
             if (self.live_phase == .writing) {
                 const p = try peek.peek(a, self.call_body.items);
                 bar.writing = .{ .name = if (tools.find(p.name)) |t| t.display else p.name, .bytes = self.call_bytes };
@@ -335,7 +336,7 @@ const Ui = struct {
                 .reading => .reading,
                 .thinking => .thinking,
                 .answering => .answering,
-                .writing, .running => .none,
+                .writing, .running, .compacting => .none,
             };
         }
         return bar.paint(a, .{
@@ -406,6 +407,9 @@ const Ui = struct {
                 .call_seconds = if (self.live_phase == .running) self.phaseSeconds() else 0,
             });
             try rows.appendSlice(a, live);
+            if (self.live_phase == .compacting) {
+                try rows.append(a, try self.compactingRow(a));
+            }
             if (self.live_phase == .reading) {
                 // The beat's counts are this step's only once its prefill
                 // has started; before that the row states the time alone.
@@ -651,6 +655,19 @@ const Ui = struct {
         if (e == .user and self.quiet_user) {
             self.quiet_user = false;
             return;
+        }
+        if (e == .notice and std.mem.eql(u8, e.notice, loop.Agent.handoff_start_notice)) {
+            self.live_phase = .compacting;
+            self.phase_started = std.Io.Clock.awake.now(self.io);
+            self.status = "compacting";
+            self.bar.phase = .prefill;
+            self.bar.position = 0;
+            self.bar.target = 0;
+            return;
+        }
+        if (e == .notice and self.live_phase == .compacting) {
+            self.live_phase = .reading;
+            self.phase_started = std.Io.Clock.awake.now(self.io);
         }
         try self.tr.apply(e);
         if (e == .user) try self.showAttachments();
@@ -1582,6 +1599,34 @@ const Ui = struct {
         return w.written();
     }
 
+    /// Live tool-call-style pulsing row while `Agent.handoff` writes the
+    /// session summary (`● Compact(writing hand-off summary) · ...`).
+    fn compactingRow(self: *Ui, a: std.mem.Allocator) !transcript.Row {
+        const pulse = (self.frame / 5) % 2 == 0;
+        const dot: theme.Style = if (pulse) .op_running else .dim;
+        var w: std.Io.Writer.Allocating = .init(a);
+        try w.writer.print("{s}{s}{s} {s}Compact(writing hand-off summary){s}", .{
+            self.th.paint(dot),
+            self.th.glyphs().dot,
+            theme.reset,
+            self.th.paint(.tool_call),
+            theme.reset,
+        });
+        const elapsed = self.phaseSeconds();
+        if (self.bar.phase == .prefill and self.bar.target > 0) {
+            try w.writer.print(" {s}· reading {d}/{d}", .{ self.th.paint(.dim), @min(self.bar.position, self.bar.target), self.bar.target });
+            if (elapsed >= 1) try w.writer.print(" · {d:.0}s", .{@floor(elapsed)});
+            try w.writer.writeAll(theme.reset);
+        } else if (self.bar.phase == .decode and self.bar.generated > 0) {
+            try w.writer.print(" {s}· {d} tok", .{ self.th.paint(.dim), self.bar.generated });
+            if (elapsed >= 1) try w.writer.print(" · {d:.0}s", .{@floor(elapsed)});
+            try w.writer.writeAll(theme.reset);
+        } else if (elapsed >= 1) {
+            try w.writer.print(" {s}· {d:.0}s{s}", .{ self.th.paint(.dim), @floor(elapsed), theme.reset });
+        }
+        return .{ .text = w.written(), .raw = true };
+    }
+
     // ----- generation hooks -----
 
     /// The engine's turn beat: after every prefill chunk and every generated
@@ -1597,7 +1642,7 @@ const Ui = struct {
             if (self.live_phase == .reading) self.enterPhase(.answering);
             if (self.first_token == null) self.first_token = now;
             self.prefill_started = null;
-            self.status = "generating";
+            if (self.live_phase != .compacting) self.status = "generating";
             self.stats.generated = value.position;
             self.bar.generated = value.position;
         } else {
@@ -1615,8 +1660,10 @@ const Ui = struct {
                 self.prefill_started = now;
                 self.prefill_base = value.position;
                 self.first_token = null;
-                self.status = "prefill";
-                self.enterPhase(.reading);
+                if (self.live_phase != .compacting) {
+                    self.status = "prefill";
+                    self.enterPhase(.reading);
+                }
             }
         }
         self.bar.apply(.{ .status = .{
@@ -1705,7 +1752,7 @@ fn seconds(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 
 /// The phase a step is in, as the live region names it: its prompt being
 /// read, reasoning, a tool call being written, an answer, or a tool running.
-const LivePhase = enum { reading, thinking, writing, answering, running };
+const LivePhase = enum { reading, thinking, writing, answering, running, compacting };
 
 /// The bar's word for a tool view: `applied` false says the turn on screen
 /// keeps the view it was printed with and the new one starts with the next.
@@ -1891,11 +1938,11 @@ fn compactCommand(ui: *Ui, focus: []const u8) !void {
     ui.prefill_started = null;
     ui.prefill_rate = null;
     ui.startRun();
-    ui.live_phase = .reading;
+    ui.live_phase = .compacting;
     ui.phase_started = ui.turn_started;
     ui.stats = .{};
     ui.bar = .{ .phase = .prefill };
-    ui.status = "hand-off";
+    ui.status = "compacting";
     interrupt.clear();
     defer ui.status = "ready";
     // A hand-off that could not run says so itself and changes nothing.
