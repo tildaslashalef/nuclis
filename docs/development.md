@@ -120,8 +120,9 @@ Facts every unit depends on.
 - `make help` lists all tasks. While editing: `make watch` reports
   compile errors about a quarter of a second after each save
   ([guide/code.md § Toolchain](guide/code.md#toolchain)). Per-commit: `make check` (fmt-check, the
-  input-safety check, unit tests with the fuzz corpora, `test-metal`,
-  `test-tiny`, the gate manifest's validation). Before a
+  input-safety check, unit tests with the fuzz corpora, manifests, scripts,
+  and `docs-facts-check`; `make check-gpu` adds `test-metal` and active
+  `test-tiny`, `make check-all` adds archived `test-tiny-all`). Before a
   pull request: `make verify-auto`, the Focus lane of the gate registry
   ([§ Gates](#gates)); `make verify-cpu` only when the unit changes what
   the CPU reference computes (AGENTS.md § Validation). `make bench` when performance is claimed; a

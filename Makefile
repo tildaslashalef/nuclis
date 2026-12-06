@@ -34,7 +34,7 @@ LINUX_PREFIX ?= .zig-cache/linux
 METAL    := -Dmetal=true -Doptimize=$(OPT)
 
 .DEFAULT_GOAL := build
-.PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny test-tiny-all fuzz input-safety check watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
+.PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny test-tiny-all fuzz input-safety check check-gpu check-all watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
         fmt fmt-check fmt-py lint-py inspect validate generate bench bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-hadamard bench-experts bench-attention \
         workload workloads-list workloads-validate speed speed-base spec-matrix \
         agent agent-eval api-check shot playground model-ls eval-corpus speech-corpus trace capture clean clean-cache distclean hf-downloader test-hf version release-draft release tag site-check site-serve docs-check docs-gen docs-facts-bin docs-facts-check
@@ -101,7 +101,11 @@ input-safety: ## No panic, assert, unchecked cast, or forced optional on outside
 	python3 scripts/repo/input-safety-check.py --self-test
 	python3 scripts/repo/input-safety-check.py
 
-check: fmt-check input-safety test test-metal test-tiny gates-validate workloads-validate scripts-validate docs-facts-check ## Format check + the input-safety check + unit tests (fuzz corpora included) + GPU fixtures + the two manifests + the documents' facts (seconds)
+check: fmt-check input-safety test gates-validate workloads-validate scripts-validate docs-facts-check ## Fast check: format, input-safety, unit tests (fuzz corpora included), manifests, scripts, and docs facts (no GPU)
+
+check-gpu: test-metal test-tiny ## Metal kernel checks and active tiny-model checks (needs a Metal device, no download)
+
+check-all: check test-metal test-tiny-all ## Full check: `make check` plus GPU kernel checks and every tiny-model variant (archived included)
 
 # ---- gates (gates.json; docs/development.md § Gates) ----------------------
 # Every model-specific numerical check is a gate in the manifest, run by the
