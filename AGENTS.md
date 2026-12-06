@@ -250,8 +250,9 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
 
 ## Versioning and releases
 
-The root `build.zig.zon` `.version` is the last released version;
-`make version V=X.Y.Z` sets it everywhere it must agree. Semantic
+Annotated Git tags (`vX.Y.Z`) are the single source of truth for the version:
+`build.zig` derives `nuclis --version` from `git describe` (`src/version_tag.zig`),
+and `build.zig.zon` `.version` is a `"0.0.0"` placeholder. Semantic
 Versioning with the 0.x convention: the minor is the breaking axis. Tags
 never move. The Zig toolchain is its own axis, and a Zig upgrade is its own
 unit ([docs/development.md § Versioning](docs/development.md#versioning)).
@@ -263,12 +264,12 @@ When the user says "release", an agent:
    the user names one;
 2. runs the release tiers the user wants (`make verify`, `make verify-cpu`,
    `make verify-long`, `make verify-release`; all may be skipped when no
-   engine code changed, and the record says so);
-3. shows the user the highlights, opens the version pull request with
-   `make release V=X.Y.Z TIERS='<what ran>'`, and stops.
+   engine code changed);
+3. shows the user the highlights and stops.
 
-Merging it and `make tag V=X.Y.Z` happen only on the user's word for that
-release; `release.yml` then builds, attests, and publishes.
+`make tag V=X.Y.Z` happens only on the user's word for that release: it creates
+and pushes the annotated tag on `main`, and `release.yml` builds, attests, and
+publishes.
 
 ## Repository hygiene
 

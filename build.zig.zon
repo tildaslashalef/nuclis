@@ -3,7 +3,9 @@
     // Fingerprint carried over from the origin monorepo; only meaningful in
     // the package registry, which this project does not use.
     .fingerprint = 0xa7633af726a975c4,
-    .version = "0.15.0",
+    // Not nuclis's version: Zig requires this field. `nuclis --version` comes
+    // from the Git release tags (build.zig).
+    .version = "0.0.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .inference = .{ .path = "inference" },

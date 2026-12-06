@@ -5,9 +5,10 @@ Every local `href`/`src` resolves and every `#fragment` names an id on its
 page; nothing is loaded from another origin (links out go only to GitHub);
 the head carries the canonical, description, Open Graph and Twitter tags; no
 inline style or executable inline script exists for the CSP in `_headers`
-to forbid; the JSON-LD and the `#bench` block parse; the version the page
-names is the root build.zig.zon's `.version`, the last release; and the `#bench` figures equal
-README.md's *Results* and *Speculative decoding* tables, ratios included.
+to forbid; the JSON-LD and the `#bench` block parse; the download fallback points at
+`/releases/latest` with the `data-release-*` hooks `site.js` updates live;
+and the `#bench` figures equal README.md's *Results* and *Speculative decoding*
+tables, ratios included.
 
     make site-check
     python3 scripts/repo/site-check.py --self-test
@@ -238,16 +239,13 @@ def check_ref(page_dir, value, ids, site=SITE):
     return None if target.exists() else f"{value!r} does not exist"
 
 
+LATEST_RELEASE_URL = "https://github.com/tildaslashalef/nuclis/releases/latest"
+
+
 def png_size(data):
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         return None
     return struct.unpack(">II", data[16:24])
-
-
-def released_version(manifest):
-    """The root manifest's `.version`: the last release (AGENTS.md)."""
-    m = re.search(r'^\s*\.version\s*=\s*"(\d+\.\d+\.\d+)"', manifest, re.MULTILINE)
-    return m[1] if m else None
 
 
 # ---- the check --------------------------------------------------------------
@@ -307,26 +305,27 @@ def check_index_head(page, rel, problems):
             problems.append(f"{rel}: missing <link rel={rel_name}>")
 
 
-def check_versions(page, problems):
-    version = released_version((ROOT / "build.zig.zon").read_text())
-    if version is None:
-        problems.append("build.zig.zon: no .version line")
-        return
+def check_release_hooks(page, problems):
     try:
         ld = json.loads(page.data_blocks.get("application/ld+json", ""))
     except json.JSONDecodeError as e:
         problems.append(f"site/index.html: JSON-LD does not parse: {e}")
         ld = {}
-    if ld.get("softwareVersion") != version:
-        problems.append(f"site/index.html: JSON-LD softwareVersion {ld.get('softwareVersion')!r}, released {version}")
-    if page.text_of.get("data-release-tag") != f"v{version}":
-        problems.append(f"site/index.html: download label {page.text_of.get('data-release-tag')!r}, want v{version}")
-    if page.text_of.get("data-release-name") != f"nuclis-v{version}-aarch64-macos":
-        problems.append(f"site/index.html: archive name {page.text_of.get('data-release-name')!r} is not v{version}'s")
-    for arch in ("aarch64-macos", "x86_64-linux"):
-        asset = f"releases/download/v{version}/nuclis-v{version}-{arch}.tar.gz"
-        if not any(asset in v for _, _, v in page.refs):
-            problems.append(f"site/index.html: no download link to {asset}")
+    if "softwareVersion" in ld:
+        problems.append(
+            f"site/index.html: JSON-LD hardcodes softwareVersion {ld['softwareVersion']!r}; versions live in Git tags"
+        )
+    if ld.get("downloadUrl") != LATEST_RELEASE_URL:
+        problems.append(f"site/index.html: JSON-LD downloadUrl {ld.get('downloadUrl')!r}, want {LATEST_RELEASE_URL!r}")
+    if not page.text_of.get("data-release-tag"):
+        problems.append("site/index.html: missing data-release-tag download label")
+    if not page.text_of.get("data-release-name"):
+        problems.append("site/index.html: missing data-release-name archive placeholder")
+    if not any(v == LATEST_RELEASE_URL for _, _, v in page.refs):
+        problems.append(f"site/index.html: no fallback link to {LATEST_RELEASE_URL}")
+    for _, _, value in page.refs:
+        if "releases/download/v" in value:
+            problems.append(f"site/index.html: hardcoded release version URL {value!r}; link {LATEST_RELEASE_URL}")
 
 
 def check_files(problems):
@@ -363,7 +362,7 @@ def run():
     check_files(problems)
     index = check_page(SITE / "index.html", problems, index=True)
     check_page(SITE / "404.html", problems)
-    check_versions(index, problems)
+    check_release_hooks(index, problems)
     readme = (ROOT / "README.md").read_text()
     spec, today = readme_speculative(readme), readme_today(readme)
     if spec is None or today is None:
@@ -498,11 +497,25 @@ class SelfTest(unittest.TestCase):
         self.assertIsNone(check_ref(site, "https://github.com/x", set(), site))
         self.assertIsNotNone(check_ref(site, "/no-such-file.css", set(), site))
 
-    def test_released_version_and_png(self):
-        self.assertEqual(released_version('.{\n    .name = .nuclis,\n    .version = "0.7.0",\n}'), "0.7.0")
-        self.assertIsNone(released_version(".{ .name = .nuclis }"))
+    def test_png_and_release_hooks(self):
         header = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + struct.pack(">II", 1200, 630)
         self.assertEqual(png_size(header), (1200, 630))
+        ok_page = parse_page(
+            f'<html lang="en"><head><script type="application/ld+json">{{"downloadUrl": "{LATEST_RELEASE_URL}"}}</script></head>'
+            f'<body><a href="{LATEST_RELEASE_URL}"><small data-release-tag>latest</small></a>'
+            "<span data-release-name>nuclis-vX.Y.Z-aarch64-macos</span></body></html>"
+        )
+        problems: list[str] = []
+        check_release_hooks(ok_page, problems)
+        self.assertEqual(problems, [])
+        stale = parse_page(
+            '<html lang="en"><head><script type="application/ld+json">{"softwareVersion": "0.15.0"}</script></head>'
+            '<body><a href="https://github.com/tildaslashalef/nuclis/releases/download/v0.15.0/nuclis-v0.15.0-aarch64-macos.tar.gz">dl</a></body></html>'
+        )
+        bad: list[str] = []
+        check_release_hooks(stale, bad)
+        self.assertTrue(any("softwareVersion" in p for p in bad))
+        self.assertTrue(any("hardcoded release version URL" in p for p in bad))
 
 
 def main():

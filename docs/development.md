@@ -74,7 +74,7 @@ scripts/             gate/, bench/, repo/, app/, fixtures/, lib/
 docs/                the hub README.md: guide/, models/, engine/, app/, benchmarks/
 site/                the engine.nuclis.dev website: static HTML, CSS, JS, no build
 build.zig            build
-build.zig.zon        manifest; single source of the version
+build.zig.zon        manifest (minimum_zig_version, dependencies)
 ```
 
 The executable composes the `inference` and `huggingface` modules through
@@ -297,15 +297,14 @@ step and no dependency; what is in the folder is what is served.
 README's *Results* and *Speculative decoding* tables, speedup ratios
 included (the README computes them from unrounded rates, so the page shows
 them as given rather than dividing its rounded ones). `make site-check`
-fails when the two differ, when the JSON-LD `softwareVersion` or the
-download button's fallback is not the root `build.zig.zon`'s version, when a
+fails when the two differ, when the JSON-LD or download links hardcode a
+version instead of `/releases/latest` with the `data-release-*` hooks, when a
 reference or `#fragment` does not resolve, when anything would load from
 another origin, or when an inline style or script would break the CSP.
-`gates.json` runs it when `site/`, `README.md`, or `build.zig.zon` changes,
-so a release or a new benchmark table that the page does not follow fails
-`make verify-auto`; `make version` moves the page with the manifests, so a
-version pull request passes it. The download button asks GitHub's API for the latest
-release when the page loads and keeps the checked fallback when it cannot.
+`gates.json` runs it when `site/` or `README.md` changes, so a new benchmark
+table that the page does not follow fails `make verify-auto`. The download
+button asks GitHub's API for the latest release when the page loads and falls
+back to `/releases/latest` when it cannot.
 
 **Preview and look.** `make site-serve` serves the folder at
 <http://localhost:8000> (without `_headers`). Check a change at 1440 and
@@ -383,18 +382,16 @@ The build commands, the format check, and the Python lint are
 
 ## Versioning
 
-The version lives in the root `build.zig.zon`: the last released version.
-The manifests under `inference/` and `huggingface/` mirror it (the Zig
-package format requires a `.version`; the path dependencies ignore it), and
-`make version V=X.Y.Z` sets all three, and the site's download with them
-([§ The website](#the-website)). The executable reports it as `nuclis --version`, fed from the root
-manifest through build options, but only when built from a clean checkout
-of its tag `vX.Y.Z` (or outside git, as from a release's source archive).
-Any other build reports the next minor as a prerelease with the commit:
-`0.11.0-dev+48e8e1e` on `main` after 0.10.0, `.dirty` appended when the
-work tree differed, so an installed binary built from `main` never claims
-the last release. `release.yml` builds at the tag and refuses to publish a
-binary that does not report the plain version.
+Annotated Git tags (`vX.Y.Z`) are the single source of truth for the version:
+no release commits or version-bump pull requests are needed, and the
+`build.zig.zon` manifests keep `.version = "0.0.0"` as a placeholder. At
+configure time, `build.zig` runs `git describe --match 'v[0-9]*' --long
+--abbrev=7 HEAD` through `src/version_tag.zig`: a clean checkout of `v0.16.0`
+reports `nuclis 0.16.0`; commits after it or a dirty tree report the next minor
+as a SemVer prerelease (`0.17.0-dev.5+48e8e1e[.dirty]`); outside Git (such as a
+source tarball), `-Dversion=X.Y.Z` overrides it (`0.0.0-unknown` otherwise).
+`release.yml` builds at the tag and refuses to publish a binary that does not
+report the plain tag version.
 
 - **SemVer with the 0.x convention.** Before 1.0 the minor number is the
   breaking axis: a release with breaking changes or features bumps the
@@ -406,9 +403,7 @@ binary that does not report the plain version.
   | Gather | `make release-draft` | the commits on `main` since the last tag, each with the first paragraph of its record's *What and why*; the suggested version; where the highlights go |
   | Write | (the agent) | the highlights, in `.zig-cache/highlights-vX.Y.Z.txt` |
   | Verify | `make verify`, `verify-cpu`, `verify-long`, `verify-release` | the release tiers on `main` (the pinned models, about an hour; passes already remembered do not rerun); skipped when no engine code changed |
-  | Propose | `make release V=X.Y.Z TIERS='…'` | from an up-to-date `main`: the branch, `make version`, the commit, the push, and the pull request `chore(release): vX.Y.Z` with the highlights and the tiers in its description |
-  | Merge | the user | |
-  | Tag | `make tag V=X.Y.Z` | on `main` at `origin/main` with the manifest at `X.Y.Z`: the annotated tag with the highlights as its message, signed when git signs tags (`tag.gpgSign`), pushed; `release.yml` publishes |
+  | Tag | `make tag V=X.Y.Z` | on a clean `main` at `origin/main` above the last tag: the annotated tag with the highlights as its message, signed when git signs tags (`tag.gpgSign`), pushed; `release.yml` publishes |
 
   Each step refuses before changing anything when its conditions fail (a
   dirty tree, `main` behind, a version not above the last, a tag that

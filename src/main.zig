@@ -98,6 +98,7 @@ test {
     _ = cli;
     _ = kit;
     _ = errors;
+    _ = @import("version_tag.zig");
 }
 
 test "the error line names no error, and a usage error carries its hint" {

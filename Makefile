@@ -37,7 +37,7 @@ METAL    := -Dmetal=true -Doptimize=$(OPT)
 .PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny test-tiny-all fuzz input-safety check check-gpu check-all watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
         fmt fmt-check fmt-py lint-py inspect validate generate bench bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-hadamard bench-experts bench-attention \
         workload workloads-list workloads-validate speed speed-base spec-matrix \
-        agent agent-eval api-check shot playground model-ls eval-corpus speech-corpus trace capture clean clean-cache distclean hf-downloader test-hf version release-draft release tag site-check site-serve docs-check docs-gen docs-facts-bin docs-facts-check
+        agent agent-eval api-check shot playground model-ls eval-corpus speech-corpus trace capture clean clean-cache distclean hf-downloader test-hf release-draft tag site-check site-serve docs-check docs-gen docs-facts-bin docs-facts-check
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*##"} /^[a-zA-Z_-]+:.*##/{printf "  \033[36m%-24s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -351,28 +351,15 @@ test-hf: ## Offline tests of the huggingface package only (`make test` includes 
 	$(ZIG) build test-hf
 
 # ---- releases (docs/development.md § Versioning) ----------------------------
-# What merged, for the highlights; the version PR; the annotated tag on its
-# merge, which `release.yml` publishes (scripts/repo/release.py).
+# What merged, for the highlights; the annotated tag on main, which
+# `release.yml` builds, attests, and publishes (scripts/repo/release.py).
 
 release-draft: ## What merged since the last tag, the suggested version, where the highlights go
 	python3 scripts/repo/release.py --self-test
 	python3 scripts/repo/release.py draft
 
-release: ## Open the version PR: make release V=X.Y.Z TIERS='ran' (highlights in .zig-cache/highlights-vX.Y.Z.txt)
-	python3 scripts/repo/release.py open "$(V)" --tiers "$(TIERS)"
-
-tag: ## Tag the merged version PR and push it: make tag V=X.Y.Z (release.yml publishes)
+tag: ## Tag main with the highlights and push: make tag V=X.Y.Z (release.yml publishes)
 	python3 scripts/repo/release.py tag "$(V)"
-
-version: ## Set the version in the three build.zig.zon files and the site's download: make version V=X.Y.Z (the release's version PR)
-	@printf '%s' "$(V)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$$' || { echo "usage: make version V=X.Y.Z (got '$(V)')" >&2; exit 1; }
-	@old=$$(sed -nE 's/^    \.version = "([^"]*)",$$/\1/p' build.zig.zon); \
-	  sed -i.bak -e "s/\"softwareVersion\": \"$$old\"/\"softwareVersion\": \"$(V)\"/" -e "s/v$$old/v$(V)/g" site/index.html && rm -f site/index.html.bak
-	@for f in build.zig.zon inference/build.zig.zon huggingface/build.zig.zon; do \
-	  sed -i.bak -E 's/^(    \.version = )"[^"]*",$$/\1"$(V)",/' $$f && rm -f $$f.bak; \
-	  grep -q '^    \.version = "$(V)",$$' $$f || { echo "$$f: no .version line set to $(V)" >&2; exit 1; }; \
-	done
-	@echo "version $(V) in build.zig.zon, inference/build.zig.zon, huggingface/build.zig.zon, site/index.html"
 
 # ---- housekeeping ----------------------------------------------------------
 

@@ -6,9 +6,10 @@
 # created as a draft with every asset attached and published last, so a
 # failed upload never leaves a public release missing files.
 #
-# The tag is the trigger and `build.zig.zon` is the truth: the job refuses a
-# malformed tag, a lightweight tag, a tag that disagrees with the manifest,
-# or a tag already published, all before it builds anything. The notes are
+# The annotated tag is the single source of truth for the release version
+# (`build.zig` derives `nuclis --version` from `git describe`): the job refuses
+# a malformed tag, a lightweight tag, a tag with an empty message, or a tag
+# already published, all before it builds anything. The notes are
 # the tag's message (the release's highlights), the Conventional Commit
 # subjects since the previous tag grouped by type (`release.py notes`;
 # milestones merge by rebase, one commit per unit), and
@@ -44,7 +45,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: The tag is semver and the manifest agrees
+      - name: The tag is semver
         id: version
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -54,13 +55,9 @@ jobs:
             echo "refusing to publish: $tag is not vMAJOR.MINOR.PATCH[-prerelease]" >&2
             exit 1
           fi
-          manifest=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon)
-          echo "tag $tag, manifest $manifest"
-          if [ "$tag" != "v$manifest" ]; then
-            echo "refusing to publish: the tag says $tag and build.zig.zon says $manifest" >&2
-            exit 1
-          fi
-          echo "version=$manifest" >> "$GITHUB_OUTPUT"
+          version="${tag#v}"
+          echo "tag $tag, version $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       # The tag's manifest picks the Zig version; the installer and extra

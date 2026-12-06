@@ -37,9 +37,9 @@ tag, and checkouts keep `persist-credentials` off.
 
 | Job | Runs | What |
 | --- | --- | --- |
-| `changes` | always (ubuntu) | whether anything outside `docs/`, `site/`, Markdown, and manifest `.version` bumps changed |
+| `changes` | always (ubuntu) | whether anything outside `docs/`, `site/`, and Markdown changed |
 | `docs` | always (ubuntu) | `make docs-check site-check workloads-validate`, standard-library Python |
-| `test` | code changed (macOS) | `zig fmt --check`, a semver check on the manifest's version, `make input-safety`, `zig build test` (the fuzz corpora included), `make gates-validate` |
+| `test` | code changed (macOS) | `zig fmt --check`, `make input-safety`, `zig build test` (the fuzz corpora included), `make gates-validate` |
 | `metal` | code changed (macOS) | a `-Dmetal=true -Doptimize=ReleaseSafe` build, `--version` and `--help` on it |
 | `cpu` | code changed (macOS) | a Debug `-Dmetal=false` build, so the non-Metal path keeps linking |
 | `linux` | code changed (ubuntu) | `zig build test -Dmetal=false` and a Debug build, `--version` on it |
@@ -59,9 +59,8 @@ builds anything, unless:
 
 1. the tag is `vMAJOR.MINOR.PATCH[-prerelease]`;
 2. the tag is annotated with a non-empty message (the highlights);
-3. the tag equals `build.zig.zon`'s `.version`;
-4. the installed `zig version` equals `minimum_zig_version`;
-5. the tag's release, if one exists, is still a draft.
+3. the installed `zig version` equals `minimum_zig_version`;
+4. the tag's release, if one exists, is still a draft.
 
 The Zig version is the tag's, but `install-zig.sh` is the workflow
 revision's and the digests are the tag's `.github/zig-toolchain` plus the

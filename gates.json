@@ -213,8 +213,7 @@
    "paths": [
     "site/**",
     "scripts/repo/site-check.py",
-    "README.md",
-    "build.zig.zon"
+    "README.md"
    ]
   }
  ],

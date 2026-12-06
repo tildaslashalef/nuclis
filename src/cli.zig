@@ -30,7 +30,7 @@ const transcribe = @import("transcribe.zig");
 const audio_catalog = @import("audio/catalog.zig");
 const api = @import("api/root.zig");
 
-// Fed from build.zig.zon through the build_options module (see build.zig);
+// Derived from the Git release tags in build.zig through build_options;
 // never edit a version string here.
 pub const version = @import("build_options").version;
 pub const Diagnostic = config.Diagnostic;

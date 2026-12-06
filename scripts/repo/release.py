@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
-"""The release, in three steps an agent runs when the user says "release".
+"""The release, in two steps an agent runs when the user says "release".
 
-    release.py draft                       what landed since the last tag, for the highlights
-    release.py open X.Y.Z --tiers TEXT     the version pull request, highlights in its description
-    release.py tag X.Y.Z                   the annotated (signed) tag on main, pushed
-    release.py notes vX.Y.Z                the release notes' list of changes (release.yml)
+    release.py draft          what landed since the last tag, for the highlights
+    release.py tag X.Y.Z      the annotated (signed) tag on main, pushed
+    release.py notes vX.Y.Z   the release notes' list of changes (release.yml)
 
 Milestones merge by rebase, one commit per unit, so what a release holds is
 the Conventional Commit subjects on main since the last tag, grouped by type.
 
 The highlights are a file, `.zig-cache/highlights-vX.Y.Z.txt`: the agent
-writes it from `draft`'s output, the user reads it, `open` puts it in the
-pull request, and `tag` makes it the tag's message, which `release.yml`
-publishes as the release notes' head (docs/development.md § Versioning).
-Every step checks before it changes anything. Standard library; `git` and
-`gh` do the work.
+writes it from `draft`'s output, the user reads it, and `tag` makes it the
+annotated tag's message on `main`, which `release.yml` publishes as the
+release notes' head (docs/development.md § Versioning). Every step checks
+before it changes anything. Standard library; `git` does the work.
 """
 
 import argparse
@@ -27,7 +25,6 @@ import unittest
 # The checkout the script sits in; `--root` names another, for a copy run from
 # outside it (release.yml runs its own revision's script against the tag's).
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-MANIFESTS = ("build.zig.zon", "inference/build.zig.zon", "huggingface/build.zig.zon")
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 TITLE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?(?P<breaking>!)?: ")
 
@@ -103,32 +100,6 @@ def highlights_path(version):
     return ROOT / ".zig-cache" / f"highlights-v{version}.txt"
 
 
-def pr_body(version, highlights, tiers):
-    return f"""## What and why
-
-The v{version} version bump: `make version V={version}` in the three `build.zig.zon` and `site/index.html`. After this merges, the release is the annotated tag `v{version}` on the merge commit, with the highlights below as its message (`make tag V={version}`).
-
-### Highlights (the tag's message)
-
-```
-{highlights.strip()}
-```
-
-## Evidence
-
-- The release tiers: {tiers}
-
-## Remaining
-
-After the merge: `make tag V={version}`.
-
-## Checklist
-
-- [ ] `make verify-auto` passes from the branch's base, and the tiers it names ran or are exempt (version strings only)
-- [ ] Documents that describe the change are updated; `make docs-check` passes
-"""
-
-
 # ---- the repository ------------------------------------------------------------
 
 
@@ -141,12 +112,6 @@ def run(*cmd, check=True):
 
 def refuse(message):
     raise SystemExit(f"release: refusing: {message}")
-
-
-def manifest_version():
-    text = (ROOT / "build.zig.zon").read_text()
-    m = re.search(r'^\s*\.version = "([^"]*)",', text, re.M)
-    return m[1] if m else refuse("build.zig.zon has no .version line")
 
 
 def last_tag():
@@ -202,7 +167,7 @@ def notes(args):
     print(grouped([subject for subject, _ in commits_between(start, args.tag)]))
 
 
-def open_pr(args):
+def tag(args):
     version = args.version
     wanted = parse_version(version)
     if wanted is None:
@@ -210,46 +175,14 @@ def open_pr(args):
     fetch()
     if run("git", "status", "--porcelain"):
         refuse("the working tree has changes")
-    if run("git", "rev-parse", "HEAD") != run("git", "rev-parse", "origin/main"):
-        refuse("HEAD is not origin/main (git switch main && git pull)")
-    current = parse_version(manifest_version())
-    if current is None or wanted is None or wanted <= current:
-        refuse(f"{version} is not above the manifest's {manifest_version()}")
-    if run("git", "tag", "-l", f"v{version}"):
-        refuse(f"v{version} exists")
-    path = highlights_path(version)
-    if not path.is_file() or not path.read_text().strip():
-        refuse(f"no highlights in {path.relative_to(ROOT)}")
-    branch = f"release-v{version}"
-    run("git", "switch", "-c", branch)
-    run("make", "version", f"V={version}")
-    run("git", "commit", "-am", f"chore(release): v{version}")
-    run("git", "push", "-u", "origin", branch)
-    url = run(
-        "gh",
-        "pr",
-        "create",
-        "--base",
-        "main",
-        "--head",
-        branch,
-        "--title",
-        f"chore(release): v{version}",
-        "--body",
-        pr_body(version, path.read_text(), args.tiers),
-    )
-    print(url)
-
-
-def tag(args):
-    version = args.version
-    fetch()
     if run("git", "branch", "--show-current") != "main":
         refuse("not on main")
     if run("git", "rev-parse", "HEAD") != run("git", "rev-parse", "origin/main"):
         refuse("main is not origin/main (git pull)")
-    if manifest_version() != version:
-        refuse(f"the manifest says {manifest_version()}, not {version} (is the version pull request merged?)")
+    prev = last_tag()
+    current = parse_version(prev.lstrip("v"))
+    if current is None or wanted is None or wanted <= current:
+        refuse(f"{version} is not above the last tag {prev}")
     path = highlights_path(version)
     if not path.is_file() or not path.read_text().strip():
         refuse(f"no highlights in {path.relative_to(ROOT)}")
@@ -299,12 +232,6 @@ class SelfTest(unittest.TestCase):
             "### Features\n\n- feat!: b **(breaking)**\n- feat(x): d\n\n### Fixes\n\n- fix(cli): a\n\n### Other\n\n- wip c",
         )
 
-    def test_pr_body_carries_the_highlights(self):
-        body = pr_body("0.7.0", "Faster.\n", "skipped: docs only")
-        self.assertIn("```\nFaster.\n```", body)
-        self.assertIn("The release tiers: skipped: docs only", body)
-        self.assertIn("make tag V=0.7.0", body)
-
 
 def main():
     if "--self-test" in sys.argv:
@@ -316,10 +243,6 @@ def main():
     d = sub.add_parser("draft", help="what merged since the last tag, for the highlights")
     d.add_argument("--since", help="the tag to start from (default: the last one)")
     d.set_defaults(fn=draft)
-    o = sub.add_parser("open", help="the version pull request")
-    o.add_argument("version")
-    o.add_argument("--tiers", required=True, help="what the release tiers did, for the record: ran, or skipped and why")
-    o.set_defaults(fn=open_pr)
     t = sub.add_parser("tag", help="the annotated tag on main, pushed")
     t.add_argument("version")
     t.set_defaults(fn=tag)
