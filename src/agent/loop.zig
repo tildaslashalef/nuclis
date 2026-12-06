@@ -30,6 +30,7 @@ const engine = @import("../engine.zig");
 const tui = @import("../tui/root.zig");
 const tools = @import("tools/root.zig");
 const handoff_mod = @import("handoff.zig");
+const peek_mod = @import("peek.zig");
 const values = @import("../ui/values.zig");
 const web = @import("../web/root.zig");
 const interrupt = @import("../interrupt.zig");
@@ -368,6 +369,10 @@ pub const Agent = struct {
     /// (reasoning only, no answer or call yet); the driver clears it when
     /// the user cancels, so a real Ctrl-C still ends the turn.
     steer_break: bool = false,
+    /// Set when a streaming `bash` call is detected writing a workspace file
+    /// mid-generation (`authoredWrite`) and interrupted early so the model
+    /// does not spend minutes emitting a heredoc that will be refused.
+    bash_write_abort: ?[]u8 = null,
 
     /// What the hand-off ledger reads (`handoff.Ledger`), kept across cuts
     /// and hand-offs: every request, the answer the user last replied to,
@@ -434,6 +439,7 @@ pub const Agent = struct {
         self.touched.deinit(self.alloc);
         for (self.steering.items) |text| self.alloc.free(text);
         self.steering.deinit(self.alloc);
+        if (self.bash_write_abort) |target| self.alloc.free(target);
         self.thinking.deinit();
         self.answer.deinit();
         self.* = undefined;
@@ -764,7 +770,7 @@ pub const Agent = struct {
             // so it is left out of what the next step renders — and its calls
             // are not recorded, because a session cannot load an assistant
             // tool call whose result never followed.
-            const cancelled = reply.outcome.stop == .cancelled;
+            var cancelled = reply.outcome.stop == .cancelled;
             if (self.steer_break) {
                 self.steer_break = false;
                 interrupt.clear();
@@ -779,6 +785,41 @@ pub const Agent = struct {
                     continue;
                 }
             }
+            var aborted_bash_write = false;
+            if (self.bash_write_abort) |target| {
+                self.bash_write_abort = null;
+                defer self.alloc.free(target);
+                interrupt.clear();
+                if (cancelled) {
+                    cancelled = false;
+                    aborted_bash_write = true;
+                    if (self.thinking_open and !self.thinking_ended) try self.endThinking();
+                    self.clearCalls();
+                    const msg = try formatShellWriteRefusal(self.alloc, target, true);
+                    errdefer self.alloc.free(msg);
+                    const call_name = try self.alloc.dupe(u8, "bash");
+                    errdefer self.alloc.free(call_name);
+                    const call_args = try self.alloc.dupe(u8, "{}");
+                    errdefer self.alloc.free(call_args);
+                    const cut_name = try self.alloc.dupe(u8, "bash");
+                    errdefer self.alloc.free(cut_name);
+                    const empty_head = try self.alloc.dupe(u8, "");
+                    errdefer self.alloc.free(empty_head);
+                    const empty_tail = try self.alloc.dupe(u8, "");
+                    errdefer self.alloc.free(empty_tail);
+                    try self.calls.append(self.alloc, .{ .id = 0, .name = call_name, .arguments = call_args });
+                    try self.cut_calls.append(self.alloc, .{
+                        .index = 0,
+                        .name = cut_name,
+                        .reason = .unclosed,
+                        .at = 0,
+                        .bytes = 0,
+                        .head = empty_head,
+                        .tail = empty_tail,
+                        .message = msg,
+                    });
+                }
+            }
             // A step that ends in calls, or stops without an answer, closes
             // its reasoning here; a cancelled one keeps the bare label.
             if (!cancelled and self.thinking_open and !self.thinking_ended) try self.endThinking();
@@ -786,10 +827,12 @@ pub const Agent = struct {
             // A dropped call is answered like any failed one, so the model
             // learns why; a run of steps that only drop calls ends the turn.
             const decoded = self.calls.items.len;
-            if (!cancelled) {
+            if (!cancelled and !aborted_bash_write) {
                 try self.substituteCuts(reply.outcome.stop);
                 const only_cuts = decoded == 0 and self.cut_calls.items.len > 0 and self.answer.written().len == 0;
                 self.cut_streak = if (only_cuts) self.cut_streak + 1 else 0;
+            } else if (aborted_bash_write) {
+                self.cut_streak = 0;
             }
             // The assistant turn is the answer content plus the calls the
             // profile decoded; assign their host ids first, so the session
@@ -1283,6 +1326,10 @@ pub const Agent = struct {
 
     fn beginStep(self: *Agent) void {
         self.clearCalls();
+        if (self.bash_write_abort) |target| {
+            self.alloc.free(target);
+            self.bash_write_abort = null;
+        }
         self.thinking.clearRetainingCapacity();
         self.answer.clearRetainingCapacity();
         self.thinking_open = false;
@@ -1480,8 +1527,14 @@ pub const Agent = struct {
         const parsed = std.json.parseFromSlice(struct { command: []const u8 }, self.alloc, call.arguments, .{ .ignore_unknown_fields = true }) catch return null;
         defer parsed.deinit();
         const target = tools.bash.authoredWrite(parsed.value.command, self.workspace.root) orelse return null;
+        const text = try formatShellWriteRefusal(self.alloc, target, false);
+        return .{ .text = text, .is_error = true };
+    }
+
+    fn formatShellWriteRefusal(alloc: Allocator, target: []const u8, stopped_early: bool) Allocator.Error![]u8 {
         const named = if (target.len == 0) "a workspace file" else target;
-        return try tools.fail(self.alloc, "bash: not run: this command writes {s} through the shell. Use edit_file to change a file (old_string copied from it, new_string; several changes as edits) and write_file to create one: they check the path and show the user the change. A scratch file under /tmp may still be written with bash.", .{named});
+        const lead = if (stopped_early) "bash: stopped early and not run" else "bash: not run";
+        return alloc.print("{s}: this command writes {s} through the shell. Use edit_file to change a file (old_string copied from it, new_string; several changes as edits), write_file to create one, or write_file with append: true to add to an existing file: they check the path and show the user the change. A scratch file under /tmp may still be written with bash.", .{ lead, named });
     }
 
     /// The answer to a `bash` call that would discard the user's work (a
@@ -1985,9 +2038,27 @@ pub const Agent = struct {
             .tool_progress => |p| {
                 if (self.thinking_open and !self.thinking_ended) try self.endThinking();
                 try self.events.send(self.events.context, .{ .call_progress = .{ .bytes = p.bytes, .body = p.body } });
+                if (self.bash_write_abort == null and p.bytes >= 256) {
+                    var arena = std.heap.ArenaAllocator.init(self.alloc);
+                    defer arena.deinit();
+                    const peeked = try peek_mod.peek(arena.allocator(), p.body);
+                    if (std.mem.eql(u8, peeked.name, "bash")) if (peeked.get("command")) |cmd| {
+                        // Wait until the opening command line is complete before judging it.
+                        if (std.mem.indexOfScalar(u8, cmd.value, '\n') != null) {
+                            if (tools.bash.authoredWrite(cmd.value, self.workspace.root)) |target| {
+                                self.bash_write_abort = try self.alloc.dupe(u8, target);
+                                interrupt.request();
+                            }
+                        }
+                    };
+                }
             },
             .tool_cut => |cut| {
                 try self.events.send(self.events.context, .{ .call_progress = .{ .bytes = 0 } });
+                if (self.bash_write_abort != null) {
+                    try self.events.send(self.events.context, .{ .notice = "  — stopped a bash file write early; nothing ran, and the model is told why" });
+                    return;
+                }
                 var note: [160]u8 = undefined;
                 const why: []const u8 = switch (cut.reason) {
                     .unclosed => "was cut off",
@@ -3908,4 +3979,61 @@ test "turn_end marks unverified edits until a passing bash command runs" {
     defer agent_checked.deinit();
     try testing.expectEqual(Stop.done, try agent_checked.turn("write and check", &.{}));
     try testing.expect(!cap_checked.last_turn_stats.unverified_edits);
+}
+
+test "a streaming bash file write interrupts early and feeds back the refusal" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit();
+    interrupt.clear();
+    defer interrupt.clear();
+
+    const EarlyAbortModel = struct {
+        step: usize = 0,
+        fn run(ctx: *anyopaque, _: []const Profile.Message, _: []const Profile.ToolDefinition, _: []const Image, sink: *completer.Sink) anyerror!Reply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.step += 1;
+            if (self.step == 0) {
+                const pad: [256]u8 = @splat('a');
+                const body = "{\"name\":\"bash\",\"args\":{\"command\":\"cat > index.html << 'EOF'\\n" ++ pad;
+                try sink.send(.{ .tool_progress = .{ .bytes = body.len, .body = body } });
+                try testing.expect(interrupt.requested());
+                try sink.send(.{ .tool_cut = .{ .bytes = body.len, .reason = .unclosed, .at = body.len, .name = "bash", .head = body[0..64], .tail = body[body.len - 64 ..] } });
+                return .{ .outcome = .{ .stop = .cancelled, .timing = .{} } };
+            }
+            try sink.send(.{ .answer = "switching to write_file" });
+            return .{ .outcome = .{ .stop = .eos, .timing = .{} } };
+        }
+        fn measure(_: *anyopaque, _: []const Profile.Message, _: []const Profile.ToolDefinition) anyerror!usize {
+            return 100;
+        }
+        fn count(_: *anyopaque, text: []const u8) anyerror!usize {
+            return text.len;
+        }
+        fn window(_: *anyopaque) completer.Window {
+            return .{ .capacity = 8192, .reserve = 1024 };
+        }
+        fn checkpoint(_: *anyopaque) completer.Checkpoint {
+            return .none;
+        }
+    };
+
+    var mock: EarlyAbortModel = .{};
+    const model: Model = .{
+        .context = &mock,
+        .run = EarlyAbortModel.run,
+        .measure = EarlyAbortModel.measure,
+        .count = EarlyAbortModel.count,
+        .window = EarlyAbortModel.window,
+        .checkpoint = EarlyAbortModel.checkpoint,
+    };
+    var capture = Capture.init(alloc);
+    defer capture.deinit();
+    var agent = try Agent.init(alloc, testing.io, fixture.ws, model, capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer agent.deinit();
+
+    try testing.expectEqual(Stop.done, try agent.turn("build index.html", &.{}));
+    try testing.expectEqual(@as(usize, 2), mock.step);
+    try testing.expect(std.mem.indexOf(u8, capture.results.items[0], "stopped early and not run") != null);
+    try testing.expect(std.mem.indexOf(u8, capture.results.items[0], "append: true") != null);
 }
