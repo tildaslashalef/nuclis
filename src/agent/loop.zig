@@ -1688,7 +1688,7 @@ pub const Agent = struct {
             const name = try self.alloc.dupe(u8, call.name);
             errdefer self.alloc.free(name);
             const arguments = try self.alloc.dupe(u8, call.arguments);
-            calls[i] = .{ .id = call.id, .name = name, .arguments = arguments };
+            calls[i] = .{ .id = call.id, .name = name, .arguments = arguments, .repaired = call.repaired };
             done = i + 1;
         }
         try self.history.append(self.alloc, .{
@@ -1889,7 +1889,7 @@ pub const Agent = struct {
                 errdefer self.alloc.free(name);
                 const arguments = try self.alloc.dupe(u8, call.arguments);
                 errdefer self.alloc.free(arguments);
-                try self.calls.append(self.alloc, .{ .id = 0, .name = name, .arguments = arguments });
+                try self.calls.append(self.alloc, .{ .id = 0, .name = name, .arguments = arguments, .repaired = call.repaired });
             },
             .stop => {},
         }

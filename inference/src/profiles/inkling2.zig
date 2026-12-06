@@ -328,9 +328,18 @@ fn checkName(name: []const u8) Error!void {
 /// exactly a string `name` and an object `args`, nested at most
 /// `max_depth` levels and spelling no control text (a call the history
 /// could not render again). The arguments come back compact, in the
-/// model's order.
+/// model's order. Minor JSON syntax slips (raw control bytes in strings,
+/// trailing commas, a single missing outer `}`) are repaired and marked
+/// `repaired = true`; truncated strings are always refused.
 pub fn parseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!?profiles.ToolCall {
     const text = std.mem.trim(u8, body, " \t\r\n");
+    if (try parseToolStrict(alloc, text, false)) |call| return call;
+    const repaired = try repairJson(alloc, text) orelse return null;
+    defer alloc.free(repaired);
+    return parseToolStrict(alloc, repaired, true);
+}
+
+fn parseToolStrict(alloc: std.mem.Allocator, text: []const u8, repaired: bool) std.mem.Allocator.Error!?profiles.ToolCall {
     if (!try shallow(alloc, text)) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -356,7 +365,105 @@ pub fn parseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.E
         return null;
     }
     const name_owned = try alloc.dupe(u8, name);
-    return .{ .id = 0, .name = name_owned, .arguments = arguments };
+    return .{ .id = 0, .name = name_owned, .arguments = arguments, .repaired = repaired };
+}
+
+/// Deterministic repair for minor JSON slips: escapes raw `\n`/`\r`/`\t` inside
+/// string literals, strips trailing commas before `}` or `]`, and closes a
+/// single missing outer `}` when quotes and arrays are balanced. Returns null
+/// when nothing changed or the body is genuinely truncated (unclosed string).
+fn repairJson(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?[]u8 {
+    if (text.len == 0 or text[0] != '{') return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, text.len + 16);
+    var in_string = false;
+    var escaped = false;
+    var braces: usize = 0;
+    var brackets: usize = 0;
+    var changed = false;
+    for (text, 0..) |byte, i| {
+        if (in_string) {
+            if (escaped) {
+                try out.append(alloc, byte);
+                escaped = false;
+            } else if (byte == '\\') {
+                try out.append(alloc, byte);
+                escaped = true;
+            } else if (byte == '"') {
+                try out.append(alloc, byte);
+                in_string = false;
+            } else if (byte == '\n') {
+                try out.appendSlice(alloc, "\\n");
+                changed = true;
+            } else if (byte == '\r') {
+                try out.appendSlice(alloc, "\\r");
+                changed = true;
+            } else if (byte == '\t') {
+                try out.appendSlice(alloc, "\\t");
+                changed = true;
+            } else {
+                try out.append(alloc, byte);
+            }
+            continue;
+        }
+        switch (byte) {
+            '"' => {
+                in_string = true;
+                try out.append(alloc, byte);
+            },
+            '{' => {
+                braces += 1;
+                try out.append(alloc, byte);
+            },
+            '}' => {
+                if (braces == 0) {
+                    out.deinit(alloc);
+                    return null;
+                }
+                braces -= 1;
+                try out.append(alloc, byte);
+            },
+            '[' => {
+                brackets += 1;
+                try out.append(alloc, byte);
+            },
+            ']' => {
+                if (brackets == 0) {
+                    out.deinit(alloc);
+                    return null;
+                }
+                brackets -= 1;
+                try out.append(alloc, byte);
+            },
+            ',' => {
+                var next = i + 1;
+                while (next < text.len and (text[next] == ' ' or text[next] == '\t' or text[next] == '\r' or text[next] == '\n')) next += 1;
+                if (next < text.len and (text[next] == '}' or text[next] == ']')) {
+                    changed = true;
+                } else {
+                    try out.append(alloc, byte);
+                }
+            },
+            else => try out.append(alloc, byte),
+        }
+    }
+    if (in_string or brackets != 0) {
+        out.deinit(alloc);
+        return null;
+    }
+    if (braces == 1) {
+        try out.append(alloc, '}');
+        changed = true;
+    } else if (braces != 0) {
+        out.deinit(alloc);
+        return null;
+    }
+    if (!changed) {
+        out.deinit(alloc);
+        return null;
+    }
+    return try out.toOwnedSlice(alloc);
 }
 
 /// Diagnoses a truncated or malformed JSON call body: extracts `"name"` when
@@ -762,4 +869,28 @@ test "diagnoseTool extracts the tool name from a truncated JSON call body" {
     const no_name = try diagnoseTool(alloc, "not json");
     try std.testing.expectEqualStrings("", no_name.name);
     try std.testing.expectEqual(@import("../events.zig").CutReason.no_name, no_name.reason);
+}
+
+test "parseTool repairs minor JSON slips and marks repaired while refusing truncated strings" {
+    const alloc = std.testing.allocator;
+    // Trailing comma + raw newline inside string + one missing closing brace.
+    const raw = "{\"name\":\"write_file\",\"args\":{\"path\":\"a.txt\",\"content\":\"line1\nline2\",}";
+    const call = (try parseTool(alloc, raw)).?;
+    defer {
+        alloc.free(call.name);
+        alloc.free(call.arguments);
+    }
+    try std.testing.expect(call.repaired);
+    try std.testing.expectEqualStrings("write_file", call.name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"line1\\nline2\"}", call.arguments);
+
+    // Genuinely truncated string is never repaired.
+    try std.testing.expect(try parseTool(alloc, "{\"name\":\"write_file\",\"args\":{\"content\":\"cut off") == null);
+    // Clean JSON stays unrepaired.
+    const clean = (try parseTool(alloc, "{\"name\":\"bash\",\"args\":{\"command\":\"ls\"}}")).?;
+    defer {
+        alloc.free(clean.name);
+        alloc.free(clean.arguments);
+    }
+    try std.testing.expect(!clean.repaired);
 }
