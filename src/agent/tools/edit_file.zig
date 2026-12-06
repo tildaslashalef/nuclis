@@ -180,13 +180,19 @@ fn resultText(alloc: Allocator, path: []const u8, applied: []const Applied) Allo
         try out.print(alloc, "edited {s}: 1 replacement", .{path});
         if (one.matches > 1) if (one.hint) |near|
             try out.print(alloc, " at line {d}, the nearest to line {d} of {d} matches", .{ one.line, near, one.matches });
-        if (one.tier != .exact) try out.print(alloc, " (matched {s})", .{one.tier.phrase()});
+        if (one.tier != .exact)
+            try out.print(alloc, " (matched {s}{s})", .{ one.tier.phrase(), if (one.stripped_numbers) " after stripping line numbers" else "" })
+        else if (one.stripped_numbers)
+            try out.writeAll(" (matched after stripping line numbers)");
     } else {
         try out.print(alloc, "edited {s}: {d} replacements:", .{ path, applied.len });
         for (applied, 1..) |one, i| {
             try out.print(alloc, "{s} edit {d} at line {d}", .{ if (i > 1) ";" else "", i, one.line });
             if (one.matches > 1) if (one.hint) |near| try out.print(alloc, " (the nearest to line {d} of {d} matches)", .{ near, one.matches });
-            if (one.tier != .exact) try out.print(alloc, " (matched {s})", .{one.tier.phrase()});
+            if (one.tier != .exact)
+                try out.print(alloc, " (matched {s}{s})", .{ one.tier.phrase(), if (one.stripped_numbers) " after stripping line numbers" else "" })
+            else if (one.stripped_numbers)
+                try out.writeAll(" (matched after stripping line numbers)");
         }
     }
     return out.toOwnedSlice(alloc);
@@ -209,7 +215,7 @@ const Tier = enum {
 };
 
 /// One applied edit: where it replaced `removed` bytes with `inserted`.
-const Applied = struct { line: usize, tier: Tier, matches: usize, hint: ?usize = null, start: usize = 0, removed: usize = 0, inserted: usize = 0 };
+const Applied = struct { line: usize, tier: Tier, matches: usize, hint: ?usize = null, start: usize = 0, removed: usize = 0, inserted: usize = 0, stripped_numbers: bool = false };
 
 /// The running content after one edit (owned), or the reason it failed
 /// (owned, without the `edit_file: ` prefix).
@@ -291,6 +297,34 @@ const Found = struct {
 fn apply(alloc: Allocator, content: []const u8, path: []const u8, old: []const u8, new: []const u8, hint: ?usize, floor: ?usize) Allocator.Error!Outcome {
     const lines = try OldLines.init(alloc, old);
     defer lines.deinit(alloc);
+    if (try applyDirect(alloc, content, path, old, new, lines, hint, floor)) |outcome| return outcome;
+
+    // Tolerate line-number prefixes copied verbatim from `read_file` or `grep`
+    // (`42| code` or `42: code`) when every non-empty line carries one.
+    if (try stripLinePrefixes(alloc, old)) |stripped_old| {
+        defer alloc.free(stripped_old);
+        const stripped_new = try stripLinePrefixes(alloc, new);
+        defer if (stripped_new) |sn| alloc.free(sn);
+        const stripped_lines = try OldLines.init(alloc, stripped_old);
+        defer stripped_lines.deinit(alloc);
+        if (try applyDirect(alloc, content, path, stripped_old, stripped_new orelse new, stripped_lines, hint, floor)) |outcome| {
+            return switch (outcome) {
+                .replaced => |r| blk: {
+                    var rep = r;
+                    rep.applied.stripped_numbers = true;
+                    break :blk .{ .replaced = rep };
+                },
+                .failed => outcome,
+            };
+        }
+    }
+
+    if (floor) |at| if (at > 0)
+        return failed(alloc, "old_string repeats an earlier edit's and has no match after that one's in {s} (a repeated old_string takes its matches in file order)", .{path});
+    return .{ .failed = try notFound(alloc, content, path, lines) };
+}
+
+fn applyDirect(alloc: Allocator, content: []const u8, path: []const u8, old: []const u8, new: []const u8, lines: OldLines, hint: ?usize, floor: ?usize) Allocator.Error!?Outcome {
     // A whitespace-only old_string would match blank lines once whitespace is ignored.
     const tolerant = std.mem.trim(u8, old, whitespace ++ "\n").len > 0;
     for ([_]Tier{ .exact, .trailing, .indentation }) |tier| {
@@ -301,23 +335,66 @@ fn apply(alloc: Allocator, content: []const u8, path: []const u8, old: []const u
             try findLines(alloc, content, lines, tier, hint, floor orelse 0, match_max_work);
         if (found.cut) {
             if (tier == .exact)
-                return failed(alloc, "old_string appears at least {d} times in {s}, overlapping; it must be unique (add surrounding context)", .{ found.count, path });
-            return failed(alloc, "the file is too long to match ignoring whitespace; give old_string exactly", .{});
+                return try failed(alloc, "old_string appears at least {d} times in {s}, overlapping; it must be unique (add surrounding context)", .{ found.count, path });
+            return try failed(alloc, "the file is too long to match ignoring whitespace; give old_string exactly", .{});
         }
         if (found.count == 0) continue;
         if (std.mem.eql(u8, old, new))
-            return failed(alloc, "nothing to change: the file already has this text at line {d}; the problem is elsewhere", .{found.first.line});
+            return try failed(alloc, "nothing to change: the file already has this text at line {d}; the problem is elsewhere", .{found.first.line});
         if (found.count > 1 and hint == null and floor == null) {
             if (tier == .exact)
-                return failed(alloc, "old_string appears {d} times in {s}; it must be unique (add surrounding context, or give line)", .{ found.count, path });
-            return failed(alloc, "old_string appears {d} times in {s} ({s}); it must be unique (add surrounding context, or give line)", .{ found.count, path, tier.phrase() });
+                return try failed(alloc, "old_string appears {d} times in {s}; it must be unique (add surrounding context, or give line)", .{ found.count, path });
+            return try failed(alloc, "old_string appears {d} times in {s} ({s}); it must be unique (add surrounding context, or give line)", .{ found.count, path, tier.phrase() });
         }
         const pick = if (found.count > 1) found.nearest else found.first;
-        return replace(alloc, content, path, pick, tier, lines, new, found.count);
+        return try replace(alloc, content, path, pick, tier, lines, new, found.count);
     }
-    if (floor) |at| if (at > 0)
-        return failed(alloc, "old_string repeats an earlier edit's and has no match after that one's in {s} (a repeated old_string takes its matches in file order)", .{path});
-    return .{ .failed = try notFound(alloc, content, path, lines) };
+    return null;
+}
+
+/// Strips leading `^\s*\d+[:|][ \t]?` line-number prefixes when every
+/// non-empty line in `text` starts with one; null otherwise.
+fn stripLinePrefixes(alloc: Allocator, text: []const u8) Allocator.Error!?[]u8 {
+    if (text.len == 0) return null;
+    var non_empty: usize = 0;
+    var check = std.mem.splitScalar(u8, text, '\n');
+    while (check.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        non_empty += 1;
+        if (lineNumberPrefixLen(line) == null) return null;
+    }
+    if (non_empty == 0) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var first = true;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        if (!first) try out.append(alloc, '\n');
+        first = false;
+        const has_cr = raw.len > 0 and raw[raw.len - 1] == '\r';
+        const line = if (has_cr) raw[0 .. raw.len - 1] else raw;
+        if (lineNumberPrefixLen(line)) |prefix_len| {
+            try out.appendSlice(alloc, line[prefix_len..]);
+        } else {
+            try out.appendSlice(alloc, line);
+        }
+        if (has_cr) try out.append(alloc, '\r');
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn lineNumberPrefixLen(line: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    const digits_start = i;
+    while (i < line.len and std.ascii.isDigit(line[i])) : (i += 1) {}
+    if (i == digits_start or i >= line.len) return null;
+    if (line[i] != ':' and line[i] != '|') return null;
+    i += 1;
+    if (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+    return i;
 }
 
 /// Every byte offset where `old` starts, so overlapping matches count; each
@@ -1218,4 +1295,45 @@ test "a similarity search cut short claims no closest region" {
     try testing.expectEqual(Closest.cut_short, try closest(alloc, &file, content, lines, 1));
     const whole = try closest(alloc, &file, content, lines, similar_max_cells);
     try testing.expect(whole.found.complete);
+}
+
+test "edit_file strips copied line-number prefixes when direct tiers miss" {
+    const alloc = testing.allocator;
+    const content = "function a() {\n  return 1;\n}\n";
+    switch (try apply(alloc, content, "app.js", "1| function a() {\n2|   return 1;\n3| }", "1| function a() {\n2|   return 2;\n3| }", null, null)) {
+        .replaced => |r| {
+            defer alloc.free(r.content);
+            try testing.expect(r.applied.stripped_numbers);
+            try testing.expectEqualStrings("function a() {\n  return 2;\n}\n", r.content);
+        },
+        .failed => |m| {
+            defer alloc.free(m);
+            return error.TestUnexpectedResult;
+        },
+    }
+    // Also works with grep-style `N: ` prefixes and unnumbered `new_string`.
+    switch (try apply(alloc, content, "app.js", "2:   return 1;", "  return 3;", null, null)) {
+        .replaced => |r| {
+            defer alloc.free(r.content);
+            try testing.expect(r.applied.stripped_numbers);
+            try testing.expectEqualStrings("function a() {\n  return 3;\n}\n", r.content);
+        },
+        .failed => |m| {
+            defer alloc.free(m);
+            return error.TestUnexpectedResult;
+        },
+    }
+    // Literal `1: label` in the file still matches directly without stripping.
+    const literal = "1: first\n2: second\n";
+    switch (try apply(alloc, literal, "list.txt", "1: first", "1: updated", null, null)) {
+        .replaced => |r| {
+            defer alloc.free(r.content);
+            try testing.expect(!r.applied.stripped_numbers);
+            try testing.expectEqualStrings("1: updated\n2: second\n", r.content);
+        },
+        .failed => |m| {
+            defer alloc.free(m);
+            return error.TestUnexpectedResult;
+        },
+    }
 }

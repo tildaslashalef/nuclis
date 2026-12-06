@@ -14,7 +14,7 @@ const values = @import("../../ui/values.zig");
 pub const tool: root.Tool = .{
     .name = "read_file",
     .description = "Read a UTF-8 text file in the workspace a page at a time: `offset` is a 1-based line, `count` the number of lines (default 120, at most 2000); a partial page ends with its range and where to continue. `outline: true` instead lists a markdown file's headings or a source file's definitions with their line numbers.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file, relative to the workspace.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\"},\"count\":{\"type\":\"integer\",\"description\":\"Lines to read (default 120, at most 2000).\"},\"outline\":{\"type\":\"boolean\",\"description\":\"List the headings or definitions with their line numbers instead.\"}},\"required\":[\"path\"]}",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file, relative to the workspace.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\"},\"count\":{\"type\":\"integer\",\"description\":\"Lines to read (default 120, at most 2000).\"},\"outline\":{\"type\":\"boolean\",\"description\":\"List the headings or definitions with their line numbers instead.\"},\"line_numbers\":{\"type\":\"boolean\",\"description\":\"Prefix each line with its 1-based line number (N| text).\"}},\"required\":[\"path\"]}",
     .label = "Reading",
     .display = "Read",
     .subject = "path",
@@ -34,6 +34,7 @@ const Args = struct {
     offset: ?usize = null,
     count: ?usize = null,
     outline: bool = false,
+    line_numbers: bool = false,
 };
 
 fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u8) std.mem.Allocator.Error!root.Result {
@@ -103,7 +104,11 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
             break;
         }
         if (taken != 0) try out.append(alloc, '\n');
-        try out.appendSlice(alloc, text);
+        if (parsed.value.line_numbers) {
+            try out.print(alloc, "{d}| {s}", .{ line, text });
+        } else {
+            try out.appendSlice(alloc, text);
+        }
         taken += 1;
         line += 1;
     }
@@ -568,4 +573,17 @@ test "outline lists markdown headings outside fences and code definitions, with 
     defer html.deinit(alloc);
     try testing.expect(!html.is_error);
     try testing.expectEqualStrings("1: <style>\n3: </style>\n4: <script>\n5: // ==== ENGINE ====\n6: function tick() {}\n7: </script>\n[outline: 6 definitions in 8 lines; read a part with offset and count]", html.text);
+}
+
+test "read_file prefixes lines with 1-based numbers when line_numbers is true" {
+    const alloc = testing.allocator;
+    var w = testWorkspace();
+    defer w.tmp.cleanup();
+    defer alloc.free(w.root_path);
+    try w.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "first\nsecond\nthird\n" });
+
+    var numbered = try run(w.ws, alloc, "{\"path\":\"a.txt\",\"offset\":2,\"count\":2,\"line_numbers\":true}");
+    defer numbered.deinit(alloc);
+    try testing.expect(!numbered.is_error);
+    try testing.expectEqualStrings("2| second\n3| third\n[lines 2 to 3 of 3]", numbered.text);
 }
