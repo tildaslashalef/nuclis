@@ -416,6 +416,14 @@ pub fn increment(seen: []const u8, full: []const u8) ?[]const u8 {
     return full[seen.len..];
 }
 
+/// Whether `full` begins with the prompt prefix `seen[0..mark_bytes]` so
+/// rewinding to the prompt-end mark avoids replaying the earlier conversation
+/// (for example when a profile re-renders a step's tool call with sorted keys
+/// or after a budget cut).
+fn markPrefixMatches(seen: []const u8, full: []const u8, mark_bytes: usize) bool {
+    return mark_bytes <= seen.len and mark_bytes < full.len and std.mem.startsWith(u8, full, seen[0..mark_bytes]);
+}
+
 /// The fewest tokens a state saved inside a step's prompt holds: below this a
 /// Qwen snapshot (150 MB before its first row) is not worth keeping.
 pub const min_save_tokens = 64;
@@ -1020,7 +1028,7 @@ pub const Completer = struct {
             // A request sent again, or a step not followed by `checkpoint`
             // (an answer cut at its budget), finds the session past its mark.
             if (continued == null and self.cause == null) if (self.mark) |m| {
-                if (m.bytes < full.len and std.mem.startsWith(u8, full, self.seen.items[0..m.bytes])) {
+                if (markPrefixMatches(self.seen.items, full, m.bytes)) {
                     if (self.rewindToMark(m)) {
                         continued = full[self.seen.items.len..];
                     } else |_| {}
@@ -1278,4 +1286,41 @@ test "Saving.add schedules a prompt-end recurrent mark at full.len while rejecti
     try testing.expectEqual(@as(usize, tokens.len), saving.offsets[0]);
     try testing.expectEqual(saving.full.len, saving.bytes[0]);
     try testing.expectEqual(Completer.Saving.Kind.mark, saving.kinds[0]);
+}
+
+test "an Inkling 2 call with unsorted argument keys misses increment but matches the prompt-end mark" {
+    const alloc = testing.allocator;
+    const tools = [_]Profile.ToolDefinition{.{
+        .name = "read_file",
+        .description = "Read a file.",
+        .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+    }};
+    const prompt1 = try Profile.inkling2.render(alloc, &.{
+        .{ .role = .system, .content = "S" },
+        .{ .role = .user, .content = "read it" },
+    }, &tools, .medium, .{});
+    defer alloc.free(prompt1);
+    const mark_bytes = Profile.inkling2.promptEnd(prompt1);
+    try testing.expectEqual(prompt1.len, mark_bytes);
+
+    // Model emitted keys in unsorted order (`path` before `count`).
+    const seen = try std.mem.concat(alloc, u8, &.{
+        prompt1,
+        "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"index.html\",\"count\":120}}<|end_message|>",
+    });
+    defer alloc.free(seen);
+
+    const call: Profile.ToolCall = .{ .id = 1, .name = "read_file", .arguments = "{\"path\":\"index.html\",\"count\":120}" };
+    const full = try Profile.inkling2.render(alloc, &.{
+        .{ .role = .system, .content = "S" },
+        .{ .role = .user, .content = "read it" },
+        .{ .role = .assistant, .content = "", .tool_calls = &.{call} },
+        .{ .role = .tool, .content = "line 1", .tool_call_id = 1 },
+    }, &tools, .medium, .{});
+    defer alloc.free(full);
+
+    // `writeCall` sorted the keys (`count` before `path`), breaking `increment`,
+    // but `markPrefixMatches` still matches `prompt1` so rewind stays one step.
+    try testing.expect(increment(seen, full) == null);
+    try testing.expect(markPrefixMatches(seen, full, mark_bytes));
 }
