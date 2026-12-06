@@ -644,6 +644,7 @@ kernel void nu_attention_merge_t(device const float * partials [[buffer(0)]],
     }
     threadgroup float sw[64];
     threadgroup float sm[2];
+    threadgroup float sl[2];
     const float local_m = (channel < p.splits) ? part[channel * stride] : -INFINITY;
     const float sg_m = simd_max(local_m);
     if (lane == 0u && sg < 2u) sm[sg] = sg_m;
@@ -658,9 +659,9 @@ kernel void nu_attention_merge_t(device const float * partials [[buffer(0)]],
         local_l = (local_m == -INFINITY) ? 0.0f : part[channel * stride + 1u] * w;
     }
     const float sg_l = simd_sum(local_l);
-    if (lane == 0u && sg < 2u) sm[sg] = sg_l;
+    if (lane == 0u && sg < 2u) sl[sg] = sg_l;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float total = (SINK ? exp(sink - global_max) : 0.0f) + sm[0] + (p.splits > 32u ? sm[1] : 0.0f);
+    const float total = (SINK ? exp(sink - global_max) : 0.0f) + sl[0] + (p.splits > 32u ? sl[1] : 0.0f);
     for (uint c = channel; c < p.value_width; c += tg_size) {
         float sum = 0.0f;
         for (uint s = 0; s < p.splits; ++s) {
