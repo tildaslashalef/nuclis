@@ -372,7 +372,7 @@ pub const Agent = struct {
     /// Set when a streaming `bash` call is detected writing a workspace file
     /// mid-generation (`authoredWrite`) and interrupted early so the model
     /// does not spend minutes emitting a heredoc that will be refused.
-    bash_write_abort: ?[]u8 = null,
+    bash_write_abort: ?BashWriteAbort = null,
 
     /// What the hand-off ledger reads (`handoff.Ledger`), kept across cuts
     /// and hand-offs: every request, the answer the user last replied to,
@@ -439,7 +439,7 @@ pub const Agent = struct {
         self.touched.deinit(self.alloc);
         for (self.steering.items) |text| self.alloc.free(text);
         self.steering.deinit(self.alloc);
-        if (self.bash_write_abort) |target| self.alloc.free(target);
+        if (self.bash_write_abort) |*abort| abort.deinit(self.alloc);
         self.thinking.deinit();
         self.answer.deinit();
         self.* = undefined;
@@ -786,20 +786,20 @@ pub const Agent = struct {
                 }
             }
             var aborted_bash_write = false;
-            if (self.bash_write_abort) |target| {
+            if (self.bash_write_abort) |abort| {
                 self.bash_write_abort = null;
-                defer self.alloc.free(target);
+                defer abort.deinit(self.alloc);
                 interrupt.clear();
                 if (cancelled) {
                     cancelled = false;
                     aborted_bash_write = true;
                     if (self.thinking_open and !self.thinking_ended) try self.endThinking();
                     self.clearCalls();
-                    const msg = try formatShellWriteRefusal(self.alloc, target, true);
+                    const msg = try formatShellWriteRefusal(self.alloc, abort.target, true);
                     errdefer self.alloc.free(msg);
                     const call_name = try self.alloc.dupe(u8, "bash");
                     errdefer self.alloc.free(call_name);
-                    const call_args = try self.alloc.dupe(u8, "{}");
+                    const call_args = std.json.Stringify.valueAlloc(self.alloc, .{ .command = abort.preview }, .{}) catch return error.OutOfMemory;
                     errdefer self.alloc.free(call_args);
                     const cut_name = try self.alloc.dupe(u8, "bash");
                     errdefer self.alloc.free(cut_name);
@@ -1326,8 +1326,8 @@ pub const Agent = struct {
 
     fn beginStep(self: *Agent) void {
         self.clearCalls();
-        if (self.bash_write_abort) |target| {
-            self.alloc.free(target);
+        if (self.bash_write_abort) |abort| {
+            abort.deinit(self.alloc);
             self.bash_write_abort = null;
         }
         self.thinking.clearRetainingCapacity();
@@ -2038,15 +2038,21 @@ pub const Agent = struct {
             .tool_progress => |p| {
                 if (self.thinking_open and !self.thinking_ended) try self.endThinking();
                 try self.events.send(self.events.context, .{ .call_progress = .{ .bytes = p.bytes, .body = p.body } });
-                if (self.bash_write_abort == null and p.bytes >= 256) {
+                if (self.bash_write_abort == null and p.bytes >= 512) {
                     var arena = std.heap.ArenaAllocator.init(self.alloc);
                     defer arena.deinit();
                     const peeked = try peek_mod.peek(arena.allocator(), p.body);
                     if (std.mem.eql(u8, peeked.name, "bash")) if (peeked.get("command")) |cmd| {
                         // Wait until the opening command line is complete before judging it.
-                        if (std.mem.indexOfScalar(u8, cmd.value, '\n') != null) {
+                        if (std.mem.indexOfScalar(u8, cmd.value, '\n')) |nl| {
                             if (tools.bash.authoredWrite(cmd.value, self.workspace.root)) |target| {
-                                self.bash_write_abort = try self.alloc.dupe(u8, target);
+                                const head = std.mem.trim(u8, cmd.value[0..nl], " \t\r");
+                                var kept = head[0..@min(head.len, 160)];
+                                while (kept.len > 0 and !std.unicode.utf8ValidateSlice(kept)) kept = kept[0 .. kept.len - 1];
+                                const target_owned = try self.alloc.dupe(u8, target);
+                                errdefer self.alloc.free(target_owned);
+                                const preview = try std.fmt.allocPrint(self.alloc, "{s}\n# [stopped early]", .{kept});
+                                self.bash_write_abort = .{ .target = target_owned, .preview = preview };
                                 interrupt.request();
                             }
                         }
@@ -2135,6 +2141,18 @@ const Cuts = struct {
 
 /// A file in the hand-off ledger. Owned strings.
 const Touched = struct { path: []u8, summary: []u8 };
+
+/// Target path and opening command line of a streaming `bash` write aborted
+/// early in `feed`. Owned strings.
+const BashWriteAbort = struct {
+    target: []u8,
+    preview: []u8,
+
+    fn deinit(self: BashWriteAbort, alloc: Allocator) void {
+        alloc.free(self.target);
+        alloc.free(self.preview);
+    }
+};
 
 /// Collects the hand-off step's answer; its reasoning is not shown.
 const Collector = struct {
@@ -3994,7 +4012,7 @@ test "a streaming bash file write interrupts early and feeds back the refusal" {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             defer self.step += 1;
             if (self.step == 0) {
-                const pad: [256]u8 = @splat('a');
+                const pad: [512]u8 = @splat('a');
                 const body = "{\"name\":\"bash\",\"args\":{\"command\":\"cat > index.html << 'EOF'\\n" ++ pad;
                 try sink.send(.{ .tool_progress = .{ .bytes = body.len, .body = body } });
                 try testing.expect(interrupt.requested());
@@ -4036,4 +4054,5 @@ test "a streaming bash file write interrupts early and feeds back the refusal" {
     try testing.expectEqual(@as(usize, 2), mock.step);
     try testing.expect(std.mem.indexOf(u8, capture.results.items[0], "stopped early and not run") != null);
     try testing.expect(std.mem.indexOf(u8, capture.results.items[0], "append: true") != null);
+    try testing.expect(std.mem.indexOf(u8, agent.history.items[1].tool_calls[0].arguments, "cat > index.html") != null);
 }
