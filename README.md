@@ -72,6 +72,7 @@ measured.
 | --- | --- | --- |
 | `qwen3.8-27b` (default) | the flagship: the agent's coder, with its DFlash2 and MTP drafters | 16.6 GB |
 | `gemma-4-e4b-qat` | the small, efficient brain: hears audio, runs on the Linux CPU build | 4.2 GB |
+| `medgemma-2-e4b` | Google's medical E4B: clinical text, medical images, and audio; fine-tuned from `google/medgemma-2-E4B-it` | 5.1 GB |
 | `inkling-2-mini` | Thinking Machines' looped mixture of experts: 24 stored blocks run as 48 | 17.6 GB |
 
 **Decision**

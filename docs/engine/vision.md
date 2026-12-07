@@ -245,10 +245,10 @@ without biases, per-head RMS of q and k, 2-D NEOX RoPE base 100 (the first
 half of the head turns with the patch's x, the second with its y), v
 per-head RMS without a weight, and bidirectional attention at scale 1;
 then `x += rms(W_down(act(W_gate h) ⊙ W_up h))·ffn_post_norm` with
-h = rms(x)·ln2. The activation is `gelu_quick` (x·σ(1.702x)) for a file
-that names none; `bind` refuses a file that names one, and the binding's
-`activation` selects tanh for EmbeddingGemma 2
-([embeddinggemma.md § Images](../models/embeddinggemma.md#images)).
+h = rms(x)·ln2. The gate is tanh GELU, every Gemma 4 vision config's
+`gelu_pytorch_tanh`, whether or not the file records it (`clip.use_gelu`,
+MedGemma 2's does); a file naming another gate is refused
+([record, 2026-12-07](../benchmarks/record/vision.md#the-tanh-gate-2026-12-07)).
 After the blocks: a 3×3 average pool over the patch grid, × √width,
 `(x − std_bias) ⊙ std_scale`, RMS norm without a weight, and
 `mm.input_projection`. The Metal plan pools on the host between two
@@ -273,11 +273,12 @@ row of its span and the window below it; the global layers stay causal.
   count are one value (`state.position` + row) on both executors; decode
   after an image is the ordinary step.
 
-**Gates.** `gemma4-26b-a4b-vision-metal` and `gemma4-e4b-vision-metal`
-(`verify`), `gemma4-26b-a4b-vision-cpu` and `gemma4-e4b-vision-cpu`
-(`verify-cpu`): each `generation-check --vision-check` against its fixture
-(`gemma4v-synthetic/`, `gemma4v-e4b-synthetic/`), a 3×2-token span. The
-12B's `gemma4uv-synthetic/` fixture stays in the tree without a gate.
+**Gates.** `<model>-vision-metal` (`verify`) and `-vision-cpu`
+(`verify-cpu`) for the 26B-A4B, E4B and MedGemma 2: `generation-check
+--vision-check` on a 3×2-token span. The oracle's fixtures (`gemma4v-synthetic/`,
+`gemma4v-e4b-synthetic/`) ran `gelu_quick`, which the check sets for a file
+naming no gate; MedGemma's (`medgemma2v-synthetic/`) is nuclis's CPU rows
+(`--vision-pin`). The 12B's `gemma4uv-synthetic/` stays without a gate.
 
 **Limits.** SigLIP rows track an implementation with BF16 activations only
 as far as F32 activations track BF16 ones

@@ -1509,3 +1509,53 @@ F32-tile comparison, which keeps it at 1.3e-4 / 5.4e-6 (bound 5e-3 /
 **Left.** The experts' tile fill (1,024-row chunks, −0.18 ms a token
 measured in isolation), the norm and rope dispatches (≤ 0.1 ms), and the
 dense tile, at its ceiling.
+
+## MedGemma 2 E4B (2026-12-07)
+
+**The file.** `unsloth/medgemma-2-E4B-it-GGUF` at `2b6419ab`,
+`medgemma-2-E4B-it-UD-Q4_K_XL.gguf` (5,126,245,600 bytes, SHA-256
+`a197e297…`) and `mmproj-BF16.gguf` (991,552,448 bytes, `6dd54a6b…`), the
+fine-tune of `google/medgemma-2-E4B-it`. `model inspect --against
+gemma-4-e4b-qat` called it a configuration of the same architecture: the
+same keys and values but `tokenizer.ggml.eos_token_id` (106, `<turn|>`,
+where the E4B says 1; the profile stops on both) and no `eot_token_id`;
+`attn_k`, `attn_v` and `attn_k_norm` on all 42 blocks where the QAT file
+has them on 0–23; and its own encodings. The chat template is the E4B's
+byte for byte (SHA-256 `241c50d8…`, `gemma4_e`).
+
+**What blocked it.** Two live matrices in IQ3_XXS (`blk.1.ffn_gate`,
+`blk.2.attn_q`), which the shared CPU decoder and the Metal matvec and
+matmul kernels already ran for Qwen3.5 but `gemma4.matrixEncoding` did not
+admit; and the shared-KV layers' 36 unread K and V matrices in Q2_K, which
+the binder already claimed without reading but `model inspect` judged
+before binding. The adapter now admits IQ3_XXS, and `gemma4.unusedTensor`
+(dispatched by the registry for a family that declares it) names the
+shared-KV layers' K, V and K norm, which both verdicts skip. The
+`UD-Q5_K_XL` and `UD-Q6_K_XL` files of the same repository had only the
+second blocker; `UD-Q8_K_XL` stores F16 matrices, which no Gemma kernel runs.
+The projector's only blockers were `clip.use_gelu`
+([vision.md § The tanh gate](vision.md#the-tanh-gate-2026-12-07)) and its
+audio epsilon (1e-6, already accepted).
+
+**Validation, nuclis against itself.** Greedy generation on the CPU
+reference and on Metal gave the same 40 tokens of a clinical answer. The
+fixtures are this file's own: the CPU trace of `<bos>Hello,`
+(`medgemma-2-e4b-hello-comma/`), which Metal matches to 1.5e-5 max abs,
+5.5e-7 relative RMS with an F32 cache and 7.2e-3, 3.4e-4 with F16; the
+projector's CPU rows and greedy tokens on the synthetic span
+(`medgemma2v-synthetic/`, `generation-check --vision-pin`), which Metal
+matches to 6.9e-6, 2.4e-6 with the same eight tokens; and WikiText-2 at
+8 × 512 on Metal, 51.8828 ± 5.23 (running 24.93, 41.89, 36.68, 41.94, 41.23,
+44.67, 48.28, 51.88), with the CPU's first window 24.9760 against
+24.9319 (+0.18 %). The E4B QAT file reads 36.06 on the same windows. The
+audio encoder is fine-tuned (its rows differ from EmbeddingGemma 2's on
+all three clips), so its gate checks Metal against the CPU without a twin:
+1.6e-4 max abs, 6.4e-6 relative RMS on the tone, 2.2e-5, 1.2e-6 on speech,
+and decode after the north clip 7.5e-3 from one prefill. The vocabulary
+check matched all 34 sequences; the session protocol passed on Metal.
+
+**End to end** (Metal, greedy, thinking off): the hypertension question
+got lifestyle changes then a thiazide, ACE inhibitor or ARB, stopping on
+106; the zebra photo and `og.png` were described correctly; both speech
+clips were transcribed word for word. One run gave 27 prompt tokens in
+154 ms and 88 tokens in 1.92 s (not a benchmark).

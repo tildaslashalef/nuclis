@@ -5,11 +5,12 @@ Google's Gemma 4 in three configurations behind one adapter,
 [inference/src/models/gemma4.zig](../../inference/src/models/gemma4.zig),
 which selects the configuration by `gemma4.block_count` and validates every
 key against it. Catalogue entries: `gemma-4-e4b-qat` (the on-device size,
-the small chat model, a verified extra that hears audio), `gemma-4-26b-a4b`
+the small chat model, a verified extra that hears audio), `medgemma-2-e4b`
+([§ MedGemma 2 E4B](#medgemma-2-e4b)), `gemma-4-26b-a4b`
 (the mixture of experts, archived 2026-11-20; its gates check the expert
 path), and `gemma-4-12b-qat` (the dense 12B, archived 2026-11-10).
-Each pulls its quantization-aware-trained Q4_0 file, a vision projector,
-and a draft head ([catalogue.md](catalogue.md)). How every fact here was
+Each Gemma pulls its quantization-aware-trained Q4_0 file, a vision
+projector, and a draft head ([catalogue.md](catalogue.md)). How every fact here was
 established, the oracle comparisons, and the first-look rates are in
 [the record](../benchmarks/record/gemma4.md). Images are in
 [vision.md § Gemma 4's projectors](../engine/vision.md#gemma-4s-projectors).
@@ -99,14 +100,14 @@ the session holds 24 caches.
 ## Files and encodings
 
 The adapter accepts matrices in F32, Q4_0, Q5_0, Q5_1, Q8_0, Q3_K, Q4_K,
-Q5_K, Q6_K, IQ4_NL, IQ3_S and IQ4_XS (`gemma4.matrixEncoding`), norms in
-F32, and BF16 for `per_layer_model_proj` alone (`executableEncoding`), which
-the E4B's K-quant and IQ files keep unquantized. Those files also carry
-`attn_k`, `attn_v` and `attn_k_norm` on the shared-KV layers; the binder
-checks their shapes and never reads them. Another block count is
-`UnsupportedConfiguration`. The draft head is its own architecture
-(`gemma4_assistant.zig`); `bindDraft` refuses one whose KV heads or window
-differ from the target's.
+Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S and IQ4_XS (`gemma4.matrixEncoding`),
+norms in F32, and BF16 for `per_layer_model_proj` alone (`executableEncoding`),
+unquantized in the E4B's K-quant and IQ files. Those also carry `attn_k`,
+`attn_v` and `attn_k_norm` on the shared-KV layers in any encoding: the
+binder checks their shapes, never reads them, and `model inspect` skips
+them (`gemma4.unusedTensor`). Another block count is `UnsupportedConfiguration`.
+The draft head is its own architecture (`gemma4_assistant.zig`); `bindDraft`
+refuses one whose KV heads or window differ from the target's.
 
 ## Tokenizer
 
@@ -150,6 +151,12 @@ its clips, then its text; the span is causal and goes through the same
 (`Engine.loadAudio`) from the projector file. The token cache keys each
 clip by its SHA-256 ([session.md](../engine/session.md#the-agents-token-cache)).
 
+## MedGemma 2 E4B
+
+Google's medical fine-tune of the E4B: its configuration and template byte for
+byte; the projector names the tanh gate, the audio encoder is fine-tuned, and the
+fixtures are nuclis's own ([record](../benchmarks/record/gemma4.md#medgemma-2-e4b-2026-12-07)).
+
 ## What is verified
 
 <!-- gen:gates-for:gemma4 -->
@@ -187,11 +194,18 @@ clip by its SHA-256 ([session.md](../engine/session.md#the-agents-token-cache)).
 | `gemma4-e4b-verify-depth-16k` | `verify-long` | gemma4_e4b | [metal-backend.md § verify-rows-at-depth-on-gemma-4-2026-11-18](../benchmarks/record/metal-backend.md#verify-rows-at-depth-on-gemma-4-2026-11-18) |
 | `gemma4-e4b-verify-depth-32k` | `verify-long` | gemma4_e4b | [metal-backend.md § verify-rows-at-depth-on-gemma-4-2026-11-18](../benchmarks/record/metal-backend.md#verify-rows-at-depth-on-gemma-4-2026-11-18) |
 | `gemma4-e4b-verify-depth-64k` | `verify-long` | gemma4_e4b | [gemma4.md § supporting-65536-2026-11-19](../benchmarks/record/gemma4.md#supporting-65536-2026-11-19) |
+| `medgemma-2-e4b-trace-cpu` | `verify-cpu` | medgemma2_e4b | [gemma4.md § medgemma-2-e4b](gemma4.md#medgemma-2-e4b) |
+| `medgemma-2-e4b-trace-f32` | `verify` | medgemma2_e4b | [gemma4.md § medgemma-2-e4b](gemma4.md#medgemma-2-e4b) |
+| `medgemma-2-e4b-trace-f16` | `verify` | medgemma2_e4b | [gemma4.md § medgemma-2-e4b](gemma4.md#medgemma-2-e4b) |
+| `medgemma-2-e4b-generation-metal` | `verify` | medgemma2_e4b | [gemma4.md § medgemma-2-e4b](gemma4.md#medgemma-2-e4b) |
+| `medgemma-2-e4b-generation-cpu` | `verify-cpu` | medgemma2_e4b | [gemma4.md § medgemma-2-e4b](gemma4.md#medgemma-2-e4b) |
+| `medgemma-2-e4b-vision-metal` | `verify` | medgemma2_e4b | [vision.md § gemma-4s-projectors](../engine/vision.md#gemma-4s-projectors) |
+| `medgemma-2-e4b-vision-cpu` | `verify-cpu` | medgemma2_e4b | [vision.md § gemma-4s-projectors](../engine/vision.md#gemma-4s-projectors) |
+| `medgemma-2-e4b-audio-metal` | `verify` | medgemma2_e4b | [gemma4.md § medgemma-2-e4b](gemma4.md#medgemma-2-e4b) |
+| `medgemma-2-e4b-vocabulary` | `verify` | medgemma2_e4b | [prompt-profile.md](../engine/prompt-profile.md) |
+| `medgemma-2-e4b-perplexity` | `verify` | medgemma2_e4b | [gemma4.md § medgemma-2-e4b](gemma4.md#medgemma-2-e4b) |
 <!-- /gen -->
 
-The F16 cache's trace bound (1.0 / 5e-2) is the model's, not the kernels':
-unscaled scores over 256- and 512-wide heads amplify key rounding
-([record, 2026-09-11](../benchmarks/record/gemma4.md#metal-plan-2026-09-11)).
 The 26B-A4B's chunked prefill and verify batches carry their own bounds
 (2e1 / 5e-1), since a rounding that moves a router logit swaps an expert
 ([record, 2026-09-18](../benchmarks/record/gemma4.md#gemma-4-26b-a4b-the-expert-configuration-2026-09-18)).
@@ -208,13 +222,9 @@ nuclis / reference:
 | 26B-A4B | 521.06 / 584.62 | 136.86 / 325.68 | 54.02 / 68.14 | 31.23 / 43.36 | 57.5 → 67.5, draft 4 (2026-11-18, own run) |
 | E4B QAT | 531.03 / 597.96 | 189.30 / 388.42 | 46.84 / 62.10 | 33.08 / 44.58 | 46.9 → 81.9, draft 6 |
 
-The head-split decode attention raised long-context decode afterwards
-(26B-A4B 42.32 at 32,639 from a restored prefix;
-[record, 2026-10-15](../benchmarks/record/gemma4.md#long-context-decode-with-the-head-split-attention-2026-10-15)),
-and the materialized global attention raised prefill to 0.92–0.93× of the
-reference at 512 and 32,639 on both ([record, 2026-11-19](../benchmarks/record/gemma4.md#prefill-with-materialized-global-attention-2026-11-19)).
-The E4B transcribes six corpus clips at 0.88 % WER (the `gemma4-e4b-audio-asr`
-gate's set).
+Later: long-context decode 42.32 on the 26B-A4B at 32,639 ([record](../benchmarks/record/gemma4.md#long-context-decode-with-the-head-split-attention-2026-10-15)),
+prefill 0.92–0.93× of the reference on both ([record](../benchmarks/record/gemma4.md#prefill-with-materialized-global-attention-2026-11-19)).
+The E4B transcribes the `gemma4-e4b-audio-asr` gate's six clips at 0.88 % WER.
 
 ## Known limits
 
@@ -229,7 +239,7 @@ gate's set).
 - The specialized prefill tiles round activations to half; Gemma's large
   activations make chunked prefill differ from per-token steps more than
   Qwen's (bounded, same greedy token).
-- No gate pins a K-quant E4B file; its perplexity (75.56 on WikiText-2
-  512×8) is a different checkpoint's, not a bound.
+- No gate pins a K-quant file of the E4B itself (MedGemma 2's is gated);
+  its perplexity (75.56 on WikiText-2 512×8) is not a bound.
 - The E4B does not report a speaker's tone from audio it transcribes
   correctly ([record, 2026-10-27](../benchmarks/record/gemma4.md#audio-input-on-the-e4b-2026-10-27)).

@@ -117,6 +117,7 @@ lists the ones not installed):
 | `gemma-4-12b-qat` | generation | extra | archived | Q4_0 (QAT) | 6.72 GB |
 | `gemma-4-26b-a4b` | generation | extra | archived | Q4_0 (QAT) | 14.25 GB |
 | `gemma-4-e4b-qat` | generation | extra | verified | Q4_0 (QAT) | 4.22 GB |
+| `medgemma-2-e4b` | generation | extra | verified | UD-Q4_K_XL | 5.13 GB |
 | `inkling-2-mini` | generation | extra | verified | UD-Q4_K_XL | 17.63 GB |
 | `muse-glimmer-30b` | generation | extra | archived | UD-Q4_K_XL | 15.88 GB |
 | `laya` | decision | default | verified | F16 | 842.6 MB |

@@ -651,3 +651,37 @@ as on text). End to end on Metal, `generate --image` on the 1200×630 image
 named its headline, subtitle, and address, and the same image stretched to
 1600×1600 (1,600 tokens, a span over two chunks) gave the headline
 verbatim.
+
+## The tanh gate (2026-12-07)
+
+MedGemma 2 E4B's `mmproj-BF16.gguf` was the first Gemma 4 SigLIP file to
+carry `clip.use_gelu = true`, which `bind` refused. Read as the key's
+definition (llama.cpp `56354d96`, `tools/mtmd/mtmd-model.cpp` and
+`conversion/gemma.py`): `use_gelu` selects the tanh GELU (`ggml_gelu`, the
+same function as `gelu_pytorch_tanh`), a file naming neither key gets
+`gelu_quick`, and the current Gemma 4 vision converter asserts the config's
+`hidden_activation == "gelu_pytorch_tanh"` and then always writes
+`use_gelu = true`. Google's configs say `gelu_pytorch_tanh` for the E4B
+(`vision_config`, 16 blocks of 768) and the 26B-A4B (27 of 1152). The
+Gemma 4 E4B, E4B QAT, 26B-A4B, 12B and EmbeddingGemma 2 projectors on the
+Hub that day still carried no key; their conversions predate the line.
+
+**The decision.** Every Gemma 4 SigLIP tower runs the tanh gate, the
+model's own, whether or not the file records it; `use_gelu = false` or
+`use_silu` is refused. EmbeddingGemma 2, which set tanh itself against
+Google's oracle, no longer needs to. The oracle fixtures
+(`gemma4v-synthetic/`, `gemma4v-e4b-synthetic/`) were made with
+`gelu_quick`, so the vision check sets it for a file that names no gate and
+compares as before: the E4B's Metal rows still sit 3.6e-2 max abs, 7.5e-3
+relative RMS from them, and its greedy tokens, prompt and decode checks
+pass.
+
+**What it moves.** On the E4B QAT file's synthetic span (3×2 tokens,
+Metal), tanh against quick: 0.164 max abs, 4.7e-2 relative RMS of the
+projector rows, about six times nuclis's distance from the oracle. On six
+images (the five macOS animal pictures and `og.png`, "What is in this
+image? One sentence.", greedy, thinking off) both gates named every animal
+and read the share card's title, tagline and subtitle; the answers
+differed in wording only (the eagle's "white head and a brown body"
+against "a yellow beak and intense gaze"). No oracle settles which reads
+better; the gate is the config's.

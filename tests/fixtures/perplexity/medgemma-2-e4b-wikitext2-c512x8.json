@@ -1,0 +1,39 @@
+{
+ "schema_version": 1,
+ "tool": "nuclis eval",
+ "executor": "metal",
+ "kv": "f16",
+ "revision": "716e4baba3f9-dirty",
+ "model_file": "medgemma-2-E4B-it-UD-Q4_K_XL.gguf",
+ "model_bytes": 5126245600,
+ "model_sha256": "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+ "text_file": "wiki.test.raw",
+ "text_sha256": "173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08",
+ "ctx": 512,
+ "chunks": 8,
+ "flags": [
+  "--backend",
+  "metal",
+  "--kv",
+  "f16",
+  "--ctx-size",
+  "512",
+  "--chunks",
+  "8"
+ ],
+ "ppl": 51.8828,
+ "ppl_error": 5.23492,
+ "chunk_ppl": [
+  24.9319,
+  41.8908,
+  36.679,
+  41.9448,
+  41.2255,
+  44.672,
+  48.2775,
+  51.8828
+ ],
+ "date": "2026-12-07",
+ "cross_check": "nuclis eval --backend cpu (ReleaseFast, kv f32) --chunks 1: 24.9760 against 24.9319 after the first window, +0.177 %, 2026-12-07 (405 s)",
+ "note": "A regression pin made by Metal after the CPU and Metal trace gates passed on this file (docs/models/README.md § Re-pinning a file); made on the medgemma-support branch from 716e4baba with its changes uncommitted."
+}

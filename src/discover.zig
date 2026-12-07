@@ -335,7 +335,9 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
         "the file declares no general.architecture"
     else
         try arena.print("no adapter for architecture \"{s}\"", .{architecture}) };
-    for (doc.tensors) |tensor| if (!inference.models.registry.executableEncoding(adapter, tensor.encoding_id)) {
+    for (doc.tensors) |tensor| if (!inference.models.registry.executableEncoding(adapter, tensor.encoding_id) and
+        !inference.models.registry.unusedTensor(adapter, doc, tensor.name))
+    {
         const layout = inference.encoding.layout(tensor.encoding_id);
         return .{ .rejected = try arena.print("tensor {s} uses encoding {s} (id {d}), outside the {s} adapter's executable set", .{ tensor.name, if (layout) |l| l.name else "?", tensor.encoding_id, @tagName(adapter) }) };
     };

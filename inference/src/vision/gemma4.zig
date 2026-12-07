@@ -232,6 +232,9 @@ pub const SiglipBinding = struct {
     position: *const Tensor,
     /// `geometry.blocks` leading entries are bound; see `active`.
     layers: [siglip.max_blocks]Block,
+    /// The file records its gate (`clip.use_gelu`, MedGemma 2's); older
+    /// conversions leave it to the converter's default.
+    gate_recorded: bool,
     /// The pooled rows' standardization, absent on the E4B's file.
     std_bias: ?*const Tensor,
     std_scale: ?*const Tensor,
@@ -242,15 +245,16 @@ pub const SiglipBinding = struct {
     }
 };
 
-/// The SigLIP FFN's gate activation. No key in the file names it: `bind`
-/// sets the reference's default for these files, and a family whose own
-/// config says otherwise sets its own (EmbeddingGemma 2's is tanh).
+/// The SigLIP FFN's gate activation. Every Gemma 4 vision tower's config
+/// says `gelu_pytorch_tanh`, so `bind` sets tanh whether or not the file
+/// records it (`clip.use_gelu`); `gelu_quick` is what older reference runs
+/// used for files without the key, kept for checks against their fixtures.
 pub const Activation = enum { gelu_quick, gelu_tanh };
 
 pub const Binding = struct {
     kind: Kind,
     net: union(Kind) { unified: UnifiedBinding, siglip: SiglipBinding },
-    activation: Activation = .gelu_quick,
+    activation: Activation = .gelu_tanh,
     /// The language model width the projection writes.
     output_width: usize,
     mean: [3]f32,
@@ -312,7 +316,7 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
     }
     var result: Binding = undefined;
     result.kind = kind;
-    result.activation = .gelu_quick;
+    result.activation = .gelu_tanh;
     result.mean = try qwen3vl.floatTriple(doc, "clip.vision.image_mean");
     result.std = try qwen3vl.floatTriple(doc, "clip.vision.image_std");
     for (result.std) |s| if (!(s > 0)) return error.UnsupportedConfiguration;
@@ -347,10 +351,15 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
             try expectUnsigned(doc, "clip.vision.embedding_length", h);
             try expectUnsigned(doc, "clip.vision.feed_forward_length", ffn);
             try expectUnsigned(doc, "clip.vision.attention.head_count", geometry.heads);
-            // The FFN gate is the reference's default for a file without
-            // `clip.use_gelu`/`use_silu` (gelu_quick); a file naming one is not this graph.
-            if (doc.get("clip.use_gelu") != null or doc.get("clip.use_silu") != null) return error.UnsupportedConfiguration;
+            // Newer converters record the tanh gate as `clip.use_gelu`; a file
+            // naming another gate is not this graph.
+            if (doc.get("clip.use_silu") != null) return error.UnsupportedConfiguration;
+            if (doc.get("clip.use_gelu")) |value| switch (value) {
+                .boolean => |on| if (!on) return error.UnsupportedConfiguration,
+                else => return error.InvalidMetadata,
+            };
             var net: SiglipBinding = undefined;
+            net.gate_recorded = doc.get("clip.use_gelu") != null;
             net.geometry = geometry;
             net.patch_embedding = try binder.take("v.patch_embd.weight", &.{ siglip.patch, siglip.patch, 3, h }, true);
             net.position = try binder.take("v.position_embd.weight", &.{ h, siglip.table, 2 }, true);
@@ -803,11 +812,31 @@ test "the EmbeddingGemma 2 projector binds as the small encoder without clamps" 
     try std.testing.expectEqual(Kind.siglip, b.kind);
     try std.testing.expectEqual(&siglip.small, b.net.siglip.geometry);
     try std.testing.expectEqual(@as(usize, 512), b.output_width);
-    try std.testing.expectEqual(Activation.gelu_quick, b.activation);
+    try std.testing.expectEqual(Activation.gelu_tanh, b.activation);
     try std.testing.expect(b.net.siglip.std_bias == null);
     for (b.net.siglip.active()) |layer| for (layer.clamps) |c| try std.testing.expect(c.input_min == null and c.output_max == null);
     // 16 blocks of 13 tensors, the patch kernel, the position table, the projection.
     try std.testing.expectEqual(@as(u32, 16 * 13 + 3), b.tensors);
+}
+
+test "MedGemma 2's projector names the tanh gate, which binds as E4B's encoder" {
+    const alloc = std.testing.allocator;
+    const json = @embedFile("fixtures/medgemma-2-mmproj.json");
+    var doc = try inventory.document(alloc, json);
+    defer doc.storage.deinit();
+    const b = try bind(alloc, &doc);
+    try std.testing.expectEqual(Kind.siglip, b.kind);
+    try std.testing.expectEqual(&siglip.small, b.net.siglip.geometry);
+    try std.testing.expectEqual(@as(usize, 2560), b.output_width);
+    try std.testing.expectEqual(Activation.gelu_tanh, b.activation);
+    try std.testing.expect(b.net.siglip.gate_recorded);
+    // A file that turns the key off names another gate.
+    const off = try std.mem.replaceOwned(u8, alloc, json, "\"clip.use_gelu\": true", "\"clip.use_gelu\": false");
+    defer alloc.free(off);
+    try std.testing.expect(!std.mem.eql(u8, off, json));
+    var off_doc = try inventory.document(alloc, off);
+    defer off_doc.storage.deinit();
+    try std.testing.expectError(error.UnsupportedConfiguration, bind(alloc, &off_doc));
 }
 
 test "Google's grid follows the aspect ratio inside the budget" {

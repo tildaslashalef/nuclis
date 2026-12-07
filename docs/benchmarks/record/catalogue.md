@@ -371,3 +371,17 @@ same day as this decision.
 Every entry also gained a one-line `summary`; `voicetut-tts` is the one
 `base` set (`k2-fsa/OmniVoice`), the only fine-tune relation the family
 cards state.
+
+### MedGemma 2 E4B joins (2026-12-07)
+
+`medgemma-2-e4b` entered as a verified extra: Google's medical fine-tune
+of the E4B, `unsloth/medgemma-2-E4B-it-GGUF` at
+`2b6419abdd5464520b48c3e62415c9f18e5dd2c2`, main
+`medgemma-2-E4B-it-UD-Q4_K_XL.gguf` (5,126,245,600 bytes, SHA-256
+`a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551`) and
+`mmproj-BF16.gguf` (991,552,448 bytes,
+`6dd54a6b0c646b85e467ac5abadc82da84de1ea36bbc0bc569986ed8e4a34eb6`, images
+and audio), `base` `google/medgemma-2-E4B-it`. It has no draft head; it
+runs at the E4B's profile and think defaults (`gemma4_e`, low, 2,048) and
+`hears`, which leaves `gemma-4-e4b-qat` the first hearing entry. Ten gates
+name it ([gemma4.md § MedGemma 2 E4B](gemma4.md#medgemma-2-e4b-2026-12-07)).

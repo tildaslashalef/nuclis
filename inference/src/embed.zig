@@ -178,10 +178,8 @@ pub const Embedder = struct {
             var mapped = try weights.Mapped.open(gpa, io, projector_path);
             errdefer mapped.deinit(io);
             if (gemma4v.kindOf(&mapped.document) != .siglip) return error.UnsupportedProjector;
-            var binding = try gemma4v.bind(gpa, &mapped.document);
+            const binding = try gemma4v.bind(gpa, &mapped.document);
             if (binding.output_width != model.config.embedding) return error.UnsupportedProjector;
-            // Google's vision config, which the file does not record.
-            binding.activation = .gelu_tanh;
             var heard: ?gemma4a.Binding = null;
             if (gemma4a.present(&mapped.document)) {
                 heard = try gemma4a.bind(gpa, &mapped.document);

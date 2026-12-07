@@ -333,6 +333,26 @@ pub const artifacts = [_]Artifact{
             .{ .role = .draft, .path = "MTP/mtp-gemma-4-E4B-it-Q4_0.gguf", .size = 59_678_016, .sha256 = "423074e537504b4f9ec5eafed5c639fac82c96631626efccacdd3c4039b20605", .used_for = "speculative decoding", .verdict = .{ .speculative = true, .draft_length = 6, .max_depth = 32768 } },
         },
     },
+    // Google's medical fine-tune of the E4B: the same graph, template, and
+    // projector shapes; a dynamic K-quant file whose shared-KV layers keep
+    // unread K and V (docs/models/gemma4.md § MedGemma 2 E4B).
+    .{
+        .name = "medgemma-2-e4b",
+        .title = "MedGemma 2 E4B",
+        .kind = .generation,
+        .summary = "Google's medical E4B: clinical text, medical images, and audio",
+        .base = "google/medgemma-2-E4B-it",
+        .repo = "unsloth/medgemma-2-E4B-it-GGUF",
+        .revision = "2b6419abdd5464520b48c3e62415c9f18e5dd2c2",
+        .architecture = "gemma4",
+        .quantization = "UD-Q4_K_XL",
+        .traits = .{ .block_count = inference.models.gemma4.config_e4b.layer_count, .hears = true },
+        .defaults = .{ .profile = .gemma4_e, .think = .low, .thinking_budget = 2048 },
+        .files = &.{
+            .{ .role = .main, .path = "medgemma-2-E4B-it-UD-Q4_K_XL.gguf", .size = 5_126_245_600, .sha256 = "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551" },
+            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 991_552_448, .sha256 = "6dd54a6b0c646b85e467ac5abadc82da84de1ea36bbc0bc569986ed8e4a34eb6", .used_for = "image and audio input" },
+        },
+    },
     // The looped mixture-of-experts model: 24 stored blocks run as 48
     // applications (docs/models/inkling2.md).
     .{
@@ -922,7 +942,7 @@ test "the picks: one default per kind, the extras, and the archived entries" {
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "inkling-2-mini", "clef-flash", "voicetut-tts" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "clef-flash", "voicetut-tts" }) |name| {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }

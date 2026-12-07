@@ -259,10 +259,11 @@ pub fn kvHeadsOf(config: *const Config, kind: Kind) usize {
 /// Whether a weight matrix of this encoding can be bound: the storage
 /// layouts the shared CPU reference and Metal kernels execute: Q4_0 (id 2)
 /// for the QAT checkpoints, Q5_0 and Q5_1 (6, 7) for the `ffn_down` rows of
-/// 704 and 2,112 values a K-quant file stores in 32-value blocks.
+/// 704 and 2,112 values a K-quant file stores in 32-value blocks, and
+/// IQ3_XXS (18) for the few matrices a dynamic K-quant file squeezes to it.
 pub fn matrixEncoding(encoding_id: u32) bool {
     return switch (encoding_id) {
-        0, 2, 6, 7, 8, 11, 12, 13, 14, 20, 21, 23 => true,
+        0, 2, 6, 7, 8, 11, 12, 13, 14, 18, 20, 21, 23 => true,
         else => false,
     };
 }
@@ -381,6 +382,7 @@ pub const DraftError = models.BindError || error{DraftSourceMismatch};
 pub const family = struct {
     pub const architecture = @import("gemma4.zig").architecture;
     pub const executableEncoding = @import("gemma4.zig").executableEncoding;
+    pub const unusedTensor = @import("gemma4.zig").unusedTensor;
     pub const Binding = @import("gemma4.zig").Binding;
     pub const bind = @import("gemma4.zig").bind;
     pub const Runtime = @import("gemma4_runtime.zig").Runtime;
@@ -572,6 +574,24 @@ fn knownArchitectureKey(config: *const Config, key: []const u8) bool {
     return false;
 }
 
+/// The tensors a shared-KV layer may store but never reads: it attends over
+/// an earlier layer's cache, yet some converters keep its own K, V, and K
+/// norm (in any encoding, since nothing executes them).
+const shared_kv_unread = [_][]const u8{ "attn_k.weight", "attn_v.weight", "attn_k_norm.weight" };
+
+/// Whether the forward never reads `name` in this file: the binder claims it
+/// without checking its encoding, so `model inspect` must not judge it. False
+/// for a file whose metadata does not validate.
+pub fn unusedTensor(doc: *const gguf.Document, name: []const u8) bool {
+    const config = validateMetadata(doc) catch return false;
+    const rest = if (std.mem.startsWith(u8, name, "blk.")) name[4..] else return false;
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+    const index = std.fmt.parseUnsigned(usize, rest[0..dot], 10) catch return false;
+    if (index < config.kv_layers or index >= config.layer_count) return false;
+    for (shared_kv_unread) |suffix| if (std.mem.eql(u8, rest[dot + 1 ..], suffix)) return true;
+    return false;
+}
+
 /// `projection` admits BF16 (`executableEncoding`); `matrix` does not.
 const Storage = enum { f32, matrix, projection };
 const Binder = struct {
@@ -635,11 +655,8 @@ const Binder = struct {
         const has_value = owns_kv and (kind == .sliding or config.global_value);
         const w = config.per_layer_input;
         if (!owns_kv) {
-            // A shared-KV layer attends over an earlier layer's cache; some
-            // converters still store its own K, V, and K norm.
-            try self.unused(index, "attn_k.weight", &.{ d, kv });
-            try self.unused(index, "attn_v.weight", &.{ d, kv });
-            try self.unused(index, "attn_k_norm.weight", &.{hd});
+            const shapes = [shared_kv_unread.len][]const u64{ &.{ d, kv }, &.{ d, kv }, &.{hd} };
+            for (shared_kv_unread, shapes) |suffix, shape| try self.unused(index, suffix, shape);
         }
         return .{
             .kind = kind,
@@ -723,6 +740,21 @@ pub fn inventoryDocument26bA4b(gpa: std.mem.Allocator) !gguf.Document {
 /// The pinned E4B QAT artifact's inventory (`fixtures/gemma4-e4b.json`).
 pub fn inventoryDocumentE4b(gpa: std.mem.Allocator) !gguf.Document {
     return @import("inventory.zig").document(gpa, @embedFile("fixtures/gemma4-e4b.json"));
+}
+
+test "a shared-KV layer's own K, V, and K norm are unread; an owning layer's are not" {
+    const alloc = std.testing.allocator;
+    var doc = try inventoryDocumentE4b(alloc);
+    defer doc.storage.deinit();
+    // The E4B owns caches in blocks 0–23; 24–41 attend over earlier ones.
+    try std.testing.expect(unusedTensor(&doc, "blk.24.attn_k.weight"));
+    try std.testing.expect(unusedTensor(&doc, "blk.41.attn_v.weight"));
+    try std.testing.expect(unusedTensor(&doc, "blk.30.attn_k_norm.weight"));
+    try std.testing.expect(!unusedTensor(&doc, "blk.23.attn_k.weight"));
+    try std.testing.expect(!unusedTensor(&doc, "blk.24.attn_q.weight"));
+    try std.testing.expect(!unusedTensor(&doc, "blk.42.attn_k.weight"));
+    try std.testing.expect(!unusedTensor(&doc, "blk.x.attn_k.weight"));
+    try std.testing.expect(!unusedTensor(&doc, "token_embd.weight"));
 }
 
 test "the pinned 12B inventory binds: 667 tensors, the period-6 pattern, no value on global layers" {

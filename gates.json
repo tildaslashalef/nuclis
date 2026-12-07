@@ -29,6 +29,9 @@
    "artifact": "gemma-4-e4b-qat",
    "file": "draft"
   },
+  "medgemma2_e4b": {
+   "artifact": "medgemma-2-e4b"
+  },
   "laya": {
    "artifact": "laya",
    "file": "directory"
@@ -2157,6 +2160,270 @@
     "kind": "exit"
    },
    "evidence": "docs/benchmarks/record/gemma4.md#supporting-65536-2026-11-19"
+  },
+  {
+   "name": "medgemma-2-e4b-trace-cpu",
+   "family": "gemma4",
+   "tier": "verify-cpu",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{nuclis-cpu}",
+    "generate",
+    "--backend",
+    "cpu",
+    "--model",
+    "{model}",
+    "--prompt-tokens",
+    "tests/fixtures/medgemma-2-e4b-hello-comma/prompt-tokens.json",
+    "--max-tokens",
+    "1",
+    "--ctx-size",
+    "8",
+    "--temperature",
+    "0",
+    "--logits",
+    "{trace}/logits.f32",
+    "--trace-dir",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "tests/fixtures/medgemma-2-e4b-hello-comma",
+    "positions": 3,
+    "embedding": 2560,
+    "layers": 42,
+    "vocab": 262144
+   },
+   "bounds": {
+    "max_absolute": 0.002,
+    "max_relative_rms": 0.0001
+   },
+   "evidence": "docs/models/gemma4.md#medgemma-2-e4b",
+   "note": "the reference is nuclis's own CPU trace of this file (2026-12-07); the CPU reproduces it exactly"
+  },
+  {
+   "name": "medgemma-2-e4b-trace-f32",
+   "family": "gemma4",
+   "tier": "verify",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{nuclis}",
+    "generate",
+    "--backend",
+    "metal",
+    "--model",
+    "{model}",
+    "--kv",
+    "f32",
+    "--prompt-tokens",
+    "tests/fixtures/medgemma-2-e4b-hello-comma/prompt-tokens.json",
+    "--max-tokens",
+    "1",
+    "--ctx-size",
+    "8",
+    "--temperature",
+    "0",
+    "--logits",
+    "{trace}/logits.f32",
+    "--trace-dir",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "tests/fixtures/medgemma-2-e4b-hello-comma",
+    "positions": 3,
+    "embedding": 2560,
+    "layers": 42,
+    "vocab": 262144
+   },
+   "bounds": {
+    "max_absolute": 0.001,
+    "max_relative_rms": 2e-05
+   },
+   "evidence": "docs/models/gemma4.md#medgemma-2-e4b",
+   "note": "against nuclis's CPU trace; measured 1.5e-5 / 5.5e-7 (2026-12-07)"
+  },
+  {
+   "name": "medgemma-2-e4b-trace-f16",
+   "family": "gemma4",
+   "tier": "verify",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{nuclis}",
+    "generate",
+    "--backend",
+    "metal",
+    "--model",
+    "{model}",
+    "--kv",
+    "f16",
+    "--prompt-tokens",
+    "tests/fixtures/medgemma-2-e4b-hello-comma/prompt-tokens.json",
+    "--max-tokens",
+    "1",
+    "--ctx-size",
+    "8",
+    "--temperature",
+    "0",
+    "--logits",
+    "{trace}/logits.f32",
+    "--trace-dir",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "tests/fixtures/medgemma-2-e4b-hello-comma",
+    "positions": 3,
+    "embedding": 2560,
+    "layers": 42,
+    "vocab": 262144
+   },
+   "bounds": {
+    "max_absolute": 0.05,
+    "max_relative_rms": 0.002
+   },
+   "evidence": "docs/models/gemma4.md#medgemma-2-e4b",
+   "note": "against nuclis's CPU trace; measured 7.2e-3 / 3.4e-4 (2026-12-07), the F16 keys' rounding as on the E4B"
+  },
+  {
+   "name": "medgemma-2-e4b-generation-metal",
+   "family": "gemma4",
+   "tier": "verify",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/gemma4.md#medgemma-2-e4b"
+  },
+  {
+   "name": "medgemma-2-e4b-generation-cpu",
+   "family": "gemma4",
+   "tier": "verify-cpu",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{zig-cpu}",
+    "test-generation",
+    "--",
+    "{model}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/gemma4.md#medgemma-2-e4b"
+  },
+  {
+   "name": "medgemma-2-e4b-vision-metal",
+   "family": "gemma4",
+   "tier": "verify",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--vision-check",
+    "{mmproj}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the projector names its tanh gate (clip.use_gelu); its fixture is nuclis's own CPU rows and greedy tokens (--vision-pin), the Metal rows within 1e-4 / 1e-4 (first run 6.9e-6 / 2.4e-6)",
+   "evidence": "docs/engine/vision.md#gemma-4s-projectors"
+  },
+  {
+   "name": "medgemma-2-e4b-vision-cpu",
+   "family": "gemma4",
+   "tier": "verify-cpu",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{zig-cpu}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--vision-check",
+    "{mmproj}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/vision.md#gemma-4s-projectors"
+  },
+  {
+   "name": "medgemma-2-e4b-audio-metal",
+   "family": "gemma4",
+   "tier": "verify",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--audio-check",
+    "{mmproj}",
+    "--audio-clip",
+    "tests/fixtures/embeddinggemma-inputs/speech-1.wav",
+    "--audio-clip",
+    "tests/fixtures/embeddinggemma-inputs/speech-2.wav",
+    "--audio-clip",
+    "tests/fixtures/embeddinggemma-inputs/tone-1khz.wav"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "MedGemma's audio encoder is fine-tuned, so no twin: the engine's Metal rows against the CPU's within 2e-3 / 4e-5 (first run 2026-12-07: 1.6e-4 / 6.4e-6 on the tone, 2.2e-5 / 1.2e-6 on speech); then the north clip in a chat prompt, 11 greedy steps against one prefill within 2e-2 (7.5e-3)",
+   "evidence": "docs/models/gemma4.md#medgemma-2-e4b"
+  },
+  {
+   "name": "medgemma-2-e4b-vocabulary",
+   "family": "gemma4",
+   "tier": "verify",
+   "model": "medgemma2_e4b",
+   "command": [
+    "{zig-cpu}",
+    "test-vocabulary",
+    "--",
+    "{model}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/prompt-profile.md"
+  },
+  {
+   "name": "medgemma-2-e4b-perplexity",
+   "family": "gemma4",
+   "tier": "verify",
+   "model": "medgemma2_e4b",
+   "data": [
+    "wikitext-2"
+   ],
+   "command": [
+    "{nuclis}",
+    "eval",
+    "--backend",
+    "metal",
+    "--model",
+    "{model}",
+    "--file",
+    ".reference/eval/wikitext-2-raw/wiki.test.raw",
+    "--reference",
+    "tests/fixtures/perplexity/medgemma-2-e4b-wikitext2-c512x8.json",
+    "--chunks",
+    "2"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/gemma4.md#medgemma-2-e4b"
   },
   {
    "name": "qwen3-tts-codec-cpu",

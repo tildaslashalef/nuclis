@@ -208,6 +208,41 @@
    ]
   },
   {
+   "name": "medgemma-2-e4b",
+   "title": "MedGemma 2 E4B",
+   "kind": "generation",
+   "role": "extra",
+   "support": "verified",
+   "summary": "Google's medical E4B: clinical text, medical images, and audio",
+   "base": "google/medgemma-2-E4B-it",
+   "repo": "unsloth/medgemma-2-E4B-it-GGUF",
+   "revision": "2b6419abdd5464520b48c3e62415c9f18e5dd2c2",
+   "architecture": "gemma4",
+   "quantization": "UD-Q4_K_XL",
+   "defaults": {
+    "profile": "gemma4_e",
+    "draft": null
+   },
+   "files": [
+    {
+     "role": "main",
+     "variant": null,
+     "local": "unsloth/medgemma-2-E4B-it-GGUF/medgemma-2-E4B-it-UD-Q4_K_XL.gguf",
+     "size": 5126245600,
+     "sha256": "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+     "verdict": null
+    },
+    {
+     "role": "mmproj",
+     "variant": null,
+     "local": "unsloth/medgemma-2-E4B-it-GGUF/mmproj-BF16.gguf",
+     "size": 991552448,
+     "sha256": "6dd54a6b0c646b85e467ac5abadc82da84de1ea36bbc0bc569986ed8e4a34eb6",
+     "verdict": null
+    }
+   ]
+  },
+  {
    "name": "inkling-2-mini",
    "title": "Inkling 2 Mini",
    "kind": "generation",

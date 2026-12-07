@@ -225,6 +225,10 @@ pub fn main(init: std.process.Init) !void {
             stats.sampling = std.meta.stringToEnum(SparkSampling, args[i]) orelse return error.UnknownStatsSampling;
         } else if (std.mem.eql(u8, arg, "--vision-profile")) {
             vision_profile = true;
+        } else if (std.mem.eql(u8, arg, "--vision-pin")) {
+            i += 1;
+            if (i >= args.len) return error.ExpectedPinDirectory;
+            vision_pin = args[i];
         } else if (std.mem.eql(u8, arg, "--vision-oracle")) {
             i += 1;
             if (i >= args.len) return error.ExpectedOracleDirectory;
@@ -2298,7 +2302,11 @@ fn visionFixture(projector: *const inference.vision.Projector) error{Unsupported
         // 0.058 / 1.2e-3 (12B) and 0.092 / 1.3e-2 (26B-A4B).
         .gemma4 => |b| switch (b.kind) {
             .unified => .{ .features = @embedFile("src/vision/fixtures/gemma4uv-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4uv-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4uv-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4uv-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.4, .max_abs = 0.1, .rel_rms = 3e-3 },
-            .siglip => if (b.net.siglip.geometry == &inference.vision.gemma4.siglip.small)
+            // nuclis's own CPU rows and greedy tokens at the file's tanh gate
+            // (`--vision-pin`): the oracle's fixtures are another checkpoint's.
+            .siglip => if (b.net.siglip.gate_recorded)
+                .{ .features = @embedFile("src/vision/fixtures/medgemma2v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/medgemma2v-synthetic/greedy.txt"), .min_tokens = 4, .max_abs = medgemma_rows_max_abs, .rel_rms = medgemma_rows_rel_rms }
+            else if (b.net.siglip.geometry == &inference.vision.gemma4.siglip.small)
                 .{ .features = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.1, .max_abs = 0.2, .rel_rms = 2.5e-2 }
             else
                 .{ .features = @embedFile("src/vision/fixtures/gemma4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4v-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4v-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4v-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.1, .max_abs = 0.2, .rel_rms = 2.5e-2 },
@@ -2314,6 +2322,14 @@ fn visionFixture(projector: *const inference.vision.Projector) error{Unsupported
 /// `--vision-profile`: time every projector dispatch on Metal and print the
 /// totals by kernel and shape after an encode.
 var vision_profile = false;
+/// `--vision-pin <dir>`: on the CPU, write the synthetic image's rows
+/// (`features.f32`) and the greedy tokens after them (`greedy.txt`) as a
+/// family's own fixture instead of checking against one.
+var vision_pin: ?[]const u8 = null;
+/// MedGemma 2's Metal rows against its CPU fixture: first run 6.9e-6 max
+/// abs, 2.4e-6 relative RMS (docs/models/gemma4.md § MedGemma 2 E4B).
+const medgemma_rows_max_abs = 1e-4;
+const medgemma_rows_rel_rms = 1e-4;
 
 /// A projector on the executor under test; `backend` is null on the CPU.
 const LoadedProjector = struct {
@@ -2399,14 +2415,29 @@ fn visionCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, pro
     defer loaded.close(alloc, io);
     const fixture = try visionFixture(&loaded.projector);
     if (fixture.min_tokens) |m| loaded.projector.min_tokens = m;
+    // The oracle ran Gemma 4's SigLIP files that name no gate with its
+    // quick-GELU default; the checkpoints' own gate is tanh (vision.md).
+    switch (loaded.projector.family) {
+        .gemma4 => |*b| switch (b.net) {
+            .siglip => |s| if (!s.gate_recorded) {
+                b.activation = .gelu_quick;
+            },
+            .unified => {},
+        },
+        else => {},
+    }
     var source = try vision.image.decodePpm(alloc, @embedFile("src/vision/fixtures/synthetic-96x64.ppm"));
     defer source.deinit(alloc);
     const grid = loaded.projector.grid(.{ .width = source.width, .height = source.height });
     const width = loaded.projector.outputWidth();
     const rows = grid.tokens();
-    if (fixture.features.len != rows * width * 4) return error.FixtureMismatch;
     const features = try loaded.encode(alloc, io, source, grid);
     defer alloc.free(features);
+    if (vision_pin) |dir| {
+        if (use_metal) return error.VisionPinNeedsCpu;
+        return pinVision(alloc, io, model_path, grid, features, dir);
+    }
+    if (fixture.features.len != rows * width * 4) return error.FixtureMismatch;
     try compareRows("projector rows", fixture.features, features, fixture.max_abs, fixture.rel_rms);
 
     const pinned = try alloc.alloc(f32, rows * width);
@@ -2495,6 +2526,38 @@ fn visionCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, pro
         if (!std.mem.eql(u32, looped[0..outcome.timing.generated_tokens], generated[0..outcome.timing.generated_tokens])) return error.VisionGreedyMismatch;
         std.debug.print("The engine loop chose the same {d} tokens.\n", .{outcome.timing.generated_tokens});
     }
+}
+
+/// `--vision-pin`: `features` (the CPU reference's rows) and the eight
+/// greedy tokens the CPU model gives after them, written into `dir`.
+fn pinVision(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, grid: inference.vision.Grid, features: []f32, dir: []const u8) !void {
+    var eng = try inference.engine.Engine.open(alloc, io, model_path, .cpu, 64, .f32, null, .none);
+    defer eng.deinit();
+    const refs = [_]inference.profiles.ImageRef{.{ .width_tokens = grid.width_tokens, .height_tokens = grid.height_tokens }};
+    const prompt = try eng.render(&.{.{ .role = .user, .content = "describe this image", .images = &refs }}, &.{}, .off);
+    defer alloc.free(prompt);
+    const tokens = try eng.encode(prompt);
+    defer alloc.free(tokens);
+    const spans = try eng.locateImageSpans(tokens, &.{.{ .width_tokens = grid.width_tokens, .height_tokens = grid.height_tokens, .features = features }});
+    defer alloc.free(spans);
+    const logits = try alloc.alloc(f32, eng.vocab.tokens.len);
+    defer alloc.free(logits);
+    try eng.model.prefillVision(tokens, spans, features, logits, null, null, null, null);
+    var greedy: std.ArrayList(u8) = .empty;
+    defer greedy.deinit(alloc);
+    var token = argmaxOf(logits);
+    for (0..8) |k| {
+        if (k > 0) {
+            try eng.model.step(token, logits, null, null, null, null);
+            token = argmaxOf(logits);
+        }
+        try greedy.print(alloc, "{d}\n", .{token});
+    }
+    var out = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{});
+    defer out.close(io);
+    try out.writeFile(io, .{ .sub_path = "features.f32", .data = std.mem.sliceAsBytes(features) });
+    try out.writeFile(io, .{ .sub_path = "greedy.txt", .data = greedy.items });
+    std.debug.print("Pinned {d} rows and the greedy tokens {s}into {s}.\n", .{ grid.tokens(), greedy.items, dir });
 }
 
 /// Bounds of E4B's audio rows on the Metal plan against the CPU reference:

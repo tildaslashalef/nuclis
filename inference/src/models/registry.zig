@@ -8,6 +8,8 @@
 //!
 //! - `architecture`: the `general.architecture` id it binds;
 //! - `executableEncoding(id) bool`: the storage layouts its kernels execute;
+//! - optionally `unusedTensor(doc, name) bool`: a tensor the file may store
+//!   that the forward never reads, so its encoding is not judged;
 //! - `Binding` and `bind(alloc, doc) BindError!Binding`: metadata validation
 //!   and named tensor binding; `Binding.summary` is a `Summary`;
 //! - `Runtime` (the CPU reference) and `Plan` (the Metal executor), both
@@ -121,6 +123,14 @@ pub fn Registry(comptime families: []const type) type {
         pub fn executableEncoding(adapter: Adapter, encoding_id: u32) bool {
             return switch (adapter) {
                 inline else => |a| family(a).executableEncoding(encoding_id),
+            };
+        }
+
+        /// Whether the family never reads `name` in this file (a stored but
+        /// unread tensor); false for a family without `unusedTensor`.
+        pub fn unusedTensor(adapter: Adapter, doc: *const gguf.Document, name: []const u8) bool {
+            return switch (adapter) {
+                inline else => |a| if (@hasDecl(family(a), "unusedTensor")) family(a).unusedTensor(doc, name) else false,
             };
         }
 
