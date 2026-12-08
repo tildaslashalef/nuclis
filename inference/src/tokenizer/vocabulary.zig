@@ -204,6 +204,7 @@ const Fixture = struct {
     kinds: []const i32 = &.{ 1, 1, 1, 3 },
     merges: []const []const u8 = &.{"a b"},
     model: []const u8 = "gpt2",
+    pre: []const u8 = "qwen35",
     eos: u32 = 3,
 };
 
@@ -220,7 +221,7 @@ fn fixture(options: Fixture) !std.Io.Writer.Allocating {
     try w.writeInt(u32, 3, .little);
     try w.writeInt(u64, 0, .little);
     try w.writeInt(u64, 6, .little);
-    for ([_][]const u8{ "tokenizer.ggml.model", "tokenizer.ggml.pre" }, [_][]const u8{ options.model, "qwen35" }) |key, value| {
+    for ([_][]const u8{ "tokenizer.ggml.model", "tokenizer.ggml.pre" }, [_][]const u8{ options.model, options.pre }) |key, value| {
         try writeString(w, key);
         try w.writeInt(u32, 8, .little);
         try writeString(w, value);
@@ -275,6 +276,23 @@ test "vocabulary re-types the reference's always-rendered markers as user-define
     defer vocab.deinit();
     try std.testing.expectEqual(TokenType.user_defined, vocab.tokens[1].kind);
     try std.testing.expectEqual(TokenType.user_defined, vocab.tokens[2].kind);
+    try std.testing.expectEqual(TokenType.control, vocab.tokens[3].kind);
+}
+
+test "vocabulary retains qwen4 pre label and preserves control kind on think and tool markers" {
+    var bytes = try fixture(.{
+        .pre = "qwen4",
+        .words = &.{ "a", "<think>", "</think>", "<tool_call>" },
+        .kinds = &.{ 1, 3, 3, 3 },
+        .merges = &.{},
+        .eos = 1,
+    });
+    defer bytes.deinit();
+    var vocab = try loadFixture(std.testing.allocator, bytes.written(), .{});
+    defer vocab.deinit();
+    try std.testing.expectEqualStrings("qwen4", vocab.pre);
+    try std.testing.expectEqual(TokenType.control, vocab.tokens[1].kind);
+    try std.testing.expectEqual(TokenType.control, vocab.tokens[2].kind);
     try std.testing.expectEqual(TokenType.control, vocab.tokens[3].kind);
 }
 

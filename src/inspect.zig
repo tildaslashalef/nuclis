@@ -164,10 +164,11 @@ pub const Scalar = union(enum) {
 
 /// A metadata value: a scalar, or an array's element type and count with
 /// its values when the parser retained them (small arrays; vocabulary
-/// arrays stay lazy and show their count only, `token_type` its counts by type).
+/// arrays stay lazy and show their count, SHA-256 digest, and for
+/// `token_type` their counts by type).
 pub const MetadataValue = union(enum) {
     scalar: Scalar,
-    array: struct { element_type: []const u8, count: u64, values: ?[]const Scalar, token_types: ?[]const TypeCount = null },
+    array: struct { element_type: []const u8, count: u64, values: ?[]const Scalar, token_types: ?[]const TypeCount = null, sha256: ?[]const u8 = null },
 };
 
 /// How many tokens of `tokenizer.ggml.token_type` carry one type.
@@ -192,8 +193,8 @@ pub const TensorRow = struct {
 };
 
 /// Copies every metadata key into `arena`, so the rows outlive `doc`.
-/// `directory`, the file's bytes up to its tensor data, lets the lazy
-/// `tokenizer.ggml.token_type` array be counted by type.
+/// `directory`, the file's bytes up to its tensor data, lets lazy arrays
+/// carry their SHA-256 digest and `tokenizer.ggml.token_type` be counted by type.
 pub fn metadataRows(arena: std.mem.Allocator, doc: inference.gguf.Document, directory: ?[]const u8) ![]const MetadataRow {
     const rows = try arena.alloc(MetadataRow, doc.metadata.len);
     for (doc.metadata, rows) |m, *row| row.* = .{
@@ -209,6 +210,7 @@ pub fn metadataRows(arena: std.mem.Allocator, doc: inference.gguf.Document, dire
                     break :blk out;
                 } else null,
                 .token_types = if (a.values == null and std.mem.eql(u8, m.key, "tokenizer.ggml.token_type")) if (directory) |bytes| try tokenTypes(arena, a, bytes) else null else null,
+                .sha256 = if (a.values == null) if (directory) |bytes| try arraySha256(arena, a, bytes) else null else null,
             } },
             .float => |x| .{ .scalar = if (m.kind == .float32) .{ .float32 = @floatCast(x) } else .{ .float = x } },
             else => .{ .scalar = try scalar(arena, m.value) },
@@ -228,6 +230,31 @@ fn tokenTypes(arena: std.mem.Allocator, array: inference.gguf.Array, directory: 
     for (names[1..], counts[1..]) |name, count| if (count > 0) try out.append(arena, .{ .type = name, .count = count });
     if (counts[0] > 0) try out.append(arena, .{ .type = names[0], .count = counts[0] });
     return out.items;
+}
+
+/// SHA-256 of a lazy array's raw GGUF-encoded element bytes inside `directory`,
+/// as a 64-character lowercase hex string. Null when `directory` does not hold
+/// the complete array.
+fn arraySha256(arena: std.mem.Allocator, array: inference.gguf.Array, directory: []const u8) !?[]const u8 {
+    if (array.file_offset > directory.len) return null;
+    const start: usize = @intCast(array.file_offset);
+    const tail = directory[start..];
+    const byte_len: usize = switch (array.element_type) {
+        .string => blk: {
+            var reader = inference.gguf.ArrayReader.init(array, directory, .{}) catch return null;
+            while (reader.nextString() catch return null) |_| {}
+            break :blk tail.len - reader.bytes.len;
+        },
+        .uint8, .int8, .boolean => std.math.cast(usize, array.count) orelse return null,
+        .uint16, .int16 => std.math.cast(usize, std.math.mul(u64, array.count, 2) catch return null) orelse return null,
+        .uint32, .int32, .float32 => std.math.cast(usize, std.math.mul(u64, array.count, 4) catch return null) orelse return null,
+        .uint64, .int64, .float64 => std.math.cast(usize, std.math.mul(u64, array.count, 8) catch return null) orelse return null,
+        .array => return null,
+    };
+    if (byte_len > tail.len) return null;
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(tail[0..byte_len], &digest, .{});
+    return try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }
 
 fn scalar(arena: std.mem.Allocator, v: inference.gguf.Value) !Scalar {
@@ -351,6 +378,7 @@ fn renderMetadata(arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, row
                 } else {
                     try value.print(arena, "{d} items", .{a.count});
                     if (a.token_types) |types| for (types, 0..) |t, i| try value.print(arena, "{s}{d} {s}", .{ if (i == 0) ": " else ", ", t.count, t.type });
+                    if (a.sha256) |digest| try value.print(arena, " · sha256 {s}", .{digest[0..@min(digest.len, 12)]});
                 }
             },
         }
@@ -894,4 +922,26 @@ test "a lazy token_type array is counted by type, an unknown value as other" {
         try std.testing.expectEqual(n, c.count);
     }
     try std.testing.expect(try tokenTypes(arena, array, directory[0..8]) == null);
+    const digest = (try arraySha256(arena, array, &directory)).?;
+    var expected: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(directory[4..], &expected, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(expected, .lower), digest);
+    try std.testing.expect(try arraySha256(arena, array, directory[0..8]) == null);
+    // String array digest covers the exact GGUF-encoded length-prefixed items.
+    var str_dir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer str_dir.deinit();
+    try str_dir.writer.writeAll("pad!");
+    for ([_][]const u8{ "ab", "c" }) |s| {
+        try str_dir.writer.writeInt(u64, s.len, .little);
+        try str_dir.writer.writeAll(s);
+    }
+    try str_dir.writer.writeAll("tail");
+    const str_array: inference.gguf.Array = .{ .element_type = .string, .count = 2, .file_offset = 4 };
+    const str_digest = (try arraySha256(arena, str_array, str_dir.written())).?;
+    std.crypto.hash.sha2.Sha256.hash(str_dir.written()[4 .. str_dir.written().len - 4], &expected, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(expected, .lower), str_digest);
+    // Truncated string array and overflowing fixed-size counts return null.
+    try std.testing.expect(try arraySha256(arena, str_array, str_dir.written()[0 .. str_dir.written().len - 6]) == null);
+    const overflow_array: inference.gguf.Array = .{ .element_type = .int32, .count = std.math.maxInt(u64), .file_offset = 0 };
+    try std.testing.expect(try arraySha256(arena, overflow_array, &directory) == null);
 }

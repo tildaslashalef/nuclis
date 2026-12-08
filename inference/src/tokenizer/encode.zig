@@ -37,8 +37,8 @@ pub fn withoutLiteralMarks(alloc: std.mem.Allocator, text: []const u8) std.mem.A
 }
 
 /// The splitters, keyed by the `pre` labels the encoder accepts: byte-level
-/// `qwen35`, `llama4` (gpt4o.zig), and `inkling2` (o200k.zig), and Gemma's
-/// SPM-style `gemma4`.
+/// `qwen35` and `qwen4` (pre.zig), `llama4` (gpt4o.zig), and `inkling2`
+/// (o200k.zig), and Gemma's SPM-style `gemma4`.
 pub const Splitter = enum { qwen35, gpt4o, o200k, spm };
 
 pub const Encoder = struct {
@@ -50,7 +50,9 @@ pub const Encoder = struct {
     /// Owns only the special-ID index. At most 8,192 markers (Drama 3 has 4,172), each at most 256
     /// bytes, are accepted. These are operational bounds, not model semantics.
     pub fn init(alloc: std.mem.Allocator, vocab: *const vocabulary.Vocabulary) Error!Encoder {
-        const splitter: Splitter = if (std.mem.eql(u8, vocab.pre, "qwen35"))
+        // Qwen4 shares Qwen3.8's token table (sha256 b7f4906b5bf6…), merges
+        // (sha256 a03ec8e1a8fc…), and pre-tokenization regex.
+        const splitter: Splitter = if (std.mem.eql(u8, vocab.pre, "qwen35") or std.mem.eql(u8, vocab.pre, "qwen4"))
             .qwen35
         else if (std.mem.eql(u8, vocab.pre, "llama4"))
             .gpt4o
@@ -392,6 +394,63 @@ test "the pre label selects the splitter: llama4 keeps digit runs together" {
     const ids = try encoder.encode(std.testing.allocator, "ab12ab<x>", true, .{});
     defer std.testing.allocator.free(ids);
     try std.testing.expectEqualSlices(u32, &.{ 2, 5, 2, 10 }, ids);
+}
+
+test "qwen4 pre label uses qwen35 splitting and keeps control-token text as ordinary text" {
+    // Mirrors Qwen4's README-tokenizer.md example: `lists. <think>` must split
+    // `' <'` + `'think'` + `'>'` together with its surrounding text when
+    // parse_special=false or framed in a literal span, while an unframed
+    // `<think>` under parse_special=true still resolves to the control id.
+    const tokens = &[_]vocabulary.Token{
+        .{ .text = "l", .kind = .normal },     .{ .text = "i", .kind = .normal },
+        .{ .text = "s", .kind = .normal },     .{ .text = "t", .kind = .normal },
+        .{ .text = ".", .kind = .normal },
+        .{ .text = "Ġ", .kind = .normal },
+        .{ .text = "<", .kind = .normal },     .{ .text = ">", .kind = .normal },
+        .{ .text = "h", .kind = .normal },     .{ .text = "n", .kind = .normal },
+        .{ .text = "k", .kind = .normal },     .{ .text = "li", .kind = .normal },
+        .{ .text = "st", .kind = .normal },    .{ .text = "list", .kind = .normal },
+        .{ .text = "lists", .kind = .normal },
+        .{ .text = "Ġ<", .kind = .normal },
+        .{ .text = "th", .kind = .normal },    .{ .text = "in", .kind = .normal },
+        .{ .text = "ink", .kind = .normal },   .{ .text = "think", .kind = .normal },
+        .{ .text = "<th", .kind = .normal },   .{ .text = "<think>", .kind = .control },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ids: std.StringHashMapUnmanaged(u32) = .empty;
+    var ranks: std.StringHashMapUnmanaged(u32) = .empty;
+    for (tokens, 0..) |token, id| try ids.put(alloc, token.text, @intCast(id));
+    for ([_][]const u8{ "l i", "s t", "li st", "list s", "Ġ <", "t h", "i n", "in k", "th ink", "< th" }, 0..) |pair, r| {
+        try ranks.put(alloc, pair, @intCast(r));
+    }
+    const vocab: vocabulary.Vocabulary = .{ .storage = arena, .tokens = tokens, .pre = "qwen4", .bos = null, .eos = null, .padding = null, .token_ids = ids, .merge_ranks = ranks };
+    var encoder = try Encoder.init(std.testing.allocator, &vocab);
+    defer encoder.deinit();
+    // Ordinary text (parse_special=false): lists(14), .(4), ' <'(15), think(19), >(7).
+    const plain = try encoder.encode(std.testing.allocator, "lists. <think>", false, .{});
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualSlices(u32, &.{ 14, 4, 15, 19, 7 }, plain);
+    // Framed user content followed by template-emitted <think> under parse_special=true.
+    const o = [1]u8{literal_open};
+    const c = [1]u8{literal_close};
+    const rendered = try encoder.encode(std.testing.allocator, o ++ "lists. <think>" ++ c ++ "<think>", true, .{});
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expectEqualSlices(u32, &.{ 14, 4, 15, 19, 7, 21 }, rendered);
+    // Unframed template marker under parse_special=true encodes to the control id.
+    const opener = try encoder.encode(std.testing.allocator, "<think>", true, .{});
+    defer std.testing.allocator.free(opener);
+    try std.testing.expectEqualSlices(u32, &.{21}, opener);
+    // Confirm qwen4 splits digits one per token (qwen35), not multi-digit runs (llama4).
+    var digits_vocab = try fixture();
+    defer digits_vocab.deinit();
+    digits_vocab.pre = "qwen4";
+    var digits_enc = try Encoder.init(std.testing.allocator, &digits_vocab);
+    defer digits_enc.deinit();
+    const digits = try digits_enc.encode(std.testing.allocator, "ab12ab", false, .{});
+    defer std.testing.allocator.free(digits);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3, 4, 2 }, digits);
 }
 
 fn allocationCheck(alloc: std.mem.Allocator, vocab: *const vocabulary.Vocabulary) !void {

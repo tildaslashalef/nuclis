@@ -1,6 +1,7 @@
 //! Explicit full-artifact check of the vocabulary, the tokenizer, and the
 //! profile's captured prompts. No GPU, server, or tensor payload is needed.
-//! A GGUF's template digest selects the profile, which selects the fixture
+//! A GGUF's template digest selects the profile (or, for Qwen4 ahead of its
+//! profile, the pinned expectations directly), which selects the fixture
 //! and the expected vocabulary facts; a directory is a Laya checkpoint, whose
 //! `tokenizer/tokenizer.json` is checked against the oracle's fixtures.
 const std = @import("std");
@@ -14,19 +15,78 @@ const Expect = struct {
     /// The EOS ids the profile's pinned files declare (Gemma's K-quant and
     /// QAT files differ).
     eos: []const u32,
+    /// When non-null, `vocab.padding` must match this id.
+    padding: ?u32 = null,
     texts: []const []const u8,
     ids: []const u32,
+    /// Control-token ids that must retain `.control` kind, and (when true)
+    /// require zero `.user_defined` tokens in the whole vocabulary.
+    control_ids: []const u32 = &.{},
+    no_user_defined: bool = false,
+    /// Optional framed prompt (with `literal_open`/`literal_close`) and its
+    /// exact published token sequence.
+    framed_prompt: ?struct { text: []const u8, ids: []const u32 } = null,
     fixture: []const u8,
     /// Whether the saved single-piece inputs go through the byte-level
     /// `encodePiece` (GPT-2 vocabularies only).
     byte_level: bool,
 };
 
-const Selection = struct { name: []const u8, expect: Expect, profile: inference.profiles.Profile };
+const Selection = struct { name: []const u8, expect: Expect, profile: ?inference.profiles.Profile };
+
+const qwen4_template_sha256 = "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
+
+const qwen4_readme_prompt = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n" ++
+    [_]u8{inference.tokenizer.literal_open} ++
+    "Write a Python function to merge two sorted linked lists. <think>" ++
+    [_]u8{inference.tokenizer.literal_close} ++
+    "<|im_end|>\n<|im_start|>assistant\n<think>";
+
+const qwen4_readme_ids = [_]u32{
+    248045, 8678,   198, 24342, 286,   4879, 369,    716, 310,    1496,  13,   248046,
+    198,    248045, 846, 198,   7734,  264,  12654,  709, 310,    10562, 1330, 10300,
+    10278,  11140,  13,  361,   26003, 29,   248046, 198, 248045, 74455, 198,  248068,
+};
+
+const qwen4_expect: Expect = .{
+    .tokens = 248_320,
+    .merges = 247_587,
+    .bos = null,
+    .eos = &.{248046},
+    .padding = 248044,
+    .texts = &.{
+        "<|endoftext|>",   "<|im_start|>",     "<|im_end|>",  "<|vision_start|>",
+        "<|vision_end|>",  "<|image_pad|>",    "<tool_call>", "</tool_call>",
+        "<tool_response>", "</tool_response>", "<think>",     "</think>",
+        "system",          "user",             "assistant",
+    },
+    .ids = &.{
+        248044, 248045, 248046, 248053,
+        248054, 248056, 248058, 248059,
+        248066, 248067, 248068, 248069,
+        8678,   846,    74455,
+    },
+    .control_ids = &.{ 248044, 248045, 248046, 248053, 248054, 248056, 248058, 248059, 248066, 248067, 248068, 248069 },
+    .no_user_defined = true,
+    .framed_prompt = .{ .text = qwen4_readme_prompt, .ids = &qwen4_readme_ids },
+    .fixture = @embedFile("src/profiles/fixtures/qwen4-text.json"),
+    .byte_level = true,
+};
 
 fn select(doc: inference.gguf.Document) error{ UnsupportedPromptTemplate, UnsupportedProfile }!Selection {
-    const profile = inference.profiles.forDocument(doc) orelse return error.UnsupportedPromptTemplate;
-    return .{ .name = @tagName(profile), .expect = try expectations(profile), .profile = profile };
+    if (inference.profiles.forDocument(doc)) |profile| {
+        return .{ .name = @tagName(profile), .expect = try expectations(profile), .profile = profile };
+    }
+    // Fallback by template digest when a family's tokenizer expectations exist
+    // ahead of its prompt profile.
+    if (doc.string("tokenizer.chat_template")) |template| {
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(template, &digest, .{});
+        if (std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), qwen4_template_sha256)) {
+            return .{ .name = "qwen4", .expect = qwen4_expect, .profile = null };
+        }
+    }
+    return error.UnsupportedPromptTemplate;
 }
 
 /// The pinned facts of a gated profile; one with no pinned file is
@@ -81,23 +141,32 @@ pub fn main(init: std.process.Init) !void {
     var vocab = try inference.vocabulary.load(init.gpa, doc, directory, .{});
     defer vocab.deinit();
     if (vocab.tokens.len != expect.tokens or vocab.merge_ranks.count() != expect.merges or vocab.bos != expect.bos) return error.ArtifactMismatch;
+    if (expect.padding) |pad| if (vocab.padding != pad) return error.ArtifactMismatch;
     if (std.mem.indexOfScalar(u32, expect.eos, vocab.eos orelse return error.ArtifactMismatch) == null) return error.ArtifactMismatch;
     for (expect.texts, expect.ids) |text, id| {
         if (vocab.tokenId(text) != id) return error.TokenIdMismatch;
     }
+    for (expect.control_ids) |id| {
+        if (id >= vocab.tokens.len or vocab.tokens[id].kind != .control) return error.TokenTypeMismatch;
+    }
+    if (expect.no_user_defined) {
+        for (vocab.tokens) |token| if (token.kind == .user_defined) return error.TokenTypeMismatch;
+    }
     // The stop set the engine resolves at load must exist in this vocabulary.
-    for (selection.profile.stopTokens()) |text| if (vocab.tokenId(text) == null) return error.MissingStopToken;
+    if (selection.profile) |profile| {
+        for (profile.stopTokens()) |text| if (vocab.tokenId(text) == null) return error.MissingStopToken;
+    }
     std.debug.print("Vocabulary check passed ({s}): {d} tokens, {d} merges; selected fixture IDs match.\n", .{ selection.name, vocab.tokens.len, vocab.merge_ranks.count() });
-    try checkFixtures(init.gpa, &vocab, expect);
+    try checkFixtures(init.gpa, &vocab, expect, selection.profile != null);
 }
 
-fn checkFixtures(alloc: std.mem.Allocator, vocab: *const inference.vocabulary.Vocabulary, expect: Expect) !void {
+fn checkFixtures(alloc: std.mem.Allocator, vocab: *const inference.vocabulary.Vocabulary, expect: Expect, require_prompts: bool) !void {
     const Case = struct { text: []const u8, tokens: []const u32, parse_special: bool };
     const Prompt = struct { prompt: []const u8, tokens: []const u32 };
     const Fixture = struct { token_cases: []const Case, prompt_cases: []const Prompt };
     const fixtures = try std.json.parseFromSlice(Fixture, alloc, expect.fixture, .{ .ignore_unknown_fields = true });
     defer fixtures.deinit();
-    if (fixtures.value.token_cases.len == 0 or fixtures.value.prompt_cases.len == 0) return error.EmptyFixture;
+    if (fixtures.value.token_cases.len == 0 or (require_prompts and fixtures.value.prompt_cases.len == 0)) return error.EmptyFixture;
     var encoder = try inference.tokenizer.Encoder.init(alloc, vocab);
     defer encoder.deinit();
     const seen = try alloc.alloc(bool, vocab.tokens.len);
@@ -133,6 +202,20 @@ fn checkFixtures(alloc: std.mem.Allocator, vocab: *const inference.vocabulary.Vo
         if (!std.mem.eql(u8, decoded, case.prompt)) return error.DetokenizationMismatch;
         for (case.tokens) |id| seen[id] = true;
     }
+    if (expect.framed_prompt) |framed| {
+        const ids = try encoder.encode(alloc, framed.text, true, .{});
+        defer alloc.free(ids);
+        if (!std.mem.eql(u32, ids, framed.ids)) {
+            std.debug.print("Framed prompt mismatch: expected {any}, got {any}\n", .{ framed.ids, ids });
+            return error.PromptTokenizationMismatch;
+        }
+        const plain = try inference.tokenizer.withoutLiteralMarks(alloc, framed.text);
+        defer alloc.free(plain);
+        const decoded = try inference.bpe.decode(alloc, vocab, framed.ids, true, .{});
+        defer alloc.free(decoded);
+        if (!std.mem.eql(u8, decoded, plain)) return error.DetokenizationMismatch;
+        for (framed.ids) |id| seen[id] = true;
+    }
     var normal_pieces: usize = 0;
     for (seen, 0..) |present, index| {
         if (!present or vocab.tokens[index].kind != .normal or !expect.byte_level) continue;
@@ -144,8 +227,9 @@ fn checkFixtures(alloc: std.mem.Allocator, vocab: *const inference.vocabulary.Vo
         if (!std.mem.eql(u32, encoded, &.{id})) return error.TokenPieceMismatch;
         normal_pieces += 1;
     }
-    std.debug.print("BPE check passed: {d} single-piece cases, {d} distinct normal token pieces; {d} captured token sequences decode exactly.\n", .{ pieces, normal_pieces, fixtures.value.token_cases.len + fixtures.value.prompt_cases.len });
-    std.debug.print("Native encoding matches all {d} standalone and {d} full-prompt token sequences.\n", .{ fixtures.value.token_cases.len, fixtures.value.prompt_cases.len });
+    const prompt_count = fixtures.value.prompt_cases.len + @intFromBool(expect.framed_prompt != null);
+    std.debug.print("BPE check passed: {d} single-piece cases, {d} distinct normal token pieces; {d} captured token sequences decode exactly.\n", .{ pieces, normal_pieces, fixtures.value.token_cases.len + prompt_count });
+    std.debug.print("Native encoding matches all {d} standalone and {d} full-prompt token sequences.\n", .{ fixtures.value.token_cases.len, prompt_count });
 }
 
 /// One Laya checkpoint's oracle fixtures and the tokenizer facts they were

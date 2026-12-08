@@ -6,7 +6,7 @@ The library exposes `vocabulary.load(allocator, document, directory, limits)` in
 owned vocabulary storage for GPT-2-family and Gemma 4 GGUF tokenizers. The library also exposes `bpe.encodePiece`
 and `bpe.decode` in [bpe.zig](../../inference/src/tokenizer/bpe.zig), composed
 by `tokenizer.Encoder` with the splitter the vocabulary's `pre` label selects:
-`qwen35` ([pre.zig](../../inference/src/tokenizer/pre.zig)), `llama4`
+`qwen35` and `qwen4` ([pre.zig](../../inference/src/tokenizer/pre.zig)), `llama4`
 ([gpt4o.zig](../../inference/src/tokenizer/gpt4o.zig), Muse Glimmer),
 `inkling2` ([o200k.zig](../../inference/src/tokenizer/o200k.zig), Inkling 2), and
 Gemma 4's SPM-style `gemma4` ([gemma4.md § Tokenizer](../models/gemma4.md#tokenizer)).
@@ -66,11 +66,7 @@ failures return typed errors and release partially initialized state.
 
 ## Full text encoding
 
-`tokenizer.Encoder.init(allocator, &vocabulary)` accepts `pre` = `qwen35`,
-`llama4`, `inkling2`, or `gemma4` (any other label is `UnsupportedPreTokenizer`) and
-owns a sorted special-ID index. The borrowed immutable vocabulary must outlive
-the encoder. Call `deinit` once. Initialization accepts at most 8,192 special
-markers, each between 1 and 256 bytes.
+`tokenizer.Encoder.init(allocator, &vocabulary)` accepts `pre` = `qwen35`, `qwen4` ([qwen4.md § Tokenizer](../models/qwen4.md#tokenizer), same vocabulary, merges, and regex), `llama4`, `inkling2`, or `gemma4` (else `UnsupportedPreTokenizer`) and owns a sorted special-ID index. The borrowed immutable vocabulary must outlive the encoder. Call `deinit` once. Initialization accepts at most 8,192 special markers, each between 1 and 256 bytes.
 
 `encoder.encode(allocator, text, parse_special, limits)` returns owned token IDs.
 It validates UTF-8, partitions special markers, splits remaining text with the
@@ -354,9 +350,9 @@ neighbors, exact work limits, decoding policy, and allocation failures. Unicode/
 combining marks, supplementary categories, contractions, whitespace backtracking,
 marker precedence, cross-piece merge prevention, shared budgets, and cleanup. No model or GPU
 is required. An explicit check uses a pinned artifact, selecting its
-expectations and fixture through the profile its template digest selects
-(`qwen38`, `gemma4`, `gemma4_e`; a `muse_glimmer` file has no pinned facts
-there and is refused with `UnsupportedProfile`):
+expectations and fixture by template digest (through the profile for `qwen38`,
+`gemma4`, `gemma4_e`, and `inkling2`, or directly for `qwen4`; a `muse_glimmer`
+file has no pinned facts there and is refused with `UnsupportedProfile`):
 
 ```sh
 zig build test-vocabulary -- \

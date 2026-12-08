@@ -23,7 +23,8 @@ zig build test
 ```
 
 `--metadata` lists every key with its type and value (a long string is cut
-on screen and whole in JSON; a vocabulary-sized array shows its count),
+on screen and whole in JSON; a vocabulary-sized array shows its count and
+SHA-256 digest, and `token_type` its counts by type),
 `--tensors` every tensor's encoding, shape, size, and offset in the file,
 and `--tensor <name>` one tensor with its first values, its first row
 decoded from whatever encoding nuclis reads. `nuclis model inspect` takes

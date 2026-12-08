@@ -1,0 +1,223 @@
+{
+  "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+  "provenance": "Authors' published README-tokenizer.md text-only example and hand-checked strings verified with nuclis tokenize --raw --json on unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL.",
+  "token_cases": [
+    {
+      "text": "",
+      "parse_special": false,
+      "tokens": []
+    },
+    {
+      "text": "",
+      "parse_special": true,
+      "tokens": []
+    },
+    {
+      "text": "hello",
+      "parse_special": false,
+      "tokens": [
+        14556
+      ]
+    },
+    {
+      "text": "hello",
+      "parse_special": true,
+      "tokens": [
+        14556
+      ]
+    },
+    {
+      "text": " hello",
+      "parse_special": false,
+      "tokens": [
+        23066
+      ]
+    },
+    {
+      "text": " hello",
+      "parse_special": true,
+      "tokens": [
+        23066
+      ]
+    },
+    {
+      "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+      "parse_special": true,
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198
+      ]
+    },
+    {
+      "text": "Write a Python function to merge two sorted linked lists. <think>",
+      "parse_special": false,
+      "tokens": [
+        7734,
+        264,
+        12654,
+        709,
+        310,
+        10562,
+        1330,
+        10300,
+        10278,
+        11140,
+        13,
+        361,
+        26003,
+        29
+      ]
+    },
+    {
+      "text": "Write a Python function to merge two sorted linked lists. <think>",
+      "parse_special": true,
+      "tokens": [
+        7734,
+        264,
+        12654,
+        709,
+        310,
+        10562,
+        1330,
+        10300,
+        10278,
+        11140,
+        13,
+        220,
+        248068
+      ]
+    },
+    {
+      "text": "<|im_start|>assistant\n<think>",
+      "parse_special": true,
+      "tokens": [
+        248045,
+        74455,
+        198,
+        248068
+      ]
+    },
+    {
+      "text": "<|im_start|>assistant\n<think>\n</think><tool_call></tool_call><|im_end|>",
+      "parse_special": false,
+      "tokens": [
+        27,
+        91,
+        316,
+        4747,
+        91,
+        29,
+        74455,
+        198,
+        13314,
+        741,
+        29,
+        198,
+        510,
+        26003,
+        1721,
+        13766,
+        13042,
+        1419,
+        13766,
+        13042,
+        1721,
+        91,
+        316,
+        6018,
+        91,
+        29
+      ]
+    },
+    {
+      "text": "<|im_start|>assistant\n<think>\n</think><tool_call></tool_call><|im_end|>",
+      "parse_special": true,
+      "tokens": [
+        248045,
+        74455,
+        198,
+        248068,
+        198,
+        248069,
+        248058,
+        248059,
+        248046
+      ]
+    },
+    {
+      "text": "\n\n\n\n",
+      "parse_special": false,
+      "tokens": [
+        987
+      ]
+    },
+    {
+      "text": "a  b   c    d",
+      "parse_special": false,
+      "tokens": [
+        64,
+        220,
+        292,
+        256,
+        272,
+        262,
+        293
+      ]
+    },
+    {
+      "text": "\t  a\r\nb\n",
+      "parse_special": false,
+      "tokens": [
+        3551,
+        264,
+        317,
+        65,
+        198
+      ]
+    },
+    {
+      "text": "Grüße 世界 🙂 é",
+      "parse_special": false,
+      "tokens": [
+        6262,
+        2314,
+        22723,
+        220,
+        96748,
+        26594,
+        378,
+        52033
+      ]
+    },
+    {
+      "text": "don't I'M we're 12345",
+      "parse_special": false,
+      "tokens": [
+        14572,
+        914,
+        353,
+        26708,
+        567,
+        2224,
+        220,
+        16,
+        17,
+        18,
+        19,
+        20
+      ]
+    }
+  ],
+  "prompt_cases": []
+}
