@@ -17,6 +17,7 @@ const bpe = @import("../tokenizer/bpe.zig");
 pub const stream = @import("stream.zig");
 
 pub const qwen38 = @import("qwen38.zig");
+pub const qwen4 = @import("qwen4.zig");
 pub const gemma4 = @import("gemma4.zig");
 pub const gemma4_e = @import("gemma4_e.zig");
 pub const muse_glimmer = @import("muse_glimmer.zig");
@@ -192,6 +193,7 @@ pub const StreamMarkers = struct {
 /// them.
 pub const Profile = enum {
     qwen38,
+    qwen4,
     gemma4,
     gemma4_e,
     muse_glimmer,
@@ -256,6 +258,7 @@ pub const Profile = enum {
     fn module(comptime self: Profile) type {
         return switch (self) {
             .qwen38 => qwen38,
+            .qwen4 => qwen4,
             .gemma4 => gemma4,
             .gemma4_e => gemma4_e,
             .muse_glimmer => muse_glimmer,
@@ -541,6 +544,7 @@ fn nextJson(scanner: *std.json.Scanner) Error!?std.json.Token {
 
 test "profiles are selected by template digest" {
     try std.testing.expectEqual(Profile.qwen38, forTemplate(qwen38.template_sha256).?);
+    try std.testing.expectEqual(Profile.qwen4, forTemplate(qwen4.template_sha256).?);
     try std.testing.expectEqual(Profile.gemma4, forTemplate(gemma4.template_sha256).?);
     try std.testing.expectEqual(Profile.gemma4_e, forTemplate(gemma4_e.template_sha256).?);
     try std.testing.expectEqual(Profile.muse_glimmer, forTemplate(muse_glimmer.template_sha256).?);
@@ -588,6 +592,7 @@ test "every profile offers its distinct efforts in order, and the nearest is sup
         }
     }
     try std.testing.expectEqual(Effort.xhigh, Profile.qwen38.nearestEffort(.high));
+    try std.testing.expectEqual(Effort.high, Profile.qwen4.nearestEffort(.medium));
     try std.testing.expectEqual(Effort.low, Profile.muse_glimmer.nearestEffort(.off));
     try std.testing.expectEqual(Effort.medium, Profile.gemma4.nearestEffort(.xhigh));
 }
@@ -608,6 +613,9 @@ test "a next turn starts with the prompt end; with the generated text only when 
     const cases = [_]Case{
         .{ .profile = .qwen38, .effort = .off, .generated = "Done." },
         .{ .profile = .qwen38, .effort = .low, .generated = "Plan.\n</think>\n\nDone.", .reasoning = "Plan." },
+        .{ .profile = .qwen4, .effort = .off, .generated = "Done." },
+        .{ .profile = .qwen4, .effort = .high, .generated = "Plan.</think>Done.", .reasoning = "Plan." },
+        .{ .profile = .qwen4, .effort = .low, .generated = "Plan.</think>Done.", .reasoning = "Plan.", .tools = true },
         .{ .profile = .gemma4, .effort = .off, .generated = "Done." },
         .{ .profile = .gemma4, .effort = .medium, .generated = gemma_thought, .reasoning = "Plan." },
         .{ .profile = .gemma4, .effort = .medium, .generated = "Plan.\n<channel|>Done.", .reasoning = "Plan.", .tools = true },
@@ -772,6 +780,7 @@ test "leading-system counting and UTF-8 checking are shared" {
 test {
     _ = stream;
     _ = qwen38;
+    _ = qwen4;
     _ = gemma4;
     _ = muse_glimmer;
     _ = inkling2;
@@ -856,7 +865,7 @@ test "an assistant call re-renders unframed, as the bytes the model generated" {
         const text = try profile.render(alloc, &conversation, &.{}, .medium, .{ .literal_marks = true });
         defer alloc.free(text);
         const want = switch (profile) {
-            .qwen38 => "<parameter=content>\nx\n</parameter>",
+            .qwen38, .qwen4 => "<parameter=content>\nx\n</parameter>",
             .gemma4, .gemma4_e => "call:write_file{content:<|\"|>x<|\"|>}",
             .muse_glimmer => "<atem:parameter name=\"content\">x</atem:parameter>",
             .inkling2 => "<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"x\"}}<|end_message|>",

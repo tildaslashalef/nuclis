@@ -1,6 +1,6 @@
 {
   "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
-  "provenance": "Authors' published README-tokenizer.md text-only example and hand-checked strings verified with nuclis tokenize --raw --json on unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL.",
+  "provenance": "Written by hand from Qwen4's encoding_qwen4.py protocol and README-tokenizer.md; token IDs verified with nuclis tokenize on unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL.",
   "token_cases": [
     {
       "text": "",
@@ -219,5 +219,368 @@
       ]
     }
   ],
-  "prompt_cases": []
+  "prompt_cases": [
+    {
+      "name": "single_off",
+      "effort": "off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello"
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        9419,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069
+      ]
+    },
+    {
+      "name": "single_low",
+      "effort": "low",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello"
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        3238,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        9419,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ]
+    },
+    {
+      "name": "single_high",
+      "effort": "high",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello"
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        9419,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ]
+    },
+    {
+      "name": "single_xhigh",
+      "effort": "xhigh",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello"
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        830,
+        11553,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        9419,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ]
+    },
+    {
+      "name": "system_developer_high",
+      "effort": "high",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be precise."
+        },
+        {
+          "role": "developer",
+          "content": "Use Zig 0.17."
+        },
+        {
+          "role": "user",
+          "content": "Explain slices."
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe precise.<|im_end|>\n<|im_start|>system\nUse Zig 0.17.<|im_end|>\n<|im_start|>user\nExplain slices.<|im_end|>\n<|im_start|>assistant\n<think>",
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        8678,
+        198,
+        3320,
+        22825,
+        13,
+        248046,
+        198,
+        248045,
+        8678,
+        198,
+        9947,
+        71253,
+        220,
+        15,
+        13,
+        16,
+        22,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        814,
+        20139,
+        33120,
+        13,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ]
+    },
+    {
+      "name": "multiturn_preserved_thinking",
+      "effort": "low",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Step 1"
+        },
+        {
+          "role": "assistant",
+          "content": "Done 1.",
+          "reasoning_content": ""
+        },
+        {
+          "role": "user",
+          "content": "Step 2"
+        },
+        {
+          "role": "assistant",
+          "content": "Done 2.",
+          "reasoning_content": "Plan 2."
+        },
+        {
+          "role": "user",
+          "content": "Step 3"
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nStep 1<|im_end|>\n<|im_start|>assistant\n<think></think>Done 1.<|im_end|>\n<|im_start|>user\nStep 2<|im_end|>\n<|im_start|>assistant\n<think>Plan 2.</think>Done 2.<|im_end|>\n<|im_start|>user\nStep 3<|im_end|>\n<|im_start|>assistant\n<think>",
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        3238,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        8046,
+        220,
+        16,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069,
+        16936,
+        220,
+        16,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        8046,
+        220,
+        17,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        19860,
+        220,
+        17,
+        13,
+        248069,
+        16936,
+        220,
+        17,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        8046,
+        220,
+        18,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ]
+    },
+    {
+      "name": "readme_literal_think",
+      "effort": "high",
+      "literal_marks": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function to merge two sorted linked lists. <think>"
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite a Python function to merge two sorted linked lists. <think><|im_end|>\n<|im_start|>assistant\n<think>",
+      "tokens": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        7734,
+        264,
+        12654,
+        709,
+        310,
+        10562,
+        1330,
+        10300,
+        10278,
+        11140,
+        13,
+        361,
+        26003,
+        29,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ]
+    }
+  ]
 }

@@ -1,0 +1,44 @@
+{
+  "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+  "provenance": "Written by hand from Qwen4's encoding_qwen4.py vision markers (<|vision_start|>, <|image_pad|>, <|vision_end|>).",
+  "prompt_cases": [
+    {
+      "name": "single_image_high",
+      "effort": "high",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Describe this image.",
+          "images": [
+            {
+              "width_tokens": 2,
+              "height_tokens": 2
+            }
+          ]
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>Describe this image.<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "name": "two_images_off",
+      "effort": "off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare.",
+          "images": [
+            {
+              "width_tokens": 2,
+              "height_tokens": 1
+            },
+            {
+              "width_tokens": 1,
+              "height_tokens": 3
+            }
+          ]
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>Compare.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    }
+  ]
+}

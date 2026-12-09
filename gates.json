@@ -82,6 +82,11 @@
   },
   "cohere_transcribe_q8_0": {
    "artifact": "cohere-transcribe-2.0-nano"
+  },
+  "qwen4": {
+   "path": "~/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+   "mmproj": "~/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf",
+   "note": "unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL shard 1; switches to an artifact entry when the catalogue entry lands"
   }
  },
  "data": {
@@ -365,6 +370,14 @@
    "inference/src/tokenizer/fold*.zig",
    "scripts/gate/wer.py",
    "tests/fixtures/speech-corpus.json"
+  ],
+  "qwen4": [
+   "inference/vocabulary-check.zig",
+   "inference/src/profiles/qwen4.zig",
+   "inference/src/profiles/fixtures/qwen4-*.json",
+   "inference/src/models/fixtures/qwen4*.json",
+   "inference/src/vision/fixtures/qwen4-mmproj.json",
+   "tests/fixtures/qwen4-*/**"
   ]
  },
  "aggregators": [
@@ -3678,6 +3691,22 @@
     "kind": "exit"
    },
    "evidence": "docs/engine/vision.md#inkling-2s-projector"
+  },
+  {
+   "name": "qwen4-vocabulary",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-cpu}",
+    "test-vocabulary",
+    "--",
+    "{model}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/qwen4.md#prompt-profile"
   }
  ]
 }

@@ -15,6 +15,7 @@ fixtures did not verify. The profiles and their template digests:
 | Profile | Template SHA-256 |
 | --- | --- |
 | `qwen38` | `12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce` |
+| `qwen4` | `50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78` |
 | `gemma4` | `845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b` |
 | `gemma4_e` | `241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7` |
 | `muse_glimmer` | `114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e` |
@@ -24,15 +25,13 @@ fixtures did not verify. The profiles and their template digests:
 | Profile | Module | Stop tokens | Reasoning markers |
 | --- | --- | --- | --- |
 | `qwen38` | [qwen38.zig](../../inference/src/profiles/qwen38.zig) | `<|im_end|>`, `<|endoftext|>` | `<think>` … `</think>` |
+| `qwen4` | [qwen4.zig](../../inference/src/profiles/qwen4.zig) | `<|im_end|>`, `<|endoftext|>` | `<think>` … `</think>` ([qwen4.md § Prompt profile](../models/qwen4.md#prompt-profile)) |
 | `gemma4` | [gemma4.zig](../../inference/src/profiles/gemma4.zig) | `<turn|>`, `<eos>`, `<|tool_response>` | `<|channel>thought\n` … `<channel|>` |
 | `gemma4_e` | [gemma4_e.zig](../../inference/src/profiles/gemma4_e.zig) | as `gemma4` | as `gemma4` |
 | `muse_glimmer` | [muse_glimmer.zig](../../inference/src/profiles/muse_glimmer.zig) | `<|eot|>`, `<|end_of_text|>` | `<|start|>assistant to=self<|message|>` … `<|eom|>` |
 | `inkling2` | [inkling2.zig](../../inference/src/profiles/inkling2.zig) | `<|content_model_end_sampling|>` | `<|message_model|><|content_thinking|>` … `<|end_message|>` ([inkling2.md § Prompt profile](../models/inkling2.md#prompt-profile)) |
 
-The catalogue's `qwen3.8-27b` uses `qwen38`; `gemma-4-26b-a4b` and
-`gemma-4-12b-qat` use `gemma4`; `gemma-4-e4b-qat` uses `gemma4_e`;
-`muse-glimmer-30b` uses `muse_glimmer`; Inkling 2 Mini's file `inkling2`.
-Decision models' input contracts (`laya.zig`, `clef.zig`, `decision.zig`) are not in the registry.
+The catalogue's `qwen3.8-27b` uses `qwen38`, Qwen4 35B-A3B `qwen4`, `gemma-4-26b-a4b` and `gemma-4-12b-qat` `gemma4`, `gemma-4-e4b-qat` `gemma4_e`, `muse-glimmer-30b` `muse_glimmer`, and Inkling 2 Mini `inkling2`. Decision models' input contracts (`laya.zig`, `clef.zig`, `decision.zig`) are not in the registry.
 
 Every module exposes the same surface: `template_sha256`,
 `template_aliases`, `render`, `prefix`, `samplingDefaults`, `efforts`,
@@ -78,7 +77,7 @@ must be valid UTF-8; reasoning on a non-assistant message is
 A user message may carry images and audio clips (`Message.images`,
 `Message.audio`). Every profile renders each image before the text as the
 `width_tokens × height_tokens` copies of its `image_placeholder` between
-the family's markers (Qwen3.8 `<|vision_start|>` … `<|vision_end|>`,
+the family's markers (Qwen3.8 and Qwen4 `<|vision_start|>` … `<|vision_end|>`,
 Gemma 4 `<|image>` … `<image|>`, Muse Glimmer `<|image_start|>` …
 `<|image_end|>`, Inkling 2 a `<|content_image|>` message each); the Gemma
 profiles render each clip after the images as one `<|audio|>` per encoder
@@ -369,13 +368,13 @@ need JSON escaping (quotes, a backslash, a tab, a newline, non-ASCII, `<`,
 `<|begin_of_text|>` and removes the synthesized turn's date line as the
 text test does.
 
-`make gate NAME=qwen38-vocabulary`, `gemma4-e4b-vocabulary`, and
+`make gate NAME=qwen38-vocabulary`, `qwen4-vocabulary`, `gemma4-e4b-vocabulary`, and
 `inkling2-vocabulary` (`zig build test-vocabulary`, `inference/vocabulary-check.zig`)
 are the checks against the real artifact: each selects the profile from the
 file's template, asserts the vocabulary facts (size, merges, BOS/EOS, selected
 ids, the stop set resolving), and encodes every fixture string and prompt to
 the pinned ids (Qwen3.8: 20 standalone and 35 prompts, plus the byte-level
-single-piece checks; Gemma 4 E4B: 20 and 14; Inkling 2: 11 and 9).
+single-piece checks; Qwen4: 17 and 7; Gemma 4 E4B: 20 and 14; Inkling 2: 11 and 9).
 `muse_glimmer` has no pinned facts there and is refused
 (`UnsupportedProfile`). Default tests exercise committed fixtures and
 synthetic vocabularies only.

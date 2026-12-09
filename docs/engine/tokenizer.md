@@ -350,8 +350,8 @@ neighbors, exact work limits, decoding policy, and allocation failures. Unicode/
 combining marks, supplementary categories, contractions, whitespace backtracking,
 marker precedence, cross-piece merge prevention, shared budgets, and cleanup. No model or GPU
 is required. An explicit check uses a pinned artifact, selecting its
-expectations and fixture by template digest (through the profile for `qwen38`,
-`gemma4`, `gemma4_e`, and `inkling2`, or directly for `qwen4`; a `muse_glimmer`
+expectations and fixture through the profile its template digest selects
+(`qwen38`, `qwen4`, `gemma4`, `gemma4_e`, `inkling2`; a `muse_glimmer`
 file has no pinned facts there and is refused with `UnsupportedProfile`):
 
 ```sh

@@ -1,0 +1,124 @@
+{
+  "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+  "provenance": "Written by hand from Qwen4's encoding_qwen4.py protocol and verified against Qwen4ChatEncoder.render_string.",
+  "prompt_cases": [
+    {
+      "name": "declare_only_high",
+      "effort": "high",
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file from the workspace.",
+          "parameters": "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"path\"]}"
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Open main."
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file from the workspace.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative path\"}, \"offset\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nOpen main.<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "name": "two_tools_and_system_off",
+      "effort": "off",
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file.",
+          "parameters": "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
+        },
+        {
+          "name": "bash",
+          "description": "Run a shell command.",
+          "parameters": "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}"
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be terse."
+        },
+        {
+          "role": "user",
+          "content": "List files."
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nList files.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    },
+    {
+      "name": "call_and_result_high",
+      "effort": "high",
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file.",
+          "parameters": "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Open main."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "I should read it.",
+          "tool_calls": [
+            {
+              "id": 1,
+              "name": "read_file",
+              "arguments": "{\"path\":\"src/main.zig\"}"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "const std = @import(\"std\");",
+          "tool_call_id": 1
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nOpen main.<|im_end|>\n<|im_start|>assistant\n<think>I should read it.</think><tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nconst std = @import(\"std\");\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "name": "two_calls_and_results_low",
+      "effort": "low",
+      "tools": [],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Look around."
+        },
+        {
+          "role": "assistant",
+          "content": "Checking.",
+          "tool_calls": [
+            {
+              "id": 2,
+              "name": "bash",
+              "arguments": "{\"command\":\"ls -la\"}"
+            },
+            {
+              "id": 3,
+              "name": "read_file",
+              "arguments": "{\"path\":\"b.zig\",\"offset\":10}"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "a.zig\nb.zig",
+          "tool_call_id": 2
+        },
+        {
+          "role": "tool",
+          "content": "pub fn main() void {}",
+          "tool_call_id": 3
+        }
+      ],
+      "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nLook around.<|im_end|>\n<|im_start|>assistant\n<think></think>Checking.<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read_file>\n<parameter=path>\nb.zig\n</parameter>\n<parameter=offset>\n10\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\na.zig\nb.zig\n<|im_end|>\n<|im_start|>tool\npub fn main() void {}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    }
+  ]
+}
