@@ -23,7 +23,7 @@ pub fn render(arena: std.mem.Allocator, path: []const u8, summary: Summary, out:
     try fields.append(arena, .{ .key = "Text layers", .value = try std.fmt.allocPrint(arena, "{d} ({s})", .{ summary.decoder_layers, kinds.items }) });
     try fields.append(arena, .{ .key = "Text weights", .value = try std.fmt.allocPrint(arena, "{f} · {f}", .{ v.count(summary.text_tensors, "tensor"), v.size(summary.text_tensor_bytes) }) });
     if (summary.auxiliary_prediction_layers > 0)
-        try fields.append(arena, .{ .key = "Draft head", .value = try std.fmt.allocPrint(arena, "embedded: {f}, {f} · {f}; runs on CPU and Metal", .{ v.count(summary.auxiliary_prediction_layers, "prediction layer"), v.count(summary.auxiliary_tensors, "tensor"), v.size(summary.auxiliary_tensor_bytes) }) });
+        try fields.append(arena, .{ .key = "Draft head", .value = try std.fmt.allocPrint(arena, "embedded: {f}, {f} · {f}; {s}", .{ v.count(summary.auxiliary_prediction_layers, "prediction layer"), v.count(summary.auxiliary_tensors, "tensor"), v.size(summary.auxiliary_tensor_bytes), if (summary.draft_executable) "runs on CPU and Metal" else "bound only: no runtime drafts with it" }) });
     if (summary.rotated_basis) |basis| try fields.append(arena, .{ .key = "Rotated basis", .value = try std.fmt.allocPrint(arena, "{s} (the runtimes transform every projection input)", .{basis}) });
     try kit.blocks.detail(out, ui, &.{.{ .fields = fields.items }});
     try out.writeByte('\n');

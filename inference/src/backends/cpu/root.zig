@@ -14,6 +14,8 @@ pub const recurrent = @import("recurrent.zig");
 pub const depth = @import("depth.zig");
 pub const experts = @import("experts.zig");
 pub const hadamard = @import("hadamard.zig");
+pub const hyper = @import("hyper.zig");
+pub const engram = @import("engram.zig");
 pub const ExpertMatrix = experts.ExpertMatrix;
 
 pub const rmsNorm = vector.rmsNorm;
@@ -50,6 +52,8 @@ test {
     _ = depth;
     _ = experts;
     _ = hadamard;
+    _ = hyper;
+    _ = engram;
 }
 
 test "L2 and text RoPE agree with pinned CPU graph fixtures" {

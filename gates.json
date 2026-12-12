@@ -377,7 +377,11 @@
    "inference/src/profiles/fixtures/qwen4-*.json",
    "inference/src/models/fixtures/qwen4*.json",
    "inference/src/vision/fixtures/qwen4-mmproj.json",
-   "tests/fixtures/qwen4-*/**"
+   "tests/fixtures/qwen4-*/**",
+   "inference/src/models/qwen4*.zig",
+   "inference/src/backends/cpu/hyper.zig",
+   "inference/src/backends/cpu/engram.zig",
+   "inference/qwen4-modules-check.zig"
   ]
  },
  "aggregators": [
@@ -3707,6 +3711,64 @@
     "kind": "exit"
    },
    "evidence": "docs/models/qwen4.md#prompt-profile"
+  },
+  {
+   "name": "qwen4-modules-cpu",
+   "family": "qwen4",
+   "tier": "verify-cpu",
+   "model": "qwen4",
+   "command": [
+    "{zig-cpu}",
+    "test-qwen4-modules",
+    "--",
+    "{model}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the engram hash exactly, its gather and gated block, the hyper-connection reads and writes, the router, the DeltaNet slices, and the MTP input against the fixtures pinned from the authors' code, relative RMS 2e-5",
+   "evidence": "docs/models/qwen4.md#cpu-reference"
+  },
+  {
+   "name": "qwen4-trace-cpu",
+   "family": "qwen4",
+   "tier": "verify-cpu",
+   "model": "qwen4",
+   "command": [
+    "{nuclis-cpu}",
+    "generate",
+    "--backend",
+    "cpu",
+    "--kv",
+    "f32",
+    "--model",
+    "{model}",
+    "--prompt-tokens",
+    "tests/fixtures/qwen4-chat/prompt-tokens.json",
+    "--max-tokens",
+    "1",
+    "--ctx-size",
+    "32",
+    "--temperature",
+    "0",
+    "--logits",
+    "{trace}/logits.f32",
+    "--trace-dir",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "tests/fixtures/qwen4-chat",
+    "positions": 3,
+    "embedding": 8192,
+    "layers": 40,
+    "vocab": 248320
+   },
+   "bounds": {
+    "max_absolute": 0.002,
+    "max_relative_rms": 0.0001
+   },
+   "evidence": "docs/models/qwen4.md#cpu-reference"
   }
  ]
 }

@@ -24,6 +24,8 @@ pub const muse_glimmer_runtime = @import("muse_glimmer_runtime.zig");
 pub const muse_glimmer_metal = @import("muse_glimmer_metal.zig");
 pub const inkling2 = @import("inkling2.zig");
 pub const inkling2_runtime = @import("inkling2_runtime.zig");
+pub const qwen4 = @import("qwen4.zig");
+pub const qwen4_runtime = @import("qwen4_runtime.zig");
 /// Muse Glimmer's DFlash draft companion (an architecture of its own, not a
 /// registry family: the target binds it).
 pub const dflash = @import("dflash.zig");
@@ -68,7 +70,7 @@ pub const omnivoice_speech = @import("omnivoice_speech.zig");
 
 /// The registered families, in lookup order. Each registers itself through
 /// its `family` declaration.
-pub const table = [_]type{ qwen35.family, gemma4.family, muse_glimmer.family, inkling2.family };
+pub const table = [_]type{ qwen35.family, gemma4.family, muse_glimmer.family, inkling2.family, qwen4.family };
 
 pub const Registry = registry_module.Registry;
 pub const BindError = registry_module.BindError;
@@ -111,7 +113,7 @@ test "adapters are looked up by architecture id" {
     try std.testing.expectError(error.UnknownArchitecture, select("gemma3"));
     try std.testing.expect(registry.executableEncoding(.qwen35, 12) and !registry.executableEncoding(.qwen35, 2));
     try std.testing.expect(registry.executableEncoding(.gemma4, 2) and registry.executableEncoding(.gemma4, 30) and !registry.executableEncoding(.gemma4, 10));
-    try std.testing.expectEqual(4, known.len);
+    try std.testing.expectEqual(5, known.len);
     try std.testing.expectEqualStrings("qwen35", known[0]);
     try std.testing.expectEqualStrings("gemma4", known[1]);
     try std.testing.expectEqualStrings("muse-glimmer", known[2]);
@@ -121,6 +123,8 @@ test "adapters are looked up by architecture id" {
     // The first encoding, which the Hub no longer serves, is refused.
     try std.testing.expectError(error.UnknownArchitecture, select("inkling2"));
     try std.testing.expect(registry.executableEncoding(.inkling2_loop, 40) and !registry.executableEncoding(.inkling2_loop, 12));
+    try std.testing.expectEqual(Adapter.qwen4exp, try select("qwen4exp"));
+    try std.testing.expect(registry.executableEncoding(.qwen4exp, 20) and !registry.executableEncoding(.qwen4exp, 2));
 }
 
 test "validate through the registry reaches the third family" {
@@ -164,6 +168,8 @@ test {
     _ = muse_glimmer;
     _ = muse_glimmer_runtime;
     _ = inkling2_runtime;
+    _ = qwen4;
+    _ = qwen4_runtime;
     _ = muse_glimmer_metal;
     _ = modernbert;
     _ = modernbert_runtime;

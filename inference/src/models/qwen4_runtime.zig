@@ -1,0 +1,397 @@
+//! CPU execution of Qwen4 35B-A3B (`qwen4.zig`): the numerical reference
+//! the Metal plan is compared against. Weights borrow the loaded shard set;
+//! this runtime owns its session and workspace. A failed step poisons the
+//! session; `truncate` and `rewindTo` refuse, as for every recurrent family.
+//!
+//! The residual is four streams of the model width (`cpu.hyper`). Sparse
+//! attention runs as dense causal attention, exact while the context holds
+//! at most `top_k` tokens, so the session's capacity is capped there and
+//! the engine refuses a longer context before any write. The engram's
+//! table rows are gathered on the CPU from shard 2 (`cpu.engram`). The forward is
+//! docs/models/qwen4.md § Forward pass.
+const std = @import("std");
+const model = @import("qwen4.zig");
+const weights = @import("../runtime/weights.zig");
+const session = @import("../runtime/session.zig");
+const sampling = @import("../sampling/root.zig");
+const metal = @import("../backends/metal/root.zig");
+const cpu = @import("../backends/cpu/root.zig");
+const Tensor = @import("../formats/gguf.zig").Tensor;
+
+pub const Observer = @import("../runtime/observer.zig").Observer;
+
+/// The session layout's index of the engram's state, after the 40 layers.
+pub const engram_slot = model.layers;
+/// Engram conv history: `history_rows` rows of every residual channel.
+pub const engram_history = cpu.engram.history_rows * model.residual;
+
+/// The session layouts: one per text layer (DeltaNet state or an F32 KV
+/// cache), then the engram's conv history with its two prior token ids in
+/// the matrix slot.
+pub fn layouts() [model.layers + 1]session.Layout {
+    var out: [model.layers + 1]session.Layout = undefined;
+    for (out[0..model.layers], 0..) |*layout, il| layout.* = if (model.isAttention(il))
+        .{ .attention = .{ .key_row = model.kv_width, .value_row = model.kv_width } }
+    else
+        .{ .recurrent = .{ .history = (model.ssm_conv - 1) * model.qkv_width, .matrix = model.ssm_value_heads * model.ssm_state * model.ssm_state } };
+    out[engram_slot] = .{ .recurrent = .{ .history = engram_history, .matrix = 2 } };
+    return out;
+}
+
+/// The engram's prior ids as stored: `id + 1`, 0 for none, so a zeroed
+/// session means an empty segment.
+fn loadHistory(slot: []const f32) cpu.engram.History {
+    var out: cpu.engram.History = undefined;
+    for (&out, slot[0..2]) |*id, raw| {
+        const bits: u32 = @bitCast(raw);
+        id.* = if (bits == 0) null else bits - 1;
+    }
+    return out;
+}
+fn storeHistory(slot: []f32, history: cpu.engram.History) void {
+    for (slot[0..2], history) |*raw, id| raw.* = @bitCast(if (id) |t| t + 1 else 0);
+}
+
+/// Small F32 weights decoded once at init.
+const LayerConstants = struct {
+    attention_hc_norm: []f32,
+    ffn_hc_norm: []f32,
+    router: []f32,
+    shared_router: []f32,
+    mixer: union(enum) {
+        delta_net: struct { conv: []f32, a: []f32, dt_bias: []f32, norm: []f32 },
+        sparse_attention: struct { query_norm: []f32, key_norm: []f32 },
+    },
+};
+
+pub const Runtime = struct {
+    io: std.Io,
+    storage: std.heap.ArenaAllocator,
+    state: session.Session,
+    view: weights.View,
+    binding: model.Binding,
+    constants: []LayerConstants,
+    output_hc_norm: []f32,
+    engram: struct { norm_key: []f32, norm_query: []f32, norm_conv: []f32, conv: []f32 },
+    /// The four-stream residual.
+    streams: []f32,
+    /// A layer's input row and its output row.
+    input: []f32,
+    output: []f32,
+    /// The last row's hidden after the output head's read: the input to
+    /// `output.weight`.
+    h: []f32,
+    alpha: []f32,
+    hyper_scratch: []f32,
+    engram_rows: []f32,
+    engram_scratch: []f32,
+    row: []f32,
+    qkv_gate: []f32,
+    convolved: []f32,
+    beta_alpha: []f32,
+    mixed_out: []f32,
+    qg: []f32,
+    q: []f32,
+    k: []f32,
+    v: []f32,
+    router_logits: []f32,
+    indices: []u32,
+    route_weights: []f32,
+    gate: []f32,
+    up: []f32,
+    accumulator: []f64,
+    attention_scratch: []f64,
+    delta_scratch: []f64,
+
+    /// `checkpoint` sizes the session's rewind region; a draft is refused
+    /// (the MTP block's forward is not part of this runtime). The session
+    /// holds at most `top_k` rows, where dense attention equals QSA.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, checkpoint: bool, draft: bool) !Runtime {
+        if (draft) return error.NoDraftBlock;
+        const all = layouts();
+        var state = try session.Session.init(gpa, &all, @min(capacity, model.top_k), checkpoint);
+        errdefer state.deinit();
+        var storage: std.heap.ArenaAllocator = .init(gpa);
+        errdefer storage.deinit();
+        const a = storage.allocator();
+        var r: Runtime = undefined;
+        r.streams = try a.alloc(f32, model.residual);
+        inline for (.{ "input", "output", "h" }) |field| @field(r, field) = try a.alloc(f32, model.hidden);
+        r.alpha = try a.alloc(f32, model.streams);
+        r.hyper_scratch = try a.alloc(f32, 2 * model.residual + model.hc_rank + model.streams + cpu.matvecScratch(model.residual));
+        r.engram_rows = try a.alloc(f32, model.hidden);
+        r.engram_scratch = try a.alloc(f32, 4 * model.residual + model.hidden + cpu.matvecScratch(model.hidden));
+        r.row = try a.alloc(f32, cpu.matvecScratch(@max(model.query_width, model.ssm_inner)));
+        r.qkv_gate = try a.alloc(f32, model.qkv_gate_width);
+        r.convolved = try a.alloc(f32, model.qkv_width);
+        r.beta_alpha = try a.alloc(f32, 2 * model.ssm_value_heads);
+        r.mixed_out = try a.alloc(f32, @max(model.query_width, model.ssm_inner));
+        r.qg = try a.alloc(f32, 2 * model.query_width);
+        r.q = try a.alloc(f32, model.query_width);
+        r.k = try a.alloc(f32, model.kv_width);
+        r.v = try a.alloc(f32, model.kv_width);
+        r.router_logits = try a.alloc(f32, model.experts);
+        r.indices = try a.alloc(u32, model.experts_used);
+        r.route_weights = try a.alloc(f32, model.experts_used);
+        r.gate = try a.alloc(f32, model.expert_feed_forward);
+        r.up = try a.alloc(f32, model.expert_feed_forward);
+        r.accumulator = try a.alloc(f64, model.hidden);
+        r.attention_scratch = try a.alloc(f64, state.capacity);
+        r.delta_scratch = try a.alloc(f64, model.ssm_state * (model.ssm_state + 1));
+        r.output_hc_norm = try view.vector(a, binding.output_hc.norm);
+        r.engram = .{
+            .norm_key = try view.vector(a, binding.engram.norm_key),
+            .norm_query = try view.vector(a, binding.engram.norm_query),
+            .norm_conv = try view.vector(a, binding.engram.norm_conv),
+            .conv = try a.alloc(f32, cpu.engram.conv_taps * model.residual),
+        };
+        // `[channel][tap]` in either stored encoding: a row per channel.
+        for (0..model.residual) |ch| try view.row(binding.engram.conv, ch, r.engram.conv[ch * cpu.engram.conv_taps ..][0..cpu.engram.conv_taps]);
+        r.constants = try a.alloc(LayerConstants, model.layers);
+        for (binding.layersOf(), r.constants) |layer, *c| c.* = .{
+            .attention_hc_norm = try view.vector(a, layer.attention_hc.norm),
+            .ffn_hc_norm = try view.vector(a, layer.ffn_hc.norm),
+            .router = try view.vector(a, layer.experts.router),
+            .shared_router = try view.vector(a, layer.experts.shared_router),
+            .mixer = switch (layer.mixer) {
+                .delta_net => |d| .{ .delta_net = .{ .conv = try view.vector(a, d.conv), .a = try view.vector(a, d.a), .dt_bias = try view.vector(a, d.dt_bias), .norm = try view.vector(a, d.norm) } },
+                .sparse_attention => |s| .{ .sparse_attention = .{ .query_norm = try view.vector(a, s.query_norm), .key_norm = try view.vector(a, s.key_norm) } },
+            },
+        };
+        r.storage = storage;
+        r.state = state;
+        r.view = view;
+        r.io = io;
+        r.binding = binding;
+        return r;
+    }
+    pub fn deinit(self: *Runtime) void {
+        self.state.deinit();
+        self.storage.deinit();
+        self.* = undefined;
+    }
+    pub fn reset(self: *Runtime) void {
+        self.state.reset();
+    }
+
+    fn matrix(self: *Runtime, tensor: *const Tensor) !cpu.Matrix {
+        return self.view.matrix(tensor);
+    }
+    fn mm(self: *Runtime, tensor: *const Tensor, input: []const f32, output: []f32) !void {
+        try cpu.matvec(self.io, try self.matrix(tensor), input, output, self.row);
+    }
+    fn norm(input: []const f32, output: []f32, weight: []const f32) !void {
+        if (weight.len != output.len) return error.InvalidShape;
+        try cpu.rmsNorm(input, output, model.rms_epsilon);
+        for (output, weight) |*x, w| x.* *= w;
+    }
+    fn hyperWeights(self: *Runtime, hc: model.Hyper, norm_weight: []const f32) !cpu.hyper.Weights {
+        return .{ .norm = norm_weight, .down = try self.matrix(hc.down), .up = try self.matrix(hc.up), .streams = model.streams, .rank = model.hc_rank };
+    }
+
+    /// One token. `logits`, when given, must hold the vocabulary. A
+    /// successful step commits one row.
+    pub fn step(self: *Runtime, token: u32, logits: ?[]f32, observer: ?Observer) !void {
+        if (token >= model.vocabulary) return error.InvalidTokenId;
+        if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
+        try self.state.begin();
+        errdefer self.state.fail();
+        try self.view.row(self.binding.token_embedding, token, self.input);
+        for (0..model.streams) |c| @memcpy(self.streams[c * model.hidden ..][0..model.hidden], self.input);
+        const position = self.state.position;
+        for (self.binding.layersOf(), self.constants, 0..) |layer, constants, il| {
+            if (il == model.engram_layer) try self.engramBlock(token);
+            try cpu.hyper.read(self.io, try self.hyperWeights(layer.attention_hc, constants.attention_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
+            switch (layer.mixer) {
+                .delta_net => |d| try self.deltaNet(d, constants.mixer.delta_net, il),
+                .sparse_attention => |s| try self.attention(s, constants.mixer.sparse_attention, il, position),
+            }
+            try cpu.hyper.write(self.streams, self.output, self.alpha);
+            try cpu.hyper.read(self.io, try self.hyperWeights(layer.ffn_hc, constants.ffn_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
+            try self.mixture(layer.experts, constants);
+            try cpu.hyper.write(self.streams, self.output, self.alpha);
+            for (self.streams) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+            if (observer) |o| {
+                if (o.check) |check| try check(o.context);
+                if (o.layer) |report| try report(o.context, il, self.streams);
+            }
+        }
+        const head: cpu.hyper.Weights = .{ .norm = self.output_hc_norm, .down = try self.matrix(self.binding.output_hc.down), .up = try self.matrix(self.binding.output_hc.up), .streams = model.streams, .rank = model.hc_rank };
+        try cpu.hyper.read(self.io, head, self.streams, model.rms_epsilon, self.h, null, self.hyper_scratch);
+        if (logits) |out| {
+            try self.mm(self.binding.output, self.h, out);
+            for (out) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        }
+        try self.state.commit();
+    }
+
+    /// Block 1's engram over the streams: hash `token` with the segment's
+    /// prior ids, gather the 16 rows from shard 2, gate and convolve.
+    fn engramBlock(self: *Runtime, token: u32) !void {
+        const slot = self.state.layers[engram_slot].recurrent;
+        const history = loadHistory(slot.matrix);
+        const row_ids = cpu.engram.rows(self.binding.hash, token, history);
+        try cpu.engram.gather(try self.matrix(self.binding.engram_table), row_ids, self.engram_rows);
+        const e = self.binding.engram;
+        const b: cpu.engram.Block = .{ .key = try self.matrix(e.key), .value = try self.matrix(e.value), .norm_key = self.engram.norm_key, .norm_query = self.engram.norm_query, .norm_conv = self.engram.norm_conv, .conv = self.engram.conv, .streams = model.streams };
+        try cpu.engram.block(self.io, b, self.engram_rows, self.streams, slot.history, model.rms_epsilon, self.engram_scratch, .{});
+        storeHistory(slot.matrix, cpu.engram.advance(self.binding.hash, history, token));
+    }
+
+    /// Gated DeltaNet over `self.input` into `self.output`. The fused
+    /// projection is `[q | k | v | z]`; value heads are in the file's tiled
+    /// order, so value head h reads key group h mod 16.
+    fn deltaNet(self: *Runtime, d: model.DeltaNet, c: anytype, il: usize) !void {
+        const heads = model.ssm_value_heads;
+        const width = model.ssm_state;
+        try self.mm(d.qkv_gate, self.input, self.qkv_gate);
+        try self.mm(d.beta_alpha, self.input, self.beta_alpha);
+        const state = self.state.layers[il].recurrent;
+        try cpu.recurrent.convolution(self.qkv_gate[0..model.qkv_width], c.conv, state.history, self.convolved, model.ssm_conv);
+        for (self.convolved) |*x| x.* = cpu.silu(x.*);
+        for (0..2 * model.ssm_groups) |h| {
+            const row = self.convolved[h * width ..][0..width];
+            try cpu.l2Norm(row, row, 1e-6);
+        }
+        const beta = self.beta_alpha[0..heads];
+        const alpha = self.beta_alpha[heads..][0..heads];
+        for (alpha, beta, c.a, c.dt_bias) |*al, *be, a, bias| {
+            al.* = a * cpu.softplus(al.* + bias);
+            be.* = cpu.sigmoid(be.*);
+        }
+        const mixed = self.mixed_out[0 .. heads * width];
+        const keys = model.ssm_groups * width;
+        for (0..heads) |h| {
+            const kh = h % model.ssm_groups;
+            const s = state.matrix[h * width * width ..][0 .. width * width];
+            try cpu.recurrent.delta(.{
+                .query = self.convolved[kh * width ..][0..width],
+                .key = self.convolved[keys + kh * width ..][0..width],
+                .value = self.convolved[2 * keys + h * width ..][0..width],
+                .log_decay = alpha[h],
+                .beta = beta[h],
+                .scale = 1.0 / @sqrt(@as(f32, width)),
+            }, s, s, mixed[h * width ..][0..width], self.delta_scratch);
+        }
+        const z = self.qkv_gate[model.qkv_width..][0..model.ssm_inner];
+        for (0..heads) |h| {
+            const out = mixed[h * width ..][0..width];
+            try norm(out, out, c.norm);
+            for (out, z[h * width ..][0..width]) |*x, g| x.* *= cpu.sigmoid(g);
+        }
+        try self.mm(d.output, mixed, self.output);
+    }
+
+    /// Rotates one head at row `position`: the plain rotation for a text row,
+    /// the three-axis one inside an image span.
+    fn ropeHead(self: *Runtime, head: []f32, position: usize) !void {
+        const triple = self.state.ropeTriple(position);
+        if (triple[0] == triple[1] and triple[1] == triple[2]) {
+            try cpu.rope.apply(head, head, .{ .dimensions = model.rope_dimensions, .base = model.rope_base, .position = @intCast(triple[0]) });
+        } else {
+            try cpu.rope.applyMultiAxis(head, head, .{ .dimensions = model.rope_dimensions, .base = model.rope_base, .position = 0 }, .{ @intCast(triple[0]), @intCast(triple[1]), @intCast(triple[2]) }, model.rope_sections);
+        }
+    }
+
+    /// Sparse attention at `position` < `top_k`, where it selects every
+    /// causal row: dense causal attention with the per-head output gate.
+    fn attention(self: *Runtime, s: model.Attention, c: anytype, il: usize, position: usize) !void {
+        const hs = model.head_size;
+        try self.mm(s.query_gate, self.input, self.qg);
+        try self.mm(s.key, self.input, self.k);
+        try self.mm(s.value, self.input, self.v);
+        for (0..model.heads) |h| {
+            const q = self.q[h * hs ..][0..hs];
+            try norm(self.qg[h * 2 * hs ..][0..hs], q, c.query_norm);
+            try self.ropeHead(q, position);
+        }
+        for (0..model.kv_heads) |h| {
+            const k = self.k[h * hs ..][0..hs];
+            try norm(k, k, c.key_norm);
+            try self.ropeHead(k, position);
+        }
+        const cache = self.state.layers[il].attention;
+        @memcpy(cache.keys.floats(position, 1), self.k);
+        @memcpy(cache.values.floats(position, 1), self.v);
+        const attended = self.mixed_out[0..model.query_width];
+        try cpu.attention.apply(.{ .query_heads = model.heads, .kv_heads = model.kv_heads, .key_width = hs, .value_width = hs, .tokens = position + 1, .visible_tokens = position + 1, .scale = 1.0 / 16.0, .queries = self.q, .keys = cache.keys.floats(0, position + 1), .values = cache.values.floats(0, position + 1) }, attended, self.attention_scratch);
+        for (0..model.heads) |h| for (0..hs) |i| {
+            attended[h * hs + i] *= cpu.sigmoid(self.qg[h * 2 * hs + hs + i]);
+        };
+        try self.mm(s.output, attended, self.output);
+    }
+
+    /// The routed experts (top 8 of 256, renormalized softmax) and the
+    /// shared expert scaled by its sigmoid gate, over `self.input`.
+    fn mixture(self: *Runtime, e: model.Experts, c: LayerConstants) !void {
+        const router: cpu.Matrix = .{ .encoding = 0, .rows = model.experts, .columns = model.hidden, .bytes = std.mem.sliceAsBytes(c.router) };
+        try cpu.matvec(self.io, router, self.input, self.router_logits, self.row);
+        try cpu.experts.route(self.router_logits, self.indices, self.route_weights);
+        const gate = try self.view.expertMatrix(e.gate);
+        const up = try self.view.expertMatrix(e.up);
+        const down = try self.view.expertMatrix(e.down);
+        @memset(self.accumulator, 0);
+        for (self.indices, self.route_weights) |expert, w| {
+            try cpu.matvec(self.io, try gate.expert(expert), self.input, self.gate, self.row);
+            try cpu.matvec(self.io, try up.expert(expert), self.input, self.up, self.row);
+            for (self.gate, self.up) |*g, u| g.* = cpu.silu(g.*) * u;
+            try cpu.matvec(self.io, try down.expert(expert), self.gate, self.output, self.row);
+            for (self.accumulator, self.output) |*acc, y| acc.* += @as(f64, w) * y;
+        }
+        try self.mm(e.shared_gate, self.input, self.gate);
+        try self.mm(e.shared_up, self.input, self.up);
+        for (self.gate, self.up) |*g, u| g.* = cpu.silu(g.*) * u;
+        try self.mm(e.shared_down, self.gate, self.output);
+        var dot: f64 = 0;
+        for (c.shared_router, self.input) |w, x| dot += @as(f64, w) * x;
+        const shared_scale: f64 = cpu.sigmoid(@floatCast(dot));
+        for (self.output, self.accumulator) |*y, acc| y.* = @floatCast(acc + shared_scale * y.*);
+    }
+};
+
+/// No Metal plan runs this family: `init` refuses
+/// (`error.MetalPlanUnavailable`), so the engine never holds one.
+pub const Plan = struct {
+    state: session.Session,
+
+    pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
+        _ = .{ alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft };
+        return error.MetalPlanUnavailable;
+    }
+    pub fn deinit(self: *Plan) void {
+        self.state.deinit();
+    }
+    pub fn reset(self: *Plan) void {
+        self.state.reset();
+    }
+    pub fn step(self: *Plan, token: u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
+        _ = .{ self, token, logits, greedy, topk, penalties, observer };
+        return error.MetalPlanUnavailable;
+    }
+    pub fn prefill(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, hidden_rows: ?[]f32, observer: ?Observer) !void {
+        _ = .{ self, tokens, logits, greedy, topk, penalties, hidden_rows, observer };
+        return error.MetalPlanUnavailable;
+    }
+    pub fn readLogits(self: *Plan, out: []f32) !void {
+        _ = .{ self, out };
+        return error.MetalPlanUnavailable;
+    }
+};
+
+test "the engram's prior ids survive the F32 slot, token 0 included" {
+    var slot: [2]f32 = @splat(0);
+    try std.testing.expectEqual(cpu.engram.History{ null, null }, loadHistory(&slot));
+    storeHistory(&slot, .{ 0, 248319 });
+    try std.testing.expectEqual(cpu.engram.History{ 0, 248319 }, loadHistory(&slot));
+    storeHistory(&slot, .{ 7, null });
+    try std.testing.expectEqual(cpu.engram.History{ 7, null }, loadHistory(&slot));
+}
+
+test "the session layout: DeltaNet state, KV every fourth layer, the engram last" {
+    const all = layouts();
+    try std.testing.expect(all[0] == .recurrent and all[3] == .attention and all[39] == .attention and all[38] == .recurrent);
+    try std.testing.expectEqual(@as(usize, 9 * 8192), all[engram_slot].recurrent.history);
+    try std.testing.expectEqual(@as(usize, 2), all[engram_slot].recurrent.matrix);
+    try std.testing.expectEqual(@as(usize, 32 * 128 * 128), all[0].recurrent.matrix);
+    try std.testing.expectEqual(@as(usize, 3 * 8192), all[0].recurrent.history);
+}

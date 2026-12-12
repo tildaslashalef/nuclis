@@ -289,6 +289,9 @@ pub fn main(init: std.process.Init) !void {
         else if (speculative_check)
             try speculativeLoop(alloc, init.io, model_path, use_metal, draft_model orelse return error.ExpectedDraftModel, prompt_profile)
         else if (draft_trace != null) return error.DraftStatsUnsupported else try run(inkling2_spec, alloc, init.io, &mapped, use_metal),
+        // Qwen4's CPU reference is checked by its module and trace gates;
+        // no session check runs it here.
+        .qwen4exp => return error.UnsupportedFamily,
     }
     // The ordinary run's engine-level addition, backend-independent like
     // `speculativeLoop`, so the Metal run covers it.

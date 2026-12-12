@@ -50,6 +50,9 @@ pub const Summary = struct {
     /// Layers bound only to be excluded from the text schedule (a draft
     /// head embedded in the main file); zero when the file has none.
     auxiliary_prediction_layers: u32 = 0,
+    /// Whether a runtime drafts with those layers; false while they are
+    /// bound and validated but no executor runs them.
+    draft_executable: bool = true,
     /// The weights sit in a rotated basis the runtimes must undo per
     /// activation (Bonsai's Hadamard fold); the adapter names the transform.
     rotated_basis: ?[]const u8 = null,

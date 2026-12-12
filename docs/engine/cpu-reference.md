@@ -7,8 +7,9 @@ It also exposes `rmsNorm`, `l2Norm`, `l2Clip`, `logPositionScale`,
 `softmax`, `sigmoid`, `silu`, the GELU variants, `softplus`, `situ`, and
 `rope.apply`, `attention.apply`, `recurrent.convolution`,
 `recurrent.shortConvolution`, `recurrent.delta`, `depth.mix`/`depth.control`,
-and `experts.route`/`experts.routeBiased`/`experts.ffn`
-over `cpu.ExpertMatrix`. These primitives are architecture-neutral: they load
+`experts.route`/`experts.routeBiased`/`experts.ffn` over `cpu.ExpertMatrix`,
+and the multi-stream residual's `hyper` and the hashed n-gram `engram`
+([qwen4.md](../models/qwen4.md#cpu-reference)). These are architecture-neutral: they load
 no model and run no layers. Each family's `*_runtime.zig` composes them into
 the CPU executor ([§ Full-model composition](#full-model-composition)).
 
@@ -360,8 +361,8 @@ by the signs, `(H S)^-1 = S H`, which is what an embedding row stored in
 the rotated basis needs after lookup. Blocks must be powers of two up to
 1024 and divide the width; the sign vector has the width's length.
 Tests check the butterflies against the parity-defined matrix for blocks
-1, 2, 8, and 1024, the round trip, a constant and a delta block by hand,
-and that rejected shapes leave the input untouched. Which activations
+1, 2, 8, and 1024, the round trip, a constant and a delta block by hand, and
+that rejected shapes leave the input untouched. Which activations
 take it, and the value-head regathering before `ssm_out`, are the
 adapter's runtime's business ([bonsai.md](../benchmarks/record/bonsai.md#cpu-reference-against-the-fork-2026-09-18)).
 
@@ -387,14 +388,13 @@ zig build test
 
 `nuclis validate --json` reports `validation: structure_only` and
 `inference_available: true` for a binding an executor runs, with
-`metal_available: false` when only the CPU reference does (Inkling 2);
+`metal_available: false` when only the CPU reference does (Qwen4);
 `inference_available: false` for a family that binds and has none.
 
 ## Full-model composition
 
 These primitives execute every family's full schedule on the CPU through its
-`models/*_runtime.zig` (the Qwen3.8 text schedule through
-`models/qwen35_runtime.zig`). See [generation](sampling.md) for CLI usage,
+`models/*_runtime.zig`. See [generation](sampling.md) for CLI usage,
 full-layer/logit comparisons, and explicit session isolation/reset checks.
 This executor is the reference Metal is held to
 ([metal-evidence.md](metal-evidence.md)).

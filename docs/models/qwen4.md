@@ -60,6 +60,18 @@ Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-se
 | DeltaNet matrix + conv (F32) | 30 | 32 × 128 × 128 matrix + 3 × 8,192 conv history | 62.9 MB + 2.95 MB |
 | Engram conv + ids (F32) | 1 (block 1) | **9 × 8,192** dilated conv history (`(4−1)×3`) + 2 token ids | 295 KB |
 
+## CPU reference
+
+[qwen4.zig](../../inference/src/models/qwen4.zig) binds the set: every `qwen4exp.*` key against the pinned configuration (per-layer arrays, the engram's offsets as running sums of its sizes, the table's rows as that sum rounded up to 512) and all 912 tensors by name, shape, and encoding, each departure a typed rejection. [qwen4_runtime.zig](../../inference/src/models/qwen4_runtime.zig) runs the forward above over `cpu.hyper` and `cpu.engram` ([cpu-reference.md](../engine/cpu-reference.md)), the DeltaNet and attention primitives, and the gathered experts. `nuclis validate` reports the MTP block bound only, and a Metal open is refused (`MetalPlanUnavailable`).
+
+- **Sparse attention** runs as dense causal attention, which selects exactly the rows QSA would while the context holds at most `top_k` = 2,048 tokens; the runtime's session holds at most 2,048 rows, so the engine refuses a longer context before any write (`ContextFull`). The indexer's tensors are bound and unused.
+- **Session layout:** 41 regions. Layers `i mod 4 ≠ 3` hold DeltaNet state (3 × 8,192 conv history, 32 × 128 × 128 matrix), the other ten an attention cache of 512-wide rows; region 40 is the engram's 9 × 8,192 dilated conv history with its two prior token ids in the matrix slot, stored as `id + 1` so a reset's zeros mean an empty segment. A draft request is refused.
+- **Trace rows** are the whole four-stream residual after each layer (8,192 floats), so `qwen4-trace-cpu` compares with `--embedding 8192`.
+
+**Validated (2026-12-12, on `d517dbc` with this reference).** `qwen4-modules-cpu` passes every stage against the pinned fixtures: hash rows exactly (four sequences, and ten positions across the end-of-text reset), the router's top-8 ids exactly and in order, every float stage within relative RMS 1.1e-6 (bound 2e-5): engram gather, value, gates, conv, and residual; both hyper-connection reads and writes and the output head's read; the DeltaNet slices; and the MTP input (`enorm`, ungrouped `hnorm`, `eh_proj` per stream, `hc_head`). Greedy on the CPU, `The capital of France is` continues ` Paris. The capital of Germany`, and `Hello,` at effort `off` answers `Hey`; that run's first three positions and logits are `tests/fixtures/qwen4-chat/`, the payload of `qwen4-trace-cpu`.
+
+**Cost (measured 2026-12-12; M4 Pro, 12 cores, ReleaseFast, F32 cache, warm page cache, two runs).** A decode step takes 0.16–0.19 s; opening the set and the 25-token chat prompt, 10.7 s. A one-time CPU trace of 2,600 positions therefore takes about 10 minutes (estimate).
+
 ## Files and encodings
 
 912 tensors across two shards (36,228,357,632 B tensor payload; 36,239,364,384 B on disk):
@@ -102,6 +114,8 @@ Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-se
 | Gate | Tier | Model | Evidence |
 | --- | --- | --- | --- |
 | `qwen4-vocabulary` | `verify` | qwen4 | [qwen4.md § prompt-profile](qwen4.md#prompt-profile) |
+| `qwen4-modules-cpu` | `verify-cpu` | qwen4 | [qwen4.md § cpu-reference](qwen4.md#cpu-reference) |
+| `qwen4-trace-cpu` | `verify-cpu` | qwen4 | [qwen4.md § cpu-reference](qwen4.md#cpu-reference) |
 <!-- /gen -->
 
 ## Sources
