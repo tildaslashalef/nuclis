@@ -381,6 +381,7 @@
    "inference/src/models/qwen4*.zig",
    "inference/src/backends/cpu/hyper.zig",
    "inference/src/backends/cpu/engram.zig",
+   "inference/src/backends/cpu/sparse.zig",
    "inference/qwen4-modules-check.zig"
   ]
  },

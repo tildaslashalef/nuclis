@@ -8,9 +8,9 @@ It also exposes `rmsNorm`, `l2Norm`, `l2Clip`, `logPositionScale`,
 `rope.apply`, `attention.apply`, `recurrent.convolution`,
 `recurrent.shortConvolution`, `recurrent.delta`, `depth.mix`/`depth.control`,
 `experts.route`/`experts.routeBiased`/`experts.ffn` over `cpu.ExpertMatrix`,
-and the multi-stream residual's `hyper` and the hashed n-gram `engram`
-([qwen4.md](../models/qwen4.md#cpu-reference)). These are architecture-neutral: they load
-no model and run no layers. Each family's `*_runtime.zig` composes them into
+the multi-stream residual's `hyper`, the hashed n-gram `engram`, and the
+block indexer's `sparse` ([qwen4.md](../models/qwen4.md#cpu-reference)). These
+are architecture-neutral: they load no model and run no layers. Each family's `*_runtime.zig` composes them into
 the CPU executor ([§ Full-model composition](#full-model-composition)).
 
 ## Matrix-vector contract
@@ -195,12 +195,18 @@ masking, distinct GQA groups and channels, the distance bias and the sink by
 hand, scores beyond F32 range, malformed shapes, overflow, masked nonfinite
 storage, and validation before writes.
 The [attention fixtures](../../inference/src/backends/cpu/fixtures/attention.json)
-add six pinned one-thread CPU graphs: four query/two KV heads or three query/one
-KV head, key width three, value width two, and visible prefixes one, two, or four.
-The reference composes `ggml_mul_mat`, `ggml_soft_max_ext`, and `ggml_mul_mat`,
-materializing only the visible KV prefix. Absolute tolerance is `2e-6` for these
-small cases; this is not an end-to-end attention-layer or GPU tolerance.
-No model or GPU is needed to run them.
+pin six one-thread CPU graphs (`ggml_mul_mat`, `ggml_soft_max_ext`,
+`ggml_mul_mat` over the visible prefix): four query/two KV heads or three/one,
+key width three, value width two, prefixes one, two, or four, within `2e-6`
+absolute, a bound for these small cases only. They need no model or GPU.
+
+### Index-selected attention
+
+`sparse.pool`, `sparse.scores`, and `sparse.select` are a block indexer's
+pieces: the mean of a block's raw keys, `Σ_h ReLU(q_h · k_b) / √width` over
+equal-weight heads, and the budget's best blocks with ties to the lower index,
+returned ascending. The family gathers the chosen rows for `attention.apply`
+([qwen4.md](../models/qwen4.md#cpu-reference)).
 
 ## Causal convolution and DeltaNet state
 
@@ -368,19 +374,13 @@ adapter's runtime's business ([bonsai.md](../benchmarks/record/bonsai.md#cpu-ref
 
 ## Validation and limits
 
-Five matrix-vector test blocks cover:
-
-- Hand-calculated rectangular F32 and F16 examples and unused scratch capacity.
-- Cancellation that distinguishes F64 accumulation from F32 accumulation.
-- Multiple independently scaled Q8_0 blocks in each of two matrix rows.
-- Invalid dimensions, insufficient buffers, malformed storage, and unsupported
-  formats, with output and scratch unchanged on error.
-- Basis vectors selecting first, interior, and last columns from pinned C
-  decoder fixtures for every quantized encoding.
-
-The basis-vector cases test matrix orientation and row offsets against known
-decoded values; the hand-calculated dot products test summation and signed
-contributions. Default tests require no reference checkout, model, or GPU:
+Five matrix-vector test blocks cover hand-calculated F32 and F16 examples
+(summation, signs, unused scratch); cancellation that tells F64 accumulation
+from F32; independently scaled Q8_0 blocks in two rows; invalid dimensions,
+short buffers, malformed storage, and unsupported formats, with output and
+scratch unchanged on error; and basis vectors selecting first, interior, and
+last columns from pinned C decoder fixtures for every quantized encoding
+(orientation and row offsets). Default tests need no checkout, model, or GPU:
 
 ```sh
 zig build test

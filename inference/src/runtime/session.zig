@@ -40,13 +40,16 @@ pub const Precision = enum {
             .q8_0 => elements / q8_block * q8_block_bytes,
         };
     }
-    /// Whether a row of `elements` values is storable at this precision.
+    /// Whether a row of `elements` values is storable at this precision;
+    /// an empty row (a keys-only region's values) fits every precision.
     pub fn fits(self: Precision, elements: usize) bool {
         return self != .q8_0 or elements % q8_block == 0;
     }
 };
 
 pub const Layout = union(enum) {
+    /// `value_row` may be 0 (keys-only: an indexer's keys with no values),
+    /// which carves an empty values view; `key_row` may not.
     /// `window`: the layer attends to at most this many rows back, so its
     /// region holds `windowRows` rows rather than the capacity and its base
     /// moves forward (`Rows.base`). Null keeps every row. `room`: the
@@ -72,20 +75,24 @@ pub fn windowRows(window: usize, room: usize, capacity: usize) usize {
 /// stored at `precision`, slot 0 holding logical row `base` (0 unless the
 /// layer is windowed). `bytes` borrows from `Session.memory`; the view is
 /// what a backend binds by byte range and what the CPU reference reads as
-/// floats. Callers name logical rows.
+/// floats. Callers name logical rows. A `row` of 0 (a keys-only layer's
+/// values) is an empty view whose ranges are empty slices.
 pub const Rows = struct {
     bytes: []u8,
     row: usize,
     precision: Precision,
+    /// Rows the region holds, kept apart from `bytes` so an empty-row view
+    /// still bounds `range` by its keys' count.
+    held: usize,
     base: usize = 0,
     window: ?usize = null,
 
     pub fn rowBytes(self: Rows) usize {
         return self.precision.bytes(self.row);
     }
-    /// Rows the region holds.
+    /// Rows the region holds; for an empty-row view, its keys' count.
     pub fn slots(self: Rows) usize {
-        return self.bytes.len / self.rowBytes();
+        return self.held;
     }
     /// Byte range of `count` logical rows starting at row `first`, which
     /// must lie at or past `base` with the range inside the region.
@@ -335,10 +342,13 @@ pub const Session = struct {
             const second = memory[cursor..][0..n[1]];
             cursor += aligned(n[1]);
             layer.* = switch (layout) {
-                .attention => |x| .{ .attention = .{
-                    .keys = .{ .bytes = first, .row = x.key_row, .precision = x.precision, .window = x.window },
-                    .values = .{ .bytes = second, .row = x.value_row, .precision = x.precision, .window = x.window },
-                } },
+                .attention => |x| blk: {
+                    const held = attentionRows(x, capacity);
+                    break :blk .{ .attention = .{
+                        .keys = .{ .bytes = first, .row = x.key_row, .precision = x.precision, .held = held, .window = x.window },
+                        .values = .{ .bytes = second, .row = x.value_row, .precision = x.precision, .held = held, .window = x.window },
+                    } };
+                },
                 .recurrent => .{ .recurrent = .{ .history = asFloats(first), .matrix = asFloats(second) } },
             };
         }
@@ -395,14 +405,19 @@ pub const Session = struct {
         };
         return total;
     }
+    /// Rows an attention layout's regions hold at `capacity`.
+    fn attentionRows(x: @FieldType(Layout, "attention"), capacity: usize) usize {
+        return if (x.window) |w| windowRows(w, x.room, capacity) else capacity;
+    }
     /// Exact byte sizes of a layout's two regions, overflow-checked so a
-    /// hostile capacity cannot wrap.
+    /// hostile capacity cannot wrap. Only an attention layout's values may
+    /// be empty (keys-only); keys and both recurrent regions may not.
     fn sizes(layout: Layout, capacity: usize) ![2]usize {
         const n: [2]usize = switch (layout) {
             .attention => |x| blk: {
                 if (!x.precision.fits(x.key_row) or !x.precision.fits(x.value_row)) return error.InvalidShape;
                 if (x.window) |w| if (w == 0) return error.InvalidShape;
-                const rows = if (x.window) |w| windowRows(w, x.room, capacity) else capacity;
+                const rows = attentionRows(x, capacity);
                 break :blk .{
                     try std.math.mul(usize, x.precision.bytes(x.key_row), rows),
                     try std.math.mul(usize, x.precision.bytes(x.value_row), rows),
@@ -410,7 +425,7 @@ pub const Session = struct {
             },
             .recurrent => |x| .{ try std.math.mul(usize, x.history, @sizeOf(f32)), try std.math.mul(usize, x.matrix, @sizeOf(f32)) },
         };
-        if (n[0] == 0 or n[1] == 0) return error.InvalidShape;
+        if (n[0] == 0 or (n[1] == 0 and layout == .recurrent)) return error.InvalidShape;
         return n;
     }
     pub fn deinit(self: *Session) void {
@@ -1472,4 +1487,142 @@ test "spans a session could have recorded are valid; others are not" {
     try std.testing.expect(validSpans(&.{ span, .{ .row = 8, .count = 1, .advance = 1, .columns = 1 } }, 9));
     try std.testing.expect(!validSpans(&.{ span, .{ .row = 7, .count = 1, .advance = 1, .columns = 1 } }, 9));
     try std.testing.expect(!validSpans(&.{.{ .row = std.math.maxInt(usize), .count = 2, .advance = 1, .columns = 1 }}, 9));
+}
+
+fn keysOnlyRoundTrip(a: std.mem.Allocator) !void {
+    // A keys-only layer beside a full attention layer and a recurrent one.
+    const layouts = [_]Layout{
+        .{ .attention = .{ .key_row = 4, .value_row = 0 } },
+        .{ .attention = .{ .key_row = 2, .value_row = 2 } },
+        .{ .recurrent = .{ .history = 2, .matrix = 2 } },
+    };
+    var s = try Session.init(a, &layouts, 4, true);
+    defer s.deinit();
+    const indexer = s.layers[0].attention;
+    try std.testing.expectEqual(@as(usize, 0), indexer.values.bytes.len);
+    try std.testing.expectEqual(@as(usize, 0), indexer.values.rowBytes());
+    try std.testing.expectEqual(indexer.keys.slots(), indexer.values.slots());
+    try std.testing.expectEqual(@as(usize, 0), indexer.values.range(1, 3).len);
+    try std.testing.expectEqual(@as(usize, 0), indexer.values.floats(0, 4).len);
+    // The empty values region takes no bytes: the next layer's keys follow
+    // the 64 bytes of keys directly.
+    try std.testing.expectEqual(@as(usize, 64), s.offsetOf(s.layers[1].attention.keys.bytes));
+    try s.beginChunk(3);
+    @memset(indexer.keys.range(0, 3), 0x5a);
+    @memset(s.layers[1].attention.keys.range(0, 3), 0x11);
+    @memset(s.layers[1].attention.values.range(0, 3), 0x22);
+    s.layers[2].recurrent.history[1] = 3;
+    s.layers[2].recurrent.matrix[0] = 4;
+    try s.commitChunk(3);
+    var snap = try s.snapshot(a);
+    defer snap.deinit();
+    // Three rows of 16 key bytes, three of 8 + 8, then 8 + 8 recurrent.
+    try std.testing.expectEqual(@as(usize, 48 + 48 + 16), snap.bytes());
+    var fresh = try Session.init(a, &layouts, 4, true);
+    defer fresh.deinit();
+    try fresh.restore(&snap);
+    try std.testing.expectEqual(@as(usize, 3), fresh.position);
+    for (s.layers, fresh.layers) |was, now| switch (was) {
+        .attention => |x| {
+            try std.testing.expectEqualSlices(u8, x.keys.range(0, 3), now.attention.keys.range(0, 3));
+            try std.testing.expectEqualSlices(u8, x.values.range(0, 3), now.attention.values.range(0, 3));
+        },
+        .recurrent => |x| {
+            try std.testing.expectEqualSlices(f32, x.history, now.recurrent.history);
+            try std.testing.expectEqualSlices(f32, x.matrix, now.recurrent.matrix);
+        },
+    };
+    // A checkpoint copies the recurrent layer and leaves the keys alone.
+    try fresh.checkpoint();
+    try fresh.begin();
+    try fresh.commit();
+    try fresh.rewind();
+    try std.testing.expectEqual(@as(usize, 3), fresh.position);
+    // Keys-only and full layouts are different layouts.
+    var full = try Session.init(a, &.{ .{ .attention = .{ .key_row = 4, .value_row = 4 } }, layouts[1], layouts[2] }, 4, true);
+    defer full.deinit();
+    try std.testing.expect(full.layout_digest != s.layout_digest);
+    try std.testing.expectError(error.SnapshotMismatch, full.restore(&snap));
+}
+test "a keys-only region snapshots, restores, and checkpoints beside other layers" {
+    try keysOnlyRoundTrip(std.testing.allocator);
+    try alloc_check.checkAll(std.testing.allocator, keysOnlyRoundTrip, .{});
+}
+
+test "a keys-only attention session truncates, rewinds, and rewinds to any position" {
+    const a = std.testing.allocator;
+    var s = try Session.init(a, &.{.{ .attention = .{ .key_row = 2, .value_row = 0 } }}, 8, true);
+    defer s.deinit();
+    try std.testing.expectEqual(@as(usize, 0), s.checkpoint_region.len);
+    try s.beginChunk(4);
+    try s.commitChunk(4);
+    try s.checkpoint();
+    try s.beginChunk(3);
+    try s.commitChunk(3);
+    try s.truncate(5);
+    try std.testing.expectEqual(@as(usize, 5), s.position);
+    try std.testing.expectError(error.RewindOutOfRange, s.truncate(3));
+    try s.rewind();
+    try std.testing.expectEqual(@as(usize, 4), s.position);
+    try s.rewindTo(1);
+    try std.testing.expectEqual(@as(usize, 1), s.position);
+    try std.testing.expectEqual(@as(?usize, null), s.checkpoint_position);
+    try s.beginChunk(7);
+    try s.commitChunk(7);
+    try std.testing.expectError(error.ContextFull, s.begin());
+}
+
+test "a windowed keys-only region compacts its keys and moves both bases" {
+    const a = std.testing.allocator;
+    const slots = windowRows(4, 2, max_capacity);
+    var s = try Session.init(a, &.{ .{ .attention = .{ .key_row = 1, .value_row = 0, .window = 4, .room = 2 } }, .{ .attention = .{ .key_row = 1, .value_row = 1 } } }, max_capacity, true);
+    defer s.deinit();
+    try std.testing.expectEqual(slots, s.layers[0].attention.values.slots());
+    try feedRows(&s, slots + 10, 7);
+    const keys = s.layers[0].attention.keys;
+    try std.testing.expect(keys.base > 0);
+    try std.testing.expectEqual(keys.base, s.layers[0].attention.values.base);
+    try expectRowsHold(&s, keys.base, s.position);
+    var snap = try s.snapshot(a);
+    defer snap.deinit();
+    // The window and margin of keys, then every row of the full layer.
+    try std.testing.expectEqual((4 + window_margin) * 4 + s.position * 2 * 4, snap.bytes());
+    s.reset();
+    try s.restore(&snap);
+    try expectRowsHold(&s, s.position - 4 - window_margin, s.position);
+    try s.rewindTo(s.position - 2);
+    try feedRows(&s, 3, 3);
+    try expectRowsHold(&s, s.layers[0].attention.keys.base, s.position);
+}
+
+test "keys-only regions at every precision; empty keys are refused" {
+    const a = std.testing.allocator;
+    for ([_]Precision{ .f32, .f16, .q8_0 }) |p| try std.testing.expect(p.fits(0));
+    var half = try Session.init(a, &.{.{ .attention = .{ .key_row = 128, .value_row = 0, .precision = .f16 } }}, 4, false);
+    defer half.deinit();
+    try std.testing.expectEqual(@as(usize, 256), half.layers[0].attention.keys.rowBytes());
+    try std.testing.expectEqual(@as(usize, 0), half.layers[0].attention.values.bytes.len);
+    var blocks = try Session.init(a, &.{.{ .attention = .{ .key_row = 128, .value_row = 0, .precision = .q8_0 } }}, 4, false);
+    defer blocks.deinit();
+    try std.testing.expectEqual(@as(usize, 4 * 34), blocks.layers[0].attention.keys.rowBytes());
+    try std.testing.expectEqual(@as(usize, 4), blocks.layers[0].attention.values.slots());
+    try blocks.beginChunk(2);
+    try blocks.commitChunk(2);
+    var snap = try blocks.snapshot(a);
+    defer snap.deinit();
+    try std.testing.expectEqual(@as(usize, 2 * 4 * 34), snap.bytes());
+    // `bytes()` holds no values: 1,024 F32 keys at 4 rows fill one page,
+    // where keys and values would take two.
+    var page_of_keys = try Session.init(a, &.{.{ .attention = .{ .key_row = 1024, .value_row = 0 } }}, 4, false);
+    defer page_of_keys.deinit();
+    try std.testing.expectEqual(@as(usize, page), page_of_keys.bytes());
+    var with_values = try Session.init(a, &.{.{ .attention = .{ .key_row = 1024, .value_row = 1024 } }}, 4, false);
+    defer with_values.deinit();
+    try std.testing.expectEqual(@as(usize, 2 * page), with_values.bytes());
+    for ([_]Layout{
+        .{ .attention = .{ .key_row = 0, .value_row = 2 } },
+        .{ .attention = .{ .key_row = 0, .value_row = 0 } },
+        .{ .attention = .{ .key_row = 0, .value_row = 0, .precision = .q8_0 } },
+        .{ .recurrent = .{ .history = 2, .matrix = 0 } },
+    }) |layout| try std.testing.expectError(error.InvalidShape, Session.init(a, &.{layout}, 4, false));
 }

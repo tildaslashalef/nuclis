@@ -4,10 +4,12 @@
 //! session; `truncate` and `rewindTo` refuse, as for every recurrent family.
 //!
 //! The residual is four streams of the model width (`cpu.hyper`). Sparse
-//! attention runs as dense causal attention, exact while the context holds
-//! at most `top_k` tokens, so the session's capacity is capped there and
-//! the engine refuses a longer context before any write. The engram's
-//! table rows are gathered on the CPU from shard 2 (`cpu.engram`). The forward is
+//! attention keeps one raw index key per token; once a query has more
+//! complete 4-token blocks than the budget, it pools, scores, and selects
+//! them (`cpu.sparse`) and attends over the chosen rows and the trailing
+//! partial block, otherwise over every causal row, which is the same set.
+//! The engram's table rows are gathered on the CPU from shard 2
+//! (`cpu.engram`). The forward is
 //! docs/models/qwen4.md § Forward pass.
 const std = @import("std");
 const model = @import("qwen4.zig");
@@ -22,19 +24,29 @@ pub const Observer = @import("../runtime/observer.zig").Observer;
 
 /// The session layout's index of the engram's state, after the 40 layers.
 pub const engram_slot = model.layers;
+/// The session layout's index of attention layer `il`'s index keys, after
+/// the engram's state.
+pub fn indexSlot(il: usize) usize {
+    return engram_slot + 1 + il / 4;
+}
+/// Rows a sparse attention reads at most: the budget's blocks and a
+/// partial trailing block.
+pub const max_selected_rows = model.top_k + model.compress_ratio - 1;
+const attention_layers = model.layers / 4;
 /// Engram conv history: `history_rows` rows of every residual channel.
 pub const engram_history = cpu.engram.history_rows * model.residual;
 
 /// The session layouts: one per text layer (DeltaNet state or an F32 KV
-/// cache), then the engram's conv history with its two prior token ids in
-/// the matrix slot.
-pub fn layouts() [model.layers + 1]session.Layout {
-    var out: [model.layers + 1]session.Layout = undefined;
+/// cache), the engram's conv history with its two prior token ids in the
+/// matrix slot, then each attention layer's raw index keys (keys only).
+pub fn layouts() [model.layers + 1 + attention_layers]session.Layout {
+    var out: [model.layers + 1 + attention_layers]session.Layout = undefined;
     for (out[0..model.layers], 0..) |*layout, il| layout.* = if (model.isAttention(il))
         .{ .attention = .{ .key_row = model.kv_width, .value_row = model.kv_width } }
     else
         .{ .recurrent = .{ .history = (model.ssm_conv - 1) * model.qkv_width, .matrix = model.ssm_value_heads * model.ssm_state * model.ssm_state } };
     out[engram_slot] = .{ .recurrent = .{ .history = engram_history, .matrix = 2 } };
+    for (out[engram_slot + 1 ..]) |*layout| layout.* = .{ .attention = .{ .key_row = model.indexer_head_size, .value_row = 0 } };
     return out;
 }
 
@@ -52,6 +64,17 @@ fn storeHistory(slot: []f32, history: cpu.engram.History) void {
     for (slot[0..2], history) |*raw, id| raw.* = @bitCast(if (id) |t| t + 1 else 0);
 }
 
+/// Rotates the first `rope_dimensions` of `head` at a rotary triple: the
+/// plain rotation when the three axes agree (a text row), else the
+/// sectioned three-axis one.
+pub fn ropeAt(head: []f32, triple: [3]usize) !void {
+    if (triple[0] == triple[1] and triple[1] == triple[2]) {
+        try cpu.rope.apply(head, head, .{ .dimensions = model.rope_dimensions, .base = model.rope_base, .position = @intCast(triple[0]) });
+    } else {
+        try cpu.rope.applyMultiAxis(head, head, .{ .dimensions = model.rope_dimensions, .base = model.rope_base, .position = 0 }, .{ @intCast(triple[0]), @intCast(triple[1]), @intCast(triple[2]) }, model.rope_sections);
+    }
+}
+
 /// Small F32 weights decoded once at init.
 const LayerConstants = struct {
     attention_hc_norm: []f32,
@@ -60,7 +83,7 @@ const LayerConstants = struct {
     shared_router: []f32,
     mixer: union(enum) {
         delta_net: struct { conv: []f32, a: []f32, dt_bias: []f32, norm: []f32 },
-        sparse_attention: struct { query_norm: []f32, key_norm: []f32 },
+        sparse_attention: struct { query_norm: []f32, key_norm: []f32, index_query_norm: []f32, index_key_norm: []f32 },
     },
 };
 
@@ -101,15 +124,25 @@ pub const Runtime = struct {
     up: []f32,
     accumulator: []f64,
     attention_scratch: []f64,
+    /// The last sparse attention's index queries (`indexer_heads` rows),
+    /// block keys and scores (its complete blocks), and chosen blocks
+    /// (`selected` of them, ascending); module checks read them.
+    index_query: []f32,
+    block_keys: []f32,
+    block_scores: []f32,
+    block_order: []u32,
+    blocks: []u32,
+    selected: usize,
+    gathered_keys: []f32,
+    gathered_values: []f32,
     delta_scratch: []f64,
 
     /// `checkpoint` sizes the session's rewind region; a draft is refused
-    /// (the MTP block's forward is not part of this runtime). The session
-    /// holds at most `top_k` rows, where dense attention equals QSA.
+    /// (the MTP block's forward is not part of this runtime).
     pub fn init(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, checkpoint: bool, draft: bool) !Runtime {
         if (draft) return error.NoDraftBlock;
         const all = layouts();
-        var state = try session.Session.init(gpa, &all, @min(capacity, model.top_k), checkpoint);
+        var state = try session.Session.init(gpa, &all, capacity, checkpoint);
         errdefer state.deinit();
         var storage: std.heap.ArenaAllocator = .init(gpa);
         errdefer storage.deinit();
@@ -136,7 +169,18 @@ pub const Runtime = struct {
         r.gate = try a.alloc(f32, model.expert_feed_forward);
         r.up = try a.alloc(f32, model.expert_feed_forward);
         r.accumulator = try a.alloc(f64, model.hidden);
-        r.attention_scratch = try a.alloc(f64, state.capacity);
+        r.attention_scratch = try a.alloc(f64, @min(capacity, max_selected_rows));
+        const max_blocks = capacity / model.compress_ratio;
+        r.index_query = try a.alloc(f32, model.indexer_heads * model.indexer_head_size);
+        r.block_keys = try a.alloc(f32, max_blocks * model.indexer_head_size);
+        r.block_scores = try a.alloc(f32, max_blocks);
+        r.block_order = try a.alloc(u32, max_blocks);
+        r.blocks = try a.alloc(u32, model.top_k / model.compress_ratio);
+        r.selected = 0;
+        // Gathered rows exist only when a context can outgrow the budget.
+        const gathered: usize = if (capacity > max_selected_rows) max_selected_rows * model.kv_width else 0;
+        r.gathered_keys = try a.alloc(f32, gathered);
+        r.gathered_values = try a.alloc(f32, gathered);
         r.delta_scratch = try a.alloc(f64, model.ssm_state * (model.ssm_state + 1));
         r.output_hc_norm = try view.vector(a, binding.output_hc.norm);
         r.engram = .{
@@ -155,7 +199,12 @@ pub const Runtime = struct {
             .shared_router = try view.vector(a, layer.experts.shared_router),
             .mixer = switch (layer.mixer) {
                 .delta_net => |d| .{ .delta_net = .{ .conv = try view.vector(a, d.conv), .a = try view.vector(a, d.a), .dt_bias = try view.vector(a, d.dt_bias), .norm = try view.vector(a, d.norm) } },
-                .sparse_attention => |s| .{ .sparse_attention = .{ .query_norm = try view.vector(a, s.query_norm), .key_norm = try view.vector(a, s.key_norm) } },
+                .sparse_attention => |s| .{ .sparse_attention = .{
+                    .query_norm = try view.vector(a, s.query_norm),
+                    .key_norm = try view.vector(a, s.key_norm),
+                    .index_query_norm = try view.vector(a, s.indexer.query_norm),
+                    .index_key_norm = try view.vector(a, s.indexer.key_norm),
+                } },
             },
         };
         r.storage = storage;
@@ -204,7 +253,7 @@ pub const Runtime = struct {
             try cpu.hyper.read(self.io, try self.hyperWeights(layer.attention_hc, constants.attention_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
             switch (layer.mixer) {
                 .delta_net => |d| try self.deltaNet(d, constants.mixer.delta_net, il),
-                .sparse_attention => |s| try self.attention(s, constants.mixer.sparse_attention, il, position),
+                .sparse_attention => try self.sparseAttention(il, position),
             }
             try cpu.hyper.write(self.streams, self.output, self.alpha);
             try cpu.hyper.read(self.io, try self.hyperWeights(layer.ffn_hc, constants.ffn_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
@@ -285,17 +334,16 @@ pub const Runtime = struct {
     /// Rotates one head at row `position`: the plain rotation for a text row,
     /// the three-axis one inside an image span.
     fn ropeHead(self: *Runtime, head: []f32, position: usize) !void {
-        const triple = self.state.ropeTriple(position);
-        if (triple[0] == triple[1] and triple[1] == triple[2]) {
-            try cpu.rope.apply(head, head, .{ .dimensions = model.rope_dimensions, .base = model.rope_base, .position = @intCast(triple[0]) });
-        } else {
-            try cpu.rope.applyMultiAxis(head, head, .{ .dimensions = model.rope_dimensions, .base = model.rope_base, .position = 0 }, .{ @intCast(triple[0]), @intCast(triple[1]), @intCast(triple[2]) }, model.rope_sections);
-        }
+        try ropeAt(head, self.state.ropeTriple(position));
     }
 
-    /// Sparse attention at `position` < `top_k`, where it selects every
-    /// causal row: dense causal attention with the per-head output gate.
-    fn attention(self: *Runtime, s: model.Attention, c: anytype, il: usize, position: usize) !void {
+    /// Layer `il`'s sparse attention at row `position` over `self.input`,
+    /// into `self.output`: stores the row's K, V, and raw index key, then
+    /// attends over every causal row while the complete blocks fit the
+    /// budget, else over the selected blocks and the trailing partial one.
+    pub fn sparseAttention(self: *Runtime, il: usize, position: usize) !void {
+        const s = self.binding.layersOf()[il].mixer.sparse_attention;
+        const c = self.constants[il].mixer.sparse_attention;
         const hs = model.head_size;
         try self.mm(s.query_gate, self.input, self.qg);
         try self.mm(s.key, self.input, self.k);
@@ -313,12 +361,82 @@ pub const Runtime = struct {
         const cache = self.state.layers[il].attention;
         @memcpy(cache.keys.floats(position, 1), self.k);
         @memcpy(cache.values.floats(position, 1), self.v);
+        const index = self.state.layers[indexSlot(il)].attention.keys;
+        try self.mm(s.indexer.key, self.input, index.floats(position, 1));
+        const complete = (position + 1) / model.compress_ratio;
+        var rows = position + 1;
+        var keys = cache.keys.floats(0, rows);
+        var values = cache.values.floats(0, rows);
+        self.selected = 0;
+        if (complete > self.blocks.len) {
+            try self.selectBlocks(il, position, complete);
+            rows = try self.gatherSelected(cache, position, complete);
+            keys = self.gathered_keys[0 .. rows * model.kv_width];
+            values = self.gathered_values[0 .. rows * model.kv_width];
+        }
         const attended = self.mixed_out[0..model.query_width];
-        try cpu.attention.apply(.{ .query_heads = model.heads, .kv_heads = model.kv_heads, .key_width = hs, .value_width = hs, .tokens = position + 1, .visible_tokens = position + 1, .scale = 1.0 / 16.0, .queries = self.q, .keys = cache.keys.floats(0, position + 1), .values = cache.values.floats(0, position + 1) }, attended, self.attention_scratch);
+        try cpu.attention.apply(.{ .query_heads = model.heads, .kv_heads = model.kv_heads, .key_width = hs, .value_width = hs, .tokens = rows, .visible_tokens = rows, .scale = 1.0 / 16.0, .queries = self.q, .keys = keys, .values = values }, attended, self.attention_scratch);
         for (0..model.heads) |h| for (0..hs) |i| {
             attended[h * hs + i] *= cpu.sigmoid(self.qg[h * 2 * hs + hs + i]);
         };
         try self.mm(s.output, attended, self.output);
+    }
+
+    /// Scores the `complete` blocks before row `position` with the
+    /// indexer's query and keeps the budget's best in `self.blocks`.
+    fn selectBlocks(self: *Runtime, il: usize, position: usize, complete: usize) !void {
+        const width = model.indexer_head_size;
+        try self.indexQuery(il, self.state.ropeTriple(position));
+        const block_keys = self.block_keys[0 .. complete * width];
+        for (0..complete) |b| try self.blockKey(il, b, self.state.ropeTriple(b * model.compress_ratio), block_keys[b * width ..][0..width]);
+        const block_scores = self.block_scores[0..complete];
+        try cpu.sparse.scores(self.index_query, model.indexer_heads, block_keys, block_scores);
+        self.selected = try cpu.sparse.select(block_scores, self.blocks.len, self.blocks, self.block_order[0..complete]);
+    }
+
+    /// Layer `il`'s index query heads for `self.input` at rotary `triple`,
+    /// into `self.index_query`.
+    pub fn indexQuery(self: *Runtime, il: usize, triple: [3]usize) !void {
+        const width = model.indexer_head_size;
+        const s = self.binding.layersOf()[il].mixer.sparse_attention;
+        const c = self.constants[il].mixer.sparse_attention;
+        try self.mm(s.indexer.query, self.input, self.index_query);
+        for (0..model.indexer_heads) |h| {
+            const q = self.index_query[h * width ..][0..width];
+            try norm(q, q, c.index_query_norm);
+            try ropeAt(q, triple);
+        }
+    }
+
+    /// Layer `il`'s key for block `b` from its stored raw keys: their mean,
+    /// normalized, rotated at `triple` (its first row's).
+    pub fn blockKey(self: *Runtime, il: usize, b: usize, triple: [3]usize, out: []f32) !void {
+        const index = self.state.layers[indexSlot(il)].attention.keys;
+        const c = self.constants[il].mixer.sparse_attention;
+        try cpu.sparse.pool(index.floats(b * model.compress_ratio, model.compress_ratio), model.compress_ratio, out);
+        try norm(out, out, c.index_key_norm);
+        try ropeAt(out, triple);
+    }
+
+    /// Copies the selected blocks' K and V rows, then the partial block
+    /// ending at `position`, into the gathered buffers in ascending row
+    /// order; returns the row count.
+    fn gatherSelected(self: *Runtime, cache: anytype, position: usize, complete: usize) !usize {
+        const w = model.kv_width;
+        const ratio = model.compress_ratio;
+        var rows: usize = 0;
+        for (self.blocks[0..self.selected]) |b| {
+            @memcpy(self.gathered_keys[rows * w ..][0 .. ratio * w], cache.keys.floats(b * ratio, ratio));
+            @memcpy(self.gathered_values[rows * w ..][0 .. ratio * w], cache.values.floats(b * ratio, ratio));
+            rows += ratio;
+        }
+        const tail = position + 1 - complete * ratio;
+        if (tail > 0) {
+            @memcpy(self.gathered_keys[rows * w ..][0 .. tail * w], cache.keys.floats(complete * ratio, tail));
+            @memcpy(self.gathered_values[rows * w ..][0 .. tail * w], cache.values.floats(complete * ratio, tail));
+            rows += tail;
+        }
+        return rows;
     }
 
     /// The routed experts (top 8 of 256, renormalized softmax) and the
@@ -394,4 +512,9 @@ test "the session layout: DeltaNet state, KV every fourth layer, the engram last
     try std.testing.expectEqual(@as(usize, 2), all[engram_slot].recurrent.matrix);
     try std.testing.expectEqual(@as(usize, 32 * 128 * 128), all[0].recurrent.matrix);
     try std.testing.expectEqual(@as(usize, 3 * 8192), all[0].recurrent.history);
+    try std.testing.expectEqual(@as(usize, 51), all.len);
+    for (0..model.layers) |il| if (model.isAttention(il)) {
+        const index = all[indexSlot(il)].attention;
+        try std.testing.expect(index.key_row == 128 and index.value_row == 0);
+    };
 }

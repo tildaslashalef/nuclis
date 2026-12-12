@@ -16,6 +16,7 @@ pub const experts = @import("experts.zig");
 pub const hadamard = @import("hadamard.zig");
 pub const hyper = @import("hyper.zig");
 pub const engram = @import("engram.zig");
+pub const sparse = @import("sparse.zig");
 pub const ExpertMatrix = experts.ExpertMatrix;
 
 pub const rmsNorm = vector.rmsNorm;
@@ -54,6 +55,7 @@ test {
     _ = hadamard;
     _ = hyper;
     _ = engram;
+    _ = sparse;
 }
 
 test "L2 and text RoPE agree with pinned CPU graph fixtures" {

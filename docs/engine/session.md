@@ -43,6 +43,14 @@ history (a matrix region of one unread value: `init` refuses an empty one). Its
 windows compact as Gemma's do, `truncate` and `rewindTo` refuse, and a
 checkpoint copies the 48 histories
 ([inkling2.md § Session state](../models/inkling2.md#session-state)).
+
+An attention layout may be **keys-only**, `value_row = 0`: Qwen4's
+sparse-attention indexer keeps one 128-value key row per token per layer
+and no values. The values view is empty, holds no bytes in the block or a
+snapshot, and costs nothing to compact, rewind, or restore; it reports the
+keys' `slots()` so ranges stay bounded, and its `range` is an empty slice.
+`key_row = 0` is still `InvalidShape`.
+
 `max_capacity` is 131,072 in a release build and `supported_context`
 65,536, the length the gates cover; `zig build -Dmax-context=<n>` changes
 the ceiling ([spec § 8](../spec.md#8-performance-requirements)).
