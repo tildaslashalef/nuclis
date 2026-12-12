@@ -413,7 +413,7 @@ builds a GGUF per variant at test time (`formats/gguf_writer.zig`,
   Linux): each family through `Engine.open` on the CPU, two rows plus a rerun,
   in each variant's first encoding: finite, the right shapes, same seed same
   logits; tokenizer round trips, GPT-4o's cuts on Muse. A family with no
-  executor (`forward = .none`) loads up to it, which must refuse. Adds 2 s.
+  executor (`forward = .none`) loads up to it, which must refuse.
 - **`zig build test-tiny -Dmetal=true -- [variant|all] [seed]`** (`make test-tiny`
   for active catalogue families; `make test-tiny-all` adds archived variants):
   each selected variant in its encodings against the CPU reference,
@@ -426,15 +426,14 @@ legal codes with a calibrated scale (`quant/sample.zig` says why), so an
 encoder round trip is decoding them: finite, centred, the right RMS, and each
 scale field linear. Drafters, DFlash, and vision are not covered.
 
-**The tiny shapes live in a test-only build.** The adapters pin their
-dimensions and the vocabulary (Muse all of them, Gemma three `Config` rows and
-262,144, Qwen 248,320, the rotation the 27B shape), so no tiny file can pass
-the production `bind`. The inference module is built a second time with the
-build option `tiny_models`, which only `tiny-check` imports: it swaps those
-constants for the smaller ones below. The validators are the same code; the
-production module takes no new shape and has no bypass, and two tests in
-`tiny.zig` hold that (the tiny Qwen shape passes production apart from the
-vocabulary, and production refuses a shape only the tiny build pins).
+**The tiny shapes live in a test-only build.** The adapters pin their dimensions
+and the vocabulary (Muse and Qwen4 all of them, Gemma three `Config` rows and
+262,144, Qwen 248,320, the rotation the 27B shape), so no tiny file can pass the
+production `bind`. The inference module is built a second time with the build
+option `tiny_models`, which only `tiny-check` imports: it swaps those constants
+for the smaller ones below. The validators are the same code; the production
+module takes no new shape and has no bypass, which tests in `tiny.zig` hold (for
+Qwen4, its emitter at the production constants writes the pinned set).
 
 | Variant | Shape (tiny build) | Encodings |
 | --- | --- | --- |
@@ -446,6 +445,7 @@ vocabulary, and production refuses a shape only the tiny build pins).
 | `gemma4-experts` | 7 layers, 16 experts of 64 (active) | F32, Q4_0, Q5_0, Q5_1, Q8_0, Q3_K to Q6_K, IQ3_S, IQ4_NL, IQ4_XS; `ffn_down_exps` in Q5_0 under a 256-block file | <!-- ok: tiny-build variant, not a gate -->
 | `gemma4-e4b` | 12 layers, per-layer embedding (active) | Q4_0, Q4_K, F32; its projection BF16 under Q4_K |
 | `inkling2` | 18 stored blocks as 24 applications, 256 wide, 16 experts of 64 (active); the CPU forward and its hybrid session, the Metal plan stepped and chunked | Q8_0, F32, with NVFP4 experts and BF16 projections |
+| `qwen4` | 8 layers and the MTP block, 256 wide, 4 streams of rank 32, 16 experts of 256, a 32-wide engram; two shards, the engram table alone in the second; sparse attention past its budget of 4 blocks (active); the CPU forward only | Q8_0, F32, Q4_K, Q5_K, Q6_K, BF16; IQ4_NL token embeddings and engram table, F16 engram conv, BF16 indexer and engram projections; the rank-32 maps in Q8_0 under a K-quant file |
 
 That is every encoding each adapter accepts. Bounds are about three times the
 worst of three seeds over every encoding on the M4 Pro, in absolute logit

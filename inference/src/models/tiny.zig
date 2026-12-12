@@ -18,6 +18,8 @@ const qwen35 = @import("qwen35.zig");
 const muse = @import("muse_glimmer.zig");
 const gemma4 = @import("gemma4.zig");
 const inkling2 = @import("inkling2.zig");
+const qwen4 = @import("qwen4.zig");
+const cpu = @import("../backends/cpu/root.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Error = gguf_writer.Error || sample.Error;
@@ -142,6 +144,10 @@ pub const variants = [_]Variant{
     // file's matrix encoding; BF16 sink and conv projections.
     .{ .name = "inkling2", .emit = emitInkling2, .encodings = &.{ 8, 0 } },
     .{ .name = "gemma4-mix", .emit = emitGemmaDense, .encodings = &.{12}, .cycle = &.{ 12, 13, 2, 8 }, .active = false },
+    // Two shards, the engram table alone in the second; BF16 indexer and
+    // engram projections, an F16 engram conv, IQ4_NL token embeddings and
+    // engram table. The family has no Metal plan.
+    .{ .name = "qwen4", .emit = emitQwen4, .encodings = &.{ 8, 0, 12, 13, 14, 30 }, .forward = .cpu },
 };
 
 pub fn find(name: []const u8) ?*const Variant {
@@ -170,6 +176,16 @@ pub fn generateSplit(gpa: Allocator, variant: *const Variant, encoding: u32, see
     const context: FillContext = .{ .builder = &builder, .seed = seed };
     const cut = split_at orelse builder.tensors.items.len / 2;
     return gguf_writer.splitAt(gpa, builder.metadata.items, builder.tensors.items, cut, context, fill);
+}
+
+/// How many tensors `variant` writes: a split at one less puts the last
+/// alone in the second shard.
+pub fn tensorCount(gpa: Allocator, variant: *const Variant) Allocator.Error!usize {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var builder: Builder = .{ .arena = arena.allocator(), .encoding = variant.encodings[0], .cycle = variant.cycle };
+    try variant.emit(&builder, 0);
+    return builder.tensors.items.len;
 }
 
 /// `variant`'s directory parsed, weights never generated: what the validators
@@ -592,6 +608,217 @@ fn emitInkling2(b: *Builder, _: u64) Allocator.Error!void {
     }
 }
 
+// --- qwen4 --------------------------------------------------------------
+
+/// The engram's 16 head sizes are the consecutive primes past this: the
+/// release's past 10^7, the tiny build's past 96.
+const qwen4_prime_floor: u64 = if (@import("build_options").tiny_models) 96 else 10_000_000;
+/// The release's hash multipliers; any below `2^63 / vocabulary` validate.
+const qwen4_multipliers = [3]u64{ 23703573157769, 20109073645365, 8052911324071 };
+
+fn isPrime(n: u64) bool {
+    if (n < 2) return false;
+    var d: u64 = 2;
+    while (d * d <= n) : (d += 1) if (n % d == 0) return false;
+    return true;
+}
+
+/// A matrix in the file's encoding. A row too short for its block (the
+/// tiny build's rank-32 maps under a K-quant) takes Q8_0's 32s instead.
+fn qwen4Matrix(b: *Builder, name: []const u8, dimensions: []const u64) Allocator.Error!void {
+    const whole = dimensions[0] % layouts.layout(b.encoding).?.elements_per_block == 0;
+    try b.encoded(name, dimensions, if (whole) b.encoding else 8);
+}
+
+fn qwen4Metadata(b: *Builder, engram_sizes: []const u64, engram_offsets: []const u64) Allocator.Error!void {
+    const k = qwen4;
+    try b.set("general.architecture", .{ .string = k.architecture });
+    try b.set("general.name", .{ .string = "tiny qwen4" });
+    for ([_]struct { []const u8, usize }{
+        .{ "block_count", k.blocks },
+        .{ "context_length", k.context_length },
+        .{ "embedding_length", k.hidden },
+        .{ "attention.head_count", k.heads },
+        .{ "attention.head_count_kv", k.kv_heads },
+        .{ "attention.key_length", k.head_size },
+        .{ "attention.value_length", k.head_size },
+        .{ "expert_count", k.experts },
+        .{ "expert_used_count", k.experts_used },
+        .{ "expert_feed_forward_length", k.expert_feed_forward },
+        .{ "expert_shared_feed_forward_length", k.shared_feed_forward },
+        .{ "nextn_predict_layers", 1 },
+        .{ "ssm.conv_kernel", k.ssm_conv },
+        .{ "ssm.state_size", k.ssm_state },
+        .{ "ssm.group_count", k.ssm_groups },
+        .{ "ssm.time_step_rank", k.ssm_value_heads },
+        .{ "ssm.inner_size", k.ssm_inner },
+        .{ "full_attention_interval", 4 },
+        .{ "rope.dimension_count", k.rope_dimensions },
+        .{ "hyper_connection.count", k.streams },
+        .{ "hyper_connection.low_rank", k.hc_rank },
+        .{ "attention.indexer.head_count", k.indexer_heads },
+        .{ "attention.indexer.key_length", k.indexer_head_size },
+        .{ "attention.indexer.top_k", k.top_k },
+        .{ "ple.ngram_size", 3 },
+        .{ "ple.heads_per_ngram", cpu.engram.heads_per_ngram },
+        .{ "ple.conv_kernel", cpu.engram.conv_taps },
+        .{ "ple.eos_token_id", k.eos_segment },
+        .{ "ple.image_token_id", k.image_token },
+        .{ "embedding_length_per_layer_input", k.engram_width },
+    }) |entry| try b.setf("qwen4exp.{s}", .{entry[0]}, .{ .uint32 = @intCast(entry[1]) });
+    try b.set("qwen4exp.rope.freq_base", .{ .float32 = k.rope_base });
+    try b.set("qwen4exp.attention.layer_norm_rms_epsilon", .{ .float32 = k.rms_epsilon });
+    const s = k.rope_sections;
+    try b.set("qwen4exp.rope.dimension_sections", .{ .int32s = try b.arena.dupe(i32, &.{ @intCast(s[0]), @intCast(s[1]), @intCast(s[2]), 0 }) });
+    const recurrent = try b.arena.alloc(bool, k.blocks);
+    const ratios = try b.arena.alloc(i32, k.blocks);
+    for (recurrent, ratios, 0..) |*flag, *ratio, i| {
+        const attention = i == k.mtp_block or k.isAttention(i);
+        flag.* = !attention;
+        ratio.* = if (attention) k.compress_ratio else 0;
+    }
+    try b.set("qwen4exp.attention.recurrent_layers", .{ .booleans = recurrent });
+    try b.set("qwen4exp.attention.compress_ratios", .{ .int32s = ratios });
+    try b.set("qwen4exp.ple.layers", .{ .int32s = &.{k.engram_layer} });
+    try b.set("qwen4exp.ple.layer_multipliers", .{ .uint64s = &qwen4_multipliers });
+    try b.set("qwen4exp.ple.head_offsets", .{ .uint64s = engram_offsets });
+    try b.set("qwen4exp.ple.head_vocab_sizes", .{ .uint64s = engram_sizes });
+    try b.set("general.quantization_version", .{ .uint32 = 2 });
+    try byteLevelTokenizer(b, "qwen4", k.vocabulary);
+}
+
+/// The per-layer tensors the file groups first: routers, the
+/// hyper-connections' norms and down maps, and the mixer's small tensors,
+/// in name order.
+fn qwen4LayerHead(b: *Builder, i: usize) Allocator.Error!void {
+    const k = qwen4;
+    const d: u64 = k.hidden;
+    const n: u64 = k.residual;
+    if (k.isAttention(i)) {
+        try b.gain(try b.label("blk.{d}.attn_k_norm.weight", .{i}), &.{k.head_size});
+        try b.gain(try b.label("blk.{d}.attn_q_norm.weight", .{i}), &.{k.head_size});
+    }
+    // Spreads the router's logits: rounding across a close top-k swaps an expert.
+    try b.noise(try b.label("blk.{d}.ffn_gate_inp.weight", .{i}), &.{ d, k.experts }, 1);
+    try b.noise(try b.label("blk.{d}.ffn_gate_inp_shexp.weight", .{i}), &.{d}, 1 / @sqrt(@as(f32, k.hidden)));
+    for ([_][]const u8{ "attn", "ffn" }) |part| {
+        try qwen4Matrix(b, try b.label("blk.{d}.hc_{s}_down_inject.weight", .{ i, part }), &.{ n, k.hc_rank + k.streams });
+        try b.gain(try b.label("blk.{d}.hc_{s}_norm.weight", .{ i, part }), &.{n});
+    }
+    if (k.isAttention(i)) {
+        try b.gain(try b.label("blk.{d}.indexer.k_norm.weight", .{i}), &.{k.indexer_head_size});
+        try b.encoded(try b.label("blk.{d}.indexer.k_proj.weight", .{i}), &.{ d, k.indexer_head_size }, 30);
+        try b.gain(try b.label("blk.{d}.indexer.q_norm.weight", .{i}), &.{k.indexer_head_size});
+        try b.encoded(try b.label("blk.{d}.indexer.q_proj.weight", .{i}), &.{ d, k.indexer_heads * k.indexer_head_size }, 30);
+        return;
+    }
+    if (i == k.engram_layer) {
+        try b.encoded(try b.label("blk.{d}.ple_conv1d.weight", .{i}), &.{ 4, n }, 1);
+        try b.encoded(try b.label("blk.{d}.ple_key.weight", .{i}), &.{ k.engram_input, n }, 30);
+        for ([_][]const u8{ "conv", "key", "query" }) |part| try b.gain(try b.label("blk.{d}.ple_norm_{s}.weight", .{ i, part }), &.{n});
+        try b.encoded(try b.label("blk.{d}.ple_value.weight", .{i}), &.{ k.engram_input, d }, 30);
+    }
+    // A log-decay's factor (`-exp(A_log)`): the recurrence refuses a growing state.
+    try b.uniform(try b.label("blk.{d}.ssm_a", .{i}), &.{k.ssm_value_heads}, -1, -0.1);
+    try qwen4Matrix(b, try b.label("blk.{d}.ssm_beta_alpha.weight", .{i}), &.{ d, 2 * k.ssm_value_heads });
+    try b.noise(try b.label("blk.{d}.ssm_conv1d.weight", .{i}), &.{ k.ssm_conv, k.qkv_width }, 0.25);
+    try b.noise(try b.label("blk.{d}.ssm_dt.bias", .{i}), &.{k.ssm_value_heads}, 0.5);
+    try b.gain(try b.label("blk.{d}.ssm_norm.weight", .{i}), &.{k.ssm_state});
+}
+
+/// Qwen4's set, in the release's grouping: each layer's small tensors, the
+/// output head's read, the experts, the shared experts, the mixers'
+/// matrices, the hyper-connections' up maps, the MTP block, the
+/// vocabulary's two tables, and the engram table last, alone in shard 2
+/// of a split at `tensors − 1`.
+fn emitQwen4(b: *Builder, _: u64) Allocator.Error!void {
+    const k = qwen4;
+    const d: u64 = k.hidden;
+    const n: u64 = k.residual;
+    const r: u64 = k.hc_rank;
+    var sizes: [k.engram_heads]u64 = undefined;
+    var offsets: [k.engram_heads]u64 = undefined;
+    var candidate = qwen4_prime_floor;
+    var total: u64 = 0;
+    for (&sizes, &offsets) |*size, *offset| {
+        candidate += 1;
+        while (!isPrime(candidate)) candidate += 1;
+        size.* = candidate;
+        offset.* = total;
+        total += candidate;
+    }
+    try qwen4Metadata(b, try b.arena.dupe(u64, &sizes), try b.arena.dupe(u64, &offsets));
+
+    for (0..k.layers) |i| try qwen4LayerHead(b, i);
+    try qwen4Matrix(b, "output_hc_down.weight", &.{ n, r });
+    try b.gain("output_hc_norm.weight", &.{n});
+    try qwen4Matrix(b, "output_hc_up.weight", &.{ r, n });
+    const experts_up = [_]u64{ d, k.expert_feed_forward, k.experts };
+    const experts_down = [_]u64{ k.expert_feed_forward, d, k.experts };
+    for (0..k.layers) |i| {
+        try qwen4Matrix(b, try b.label("blk.{d}.ffn_gate_exps.weight", .{i}), &experts_up);
+        try qwen4Matrix(b, try b.label("blk.{d}.ffn_up_exps.weight", .{i}), &experts_up);
+    }
+    for (0..k.layers) |i| try qwen4Matrix(b, try b.label("blk.{d}.ffn_down_exps.weight", .{i}), &experts_down);
+    for (0..k.layers) |i| {
+        try qwen4Matrix(b, try b.label("blk.{d}.ffn_down_shexp.weight", .{i}), &.{ k.shared_feed_forward, d });
+        try qwen4Matrix(b, try b.label("blk.{d}.ffn_gate_shexp.weight", .{i}), &.{ d, k.shared_feed_forward });
+        try qwen4Matrix(b, try b.label("blk.{d}.ffn_up_shexp.weight", .{i}), &.{ d, k.shared_feed_forward });
+    }
+    for (0..k.layers) |i| if (!k.isAttention(i)) try qwen4Matrix(b, try b.label("blk.{d}.attn_qkv_gate.weight", .{i}), &.{ d, k.qkv_gate_width });
+    for (0..k.layers) |i| if (!k.isAttention(i)) try qwen4Matrix(b, try b.label("blk.{d}.ssm_out.weight", .{i}), &.{ k.ssm_inner, d });
+    for (0..k.layers) |i| if (k.isAttention(i)) try qwen4Attention(b, i);
+    for (0..k.layers) |i| for ([_][]const u8{ "attn", "ffn" }) |part| {
+        try qwen4Matrix(b, try b.label("blk.{d}.hc_{s}_up.weight", .{ i, part }), &.{ r, n });
+    };
+
+    const m = k.mtp_block;
+    try qwen4Attention(b, m);
+    try qwen4Matrix(b, try b.label("blk.{d}.ffn_down_exps.weight", .{m}), &experts_down);
+    try qwen4Matrix(b, try b.label("blk.{d}.ffn_down_shexp.weight", .{m}), &.{ k.shared_feed_forward, d });
+    try qwen4Matrix(b, try b.label("blk.{d}.ffn_gate_exps.weight", .{m}), &experts_up);
+    try b.noise(try b.label("blk.{d}.ffn_gate_inp.weight", .{m}), &.{ d, k.experts }, 1);
+    try b.noise(try b.label("blk.{d}.ffn_gate_inp_shexp.weight", .{m}), &.{d}, 1 / @sqrt(@as(f32, k.hidden)));
+    try qwen4Matrix(b, try b.label("blk.{d}.ffn_gate_shexp.weight", .{m}), &.{ d, k.shared_feed_forward });
+    try qwen4Matrix(b, try b.label("blk.{d}.ffn_up_exps.weight", .{m}), &experts_up);
+    try qwen4Matrix(b, try b.label("blk.{d}.ffn_up_shexp.weight", .{m}), &.{ d, k.shared_feed_forward });
+    for ([_][]const u8{ "attn", "ffn" }) |part| {
+        try qwen4Matrix(b, try b.label("blk.{d}.hc_{s}_down_inject.weight", .{ m, part }), &.{ n, r + k.streams });
+        try b.gain(try b.label("blk.{d}.hc_{s}_norm.weight", .{ m, part }), &.{n});
+        try qwen4Matrix(b, try b.label("blk.{d}.hc_{s}_up.weight", .{ m, part }), &.{ r, n });
+    }
+    try b.gain(try b.label("blk.{d}.indexer.k_norm.weight", .{m}), &.{k.indexer_head_size});
+    try b.encoded(try b.label("blk.{d}.indexer.k_proj.weight", .{m}), &.{ d, k.indexer_head_size }, 30);
+    try b.gain(try b.label("blk.{d}.indexer.q_norm.weight", .{m}), &.{k.indexer_head_size});
+    try b.encoded(try b.label("blk.{d}.indexer.q_proj.weight", .{m}), &.{ d, k.indexer_heads * k.indexer_head_size }, 30);
+    try qwen4Matrix(b, try b.label("blk.{d}.nextn.eh_proj.weight", .{m}), &.{ 2 * d, d });
+    try b.gain(try b.label("blk.{d}.nextn.enorm.weight", .{m}), &.{d});
+    try qwen4Matrix(b, try b.label("blk.{d}.nextn.hc_head_down.weight", .{m}), &.{ n, r });
+    try b.gain(try b.label("blk.{d}.nextn.hc_head_norm.weight", .{m}), &.{n});
+    try qwen4Matrix(b, try b.label("blk.{d}.nextn.hc_head_up.weight", .{m}), &.{ r, n });
+    try b.gain(try b.label("blk.{d}.nextn.hnorm.weight", .{m}), &.{n});
+
+    try qwen4Matrix(b, "output.weight", &.{ d, k.vocabulary });
+    const iq4_nl = 20;
+    try b.encoded("token_embd.weight", &.{ d, k.vocabulary }, iq4_nl);
+    const rows = std.mem.alignForward(u64, total, k.engram_row_alignment);
+    try b.encoded("per_layer_token_embd.weight", &.{ k.engram_width, rows }, iq4_nl);
+}
+
+/// Layer `i`'s sparse attention matrices, and in the MTP block, which has no
+/// separate group, its two norms between them.
+fn qwen4Attention(b: *Builder, i: usize) Allocator.Error!void {
+    const k = qwen4;
+    const d: u64 = k.hidden;
+    const mtp = i == k.mtp_block;
+    try qwen4Matrix(b, try b.label("blk.{d}.attn_k.weight", .{i}), &.{ d, k.kv_width });
+    if (mtp) try b.gain(try b.label("blk.{d}.attn_k_norm.weight", .{i}), &.{k.head_size});
+    try qwen4Matrix(b, try b.label("blk.{d}.attn_output.weight", .{i}), &.{ k.query_width, d });
+    try qwen4Matrix(b, try b.label("blk.{d}.attn_q.weight", .{i}), &.{ d, 2 * k.query_width });
+    if (mtp) try b.gain(try b.label("blk.{d}.attn_q_norm.weight", .{i}), &.{k.head_size});
+    try qwen4Matrix(b, try b.label("blk.{d}.attn_v.weight", .{i}), &.{ d, k.kv_width });
+}
+
 // --- gemma4 -------------------------------------------------------------
 
 /// `per_layer_model_proj` is BF16 on a K-quant file, as a real one keeps it.
@@ -731,6 +958,28 @@ test "the inkling2 emitter at the production constants writes the pinned directo
         } else return error.MissingTensor;
         try std.testing.expectEqualSlices(u64, tensor.dimensions, emitted.dimensions);
         try std.testing.expectEqual(tensor.encoding_id, emitted.encoding_id);
+    }
+}
+
+test "the qwen4 emitter at the production constants writes the pinned directory" {
+    var doc = try directoryDocument(std.testing.allocator, find("qwen4").?, 8);
+    defer doc.deinit();
+    const binding = try qwen4.bind(std.testing.allocator, &doc);
+    var pinned = try qwen4.inventoryDocument(std.testing.allocator);
+    defer pinned.deinit();
+    try std.testing.expectEqual(pinned.tensors.len, doc.tensors.len);
+    try std.testing.expectEqualStrings(pinned.tensors[pinned.tensors.len - 1].name, doc.tensors[doc.tensors.len - 1].name);
+    const expected = try qwen4.bind(std.testing.allocator, &pinned);
+    try std.testing.expectEqual(expected.hash, binding.hash);
+    for (pinned.tensors) |tensor| {
+        const emitted = for (doc.tensors) |t| {
+            if (std.mem.eql(u8, t.name, tensor.name)) break t;
+        } else return error.MissingTensor;
+        try std.testing.expectEqualSlices(u64, tensor.dimensions, emitted.dimensions);
+        // The release stores its experts, its MTP block, and `output.weight`
+        // in K-quants; the emitter, in the file's matrix encoding.
+        const k_quant = tensor.encoding_id >= 12 and tensor.encoding_id <= 14;
+        if (!k_quant) try std.testing.expectEqual(tensor.encoding_id, emitted.encoding_id);
     }
 }
 

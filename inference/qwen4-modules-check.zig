@@ -158,7 +158,7 @@ fn checkEngramBlock(ctx: Context) !void {
     var expected: [names.len][]f32 = undefined;
     for (&expected, names) |*e, name| e.* = try f.tensor(gpa, name);
     defer for (expected) |e| gpa.free(e);
-    const widths = [_]usize{ w, w, qwen4.streams, n, n, n };
+    const widths = [_]usize{ qwen4.engram_input, w, qwen4.streams, n, n, n };
     var ours: [names.len][]f32 = undefined;
     for (&ours, widths) |*o, width| o.* = try gpa.alloc(f32, 10 * width);
     defer for (ours) |o| gpa.free(o);

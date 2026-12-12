@@ -33,6 +33,7 @@ pub fn indexSlot(il: usize) usize {
 /// partial trailing block.
 pub const max_selected_rows = model.top_k + model.compress_ratio - 1;
 const attention_layers = model.layers / 4;
+const attention_scale = 1.0 / @sqrt(@as(f32, model.head_size));
 /// Engram conv history: `history_rows` rows of every residual channel.
 pub const engram_history = cpu.engram.history_rows * model.residual;
 
@@ -152,8 +153,8 @@ pub const Runtime = struct {
         inline for (.{ "input", "output", "h" }) |field| @field(r, field) = try a.alloc(f32, model.hidden);
         r.alpha = try a.alloc(f32, model.streams);
         r.hyper_scratch = try a.alloc(f32, 2 * model.residual + model.hc_rank + model.streams + cpu.matvecScratch(model.residual));
-        r.engram_rows = try a.alloc(f32, model.hidden);
-        r.engram_scratch = try a.alloc(f32, 4 * model.residual + model.hidden + cpu.matvecScratch(model.hidden));
+        r.engram_rows = try a.alloc(f32, model.engram_input);
+        r.engram_scratch = try a.alloc(f32, 4 * model.residual + model.hidden + cpu.matvecScratch(model.engram_input));
         r.row = try a.alloc(f32, cpu.matvecScratch(@max(model.query_width, model.ssm_inner)));
         r.qkv_gate = try a.alloc(f32, model.qkv_gate_width);
         r.convolved = try a.alloc(f32, model.qkv_width);
@@ -289,7 +290,7 @@ pub const Runtime = struct {
 
     /// Gated DeltaNet over `self.input` into `self.output`. The fused
     /// projection is `[q | k | v | z]`; value heads are in the file's tiled
-    /// order, so value head h reads key group h mod 16.
+    /// order, so value head h reads key group h mod `ssm_groups`.
     fn deltaNet(self: *Runtime, d: model.DeltaNet, c: anytype, il: usize) !void {
         const heads = model.ssm_value_heads;
         const width = model.ssm_state;
@@ -375,7 +376,7 @@ pub const Runtime = struct {
             values = self.gathered_values[0 .. rows * model.kv_width];
         }
         const attended = self.mixed_out[0..model.query_width];
-        try cpu.attention.apply(.{ .query_heads = model.heads, .kv_heads = model.kv_heads, .key_width = hs, .value_width = hs, .tokens = rows, .visible_tokens = rows, .scale = 1.0 / 16.0, .queries = self.q, .keys = keys, .values = values }, attended, self.attention_scratch);
+        try cpu.attention.apply(.{ .query_heads = model.heads, .kv_heads = model.kv_heads, .key_width = hs, .value_width = hs, .tokens = rows, .visible_tokens = rows, .scale = attention_scale, .queries = self.q, .keys = keys, .values = values }, attended, self.attention_scratch);
         for (0..model.heads) |h| for (0..hs) |i| {
             attended[h * hs + i] *= cpu.sigmoid(self.qg[h * 2 * hs + hs + i]);
         };
@@ -439,7 +440,7 @@ pub const Runtime = struct {
         return rows;
     }
 
-    /// The routed experts (top 8 of 256, renormalized softmax) and the
+    /// The routed experts (the top `experts_used`, renormalized softmax) and the
     /// shared expert scaled by its sigmoid gate, over `self.input`.
     fn mixture(self: *Runtime, e: model.Experts, c: LayerConstants) !void {
         const router: cpu.Matrix = .{ .encoding = 0, .rows = model.experts, .columns = model.hidden, .bytes = std.mem.sliceAsBytes(c.router) };

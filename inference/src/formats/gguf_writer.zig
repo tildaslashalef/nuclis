@@ -15,6 +15,7 @@ pub const Value = union(enum) {
     boolean: bool,
     string: []const u8,
     int32s: []const i32,
+    uint64s: []const u64,
     booleans: []const bool,
     strings: []const []const u8,
 };
@@ -73,6 +74,10 @@ fn writeValue(w: *std.Io.Writer, value: Value) std.Io.Writer.Error!void {
         .int32s => |values| {
             try writeArrayHeader(w, .int32, values.len);
             for (values) |n| try w.writeInt(i32, n, .little);
+        },
+        .uint64s => |values| {
+            try writeArrayHeader(w, .uint64, values.len);
+            for (values) |n| try w.writeInt(u64, n, .little);
         },
         .booleans => |values| {
             try writeArrayHeader(w, .boolean, values.len);
@@ -226,6 +231,7 @@ test "an image reads back through the strict parser, values and spans intact" {
         .{ .key = "x", .value = .{ .float32 = 0.5 } },
         .{ .key = "b", .value = .{ .boolean = true } },
         .{ .key = "i", .value = .{ .int32s = &.{ -1, 2 } } },
+        .{ .key = "u", .value = .{ .uint64s = &.{ 1 << 40, 3 } } },
         .{ .key = "f", .value = .{ .booleans = &.{ true, false } } },
         .{ .key = "s", .value = .{ .strings = &.{ "ab", "" } } },
     }, &.{
@@ -242,6 +248,7 @@ test "an image reads back through the strict parser, values and spans intact" {
     try std.testing.expect(doc.get("b").?.boolean);
     const ints = doc.get("i").?.array;
     try std.testing.expectEqual(@as(i64, -1), ints.values.?[0].signed);
+    try std.testing.expectEqual(@as(u64, 1 << 40), doc.get("u").?.array.values.?[0].unsigned);
     try std.testing.expect(!doc.get("f").?.array.values.?[1].boolean);
     var strings: gguf.ArrayReader = try .init(doc.get("s").?.array, bytes[0..@intCast(doc.directory_bytes)], .{});
     try std.testing.expectEqualStrings("ab", (try strings.nextString()).?);

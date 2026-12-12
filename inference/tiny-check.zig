@@ -295,6 +295,68 @@ test "a two-shard qwen35 tiny model matches the single file bit for bit" {
     }
 }
 
+// Qwen4 over its two shards, the engram table alone in the second, through
+// `Engine.open` on the CPU: every row finite, then a reset and the same
+// logits bit for bit. The run crosses the engram's empty history (rows 0
+// to 2) and its reset after `eos_segment`, and ends past the sparse
+// attention budget, where selection drops blocks.
+test "Qwen4's two-shard set runs on the CPU, past the sparse selection budget" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const family = inference.models.qwen4;
+    const engram_slot = inference.models.qwen4_runtime.engram_slot;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(prefix);
+    const variant = tiny.find("qwen4").?;
+    const shards = try tiny.generateSplit(gpa, variant, variant.encodings[0], default_seed, try tiny.tensorCount(gpa, variant) - 1);
+    defer for (shards) |shard| gpa.free(shard);
+    const path = try writeFile(gpa, io, tmp.dir, prefix, "qwen4-00001-of-00002.gguf", shards[0]);
+    defer gpa.free(path);
+    gpa.free(try writeFile(gpa, io, tmp.dir, prefix, "qwen4-00002-of-00002.gguf", shards[1]));
+
+    var engine = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
+    defer engine.deinit();
+    try std.testing.expectEqual(@as(usize, family.vocabulary), engine.vocab.tokens.len);
+    try std.testing.expectEqualStrings(tiny.end_marker, engine.vocab.tokens[family.eos_segment].text);
+    const runtime = &engine.model.exec.qwen4exp.cpu;
+    try std.testing.expectEqual(@as(u32, 1), runtime.binding.engram_table.shard);
+
+    var tokens: [24]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast((i * 97 + 3) % family.vocabulary);
+    const eos_at = 12;
+    tokens[eos_at] = family.eos_segment;
+    const vocabulary = family.vocabulary;
+    const rows = try gpa.alloc(f32, tokens.len * vocabulary);
+    defer gpa.free(rows);
+    for (tokens, 0..) |token, i| {
+        const row = rows[i * vocabulary ..][0..vocabulary];
+        try engine.model.step(token, row, null, null, null, null);
+        try expectFinite(row);
+        // The engram's prior ids, stored `id + 1`: none right after the end of
+        // a segment.
+        const prior: [2]u32 = @bitCast(runtime.state.layers[engram_slot].recurrent.matrix[0..2].*);
+        const expected: [2]u32 = if (i == eos_at) .{ 0, 0 } else if (i == eos_at + 1) .{ token + 1, 0 } else .{ token + 1, if (i == 0) 0 else tokens[i - 1] + 1 };
+        try std.testing.expectEqual(expected, prior);
+    }
+    try std.testing.expect(!same(rows[0..vocabulary], rows[vocabulary..][0..vocabulary]));
+    // The last row has 6 complete blocks against a budget of 4.
+    const complete = tokens.len / family.compress_ratio;
+    const budget = family.top_k / family.compress_ratio;
+    try std.testing.expect(complete > budget);
+    try std.testing.expectEqual(@as(usize, budget), runtime.selected);
+    for (runtime.blocks[0..runtime.selected]) |b| try std.testing.expect(b < complete);
+
+    engine.model.reset();
+    const again = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(again);
+    for (tokens, 0..) |token, i| {
+        try engine.model.step(token, again, null, null, null, null);
+        if (!same(rows[i * vocabulary ..][0..vocabulary], again)) return error.NondeterministicForward;
+    }
+}
+
 /// A generated file's vocabulary and encoder, the path `Engine.open` takes.
 const Tokenizer = struct {
     vocabulary: inference.vocabulary.Vocabulary,
@@ -326,7 +388,7 @@ const Tokenizer = struct {
 
 test "each tokenizer path decodes what it encoded" {
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "qwen35", "muse-glimmer", "gemma4-dense", "inkling2" }) |name| {
+    for ([_][]const u8{ "qwen35", "muse-glimmer", "gemma4-dense", "inkling2", "qwen4" }) |name| {
         const variant = tiny.find(name).?;
         const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
         defer gpa.free(bytes);

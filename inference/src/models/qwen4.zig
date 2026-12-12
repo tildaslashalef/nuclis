@@ -12,54 +12,68 @@ const gguf = @import("../formats/gguf.zig");
 const models = @import("root.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const Tensor = gguf.Tensor;
+const tiny_models = @import("build_options").tiny_models;
 
 pub const architecture = "qwen4exp";
 pub const profile = "qwen4_35b_a3b";
 
-// The pinned configuration: the only one this adapter binds.
-pub const layers = 40;
+// The pinned configuration: the only one this adapter binds. `tiny_models`
+// is the test-only build (docs/models/README.md § Tiny models): it swaps in
+// the generated file's small shape, which keeps every relation below.
+pub const layers = if (tiny_models) 8 else 40;
 pub const blocks = layers + 1;
 pub const mtp_block = layers;
-pub const hidden = 2048;
+pub const hidden = if (tiny_models) 256 else 2048;
 pub const streams = 4;
 pub const residual = streams * hidden;
-pub const hc_rank = 256;
-pub const heads = 16;
-pub const kv_heads = 2;
-pub const head_size = 256;
+pub const hc_rank = if (tiny_models) 32 else 256;
+pub const heads = if (tiny_models) 4 else 16;
+pub const kv_heads = if (tiny_models) 1 else 2;
+pub const head_size = if (tiny_models) 64 else 256;
 pub const query_width = heads * head_size;
 pub const kv_width = kv_heads * head_size;
-pub const rope_dimensions = 64;
+pub const rope_dimensions = if (tiny_models) 16 else 64;
 pub const rope_base: f32 = 1e7;
-pub const rope_sections = [3]usize{ 11, 11, 10 };
-pub const indexer_heads = 4;
-pub const indexer_head_size = 128;
-pub const top_k = 2048;
+/// The three-axis sections, in rotated pairs: they cover `rope_dimensions`.
+pub const rope_sections: [3]usize = if (tiny_models) .{ 3, 3, 2 } else .{ 11, 11, 10 };
+pub const indexer_heads = if (tiny_models) 2 else 4;
+pub const indexer_head_size = if (tiny_models) 32 else 128;
+/// The selection budget in tokens: `top_k / compress_ratio` blocks.
+pub const top_k = if (tiny_models) 16 else 2048;
 pub const compress_ratio = 4;
-pub const experts = 256;
-pub const experts_used = 8;
-pub const expert_feed_forward = 512;
-pub const shared_feed_forward = 512;
-pub const ssm_inner = 4096;
-pub const ssm_state = 128;
-pub const ssm_groups = 16;
-pub const ssm_value_heads = 32;
+pub const experts = if (tiny_models) 16 else 256;
+pub const experts_used = if (tiny_models) 4 else 8;
+pub const expert_feed_forward = if (tiny_models) 256 else 512;
+pub const shared_feed_forward = expert_feed_forward;
+pub const ssm_state = if (tiny_models) 32 else 128;
+pub const ssm_groups = if (tiny_models) 4 else 16;
+pub const ssm_value_heads = if (tiny_models) 8 else 32;
+pub const ssm_inner = ssm_value_heads * ssm_state;
 pub const ssm_conv = 4;
 /// `attn_qkv_gate` rows: q | k | v | z.
 pub const qkv_width = 2 * ssm_groups * ssm_state + ssm_inner;
 pub const qkv_gate_width = qkv_width + ssm_inner;
 pub const engram_layer = 1;
-pub const engram_width = 128;
 pub const engram_heads = cpu.engram.heads;
+/// One gathered table row per engram head; `ple_key` and `ple_value` read
+/// the heads' rows together (`engram_input`), the model width in the release.
+pub const engram_width = if (tiny_models) 32 else 128;
+pub const engram_input = engram_heads * engram_width;
 /// The engram table's rows are a multiple of this, past the heads' sum.
 pub const engram_row_alignment = 512;
-pub const vocabulary = 248320;
+pub const vocabulary = if (tiny_models) 1024 else 248320;
 pub const context_length = 1048576;
 pub const rms_epsilon: f32 = 1e-6;
-pub const eos_segment = 248044;
-pub const image_token = 248056;
+/// `<|endoftext|>`, in the tiny build the generated tokenizer's.
+pub const eos_segment = if (tiny_models) 270 else 248044;
+pub const image_token = if (tiny_models) 282 else 248056;
 
-/// Whether layer `il` (0–39) is Qwen Sparse Attention rather than DeltaNet.
+comptime {
+    std.debug.assert(rope_sections[0] + rope_sections[1] + rope_sections[2] == rope_dimensions / 2);
+    std.debug.assert(ssm_value_heads % ssm_groups == 0 and top_k % compress_ratio == 0);
+}
+
+/// Whether text layer `il` is Qwen Sparse Attention rather than DeltaNet.
 pub fn isAttention(il: usize) bool {
     return il % 4 == 3;
 }
@@ -76,8 +90,8 @@ pub fn executableEncoding(encoding_id: u32) bool {
 
 pub const Summary = models.Summary;
 const layer_kinds = [_]models.LayerKind{
-    .{ .kind = "delta_net", .count = 30 },
-    .{ .kind = "sparse_attention", .count = 10 },
+    .{ .kind = "delta_net", .count = layers - layers / 4 },
+    .{ .kind = "sparse_attention", .count = layers / 4 },
 };
 
 /// One hyper-connection read: `down` is `[residual → rank (+ streams)]`.
@@ -244,7 +258,7 @@ fn validateMetadata(doc: *const gguf.Document) Error!cpu.engram.Hash {
         .float => |value| if (@as(f32, @floatCast(value)) != setting.value) return error.UnsupportedConfiguration,
         else => return error.InvalidMetadata,
     };
-    for (try arrayOf(doc, array_keys[0], 4), [4]u64{ 11, 11, 10, 0 }) |v, expected| {
+    for (try arrayOf(doc, array_keys[0], 4), rope_sections ++ [1]usize{0}) |v, expected| {
         if (try integer(v) != expected) return error.UnsupportedConfiguration;
     }
     // Block 40, the MTP head, is sparse attention like the text layers'
@@ -396,8 +410,8 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
     for (&result.layer_slots, 0..) |*slot, il| slot.* = try binder.layer(il, isAttention(il));
     const e = engram_layer;
     result.engram = .{
-        .key = try binder.weight(e, "ple_key.weight", &.{ hidden, residual }, .matrix),
-        .value = try binder.weight(e, "ple_value.weight", &.{ hidden, hidden }, .matrix),
+        .key = try binder.weight(e, "ple_key.weight", &.{ engram_input, residual }, .matrix),
+        .value = try binder.weight(e, "ple_value.weight", &.{ engram_input, hidden }, .matrix),
         .norm_key = try binder.weight(e, "ple_norm_key.weight", &.{residual}, .f32),
         .norm_query = try binder.weight(e, "ple_norm_query.weight", &.{residual}, .f32),
         .norm_conv = try binder.weight(e, "ple_norm_conv.weight", &.{residual}, .f32),
