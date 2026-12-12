@@ -175,7 +175,7 @@ pub fn build(b: *std.Build) void {
     const experts_bench = b.addRunArtifact(inference.artifact("metal-check"));
     experts_bench.addArg("--experts-bench");
     experts_bench.addPassthruArgs();
-    b.step("bench-experts", "Bandwidth of the gathered expert kernels on the 26B-A4B shape (-Dmetal=true)").dependOn(&experts_bench.step);
+    b.step("bench-experts", "Bandwidth of the gathered expert kernels on model shapes (-Dmetal=true)").dependOn(&experts_bench.step);
     const attention_bench = b.addRunArtifact(inference.artifact("metal-check"));
     attention_bench.addArg("--attention-bench");
     attention_bench.addPassthruArgs();

@@ -482,6 +482,21 @@ const shipped = enum(u32) {
     cohere_subframes,
     cohere_bias_gelu,
     cohere_classify,
+    matvec_experts_q4_k,
+    matvec_experts_q5_k,
+    matvec_experts_q6_k,
+    matvec_experts_q4_k_8,
+    matvec_experts_q5_k_8,
+    matvec_experts_q6_k_8,
+    matmul_experts_q4_k,
+    matmul_experts_q5_k,
+    matmul_experts_q6_k,
+    matmul_experts_q4_k_64,
+    matmul_experts_q5_k_64,
+    matmul_experts_q6_k_64,
+    matmul_experts_q4_k_16,
+    matmul_experts_q5_k_16,
+    matmul_experts_q6_k_16,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

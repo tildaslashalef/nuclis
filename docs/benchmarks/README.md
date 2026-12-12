@@ -248,15 +248,21 @@ dispatch measures the clock ramp. Results are in
 small-chunk tile, [§ Small-chunk tile](record/metal-backend.md#small-chunk-tile-2026-09-19).
 
 `make bench-experts` (`metal-check --experts-bench`) measures the gathered
-expert kernels on the Gemma 4 26B-A4B shape (128 experts, 8 selected;
-gate-up 1,408 × 2,816 and down 2,816 × 704 per expert, Q4_0): GB/s of the
+expert kernels on model shapes (128 experts, 8 selected): the Gemma 4
+26B-A4B shape (gate-up 1,408 × 2,816 and down 2,816 × 704 per expert,
+Q4_0), Inkling 2's in NVFP4 and Q8_0, and a 2,048-wide model with
+512-wide experts and separate gate and up projections (gate 512 × 2,048,
+down 2,048 × 512) in Q4_K, Q5_K, and Q6_K; the Q8_0 and K-quant shapes
+run again through the generic kernels (`generic_only`), and each geometry
+prints the kernels it ran. It reports GB/s of the
 selected experts' bytes for the gathered gate-up, the gathered down, and
 the whole decode chain (gate-up, gelu rows, down, combine), beside a dense
 matvec over the same byte count — the rate a gathered kernel can at most
 reach; then the prefill tiles over a chunk of `ARGS=<chunk>` tokens (256
 by default) routed over random logits: GB/s of the bytes the tiles read
 (one expert matrix per 32-row tile), the time per chunk, and the tok/s
-that time alone would allow over 30 layers. Same methodology as
+that time alone would allow over 30 layers. `ARGS='<chunk> <encoding>'`
+(`ARGS='256 Q4_K'`) keeps one encoding's geometries. Same methodology as
 `bench-kernels` (64 dispatches per command buffer, best and mean of
 five). Results and the reading of them are in
 [metal-kernels.md § Gathered expert kernels](../engine/metal-kernels.md#gathered-expert-kernels).

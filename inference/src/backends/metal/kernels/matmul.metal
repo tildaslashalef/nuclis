@@ -892,8 +892,8 @@ template [[host_name("nu_matmul_iq1_m_f2")]] kernel void nu_matmul_frag_t<29, 2,
 // Q8_0's tile is called by name (the DFlash2 drafter), never routed by `matmul`.
 template [[host_name("nu_matmul_q8_0_f2")]] kernel void nu_matmul_frag_t<8, 2, half, float>(NU_MATMUL_ARGS);
 // Gathered expert tiles: 64×64, 64×32, and 64×16 half tiles for Q4_0, Q5_0,
-// Q5_1, Q8_0, and NVFP4, plus the generic F32 32×32 tile for every other
-// encoding or alignment.
+// Q5_1, Q8_0, NVFP4, Q4_K, Q5_K, and Q6_K, plus the generic F32 32×32 tile
+// for every other encoding or alignment.
 #define NU_MATMUL_EXPERTS_ARGS device const uchar *, device const uchar *, device float *, device const uint *, constant MatmulExpertsParams &, uint, uint, uint
 template [[host_name("nu_matmul_experts")]] kernel void nu_matmul_experts_t<NU_TILE_GENERIC, 32, 32, 64, float, float>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q4_0")]] kernel void nu_matmul_experts_t<2, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
@@ -911,4 +911,13 @@ template [[host_name("nu_matmul_experts_q5_0_16")]] kernel void nu_matmul_expert
 template [[host_name("nu_matmul_experts_q5_1_16")]] kernel void nu_matmul_experts_t<7, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_nvfp4_16")]] kernel void nu_matmul_experts_t<40, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q8_0_16")]] kernel void nu_matmul_experts_t<8, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q4_k")]] kernel void nu_matmul_experts_t<12, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_k")]] kernel void nu_matmul_experts_t<13, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q6_k")]] kernel void nu_matmul_experts_t<14, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q4_k_64")]] kernel void nu_matmul_experts_t<12, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_k_64")]] kernel void nu_matmul_experts_t<13, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q6_k_64")]] kernel void nu_matmul_experts_t<14, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q4_k_16")]] kernel void nu_matmul_experts_t<12, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q5_k_16")]] kernel void nu_matmul_experts_t<13, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
+template [[host_name("nu_matmul_experts_q6_k_16")]] kernel void nu_matmul_experts_t<14, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 

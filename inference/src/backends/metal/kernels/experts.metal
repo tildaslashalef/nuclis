@@ -172,6 +172,171 @@ kernel void nu_matvec_experts_q8_0_16(device const uchar * weights [[buffer(0)]]
     }
 }
 
+// Dedicated K-quant (Q4_K, Q5_K, Q6_K) gathered expert decode: no 14-way
+// switch, no iq4 TG array or barrier. Two lane geometries:
+// - `nu_matvec_experts_q{4,5,6}_k` (the dense bodies: 8 lanes per 256-value
+//   block, four blocks at a time, 4 rows/SG = 16 rows/TG) on rows of 4+ blocks;
+// - `_8` on rows of fewer than four blocks (columns < 1024), where the dense
+//   bodies leave lanes 8·blocks..31 idle: each 8-lane sub-group owns 4 rows
+//   and walks every block of them (16 rows/SG, 64 rows/TG), so all 32 lanes
+//   work for any block count. A lane's slice of a block and its arithmetic
+//   are the dense bodies' (`nu_matvec_k_body`, `nu_matvec_q6_k_body`).
+template <bool FIFTH_BIT>
+kernel void nu_matvec_experts_k_t(device const uchar * weights [[buffer(0)]],
+                                  device const float * input [[buffer(1)]],
+                                  device float * output [[buffer(2)]],
+                                  device const uint * indices [[buffer(3)]],
+                                  constant ExpertMatvecParams & p [[buffer(7)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint slot = group / p.row_groups, local = group % p.row_groups;
+    const uint expert = min(indices[slot], p.experts - 1u);
+    device const uchar * w = weights + ulong(expert) * ulong(p.rows) * ulong(p.stride);
+    device const float * x = input + ulong(slot / p.in_group) * p.in_stride;
+    device float * out = output + ulong(slot) * p.out_stride;
+    MatvecBlockParams shape = { p.columns, p.stride, p.rows, p.blocks };
+    float a[4];
+    nu_matvec_k_body<4, FIFTH_BIT>(w, x, shape, local, sg, lane, a, 0u, p.blocks);
+    const uint row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 4u;
+    if (row0 < p.rows) nu_store_rows<4>(a, out, row0, p.rows, lane);
+}
+kernel void nu_matvec_experts_q6_k(device const uchar * weights [[buffer(0)]],
+                                   device const float * input [[buffer(1)]],
+                                   device float * output [[buffer(2)]],
+                                   device const uint * indices [[buffer(3)]],
+                                   constant ExpertMatvecParams & p [[buffer(7)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    const uint slot = group / p.row_groups, local = group % p.row_groups;
+    const uint expert = min(indices[slot], p.experts - 1u);
+    device const uchar * w = weights + ulong(expert) * ulong(p.rows) * ulong(p.stride);
+    device const float * x = input + ulong(slot / p.in_group) * p.in_stride;
+    device float * out = output + ulong(slot) * p.out_stride;
+    MatvecBlockParams shape = { p.columns, p.stride, p.rows, p.blocks };
+    float a[4];
+    nu_matvec_q6_k_body<4>(w, x, shape, local, sg, lane, a);
+    const uint row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 4u;
+    if (row0 < p.rows) nu_store_rows<4>(a, out, row0, p.rows, lane);
+}
+// Sums the four rows' partials over the 8 lanes of a sub-group; lane 0 of
+// the sub-group writes the rows inside the matrix.
+inline void nu_store_rows_8(thread float * a, device float * out, uint row0, uint rows, uint slane) {
+    for (uint r = 0; r < 4u; ++r) {
+        a[r] += simd_shuffle_xor(a[r], 4u);
+        a[r] += simd_shuffle_xor(a[r], 2u);
+        a[r] += simd_shuffle_xor(a[r], 1u);
+    }
+    if (slane == 0u) {
+        for (uint r = 0; r < 4u; ++r) if (row0 + r < rows) out[row0 + r] = a[r];
+    }
+}
+template <bool FIFTH_BIT>
+kernel void nu_matvec_experts_k_8_t(device const uchar * weights [[buffer(0)]],
+                                    device const float * input [[buffer(1)]],
+                                    device float * output [[buffer(2)]],
+                                    device const uint * indices [[buffer(3)]],
+                                    constant ExpertMatvecParams & p [[buffer(7)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    const uint block_bytes = FIFTH_BIT ? 176 : 144;
+    const uint nibble_offset = FIFTH_BIT ? 48 : 16;
+    const uint slot = group / p.row_groups, local = group % p.row_groups;
+    const uint expert = min(indices[slot], p.experts - 1u);
+    device const uchar * w = weights + ulong(expert) * ulong(p.rows) * ulong(p.stride);
+    device const float * input_row = input + ulong(slot / p.in_group) * p.in_stride;
+    device float * out = output + ulong(slot) * p.out_stride;
+    const uint sg_row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 16u;
+    if (sg_row0 >= p.rows) return;
+    const uint slane = lane & 7u, row0 = sg_row0 + (lane >> 3) * 4u;
+    const uint pair = slane >> 1, half_index = slane & 1u;
+    device const uchar * rows_ptr[4];
+    for (uint r = 0; r < 4u; ++r) rows_ptr[r] = w + ulong(min(row0 + r, p.rows - 1u)) * p.stride;
+    float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint kb = 0; kb < p.blocks; ++kb) {
+        device const float * x = input_row + kb * 256u + pair * 64u + half_index * 16u;
+        NuInputs16 xa = nu_inputs16(x), xb = nu_inputs16(x + 32);
+        const uint slice = kb * block_bytes + nibble_offset + pair * 32u + half_index * 16u;
+        const uint plane = kb * block_bytes + 16u + half_index * 16u;
+        for (uint r = 0; r < 4u; ++r) {
+            device const uchar * row = rows_ptr[r];
+            uint dd = *(device const uint *)(row + kb * block_bytes);
+            packed_uint3 s = *(device const packed_uint3 *)(row + kb * block_bytes + 4);
+            uint4 v = *(device const uint4 *)(row + slice);
+            float sqa = 0.0f, sqb = 0.0f;
+            if (FIFTH_BIT) {
+                uint4 h = *(device const uint4 *)(row + plane);
+                uint bit_a = 2 * pair, bit_b = bit_a + 1;
+                nu_magic_fives(v.x, h.x, bit_a, bit_b, xa.v[0], xb.v[0], sqa, sqb);
+                nu_magic_fives(v.y, h.y, bit_a, bit_b, xa.v[1], xb.v[1], sqa, sqb);
+                nu_magic_fives(v.z, h.z, bit_a, bit_b, xa.v[2], xb.v[2], sqa, sqb);
+                nu_magic_fives(v.w, h.w, bit_a, bit_b, xa.v[3], xb.v[3], sqa, sqb);
+            } else {
+                nu_magic_nibbles(v.x, xa.v[0], xb.v[0], sqa, sqb);
+                nu_magic_nibbles(v.y, xa.v[1], xb.v[1], sqa, sqb);
+                nu_magic_nibbles(v.z, xa.v[2], xb.v[2], sqa, sqb);
+                nu_magic_nibbles(v.w, xa.v[3], xb.v[3], sqa, sqb);
+            }
+            sqb *= 0.0625f;
+            float d = nu_half_low(dd), dmin = nu_half_high(dd);
+            float sa, ma, sb, mb;
+            nu_k_scales_pair(s, pair, sa, ma, sb, mb);
+            a[r] += ((d * sa) * sqa - (dmin * ma) * xa.sum) + ((d * sb) * sqb - (dmin * mb) * xb.sum);
+        }
+    }
+    nu_store_rows_8(a, out, row0, p.rows, slane);
+}
+kernel void nu_matvec_experts_q6_k_8(device const uchar * weights [[buffer(0)]],
+                                     device const float * input [[buffer(1)]],
+                                     device float * output [[buffer(2)]],
+                                     device const uint * indices [[buffer(3)]],
+                                     constant ExpertMatvecParams & p [[buffer(7)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint slot = group / p.row_groups, local = group % p.row_groups;
+    const uint expert = min(indices[slot], p.experts - 1u);
+    device const uchar * w = weights + ulong(expert) * ulong(p.rows) * ulong(p.stride);
+    device const float * input_row = input + ulong(slot / p.in_group) * p.in_stride;
+    device float * out = output + ulong(slot) * p.out_stride;
+    const uint sg_row0 = (local * NU_MATVEC_SIMDGROUPS + sg) * 16u;
+    if (sg_row0 >= p.rows) return;
+    const uint slane = lane & 7u, row0 = sg_row0 + (lane >> 3) * 4u;
+    const uint h = slane >> 2, c8 = slane & 3u, scale_byte = c8 >> 1;
+    device const uchar * rows_ptr[4];
+    for (uint r = 0; r < 4u; ++r) rows_ptr[r] = w + ulong(min(row0 + r, p.rows - 1u)) * p.stride;
+    float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint kb = 0; kb < p.blocks; ++kb) {
+        device const float4 * x = (device const float4 *)(input_row + kb * 256u + h * 128u + c8 * 8u);
+        float4 x0a = x[0], x0b = x[1], x1a = x[8], x1b = x[9], x2a = x[16], x2b = x[17], x3a = x[24], x3b = x[25];
+        float sx0 = nu_sum4(x0a + x0b), sx1 = nu_sum4(x1a + x1b), sx2 = nu_sum4(x2a + x2b), sx3 = nu_sum4(x3a + x3b);
+        const uint base = kb * 210u;
+        for (uint r = 0; r < 4u; ++r) {
+            device const uchar * b = rows_ptr[r] + base;
+            packed_ushort4 l0 = *(device const packed_ushort4 *)(b + h * 64 + c8 * 8);
+            packed_ushort4 l1 = *(device const packed_ushort4 *)(b + h * 64 + 32 + c8 * 8);
+            packed_ushort4 hb = *(device const packed_ushort4 *)(b + 128 + h * 32 + c8 * 8);
+            packed_ushort4 sc = *(device const packed_ushort4 *)(b + 192 + h * 8);
+            float d = float(as_type<half>(*(device const ushort *)(b + 208)));
+            uint l0a = nu_word(l0, 0), l0b = nu_word(l0, 1), l1a = nu_word(l1, 0), l1b = nu_word(l1, 1), hba = nu_word(hb, 0), hbb = nu_word(hb, 1);
+            float s0 = nu_dot(nu_low_sixes(l0b, hbb, 0), x0b, nu_dot(nu_low_sixes(l0a, hba, 0), x0a, 0.0f));
+            float s1 = nu_dot(nu_low_sixes(l1b, hbb, 2), x1b, nu_dot(nu_low_sixes(l1a, hba, 2), x1a, 0.0f));
+            float s2 = nu_dot(nu_high_sixes(l0b, hbb, 4), x2b, nu_dot(nu_high_sixes(l0a, hba, 4), x2a, 0.0f));
+            float s3 = nu_dot(nu_high_sixes(l1b, hbb, 6), x3b, nu_dot(nu_high_sixes(l1a, hba, 6), x3a, 0.0f));
+            float c0 = nu_signed_byte(uint(sc.x), scale_byte), c1 = nu_signed_byte(uint(sc.y), scale_byte);
+            float c2 = nu_signed_byte(uint(sc.z), scale_byte), c3 = nu_signed_byte(uint(sc.w), scale_byte);
+            a[r] += (d * c0) * fma(-32.0f, sx0, s0) + (d * c1) * fma(-32.0f, sx1, s1) + (d * c2) * fma(-32.0f, sx2, s2) + (d * c3) * fma(-32.0f, sx3, s3);
+        }
+    }
+    nu_store_rows_8(a, out, row0, p.rows, slane);
+}
+template [[host_name("nu_matvec_experts_q4_k")]] kernel void nu_matvec_experts_k_t<false>(device const uchar *, device const float *, device float *, device const uint *, constant ExpertMatvecParams &, uint, uint, uint);
+template [[host_name("nu_matvec_experts_q5_k")]] kernel void nu_matvec_experts_k_t<true>(device const uchar *, device const float *, device float *, device const uint *, constant ExpertMatvecParams &, uint, uint, uint);
+template [[host_name("nu_matvec_experts_q4_k_8")]] kernel void nu_matvec_experts_k_8_t<false>(device const uchar *, device const float *, device float *, device const uint *, constant ExpertMatvecParams &, uint, uint, uint);
+template [[host_name("nu_matvec_experts_q5_k_8")]] kernel void nu_matvec_experts_k_8_t<true>(device const uchar *, device const float *, device float *, device const uint *, constant ExpertMatvecParams &, uint, uint, uint);
+
 
 // Fused gate_up + optional per-expert scale + SITU activation for NVFP4 and
 // Q8_0 gathered experts: `ff = rows / 2`. Each SIMD group computes 2 (gate, up)

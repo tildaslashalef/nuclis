@@ -2389,3 +2389,15 @@ M4 Pro 48 GB, `ReleaseSafe`, Metal, working tree on `fc3a590`.
   0.0 ms). Every pipeline reports `MAX THREADS = 1024` under
   `nuclis bench --kernel-stats`. End-to-end Inkling 2 numbers are in
   [inkling2.md § Decode attention, distinct-expert verify, and DSpark chain](inkling2.md#decode-attention-distinct-expert-verify-and-dspark-chain-2026-11-28).
+
+## K-quant gathered expert kernels (2026-12-12)
+
+Q4_K, Q5_K, and Q6_K experts on their own decode matvecs (`nu_matvec_experts_q*_k`, and `_8` below 1,024 columns) and half prefill tiles (`nu_matmul_experts_q*_k` over the 64/32/16 buckets), against the generic kernels they replace. M4 Pro (48 GB), Zig 0.17.1, ReleaseSafe, `af3c3f8`, idle machine; `make bench-experts ARGS='256 <encoding>'`: 256 experts, 8 selected, Qwen4's shapes (gate 512 × 2,048, down 2,048 × 512), a 256-token prefill chunk; GB/s of the selected experts' bytes, best of five rounds (mean in brackets where it differs by more than 2%: the first gate round still warms up).
+
+| Encoding | Decode gate | Decode down | Decode chain | Generic chain | Prefill chain | Generic prefill chain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_K | 124.8 (102.1) | 158.8 | 159.0 | 78.3 | 53.1 (4,263 µs/chunk) | 29.4 (7,692 µs) |
+| Q5_K | 160.4 (132.9) | 169.1 | 174.4 | 78.0 | 63.6 (4,353 µs) | 33.8 (8,183 µs) |
+| Q6_K | 211.8 (177.2) | 221.0 | 187.9 | 71.7 | 67.4 (4,900 µs) | 33.9 (9,737 µs) |
+
+The decode chain (gate, up, GELU, down, combine) runs 2.0×, 2.2×, and 2.6× the generic kernels, at or above the dense matvec on the same bytes (Q4_K dense 4,096 × 2,048: 163.3 GB/s); the prefill chain 1.8×, 1.9×, and 2.0×.

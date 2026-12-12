@@ -23,6 +23,7 @@ Thread counts are the numbers `Backend` passes to `dispatch`.
 | `nu_matvec_*` (specialized) | 128 | 16 output rows | 4 rows; 8 lanes per 256-value block | `simd_sum` | none (IQ4_XS: 64 B table) |
 | `nu_matvec_segments` plain / pair | 128 | 16 rows of one segment / 8 gate+up pairs | 4 rows | `simd_sum`; pairs share 16 floats | 64 B (pair mode) |
 | `nu_matvec_experts` | 128 | 16 rows of one slot's expert (the segment bodies) | 4 rows | `simd_sum` | none |
+| `nu_matvec_experts_q{4,5,6}_k_8` | 128 | 64 rows of one slot's expert | 16 rows: each 8-lane sub-group owns 4 and walks every 256-value block | `simd_shuffle_xor` across 8 lanes per row | none |
 | `nu_route` | 256 | one row of ≤ 256 router logits | 32 logits; k rounds of "best untaken" | `simd_max`, `simd_sum`, `simd_shuffle_down`, 8-way threadgroup pick | 8 + 8 + 64 entries |
 | `nu_matmul_*` (specialized) | 128 | 64-row × 64-token output tile (32×32 for chunks of ≤ 32 tokens) | a 32×32 quarter as 4×4 `simdgroup_float8x8` (2×2 in the small tile) | matrix loads and MACs | 8 KB half weight tile + 8 KB half activation tile (small tile: 4 KB, activations from device), `threadgroup_barrier` |
 | `nu_matmul_*_8` | 128 | 16-row × 8-token output tile (two token tiles for 9..16) | 16 rows × 8 tokens over one K slice: two 8×8 accumulators sharing one B load, four groups split K | matrix loads and MACs | 8 KB half tile (16 rows × 64 k per group), `simdgroup_barrier` only |
@@ -287,12 +288,14 @@ per layer:
   `Backend.routeBiased` is Inkling 2's sigmoid router
   (`cpu.experts.routeBiased`) in the same group.
 - `Backend.matvecExperts`: threadgroup `g` serves slot `g / row_groups` and
-  16-row block `g % row_groups` of that slot's expert; dedicated NVFP4/Q8_0
-  decode kernels (`_8` / `_16` for `columns < 2048`, `_situ` fused gate-up)
-  avoid segment-dispatch overhead, and verify batches read each distinct
-  active expert once per 32-row tile via `nu_matvec_experts_distinct_*`
-  (`C = 1..4` chunking, single-`x`-load `C == 1` fast path). Expert indices
-  are clamped to the tensor, so a corrupt routing buffer cannot read past it.
+  row block `g % row_groups` of its expert. `expertMatvecKernel` picks a
+  dedicated kernel (no segment switch, no IQ4 table barrier): NVFP4 and
+  Q8_0 (`_8` / `_16` below 2,048 columns, `_situ` fused gate-up); Q4_K,
+  Q5_K, Q6_K on the dense bodies, or `_8` below four blocks (1,024
+  columns), where those would idle lanes `8·blocks..31`. Verify batches
+  read each distinct NVFP4 or Q8_0 expert once per 32-row tile
+  (`nu_matvec_experts_distinct_*`, `C = 1..4` chunks). Expert indices are
+  clamped to the tensor, so a corrupt routing buffer cannot read past it.
 - `Backend.geluMulRows`: `gelu(gate[r][i]) · up[r][i]` over strided rows;
   `Backend.situMulRows` is Inkling 2's SITU in the same layout, each row's expert factor first.
 - `Backend.combineExperts`: `out[row][c] = Σ_s w[row][s] · scale[e_s] ·
@@ -302,12 +305,13 @@ Prefill reads each expert's weights once per 64/32/16-row bucket.
 `Backend.expertLists` turns the chunk's routing into a row list grouped by
 expert and 3-bucket tile lists (parallel 8-SG prefix sum); `expertTileBound`
 sizes the grid before counts exist. `Backend.matmulExperts` uses `TK = 32`
-padded half tiles (`_64`, `_32`, `_16` for Q4_0, Q5_0, Q5_1, Q8_0, NVFP4;
-generic F32 for others) with optional expert-order F16 `hidden` between
+padded half tiles (`_64`, `_32`, `_16` for Q4_0, Q5_0, Q5_1, Q8_0, NVFP4,
+Q4_K, Q5_K, Q6_K, each decoding a segment with the batched tiles'
+`nu_tile_*`; generic F32 for others or a misaligned tensor) with optional expert-order F16 `hidden` between
 `gate_up` and `down`. The chain per layer is `route` → `expertLists` →
 `matmulExperts` → `geluMulRows`/`situMulRows` → `matmulExperts` →
 `combineExperts`. Qwen3.5-MoE adds `Backend.sharedExpertAdd`. Measurements:
-[record](../benchmarks/record/metal-backend.md#gathered-expert-kernels-2026-09-18).
+[record](../benchmarks/record/metal-backend.md#gathered-expert-kernels-2026-09-18); K-quants: [record](../benchmarks/record/metal-backend.md#k-quant-gathered-expert-kernels-2026-12-12).
 
 ## Row-wise kernels and epilogues
 

@@ -374,6 +374,7 @@ pub const Backend = struct {
     pub const ExpertMatvecParams = experts_ops.ExpertMatvecParams;
     pub const matvecExperts = experts_ops.matvecExperts;
     pub const matvecExpertsGrouped = experts_ops.matvecExpertsGrouped;
+    pub const expertMatvecKernel = experts_ops.expertMatvecKernel;
     pub const ExpertSituParams = experts_ops.ExpertSituParams;
     pub const matvecExpertsSitu = experts_ops.matvecExpertsSitu;
     pub const ExpertDistinctParams = experts_ops.ExpertDistinctParams;

@@ -56,13 +56,8 @@ pub fn matvecExpertsGrouped(self: *Backend, weights: Buffer, tensor: cpu.ExpertM
     if (weights.len < tensor.bytes.len or indices.len < slots * 4 or indices.offset % 4 != 0) return error.InvalidShape;
     if (input.len < ((slots - 1) / in_group * in_stride + tensor.columns) * 4 or output.len < ((slots - 1) * out_stride + tensor.rows) * 4 or output.offset % 4 != 0) return error.InvalidShape;
     const specialized = !self.generic_only and specializedMatvec(tensor.encoding, weights.offset, stride, input.offset) != null;
-    const kernel: Kernel = if (specialized) switch (tensor.encoding) {
-        40 => if (tensor.columns < 2048) .matvec_experts_nvfp4_8 else .matvec_experts_nvfp4,
-        8 => if (tensor.columns < 2048) .matvec_experts_q8_0_16 else .matvec_experts_q8_0,
-        else => .matvec_experts,
-    } else .matvec_experts;
-    const rows_per_group: usize = if (kernel == .matvec_experts_nvfp4_8 or kernel == .matvec_experts_q8_0_16) 32 else 16;
-    const row_groups = @divCeil(tensor.rows, rows_per_group);
+    const kernel = if (specialized) expertMatvecKernel(tensor.encoding, tensor.columns) else Kernel.matvec_experts;
+    const row_groups = @divCeil(tensor.rows, expertMatvecRows(kernel));
     const p: ExpertMatvecParams = .{
         .columns = @intCast(tensor.columns),
         .stride = std.math.cast(u32, stride) orelse return error.InvalidShape,
@@ -80,6 +75,30 @@ pub fn matvecExpertsGrouped(self: *Backend, weights: Buffer, tensor: cpu.ExpertM
     // the row label saturates rather than refusing work it only describes.
     const shape: Shape = .{ .encoding = tensor.encoding, .rows = std.math.lossyCast(u32, tensor.rows * slots), .columns = @intCast(tensor.columns), .bytes = @as(u64, per_expert) * slots };
     try self.dispatch(kernel, &.{ weights, input, output, indices }, p, @intCast(slots * row_groups), 32 * simdgroups_per_matvec_group, shape);
+}
+
+/// The gathered-matvec kernel for an `encoding` whose specialized body
+/// applies: a dedicated kernel where one exists, the narrow geometry on
+/// rows where the wide one would idle lanes (NVFP4 and Q8_0 below 2,048
+/// columns; the K-quants below four 256-value blocks), else the segment
+/// switch of `nu_matvec_experts`.
+pub fn expertMatvecKernel(encoding: u32, columns: usize) Kernel {
+    return switch (encoding) {
+        40 => if (columns < 2048) .matvec_experts_nvfp4_8 else .matvec_experts_nvfp4,
+        8 => if (columns < 2048) .matvec_experts_q8_0_16 else .matvec_experts_q8_0,
+        12 => if (columns < 1024) .matvec_experts_q4_k_8 else .matvec_experts_q4_k,
+        13 => if (columns < 1024) .matvec_experts_q5_k_8 else .matvec_experts_q5_k,
+        14 => if (columns < 1024) .matvec_experts_q6_k_8 else .matvec_experts_q6_k,
+        else => .matvec_experts,
+    };
+}
+/// Output rows one 128-thread group of `kernel` covers.
+fn expertMatvecRows(kernel: Kernel) usize {
+    return switch (kernel) {
+        .matvec_experts_nvfp4_8, .matvec_experts_q8_0_16 => 32,
+        .matvec_experts_q4_k_8, .matvec_experts_q5_k_8, .matvec_experts_q6_k_8 => 64,
+        else => 16,
+    };
 }
 
 pub const ExpertSituParams = extern struct { columns: u32, stride: u32, ff: u32, experts: u32, slots: u32, in_stride: u32, out_stride: u32, row_groups: u32, in_group: u32, flags: u32, beta: f32, linear_beta: f32 };
@@ -392,11 +411,22 @@ pub fn matmulExpertsSpecialized(self: *const Backend, weights: Buffer, tensor: c
     if (self.generic_only) return false;
     const per_expert = tensor.expertBytes() catch return false;
     const stride = per_expert / tensor.rows;
-    const has_tile = switch (tensor.encoding) {
-        2, 6, 7, 8, 40 => true,
-        else => false,
+    return expertHalfTiles(tensor.encoding) != null and blockAligned(tensor.encoding, weights.offset, stride);
+}
+/// The 64-, 32-, and 16-row-bucket half tiles of `matmulExpertsMode`.
+const ExpertTiles = struct { k64: Kernel, k32: Kernel, k16: Kernel };
+fn expertHalfTiles(encoding: u32) ?ExpertTiles {
+    return switch (encoding) {
+        2 => .{ .k64 = .matmul_experts_q4_0_64, .k32 = .matmul_experts_q4_0, .k16 = .matmul_experts_q4_0_16 },
+        6 => .{ .k64 = .matmul_experts_q5_0_64, .k32 = .matmul_experts_q5_0, .k16 = .matmul_experts_q5_0_16 },
+        7 => .{ .k64 = .matmul_experts_q5_1_64, .k32 = .matmul_experts_q5_1, .k16 = .matmul_experts_q5_1_16 },
+        8 => .{ .k64 = .matmul_experts_q8_0_64, .k32 = .matmul_experts_q8_0, .k16 = .matmul_experts_q8_0_16 },
+        12 => .{ .k64 = .matmul_experts_q4_k_64, .k32 = .matmul_experts_q4_k, .k16 = .matmul_experts_q4_k_16 },
+        13 => .{ .k64 = .matmul_experts_q5_k_64, .k32 = .matmul_experts_q5_k, .k16 = .matmul_experts_q5_k_16 },
+        14 => .{ .k64 = .matmul_experts_q6_k_64, .k32 = .matmul_experts_q6_k, .k16 = .matmul_experts_q6_k_16 },
+        40 => .{ .k64 = .matmul_experts_nvfp4_64, .k32 = .matmul_experts_nvfp4, .k16 = .matmul_experts_nvfp4_16 },
+        else => null,
     };
-    return has_tile and blockAligned(tensor.encoding, weights.offset, stride);
 }
 /// Gathered projection over the row lists: for each slot row `s` of the
 /// chunk (`rows · k` of them, expert `e_s` per the lists),
@@ -420,15 +450,7 @@ pub fn matmulExpertsMode(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatr
     if (weights.len < tensor.bytes.len or lists.len < layout.words * 4 or lists.offset % 4 != 0) return error.InvalidShape;
     if (input.len < ((input_rows - 1) * in_stride + tensor.columns) * in_elem or input.offset % in_align != 0 or in_stride % 4 != 0) return error.InvalidShape;
     if (output.len < ((n - 1) * out_stride + tensor.rows) * 4 or output.offset % 4 != 0) return error.InvalidShape;
-    const Triple = struct { k64: Kernel, k32: Kernel, k16: Kernel };
-    const half_tiles: ?Triple = switch (tensor.encoding) {
-        2 => .{ .k64 = .matmul_experts_q4_0_64, .k32 = .matmul_experts_q4_0, .k16 = .matmul_experts_q4_0_16 },
-        6 => .{ .k64 = .matmul_experts_q5_0_64, .k32 = .matmul_experts_q5_0, .k16 = .matmul_experts_q5_0_16 },
-        7 => .{ .k64 = .matmul_experts_q5_1_64, .k32 = .matmul_experts_q5_1, .k16 = .matmul_experts_q5_1_16 },
-        8 => .{ .k64 = .matmul_experts_q8_0_64, .k32 = .matmul_experts_q8_0, .k16 = .matmul_experts_q8_0_16 },
-        40 => .{ .k64 = .matmul_experts_nvfp4_64, .k32 = .matmul_experts_nvfp4, .k16 = .matmul_experts_nvfp4_16 },
-        else => null,
-    };
+    const half_tiles = expertHalfTiles(tensor.encoding);
     const specialized = !self.generic_only and half_tiles != null and blockAligned(tensor.encoding, weights.offset, stride);
     if (!specialized and (mode.contiguous_out or mode.half_contiguous_in)) return error.InvalidShape;
     const out_vec4: u32 = if (output.offset % 16 == 0 and out_stride % 4 == 0) 4 else 0;

@@ -2834,19 +2834,214 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
     }
 }
 
-/// `--experts-bench [CHUNK]`: achieved bandwidth of the gathered expert
-/// kernels on the 26B-A4B shape (128 experts, 8 selected; gate-up 1,408 ×
-/// 2,816 and down 2,816 × 704 per expert, Q4_0): GB/s of the **selected**
-/// experts' bytes per dispatch, 64 dispatches per command buffer, best and
-/// mean of five, beside a dense matvec over the same byte count (the rate a
-/// gathered kernel could at most reach); then the prefill tiles over a
-/// chunk of CHUNK tokens (256 by default), the bytes counted once per tile.
-fn expertsBench(alloc: std.mem.Allocator, chunk: usize) !void {
+/// The K-quant (Q4_K, Q5_K, Q6_K) gathered expert kernels on 16 experts of
+/// random blocks with tamed scales: the decode matvec on 1,024 × 2,048 and
+/// 512 × 2,048 (the wide geometry), 2,048 × 512 and 100 × 768 (the narrow
+/// one; a partial row group, three blocks) over 1, 2, and 9 tokens of k 4,
+/// and the prefill tiles on 2,048 × 512 and 512 × 2,048
+/// over a 96-token chunk routed so every bucket (64, 32, 16) holds tiles,
+/// each against the F64 CPU matvec of the selected expert and against the
+/// generic kernels (`generic_only`); the tile's expert-order modes bit for
+/// bit against the scattered tile. Every written output is checked finite.
+fn checkKQuantExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
+    const experts: usize = 16;
+    const k: usize = 4;
+    const chunk: usize = 96;
+    const n = chunk * k;
+    const max_columns: usize = 2048;
+    // Slot 0: expert 0 on 49 tokens (one 64-row tile, 49 valid), expert 1 on 47
+    // (a 32-row and a 16-row tile); slot 1: expert 2 on all 96 (64 + 32);
+    // slot 2: expert 3 on 17 (a 32-row tile), 4 on 16 (a 16-row tile), 5 on
+    // 63; slot 3: experts 6..14 at random (16-row tiles), expert 15 never.
+    var prng = std.Random.DefaultPrng.init(0x4b4b);
+    const random = prng.random();
+    const indices = try b.create(n * 4);
+    const idx = @as([*]u32, @ptrCast(@alignCast(indices.host)))[0..n];
+    for (0..chunk) |t| {
+        idx[t * k + 0] = if (t < 49) 0 else 1;
+        idx[t * k + 1] = 2;
+        idx[t * k + 2] = if (t < 17) 3 else if (t < 33) 4 else 5;
+        idx[t * k + 3] = 6 + random.uintLessThan(u32, 9);
+    }
+    const x = try b.create(n * max_columns * 4);
+    for (x.floats()) |*v| v.* = random.float(f32) * 2 - 1;
+    const x_half = try b.create(n * max_columns * 2);
+    const out = try b.create(n * max_columns * 4);
+    const generic_out = try b.create(n * max_columns * 4);
+    const mode_out = try b.create(n * max_columns * 4);
+    const layout = Backend.expertListsLayout(n, experts);
+    const lists = try b.create(layout.words * 4);
+    try b.begin();
+    try b.expertLists(indices, chunk, k, experts, lists);
+    try b.commit();
+    const words = @as([*]const u32, @ptrCast(@alignCast(lists.host)))[0..layout.words];
+    for (0..3) |bucket| if (words[layout.counts_at + bucket] == 0) return error.BucketNotExercised;
+    const row_list = words[layout.rows_at..][0..n];
+    const expected = try alloc.alloc(f32, max_columns);
+    defer alloc.free(expected);
+    const decoded = try alloc.alloc(f32, max_columns);
+    defer alloc.free(decoded);
+    const mass = try alloc.alloc(f64, max_columns);
+    defer alloc.free(mass);
+    const decode_expected = try alloc.alloc(f32, 9 * k * max_columns);
+    defer alloc.free(decode_expected);
+    const decode_mass = try alloc.alloc(f64, 9 * k * max_columns);
+    defer alloc.free(decode_mass);
+    // 0 matvec, 1 generic matvec, 2 half tile, 3 generic tile, 4 half tile vs generic tile.
+    var worst: [5]check_stats.Worst = @splat(.{});
+    for ([_]u32{ 12, 13, 14 }) |encoding| {
+        const layout_e = inference.encoding.layout(encoding) orelse return error.UnknownEncoding;
+        for ([_][2]usize{ .{ 1024, 2048 }, .{ 2048, 512 }, .{ 512, 2048 }, .{ 100, 768 } }) |shape| {
+            const rows = shape[0];
+            const columns = shape[1];
+            const region = try alloc.alloc(u8, experts * rows * (columns / layout_e.elements_per_block) * layout_e.bytes_per_block);
+            defer alloc.free(region);
+            random.bytes(region);
+            tameScales(region, encoding);
+            const tensor: inference.cpu.ExpertMatrix = .{ .encoding = encoding, .experts = experts, .rows = rows, .columns = columns, .bytes = region };
+            const weights = try uploadBytes(b, region);
+            const stride = region.len / (experts * rows);
+            if (Backend.specializedMatvec(encoding, 0, stride, 0) == null or !b.matmulExpertsSpecialized(weights, tensor)) return error.SpecializedPathNotSelected;
+            const narrow: inference.metal.Kernel = switch (encoding) {
+                12 => .matvec_experts_q4_k_8,
+                13 => .matvec_experts_q5_k_8,
+                else => .matvec_experts_q6_k_8,
+            };
+            if ((Backend.expertMatvecKernel(encoding, columns) == narrow) != (columns < 1024)) return error.SpecializedPathNotSelected;
+            // Gate-like shapes share a token's row across its k slots; down reads one per slot.
+            const in_group: usize = if (columns == 512) 1 else k;
+            // The CPU product and Σ|w·x| of slot `s`'s expert at input row `s / in_group`.
+            const Reference = struct {
+                fn of(io_: std.Io, t: inference.cpu.ExpertMatrix, expert: u32, row: []const f32, want: []f32, scratch: []f32, sums: []f64) !void {
+                    const matrix = try t.expert(expert);
+                    try inference.cpu.matvec(io_, matrix, row, want[0..t.rows], scratch[0..t.columns]);
+                    const row_bytes = matrix.bytes.len / t.rows;
+                    for (0..t.rows) |r| {
+                        try inference.quant.row(t.encoding, matrix.bytes[r * row_bytes ..][0..row_bytes], scratch[0..t.columns]);
+                        var m: f64 = 0;
+                        for (scratch[0..t.columns], row) |w, v| m += @abs(@as(f64, w) * v);
+                        sums[r] = m;
+                    }
+                }
+            };
+            // Decode: 1, 2, and 9 tokens, both kernels, against the CPU (the
+            // smaller batches' slots are the first of the 9-token one's).
+            const decode_slots = 9 * k;
+            for (0..decode_slots) |s| try Reference.of(io, tensor, idx[s], x.floats()[s / in_group * columns ..][0..columns], decode_expected[s * max_columns ..][0..max_columns], decoded, decode_mass[s * max_columns ..][0..max_columns]);
+            for ([_]usize{ 1, 2, 9 }) |tokens| {
+                const slots = tokens * k;
+                for ([_]bool{ false, true }) |generic| {
+                    b.generic_only = generic;
+                    defer b.generic_only = false;
+                    for (out.floats()[0 .. slots * rows]) |*v| v.* = std.math.nan(f32);
+                    try b.begin();
+                    try b.matvecExpertsGrouped(weights, tensor, indices, slots, x, columns, in_group, out, rows);
+                    try b.commit();
+                    for (0..slots) |s| for (0..rows) |r| {
+                        const got = out.floats()[s * rows + r];
+                        const want = decode_expected[s * max_columns + r];
+                        const m = decode_mass[s * max_columns + r];
+                        worst[@intFromBool(generic)].observe(@abs(@as(f64, got) - want) / m);
+                        expectClose(if (generic) "K-quant gathered matvec (generic)" else "K-quant gathered matvec", got, want, @floatCast(m * 4e-6 + 1e-6)) catch |err| {
+                            std.debug.print("  encoding {d}, {d}x{d}, tokens {d}, slot {d}, row {d}\n", .{ encoding, rows, columns, tokens, s, r });
+                            return err;
+                        };
+                    };
+                }
+            }
+            if (rows == 1024 or rows == 100) continue;
+            // Prefill: the half tiles and the generic tile over the chunk.
+            for (out.floats()[0 .. n * rows], generic_out.floats()[0 .. n * rows]) |*v, *g| {
+                v.* = std.math.nan(f32);
+                g.* = std.math.nan(f32);
+            }
+            try b.begin();
+            try b.matmulExperts(weights, tensor, lists, chunk, k, x, columns, in_group, out, rows);
+            try b.commit();
+            b.generic_only = true;
+            try b.begin();
+            try b.matmulExperts(weights, tensor, lists, chunk, k, x, columns, in_group, generic_out, rows);
+            try b.commit();
+            b.generic_only = false;
+            for (out.floats()[0 .. n * rows], generic_out.floats()[0 .. n * rows]) |v, g| if (!std.math.isFinite(v) or !std.math.isFinite(g)) return error.NonFiniteOutput;
+            // Every seventh slot row (coprime to k: every slot position, and
+            // rows of every bucket's tiles).
+            var s: usize = 0;
+            while (s < n) : (s += 7) {
+                const row = x.floats()[s / in_group * columns ..][0..columns];
+                try Reference.of(io, tensor, idx[s], row, expected, decoded, mass);
+                for (0..rows) |r| {
+                    const got = out.floats()[s * rows + r];
+                    const gen = generic_out.floats()[s * rows + r];
+                    worst[2].observe(@abs(@as(f64, got) - expected[r]) / mass[r]);
+                    worst[3].observe(@abs(@as(f64, gen) - expected[r]) / mass[r]);
+                    worst[4].observe(@abs(@as(f64, got) - gen) / mass[r]);
+                    expectClose("K-quant expert tile (generic F32)", gen, expected[r], @floatCast(mass[r] * 4e-6 + 1e-6)) catch |err| {
+                        std.debug.print("  encoding {d}, {d}x{d}, slot {d}, row {d}\n", .{ encoding, rows, columns, s, r });
+                        return err;
+                    };
+                    expectClose("K-quant expert half tile", got, expected[r], @floatCast(mass[r] * 2e-4 + 1e-6)) catch |err| {
+                        std.debug.print("  encoding {d}, {d}x{d}, slot {d}, row {d}\n", .{ encoding, rows, columns, s, r });
+                        return err;
+                    };
+                    expectClose("K-quant expert half tile vs generic F32 tile", got, gen, @floatCast(mass[r] * 2e-4 + 1e-6)) catch |err| {
+                        std.debug.print("  encoding {d}, {d}x{d}, slot {d}, row {d}\n", .{ encoding, rows, columns, s, r });
+                        return err;
+                    };
+                }
+            }
+            // The expert-order modes: output at list position j instead of
+            // `row_list[j]`, and/or F16 input rows in list order; the same
+            // products, so bit-identical to the scattered tile.
+            const h = @as([*]f16, @ptrCast(@alignCast(x_half.host)))[0 .. n * columns];
+            for (0..n) |j| for (0..columns) |c| {
+                h[j * columns + c] = @floatCast(x.floats()[row_list[j] / in_group * columns + c]);
+            };
+            for ([_]Backend.ExpertMatmulMode{ .{ .contiguous_out = true }, .{ .half_contiguous_in = true }, .{ .contiguous_out = true, .half_contiguous_in = true } }) |mode| {
+                for (mode_out.floats()[0 .. n * rows]) |*v| v.* = std.math.nan(f32);
+                try b.begin();
+                try b.matmulExpertsMode(weights, tensor, lists, chunk, k, if (mode.half_contiguous_in) x_half else x, columns, in_group, mode_out, rows, mode);
+                try b.commit();
+                for (0..n) |j| {
+                    const dst = if (mode.contiguous_out) j else row_list[j];
+                    const got = mode_out.floats()[dst * rows ..][0..rows];
+                    const want = out.floats()[row_list[j] * rows ..][0..rows];
+                    for (got, want) |g, w| if (@as(u32, @bitCast(g)) != @as(u32, @bitCast(w))) {
+                        std.debug.print("K-quant expert tile mode (contiguous_out {}, half_contiguous_in {}): encoding {d}, {d}x{d}, position {d}: {d} vs {d}\n", .{ mode.contiguous_out, mode.half_contiguous_in, encoding, rows, columns, j, g, w });
+                        return error.MetalMismatch;
+                    };
+                }
+            }
+        }
+    }
+    std.debug.print("K-quant gathered experts (Q4_K, Q5_K, Q6_K; 16 experts, k 4; 1024x2048, 2048x512, 512x2048, 100x768), worst |difference| / sum|w*x|: matvec {e:.2}, generic matvec {e:.2} (bound 4e-6); 96-token chunk over the 64/32/16 buckets: half tile {e:.2} (bound 2e-4), generic tile {e:.2} (bound 4e-6), half vs generic {e:.2} (bound 2e-4); expert-order modes bit-identical\n", .{ worst[0].shown(), worst[1].shown(), worst[2].shown(), worst[3].shown(), worst[4].shown() });
+}
+
+/// `--experts-bench [CHUNK] [ENCODING]`: achieved bandwidth of the gathered
+/// expert kernels on model shapes (128 experts, 8 selected; the 26B-A4B
+/// shape is gate-up 1,408 × 2,816 and down 2,816 × 704 per expert, Q4_0):
+/// GB/s of the **selected** experts' bytes per dispatch, 64 dispatches per
+/// command buffer, best and mean of five, beside a dense matvec over the
+/// same byte count (the rate a gathered kernel could at most reach); then
+/// the prefill tiles over a chunk of CHUNK tokens (256 by default), the
+/// bytes counted once per tile. ENCODING (a name, `Q4_K`) keeps only its
+/// geometries.
+fn expertsBench(alloc: std.mem.Allocator, chunk: usize, only: ?[]const u8) !void {
     var backend = try openBackend(alloc);
     defer backend.deinit();
     // Gemma 4 26B-A4B's Q4_0 experts, then Inkling 2's NVFP4 ones and its
-    // Q8_0 ones (stored blocks 20-23), those also through the generic kernels.
-    inline for (.{ .{ "simple", 2, 2816, 704, false }, .{ "nvfp4", 40, 2304, 1152, false }, .{ "simple", 8, 2304, 1152, true } }) |g| {
+    // Q8_0 ones (stored blocks 20-23); then the K-quants on a 2,048-wide
+    // model with 512-wide experts and separate gate and up projections
+    // (gate 512 × 2,048, down 2,048 × 512). Those with the flag also run
+    // through the generic kernels.
+    inline for (.{
+        .{ "simple", 2, 2816, 704, false, true },
+        .{ "nvfp4", 40, 2304, 1152, false, true },
+        .{ "simple", 8, 2304, 1152, true, true },
+        .{ "k-affine", 12, 2048, 512, true, false },
+        .{ "k-affine", 13, 2048, 512, true, false },
+        .{ "k-signed", 14, 2048, 512, true, false },
+    }) |g| if (only == null or std.ascii.eqlIgnoreCase(only.?, inference.encoding.layout(g[1]).?.name)) {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ g[0] ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         var sample: ?[]const u8 = null;
@@ -2858,20 +3053,24 @@ fn expertsBench(alloc: std.mem.Allocator, chunk: usize) !void {
             if (generic and !g[4]) continue;
             backend.generic_only = generic;
             if (generic) std.debug.print("generic kernels:\n", .{});
-            try expertsBenchGeometry(alloc, &backend, chunk, sample orelse return error.FixtureMissing, g[1], g[2], g[3]);
+            try expertsBenchGeometry(alloc, &backend, chunk, sample orelse return error.FixtureMissing, g[1], g[2], g[3], g[5]);
         }
         backend.generic_only = false;
-    }
+    };
 }
 
-fn expertsBenchGeometry(alloc: std.mem.Allocator, b: *Backend, chunk: usize, sample_bytes: []const u8, encoding: u32, width: usize, ff: usize) !void {
+/// One geometry of `expertsBench`. `fused`: the gate and up projections are
+/// one `2·ff × width` tensor; otherwise each is `ff × width`, the gate-up
+/// cases measure one of them, and the chains run it twice (gate, then up).
+fn expertsBenchGeometry(alloc: std.mem.Allocator, b: *Backend, chunk: usize, sample_bytes: []const u8, encoding: u32, width: usize, ff: usize, fused: bool) !void {
     const experts: usize = 128;
     const k: usize = 8;
-    const gu_region = try tiledMatrixRows(alloc, sample_bytes, encoding, experts * 2 * ff, width);
+    const gu_rows = if (fused) 2 * ff else ff;
+    const gu_region = try tiledMatrixRows(alloc, sample_bytes, encoding, experts * gu_rows, width);
     defer alloc.free(gu_region);
     const down_region = try tiledMatrixRows(alloc, sample_bytes, encoding, experts * width, ff);
     defer alloc.free(down_region);
-    const gate_up: inference.cpu.ExpertMatrix = .{ .encoding = encoding, .experts = experts, .rows = 2 * ff, .columns = width, .bytes = gu_region };
+    const gate_up: inference.cpu.ExpertMatrix = .{ .encoding = encoding, .experts = experts, .rows = gu_rows, .columns = width, .bytes = gu_region };
     const down: inference.cpu.ExpertMatrix = .{ .encoding = encoding, .experts = experts, .rows = width, .columns = ff, .bytes = down_region };
     const gu_weights = try uploadBytes(b, gu_region);
     const down_weights = try uploadBytes(b, down_region);
@@ -2888,7 +3087,7 @@ fn expertsBenchGeometry(alloc: std.mem.Allocator, b: *Backend, chunk: usize, sam
     const gu_bytes = @as(f64, @floatFromInt(gu_region.len / experts * k));
     const down_bytes = @as(f64, @floatFromInt(down_region.len / experts * k));
     // Dense equivalents: one matrix holding the selected experts' bytes.
-    const dense_gu: inference.cpu.Matrix = .{ .encoding = encoding, .rows = k * 2 * ff, .columns = width, .bytes = gu_region[0 .. gu_region.len / experts * k] };
+    const dense_gu: inference.cpu.Matrix = .{ .encoding = encoding, .rows = k * gu_rows, .columns = width, .bytes = gu_region[0 .. gu_region.len / experts * k] };
     const dense_down: inference.cpu.Matrix = .{ .encoding = encoding, .rows = width, .columns = k * ff, .bytes = down_region[0 .. down_region.len / experts * k] };
     const dense_x = try b.create(k * ff * 4);
     for (dense_x.floats(), 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
@@ -2921,19 +3120,29 @@ fn expertsBenchGeometry(alloc: std.mem.Allocator, b: *Backend, chunk: usize, sam
     const tile_down_bytes = @as(f64, @floatFromInt(down_region.len / experts)) * @as(f64, @floatFromInt(tiles));
     const Case = struct { name: []const u8, bytes: f64, which: enum { gate_up, down, chain, dense_gate_up, dense_down, prefill_gate_up, prefill_down, prefill_chain }, tokens: usize = 0 };
     var names: [5][64]u8 = undefined;
+    // An unfused chain reads the gate-up shape twice (gate, then up).
+    const gu_reads: f64 = if (fused) 1 else 2;
     const cases = [_]Case{
-        .{ .name = try std.fmt.bufPrint(&names[0], "gathered gate-up 8 × ({d}×{d})", .{ 2 * ff, width }), .bytes = gu_bytes, .which = .gate_up },
+        .{ .name = try std.fmt.bufPrint(&names[0], "gathered {s} 8 × ({d}×{d})", .{ if (fused) "gate-up" else "gate", gu_rows, width }), .bytes = gu_bytes, .which = .gate_up },
         .{ .name = try std.fmt.bufPrint(&names[1], "gathered down 8 × ({d}×{d})", .{ width, ff }), .bytes = down_bytes, .which = .down },
-        .{ .name = "expert chain (gate-up, gelu, down, combine)", .bytes = gu_bytes + down_bytes, .which = .chain },
-        .{ .name = try std.fmt.bufPrint(&names[3], "dense {d}×{d} (same bytes as gate-up)", .{ k * 2 * ff, width }), .bytes = gu_bytes, .which = .dense_gate_up },
+        .{ .name = if (fused) "expert chain (gate-up, gelu, down, combine)" else "expert chain (gate, up, gelu, down, combine)", .bytes = gu_reads * gu_bytes + down_bytes, .which = .chain },
+        .{ .name = try std.fmt.bufPrint(&names[3], "dense {d}×{d} (same bytes as {s})", .{ k * gu_rows, width, if (fused) "gate-up" else "gate" }), .bytes = gu_bytes, .which = .dense_gate_up },
         .{ .name = try std.fmt.bufPrint(&names[4], "dense {d}×{d} (same bytes as down)", .{ width, k * ff }), .bytes = down_bytes, .which = .dense_down },
-        .{ .name = "prefill gate-up tiles", .bytes = tile_gu_bytes, .which = .prefill_gate_up, .tokens = chunk },
+        .{ .name = if (fused) "prefill gate-up tiles" else "prefill gate tiles", .bytes = tile_gu_bytes, .which = .prefill_gate_up, .tokens = chunk },
         .{ .name = "prefill down tiles", .bytes = tile_down_bytes, .which = .prefill_down, .tokens = chunk },
-        .{ .name = "prefill chain (lists, tiles, gelu, combine)", .bytes = tile_gu_bytes + tile_down_bytes, .which = .prefill_chain, .tokens = chunk },
+        .{ .name = "prefill chain (lists, tiles, gelu, combine)", .bytes = gu_reads * tile_gu_bytes + tile_down_bytes, .which = .prefill_chain, .tokens = chunk },
     };
+    // The up projection's output: the second half of each fused-layout row.
+    const gu_up = gu_out.slice(ff * 4, gu_out.len - ff * 4);
+    const chunk_gu_up = chunk_gu_out.slice(ff * 4, chunk_gu_out.len - ff * 4);
     const rounds = 5;
     const repeats = 64;
     std.debug.print("encoding {d}: prefill chunk of {d} tokens: {d} slot rows in {d} tiles of 32 over {d} experts\n", .{ encoding, chunk, n, tiles, experts });
+    std.debug.print("decode kernels: gate-up nu_{t}, down nu_{t}; prefill tiles: {s}\n", .{
+        if (b.generic_only) .matvec_experts else Backend.expertMatvecKernel(encoding, width),
+        if (b.generic_only) .matvec_experts else Backend.expertMatvecKernel(encoding, ff),
+        if (b.matmulExpertsSpecialized(gu_weights, gate_up)) "half 64/32/16 buckets" else "generic F32 32x32",
+    });
     std.debug.print("{s:<46} {s:>7} {s:>9} {s:>9}  rounds (GB/s of the selected experts' bytes)\n", .{ "case", "MB", "best", "mean" });
     for (cases) |case| {
         var best: f64 = 0;
@@ -2948,6 +3157,7 @@ fn expertsBenchGeometry(alloc: std.mem.Allocator, b: *Backend, chunk: usize, sam
                 .down => try b.matvecExperts(down_weights, down, indices, k, hidden, ff, y, width),
                 .chain => {
                     try b.matvecExperts(gu_weights, gate_up, indices, k, x, 0, gu_out, 2 * ff);
+                    if (!fused) try b.matvecExperts(gu_weights, gate_up, indices, k, x, 0, gu_up, 2 * ff);
                     try b.geluMulRows(gu_out, gu_out.slice(ff * 4, gu_out.len - ff * 4), hidden, ff, k, 2 * ff, 2 * ff, ff);
                     try b.matvecExperts(down_weights, down, indices, k, hidden, ff, y, width);
                     try b.combineExperts(y, weights, indices, null, out, .{ .columns = width, .slots = k, .experts = experts, .in_stride = width, .out_stride = width });
@@ -2959,6 +3169,7 @@ fn expertsBenchGeometry(alloc: std.mem.Allocator, b: *Backend, chunk: usize, sam
                 .prefill_chain => {
                     try b.expertLists(chunk_indices, chunk, k, experts, lists);
                     try b.matmulExperts(gu_weights, gate_up, lists, chunk, k, chunk_x, width, k, chunk_gu_out, 2 * ff);
+                    if (!fused) try b.matmulExperts(gu_weights, gate_up, lists, chunk, k, chunk_x, width, k, chunk_gu_up, 2 * ff);
                     try b.geluMulRows(chunk_gu_out, chunk_gu_out.slice(ff * 4, chunk_gu_out.len - ff * 4), chunk_hidden, ff, n, 2 * ff, 2 * ff, ff);
                     try b.matmulExperts(down_weights, down, lists, chunk, k, chunk_hidden, ff, 1, chunk_y, width);
                     try b.combineExperts(chunk_y, chunk_weights, chunk_indices, null, chunk_out, .{ .columns = width, .slots = k, .rows = chunk, .experts = experts, .in_stride = width, .out_stride = width });
@@ -5061,7 +5272,7 @@ pub fn main(init: std.process.Init) !void {
         return checkChunkAttentionMaterialized(alloc, &backend);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--tts-bench")) return @import("tts-metal-check.zig").bench(alloc);
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "--experts-bench")) return expertsBench(alloc, if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 256);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--experts-bench")) return expertsBench(alloc, if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 256, if (args.len > 3) args[3] else null);
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--wide-rows")) {
         var backend = try openBackend(alloc);
         defer backend.deinit();
@@ -6717,6 +6928,7 @@ pub fn main(init: std.process.Init) !void {
 
     // 9b. Mixture-of-experts kernels against the CPU references.
     try checkExperts(alloc, io, b);
+    try checkKQuantExperts(alloc, io, b);
     try checkNvfp4(alloc, io, b);
     try checkQ8_0(alloc, io, b);
 
