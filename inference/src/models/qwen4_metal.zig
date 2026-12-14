@@ -1,0 +1,569 @@
+//! GPU execution of Qwen4 35B-A3B (`qwen4.zig`): the schedule of
+//! `qwen4_runtime.zig`, the CPU reference it is compared against, recorded
+//! as one command buffer per token (`step`) and per prompt chunk
+//! (`prefill`). Both run `recordLayers`; a step is a one-row chunk, whose
+//! projections take the decode matvec. The residual is four streams per
+//! row (`Backend.hyperNorm` and its siblings). The engram's table (shard 2)
+//! is never wrapped: its rows are hashed and decoded on the CPU into a
+//! shared buffer before the command buffer runs. Attention is dense, so
+//! the session holds at most `top_k` rows and a longer context is refused
+//! (`ContextFull`); every row's raw index key is still stored, so the
+//! session's layout is the CPU runtime's. docs/models/qwen4.md § Metal.
+//!
+//! Ownership: the plan borrows the mapped weights and the `Backend`; it owns
+//! the session and the buffers it creates, which the backend releases.
+const std = @import("std");
+const model = @import("qwen4.zig");
+const runtime = @import("qwen4_runtime.zig");
+const weights = @import("../runtime/weights.zig");
+const session = @import("../runtime/session.zig");
+const sampling = @import("../sampling/root.zig");
+const metal = @import("../backends/metal/root.zig");
+const cpu = @import("../backends/cpu/root.zig");
+const chat_plan = @import("chat_plan.zig");
+const Tensor = @import("../formats/gguf.zig").Tensor;
+const Observer = runtime.Observer;
+const Buffer = metal.Buffer;
+
+const hidden = model.hidden;
+const residual = model.residual;
+const streams = model.streams;
+const hs = model.head_size;
+const k_used = model.experts_used;
+const ff = model.expert_feed_forward;
+const vh = model.ssm_value_heads;
+const qkv = model.qkv_width;
+const inner = model.ssm_inner;
+const index_width = model.indexer_head_size;
+const mixed_width = @max(model.query_width, inner);
+/// A hyper-connection read's mix-down rows with the inject rows (`rank +
+/// streams`, 260), padded to the matmul's multiple of 8.
+const down_stride = std.mem.alignForward(usize, model.hc_rank + streams, 8);
+/// Chunks of at most this many rows run each slot's gathered matvec; longer
+/// ones group the slot rows by expert for the gathered tiles. Measured: the
+/// matvec leads through 32 rows and ties at 48 (record/qwen4.md).
+pub const matvec_expert_rows = 32;
+
+/// A weight matrix ready for dispatch: its device range and description.
+const Weight = struct { buffer: Buffer, matrix: cpu.Matrix };
+const ExpertWeight = struct { buffer: Buffer, tensor: cpu.ExpertMatrix };
+
+/// One hyper-connection read's device weights.
+const Hyper = struct { norm: Buffer, down: Weight, up: Weight };
+const LayerConstants = struct {
+    attention_hc: Hyper,
+    ffn_hc: Hyper,
+    shared_router: Buffer,
+    mixer: union(enum) {
+        delta_net: struct { conv: Buffer, a: Buffer, dt_bias: Buffer, norm: Buffer },
+        sparse_attention: struct { query_norm: Buffer, key_norm: Buffer },
+    },
+};
+
+pub const Plan = struct {
+    alloc: std.mem.Allocator,
+    backend: *metal.Backend,
+    view: weights.View,
+    binding: model.Binding,
+    state: session.Session,
+    state_buffer: Buffer,
+    constants: []LayerConstants,
+    output_hc: Hyper,
+    engram: struct { norm_key: Buffer, norm_query: Buffer, norm_conv: Buffer, conv: Buffer },
+    rope_table: Buffer,
+    readout: chat_plan.Readout(model.vocabulary, 1),
+    chunk: usize,
+    padded: usize,
+    // Activations of up to `padded` rows ([row][feature]); a step uses row 0.
+    // Widths in floats per row.
+    x: Buffer, // hidden: the embedding rows
+    streams_rows: Buffer, // residual
+    normalized: Buffer, // residual
+    down: Buffer, // down_stride
+    alpha: Buffer, // streams
+    mix: Buffer, // residual
+    input: Buffer, // hidden
+    output: Buffer, // hidden
+    mixed: Buffer, // qkv
+    z: Buffer, // inner
+    beta: Buffer, // value heads
+    gates: Buffer, // value heads
+    convolved: Buffer, // qkv
+    mixed_out: Buffer, // max(query, inner)
+    qg: Buffer, // 2 · query
+    q: Buffer, // query
+    k: Buffer, // kv
+    v: Buffer, // kv
+    /// A half copy of `q` for the F16 chunk attention.
+    q_half: Buffer,
+    strips: Buffer,
+    partials: Buffer,
+    index_rows: Buffer, // index width
+    router_logits: Buffer, // experts
+    indices: Buffer, // k (u32)
+    route_weights: Buffer, // k
+    lists: Buffer,
+    expert_gate: Buffer, // k · ff
+    expert_up: Buffer, // k · ff
+    expert_out: Buffer, // k · hidden
+    shared_gate: Buffer, // ff
+    shared_up: Buffer, // ff
+    shared_out: Buffer, // hidden
+    /// The engram's decoded table rows, written by the CPU before the
+    /// command buffer runs.
+    engram_rows: Buffer, // engram input
+    engram_key: Buffer, // residual
+    engram_value: Buffer, // hidden
+    engram_query: Buffer, // residual
+    engram_gated: Buffer, // residual
+    engram_conv_in: Buffer, // residual
+    head: Buffer, // hidden
+
+    /// `capacity` is capped at `top_k`: the dense attention admits no
+    /// longer context. `chunk` bounds a prefill command buffer's rows. `kv`
+    /// is the attention caches' precision, F32 or F16; the index keys and
+    /// the recurrent state stay F32. A Q8_0 cache is refused: rounding the
+    /// keys and values to it moves this model's logits by half their RMS
+    /// (docs/models/qwen4.md § Metal). A draft is refused (the MTP block is
+    /// not part of this plan).
+    pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
+        if (draft) return error.NoDraftBlock;
+        if (kv == .q8_0) return error.UnsupportedConfiguration;
+        if (chunk == 0 or chunk > 4096) return error.InvalidShape;
+        const rows: usize = @min(capacity, model.top_k);
+        var layouts = runtime.layouts();
+        for (layouts[0..model.layers]) |*layout| switch (layout.*) {
+            .attention => |*a| a.precision = kv,
+            .recurrent => {},
+        };
+        var state = try session.Session.init(alloc, &layouts, rows, checkpoint);
+        errdefer state.deinit();
+        const constants = try alloc.alloc(LayerConstants, model.layers);
+        errdefer alloc.free(constants);
+        var self: Plan = undefined;
+        self.alloc = alloc;
+        self.backend = backend;
+        self.view = view;
+        self.binding = binding;
+        self.constants = constants;
+        var created: metal.Created = .init(alloc, backend);
+        defer created.deinit();
+        errdefer created.releaseAll();
+        self.state_buffer = try backend.wrap(state.memory);
+        errdefer backend.unwrap(state.memory);
+        // Read a few rows per token: read-ahead would only fill the page
+        // cache with rows no token asks for.
+        view.adviseRandom(binding.engram_table);
+        for (binding.layersOf(), constants) |layer, *c| c.* = .{
+            .attention_hc = try self.hyper(&created, layer.attention_hc),
+            .ffn_hc = try self.hyper(&created, layer.ffn_hc),
+            .shared_router = try self.constant(&created, layer.experts.shared_router),
+            .mixer = switch (layer.mixer) {
+                .delta_net => |d| .{ .delta_net = .{ .conv = try self.constant(&created, d.conv), .a = try self.constant(&created, d.a), .dt_bias = try self.constant(&created, d.dt_bias), .norm = try self.constant(&created, d.norm) } },
+                .sparse_attention => |s| .{ .sparse_attention = .{ .query_norm = try self.constant(&created, s.query_norm), .key_norm = try self.constant(&created, s.key_norm) } },
+            },
+        };
+        self.output_hc = try self.hyper(&created, binding.output_hc);
+        const e = binding.engram;
+        self.engram = .{
+            .norm_key = try self.constant(&created, e.norm_key),
+            .norm_query = try self.constant(&created, e.norm_query),
+            .norm_conv = try self.constant(&created, e.norm_conv),
+            .conv = try created.create(cpu.engram.conv_taps * residual * 4),
+        };
+        // `[channel][tap]` in either stored encoding: a row per channel.
+        const taps = self.engram.conv.floats();
+        for (0..residual) |ch| try view.row(e.conv, ch, taps[ch * cpu.engram.conv_taps ..][0..cpu.engram.conv_taps]);
+        self.rope_table = try created.create(rows * (model.rope_dimensions / 2) * 8);
+        try metal.Backend.ropeTable(self.rope_table, rows, model.rope_dimensions, model.rope_base, null);
+        self.readout = try .init(&created, false);
+        self.chunk = @min(chunk, rows);
+        self.padded = metal.Backend.matmulPadded(self.chunk);
+        const n = self.padded;
+        const widths = .{
+            .{ "x", hidden },                   .{ "streams_rows", residual },          .{ "normalized", residual },
+            .{ "down", down_stride },           .{ "alpha", streams },                  .{ "mix", residual },
+            .{ "input", hidden },               .{ "output", hidden },                  .{ "mixed", qkv },
+            .{ "z", inner },                    .{ "beta", vh },                        .{ "gates", vh },
+            .{ "convolved", qkv },              .{ "mixed_out", mixed_width },          .{ "qg", 2 * model.query_width },
+            .{ "q", model.query_width },        .{ "k", model.kv_width },               .{ "v", model.kv_width },
+            .{ "index_rows", index_width },     .{ "router_logits", model.experts },    .{ "indices", k_used },
+            .{ "route_weights", k_used },       .{ "expert_gate", k_used * ff },        .{ "expert_up", k_used * ff },
+            .{ "expert_out", k_used * hidden }, .{ "shared_gate", ff },                 .{ "shared_up", ff },
+            .{ "shared_out", hidden },          .{ "engram_rows", model.engram_input }, .{ "engram_key", residual },
+            .{ "engram_value", hidden },        .{ "engram_query", residual },          .{ "engram_gated", residual },
+            .{ "engram_conv_in", residual },    .{ "head", hidden },
+        };
+        inline for (widths) |entry| @field(self, entry[0]) = try created.create(n * entry[1] * 4);
+        self.q_half = try created.create(n * model.query_width * 2);
+        self.strips = try created.create(metal.Backend.attentionStripScratch(model.heads, self.chunk, rows));
+        self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hs) * 4);
+        self.lists = try created.create(metal.Backend.expertListsLayout(n * k_used, model.experts).words * 4);
+        self.state = state;
+        return self;
+    }
+    /// Prefill rows per command buffer: 1,024 measured 30 % faster than the
+    /// engine's 256 at 1,920 tokens; 2,048 adds 4 % for twice the
+    /// activations (record/qwen4.md).
+    pub fn preferredChunk(binding: model.Binding, default: usize) usize {
+        _ = binding;
+        _ = default;
+        return 1024;
+    }
+    pub fn deinit(self: *Plan) void {
+        // GPU buffers are released with the backend; the session and the
+        // constants table are ours.
+        self.alloc.free(self.constants);
+        self.backend.unwrap(self.state.memory);
+        self.state.deinit();
+        self.* = undefined;
+    }
+    pub fn reset(self: *Plan) void {
+        self.state.reset();
+    }
+
+    /// A small F32 tensor copied into its own device buffer once.
+    fn constant(self: *Plan, created: *metal.Created, tensor: *const Tensor) !Buffer {
+        const values = try self.view.vector(self.alloc, tensor);
+        defer self.alloc.free(values);
+        if (values.len == 0) return error.InvalidShape;
+        const buffer = try created.create(values.len * 4);
+        @memcpy(buffer.floats(), values);
+        return buffer;
+    }
+    /// Tensors are wrapped one at a time (cached by address), as in the
+    /// other chat plans.
+    fn weight(self: *Plan, tensor: *const Tensor) !Weight {
+        const matrix = try self.view.matrix(tensor);
+        return .{ .buffer = try self.backend.wrap(matrix.bytes), .matrix = matrix };
+    }
+    /// Rows `[first, first + count)` of a wrapped matrix: a view of the
+    /// fused tensor, no copy.
+    fn weightRows(self: *Plan, tensor: *const Tensor, first: usize, count: usize) !Weight {
+        const w = try self.weight(tensor);
+        if (first + count > w.matrix.rows or w.matrix.bytes.len % w.matrix.rows != 0) return error.InvalidShape;
+        const stride = w.matrix.bytes.len / w.matrix.rows;
+        var matrix = w.matrix;
+        matrix.rows = count;
+        matrix.bytes = w.matrix.bytes[first * stride ..][0 .. count * stride];
+        return .{ .buffer = w.buffer.slice(first * stride, count * stride), .matrix = matrix };
+    }
+    /// The whole 3-D expert tensor, wrapped; the kernels read the selected
+    /// experts' ranges.
+    fn expertWeight(self: *Plan, tensor: *const Tensor) !ExpertWeight {
+        const matrix = try self.view.expertMatrix(tensor);
+        return .{ .buffer = try self.backend.wrap(matrix.bytes), .tensor = matrix };
+    }
+    /// A read's weights. A mix-down matrix whose rows are not a multiple of
+    /// 8 (the inject rows make 260) is copied with zero rows after it, as
+    /// the matmul tile reads whole 8-row groups; only the copy is wrapped.
+    fn hyper(self: *Plan, created: *metal.Created, hc: model.Hyper) !Hyper {
+        const down = try self.view.matrix(hc.down);
+        if (down.rows == 0 or down.rows > down_stride or down.bytes.len % down.rows != 0) return error.InvalidShape;
+        const padded_down: Weight = if (down.rows % 8 == 0) .{ .buffer = try self.backend.wrap(down.bytes), .matrix = down } else blk: {
+            const stride = down.bytes.len / down.rows;
+            const rows = std.mem.alignForward(usize, down.rows, 8);
+            const buffer = try created.create(rows * stride);
+            const host = buffer.host[0 .. rows * stride];
+            @memcpy(host[0..down.bytes.len], down.bytes);
+            break :blk .{ .buffer = buffer, .matrix = .{ .encoding = down.encoding, .rows = rows, .columns = down.columns, .bytes = host } };
+        };
+        return .{ .norm = try self.constant(created, hc.norm), .down = padded_down, .up = try self.weight(hc.up) };
+    }
+    /// The device range of one session region.
+    fn stateSlice(self: *Plan, region: []const u8) Buffer {
+        return self.state_buffer.slice(self.state.offsetOf(region), region.len);
+    }
+    fn stateFloats(self: *Plan, values: []const f32) Buffer {
+        return self.stateSlice(std.mem.sliceAsBytes(values));
+    }
+    /// Row `row` of a `[row][width]` activation buffer.
+    fn rowOf(buffer: Buffer, row: usize, width: usize) Buffer {
+        return buffer.slice(row * width * 4, width * 4);
+    }
+
+    /// A projection over `count` rows: one row takes the decode matvec;
+    /// more take the batched matmul, or a matvec per row where its tile
+    /// does not fit the matrix (fewer than 64 columns, as the tiny model's
+    /// rank-32 mix-up).
+    fn project(self: *Plan, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
+        const b = self.backend;
+        if (count == 1) return b.matvec(w.buffer, w.matrix, input, output);
+        if (w.matrix.columns % 64 == 0 and w.matrix.rows % 8 == 0)
+            return b.matmul(w.buffer, w.matrix, input, in_stride, output, out_stride, count);
+        for (0..count) |t| try b.matvec(w.buffer, w.matrix, input.slice(t * in_stride * 4, w.matrix.columns * 4), output.slice(t * out_stride * 4, w.matrix.rows * 4));
+    }
+    fn mm(self: *Plan, tensor: *const Tensor, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
+        return self.project(try self.weight(tensor), input, in_stride, output, out_stride, count);
+    }
+
+    /// `cpu.hyper.read` over `count` residual rows of `source` into `out`
+    /// (`count` rows of hidden); with `alpha`, the read's write gates.
+    fn hyperRead(self: *Plan, hc: Hyper, source: Buffer, count: usize, alpha: ?Buffer, out: Buffer) !void {
+        const b = self.backend;
+        try b.hyperNorm(source, hc.norm, self.normalized, streams, hidden, count, residual, residual, model.rms_epsilon);
+        try self.project(hc.down, self.normalized, residual, self.down, down_stride, count);
+        try b.hyperGates(self.down, alpha, model.hc_rank, streams, count, down_stride);
+        try self.project(hc.up, self.down, down_stride, self.mix, residual, count);
+        try b.hyperMix(self.mix, self.normalized, out, streams, hidden, count, residual, hidden);
+    }
+
+    /// Records and runs one token: a chunk of one row. `logits` receives
+    /// the vocabulary scores, `greedy` the argmax, `topk` the best logits
+    /// and the softmax denominator, each when given. An observer's `layer`
+    /// callback commits after every layer (for numerical traces only) and
+    /// receives the four-stream residual.
+    pub fn step(self: *Plan, token: u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
+        if (token >= model.vocabulary) return error.InvalidTokenId;
+        if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
+        if (topk) |top| if (!std.math.isFinite(top.temperature) or top.temperature <= 0) return error.InvalidShape;
+        if (penalties) |p| try self.readout.syncPenalties(p);
+        try self.state.begin();
+        errdefer self.state.fail();
+        try self.run(&.{token}, logits, greedy, topk, penalties, observer);
+        try self.state.commit();
+    }
+
+    /// Consumes a prompt in chunks of at most `chunk` rows, one command
+    /// buffer each, admitted whole before the first write. `logits`,
+    /// `greedy`, and `topk` read the last row's head when given. Progress
+    /// is reported after every chunk.
+    pub fn prefill(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, hidden_rows: ?[]f32, observer: ?Observer) !void {
+        if (tokens.len == 0 or hidden_rows != null) return error.InvalidShape;
+        if (observer) |o| if (o.layer != null) return error.InvalidShape;
+        for (tokens) |t| if (t >= model.vocabulary) return error.InvalidTokenId;
+        if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
+        if (topk) |top| if (!std.math.isFinite(top.temperature) or top.temperature <= 0) return error.InvalidShape;
+        if (self.state.status != .ready) return error.SessionNotReady;
+        if (tokens.len > self.state.capacity - self.state.position) return error.ContextFull;
+        if (penalties) |p| try self.readout.syncPenalties(p);
+        var offset: usize = 0;
+        while (offset < tokens.len) {
+            const count = @min(self.chunk, tokens.len - offset);
+            const last = offset + count == tokens.len;
+            try self.state.beginChunk(count);
+            errdefer self.state.fail();
+            try self.run(tokens[offset..][0..count], if (last) logits else null, if (last) greedy else null, if (last) topk else null, if (last) penalties else null, observer);
+            try self.state.commitChunk(count);
+            offset += count;
+            if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .prefill, .position = offset, .target = tokens.len });
+        }
+    }
+
+    /// Records the admitted rows `tokens` (at the session's position) into
+    /// one command buffer, the head on the last row when a readback is
+    /// asked for, and runs it.
+    fn run(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
+        if (self.state.span_count != 0) return error.InvalidShape;
+        const count = tokens.len;
+        try self.engramRows(tokens);
+        const b = self.backend;
+        try b.begin();
+        errdefer b.discard();
+        try self.recordLayers(tokens, observer);
+        if (logits != null or greedy != null or topk != null) {
+            try self.hyperRead(self.output_hc, rowOf(self.streams_rows, count - 1, residual), 1, null, self.head);
+            try self.mm(self.binding.output, self.head, hidden, self.readout.logits, model.vocabulary, 1);
+            try self.readout.select(b, greedy != null, topk, penalties);
+        }
+        try b.commit();
+        for (self.streams_rows.floats()[0 .. count * residual]) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+    }
+
+    /// Hashes each row's token with its segment's prior ids and decodes the
+    /// 16 table rows into `engram_rows`, advancing the ids in the session.
+    /// The table is read in place on the CPU, never wrapped.
+    fn engramRows(self: *Plan, tokens: []const u32) !void {
+        const slot = self.state.layers[runtime.engram_slot].recurrent;
+        var history = runtime.loadHistory(slot.matrix);
+        const table = try self.view.matrix(self.binding.engram_table);
+        const out = self.engram_rows.floats();
+        for (tokens, 0..) |token, t| {
+            const ids = cpu.engram.rows(self.binding.hash, token, history);
+            try cpu.engram.gather(table, ids, out[t * model.engram_input ..][0..model.engram_input]);
+            history = cpu.engram.advance(self.binding.hash, history, token);
+        }
+        runtime.storeHistory(slot.matrix, history);
+    }
+
+    /// Records the embedding and every layer over the admitted rows, leaving
+    /// the four-stream residual rows in `streams_rows`.
+    fn recordLayers(self: *Plan, tokens: []const u32, observer: ?Observer) !void {
+        const b = self.backend;
+        const count = tokens.len;
+        const position = self.state.position;
+        const embedding = try self.weight(self.binding.token_embedding);
+        for (tokens, 0..) |token, t| try b.embed(embedding.buffer, embedding.matrix, token, rowOf(self.x, t, hidden));
+        try b.hyperExpand(self.streams_rows, self.x, streams, hidden, count, residual, hidden);
+        for (self.binding.layersOf(), self.constants, 0..) |layer, c, il| {
+            if (il == model.engram_layer) try self.engramBlock(count);
+            try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
+            switch (layer.mixer) {
+                .delta_net => |d| try self.deltaNet(d, c, il, count),
+                .sparse_attention => |s| try self.attention(s, c, il, position, count),
+            }
+            try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
+            try self.hyperRead(c.ffn_hc, self.streams_rows, count, self.alpha, self.input);
+            try self.mixture(layer.experts, c, count);
+            try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
+            if (observer) |o| {
+                if (o.check) |check| try check(o.context);
+                if (o.layer) |report| {
+                    try b.commit();
+                    const values = self.streams_rows.floats()[0..residual];
+                    for (values) |v| if (!std.math.isFinite(v)) return error.NonFiniteResult;
+                    try report(o.context, il, values);
+                    try b.begin();
+                }
+            }
+        }
+    }
+
+    /// Block 1's engram over the residual rows (`cpu.engram.block`): the
+    /// decoded table rows (`engramRows`) projected to a key per stream and
+    /// one value, the per-stream gate, the dilated conv, and the add.
+    fn engramBlock(self: *Plan, count: usize) !void {
+        const b = self.backend;
+        const e = self.binding.engram;
+        const eps = model.rms_epsilon;
+        try self.mm(e.key, self.engram_rows, model.engram_input, self.engram_key, residual, count);
+        try b.hyperNorm(self.engram_key, self.engram.norm_key, self.engram_key, streams, hidden, count, residual, residual, eps);
+        try self.mm(e.value, self.engram_rows, model.engram_input, self.engram_value, hidden, count);
+        try b.hyperNorm(self.streams_rows, self.engram.norm_query, self.engram_query, streams, hidden, count, residual, residual, eps);
+        try b.engramGate(self.engram_query, self.engram_key, self.engram_value, self.engram_gated, streams, hidden, count, residual, hidden);
+        try b.hyperNorm(self.engram_gated, self.engram.norm_conv, self.engram_conv_in, streams, hidden, count, residual, residual, eps);
+        const history = self.stateFloats(self.state.layers[runtime.engram_slot].recurrent.history);
+        try b.engramConv(self.engram_conv_in, self.engram_gated, self.streams_rows, history, self.engram.conv, residual, count, residual, cpu.engram.conv_taps, cpu.engram.conv_dilation);
+    }
+
+    /// Gated DeltaNet over `input` rows into `output` rows. The fused
+    /// projections are read as row views: `[q | k | v]`, `z`, then `β`, `α`.
+    fn deltaNet(self: *Plan, d: model.DeltaNet, c: LayerConstants, il: usize, count: usize) !void {
+        const b = self.backend;
+        const k = c.mixer.delta_net;
+        const state = self.state.layers[il].recurrent;
+        try self.project(try self.weightRows(d.qkv_gate, 0, qkv), self.input, hidden, self.mixed, qkv, count);
+        try self.project(try self.weightRows(d.qkv_gate, qkv, inner), self.input, hidden, self.z, inner, count);
+        try self.project(try self.weightRows(d.beta_alpha, 0, vh), self.input, hidden, self.beta, vh, count);
+        try self.project(try self.weightRows(d.beta_alpha, vh, vh), self.input, hidden, self.gates, vh, count);
+        const history = self.stateFloats(state.history);
+        const matrix = self.stateFloats(state.matrix);
+        const scale = 1.0 / @sqrt(@as(f32, model.ssm_state));
+        const width = model.ssm_state;
+        if (count == 1) {
+            try b.convolution(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv);
+            try b.silu(self.convolved, qkv);
+            try b.l2Norm(self.convolved, 2 * model.ssm_groups, width, width, 1e-6);
+            try b.deltaGates(self.gates, self.beta, k.a, k.dt_bias, vh);
+            try b.delta(matrix, self.convolved, self.gates, self.beta, self.mixed_out, .{ .qheads = model.ssm_groups, .vheads = vh, .keys = width, .values = width, .scale = scale });
+        } else {
+            try b.convolutionRows(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv, count, qkv);
+            try b.convolutionHistory(history, self.mixed, qkv, model.ssm_conv, count, qkv);
+            try b.silu(self.convolved, count * qkv);
+            try b.l2NormRows(self.convolved, count, 2 * model.ssm_groups, width, width, qkv, 1e-6);
+            try b.deltaGatesRows(self.gates, self.beta, k.a, k.dt_bias, vh, count);
+            try b.deltaChunk(matrix, self.convolved, self.gates, self.beta, self.mixed_out, .{ .qheads = model.ssm_groups, .vheads = vh, .keys = width, .values = width, .count = count, .in_stride = qkv, .gate_stride = vh, .out_stride = inner, .scale = scale });
+        }
+        try b.rmsNorm(self.mixed_out, k.norm, self.mixed_out, .{ .rows = count * vh, .width = width, .in_stride = width, .out_stride = width, .eps = model.rms_epsilon });
+        try b.sigmoidGate(self.mixed_out, self.z, count * vh, width, width, 0);
+        try self.mm(d.output, self.mixed_out, inner, self.output, hidden, count);
+    }
+
+    /// Sparse attention layer `il` over the rows at `position`, dense: every
+    /// row attends to every causal row, which is the selection while the
+    /// complete blocks fit the budget (the session's cap). Stores the rows'
+    /// K, V, and raw index keys.
+    fn attention(self: *Plan, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize) !void {
+        const b = self.backend;
+        const k = c.mixer.sparse_attention;
+        const heads = model.heads;
+        const kv_heads = model.kv_heads;
+        const qw = model.query_width;
+        const kw = model.kv_width;
+        const dims = model.rope_dimensions;
+        try self.mm(s.query_gate, self.input, hidden, self.qg, 2 * qw, count);
+        try self.mm(s.key, self.input, hidden, self.k, kw, count);
+        try self.mm(s.value, self.input, hidden, self.v, kw, count);
+        if (count == 1) {
+            try b.rmsNormRope(self.qg, k.query_norm, self.rope_table, self.q, .{ .rows = heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
+            try b.rmsNormRope(self.k, k.key_norm, self.rope_table, self.k, .{ .rows = kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
+        } else {
+            try b.rmsNorm(self.qg, k.query_norm, self.q, .{ .rows = count * heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon });
+            try b.rmsNorm(self.k, k.key_norm, self.k, .{ .rows = count * kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon });
+            try b.ropeRows(self.q, self.rope_table, heads, hs, dims, position, count, qw, .split_half);
+            try b.ropeRows(self.k, self.rope_table, kv_heads, hs, dims, position, count, kw, .split_half);
+        }
+        const cache = self.state.layers[il].attention;
+        const precision = cache.keys.precision;
+        try b.storeRows(&.{ .{ .dst = self.stateSlice(cache.keys.range(position, count)), .src = self.k, .count = count * kw }, .{ .dst = self.stateSlice(cache.values.range(position, count)), .src = self.v, .count = count * kw } }, precision);
+        // The raw index keys unit selection reads later; dense attention
+        // reads none of them.
+        const index = self.state.layers[runtime.indexSlot(il)].attention.keys;
+        try self.mm(s.indexer.key, self.input, hidden, self.index_rows, index_width, count);
+        try b.copy(self.stateSlice(index.range(position, count)), self.index_rows, count * index_width);
+        const total = position + count;
+        const keys = self.stateSlice(cache.keys.range(0, total));
+        const values = self.stateSlice(cache.values.range(0, total));
+        const scale = 1.0 / @sqrt(@as(f32, hs));
+        if (count == 1) {
+            try b.attentionDecode(keys, values, self.q, self.partials, self.mixed_out, .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hs, .value_width = hs, .visible = total, .scale = scale, .precision = precision });
+        } else {
+            const few = count <= metal.Backend.verify_max_rows;
+            const materialized = count > metal.Backend.materialized_min_rows;
+            var queries = self.q;
+            if (!few and !materialized and precision == .f16) {
+                // The tiled F16 body multiplies half operands: a half copy
+                // of the queries, padded rows included.
+                try b.packHalf(&.{.{ .dst = self.q_half, .src = self.q, .count = metal.Backend.attentionChunkRows(count) * qw }});
+                queries = self.q_half;
+            }
+            const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hs, .value_width = hs, .position = position, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = precision };
+            if (few) {
+                try b.attentionVerify(keys, values, queries, self.partials, self.mixed_out, shape);
+            } else if (materialized) {
+                try b.attentionChunkMaterialized(keys, values, queries, self.mixed_out, self.strips, shape);
+            } else try b.attentionChunk(keys, values, queries, self.mixed_out, shape);
+        }
+        try b.sigmoidGate(self.mixed_out, self.qg, count * heads, hs, 2 * hs, hs);
+        try self.mm(s.output, self.mixed_out, qw, self.output, hidden, count);
+    }
+
+    /// The routed experts (top `experts_used`, renormalized softmax) and the
+    /// shared expert scaled by its sigmoid gate, over `input` rows into
+    /// `output` rows. A few rows take each slot's gathered matvec; more are
+    /// grouped by expert for the gathered tiles.
+    fn mixture(self: *Plan, e: model.Experts, c: LayerConstants, count: usize) !void {
+        const b = self.backend;
+        const n = count * k_used;
+        try self.mm(e.router, self.input, hidden, self.router_logits, model.experts, count);
+        try b.route(self.router_logits, model.experts, k_used, count, model.experts, self.indices, self.route_weights);
+        const gate = try self.expertWeight(e.gate);
+        const up = try self.expertWeight(e.up);
+        const down = try self.expertWeight(e.down);
+        if (count <= matvec_expert_rows) {
+            try b.matvecExpertsGrouped(gate.buffer, gate.tensor, self.indices, n, self.input, hidden, k_used, self.expert_gate, ff);
+            try b.matvecExpertsGrouped(up.buffer, up.tensor, self.indices, n, self.input, hidden, k_used, self.expert_up, ff);
+            try b.siluMul(self.expert_gate, self.expert_up, n * ff);
+            try b.matvecExperts(down.buffer, down.tensor, self.indices, n, self.expert_gate, ff, self.expert_out, hidden);
+        } else {
+            try b.expertLists(self.indices, count, k_used, model.experts, self.lists);
+            try b.matmulExperts(gate.buffer, gate.tensor, self.lists, count, k_used, self.input, hidden, k_used, self.expert_gate, ff);
+            try b.matmulExperts(up.buffer, up.tensor, self.lists, count, k_used, self.input, hidden, k_used, self.expert_up, ff);
+            try b.siluMul(self.expert_gate, self.expert_up, n * ff);
+            try b.matmulExperts(down.buffer, down.tensor, self.lists, count, k_used, self.expert_gate, ff, 1, self.expert_out, hidden);
+        }
+        try b.combineExperts(self.expert_out, self.route_weights, self.indices, null, self.output, .{ .columns = hidden, .slots = k_used, .rows = count, .experts = model.experts, .in_stride = hidden, .out_stride = hidden });
+        try self.mm(e.shared_gate, self.input, hidden, self.shared_gate, ff, count);
+        try self.mm(e.shared_up, self.input, hidden, self.shared_up, ff, count);
+        try b.siluMul(self.shared_gate, self.shared_up, count * ff);
+        try self.mm(e.shared_down, self.shared_gate, ff, self.shared_out, hidden, count);
+        try b.sharedExpertAdd(self.output, self.shared_out, c.shared_router, self.input, hidden, count, hidden, hidden);
+    }
+
+    /// Copies the last head's logits out of the shared buffer; valid after a
+    /// `step` or `prefill` that computed them and until the next.
+    pub fn readLogits(self: *Plan, out: []f32) !void {
+        return self.readout.readLogits(out);
+    }
+};

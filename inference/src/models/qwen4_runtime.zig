@@ -15,9 +15,9 @@ const std = @import("std");
 const model = @import("qwen4.zig");
 const weights = @import("../runtime/weights.zig");
 const session = @import("../runtime/session.zig");
-const sampling = @import("../sampling/root.zig");
-const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
+const quant_encode = @import("../quant/encode.zig");
+const quant_decode = @import("../quant/decode.zig");
 const Tensor = @import("../formats/gguf.zig").Tensor;
 
 pub const Observer = @import("../runtime/observer.zig").Observer;
@@ -53,7 +53,7 @@ pub fn layouts() [model.layers + 1 + attention_layers]session.Layout {
 
 /// The engram's prior ids as stored: `id + 1`, 0 for none, so a zeroed
 /// session means an empty segment.
-fn loadHistory(slot: []const f32) cpu.engram.History {
+pub fn loadHistory(slot: []const f32) cpu.engram.History {
     var out: cpu.engram.History = undefined;
     for (&out, slot[0..2]) |*id, raw| {
         const bits: u32 = @bitCast(raw);
@@ -61,7 +61,7 @@ fn loadHistory(slot: []const f32) cpu.engram.History {
     }
     return out;
 }
-fn storeHistory(slot: []f32, history: cpu.engram.History) void {
+pub fn storeHistory(slot: []f32, history: cpu.engram.History) void {
     for (slot[0..2], history) |*raw, id| raw.* = @bitCast(if (id) |t| t + 1 else 0);
 }
 
@@ -134,6 +134,10 @@ pub const Runtime = struct {
     block_order: []u32,
     blocks: []u32,
     selected: usize,
+    /// The precision a GPU cache would store the attention keys and values
+    /// at: each row is rounded to it before it is stored, so the CPU
+    /// measures what that cache costs (`roundRow`). The index keys stay F32.
+    cache_rounding: session.Precision = .f32,
     gathered_keys: []f32,
     gathered_values: []f32,
     delta_scratch: []f64,
@@ -178,6 +182,7 @@ pub const Runtime = struct {
         r.block_order = try a.alloc(u32, max_blocks);
         r.blocks = try a.alloc(u32, model.top_k / model.compress_ratio);
         r.selected = 0;
+        r.cache_rounding = .f32;
         // Gathered rows exist only when a context can outgrow the budget.
         const gathered: usize = if (capacity > max_selected_rows) max_selected_rows * model.kv_width else 0;
         r.gathered_keys = try a.alloc(f32, gathered);
@@ -360,6 +365,8 @@ pub const Runtime = struct {
             try self.ropeHead(k, position);
         }
         const cache = self.state.layers[il].attention;
+        try roundRow(self.cache_rounding, self.k);
+        try roundRow(self.cache_rounding, self.v);
         @memcpy(cache.keys.floats(position, 1), self.k);
         @memcpy(cache.values.floats(position, 1), self.v);
         const index = self.state.layers[indexSlot(il)].attention.keys;
@@ -381,6 +388,22 @@ pub const Runtime = struct {
             attended[h * hs + i] *= cpu.sigmoid(self.qg[h * 2 * hs + hs + i]);
         };
         try self.mm(s.output, attended, self.output);
+    }
+
+    /// Rounds a K or V row as a cache of `precision` stores it: F16 to
+    /// nearest, Q8_0 through `quant_encode.q8_0Row` and back.
+    fn roundRow(precision: session.Precision, values: []f32) !void {
+        switch (precision) {
+            .f32 => {},
+            .f16 => for (values) |*x| {
+                x.* = @as(f16, @floatCast(x.*));
+            },
+            .q8_0 => {
+                var bytes: [model.kv_width / quant_encode.q8_0_block * quant_encode.q8_0_block_bytes]u8 = undefined;
+                try quant_encode.q8_0Row(values, &bytes);
+                try quant_decode.row(8, &bytes, values);
+            },
+        }
     }
 
     /// Scores the `complete` blocks before row `position` with the
@@ -465,35 +488,6 @@ pub const Runtime = struct {
         for (c.shared_router, self.input) |w, x| dot += @as(f64, w) * x;
         const shared_scale: f64 = cpu.sigmoid(@floatCast(dot));
         for (self.output, self.accumulator) |*y, acc| y.* = @floatCast(acc + shared_scale * y.*);
-    }
-};
-
-/// No Metal plan runs this family: `init` refuses
-/// (`error.MetalPlanUnavailable`), so the engine never holds one.
-pub const Plan = struct {
-    state: session.Session,
-
-    pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
-        _ = .{ alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft };
-        return error.MetalPlanUnavailable;
-    }
-    pub fn deinit(self: *Plan) void {
-        self.state.deinit();
-    }
-    pub fn reset(self: *Plan) void {
-        self.state.reset();
-    }
-    pub fn step(self: *Plan, token: u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
-        _ = .{ self, token, logits, greedy, topk, penalties, observer };
-        return error.MetalPlanUnavailable;
-    }
-    pub fn prefill(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, hidden_rows: ?[]f32, observer: ?Observer) !void {
-        _ = .{ self, tokens, logits, greedy, topk, penalties, hidden_rows, observer };
-        return error.MetalPlanUnavailable;
-    }
-    pub fn readLogits(self: *Plan, out: []f32) !void {
-        _ = .{ self, out };
-        return error.MetalPlanUnavailable;
     }
 };
 

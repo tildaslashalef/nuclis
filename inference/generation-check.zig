@@ -25,6 +25,9 @@ const Bounds = struct {
     /// rounding moves the greedy token, so only finiteness is checked
     /// and perplexity measures the cost (metal-backend.md § Q8_0 KV cache).
     q8: ?struct { max_abs: f64, rel_rms: f64 },
+    /// Whether the plan offers a Q8_0 cache at all; one that does not must
+    /// refuse it at `init` (`UnsupportedConfiguration`).
+    q8_offered: bool = true,
     /// Whether the half-tile comparisons must keep the greedy token; false
     /// where routing makes it chance (an expert configuration), so the
     /// F32-tile comparison alone holds it.
@@ -87,6 +90,19 @@ const inkling2_spec: Spec = .{
     .bounds = .{ .chunk_max_abs = 5e-1, .chunk_rel_rms = 3e-2, .half_max_abs = 5e-1, .half_rel_rms = 3e-2, .q8 = .{ .max_abs = 1.5, .rel_rms = 1e-1 } },
     .routed = true,
     .verify_rows = true,
+};
+// Qwen4 routes 8 of 256 experts in each of 40 layers and does not offer the
+// Q8_0 cache (qwen4.md § Metal). On these random tokens the half tiles' and
+// the F16 cache's rounding swap near-tied experts (8th-9th margins under
+// 1e-4 are common), and the swaps compound to 8.3e-2 relative RMS with the
+// greedy token kept; the generic F32 pass holds the schedule to its own
+// tight bound (record/qwen4.md).
+const qwen4_spec: Spec = .{
+    .Family = inference.models.qwen4.family,
+    .vocabulary = inference.models.qwen4.vocabulary,
+    .tokens = .{ 9419, 11 },
+    .bounds = .{ .chunk_max_abs = 2.5, .chunk_rel_rms = 2.5e-1, .half_max_abs = 2, .half_rel_rms = 2.5e-1, .q8 = null, .q8_offered = false },
+    .routed = true,
 };
 /// The bounds of the bound configuration: the expert ones when the family
 /// declares them and the file is an expert configuration.
@@ -289,9 +305,10 @@ pub fn main(init: std.process.Init) !void {
         else if (speculative_check)
             try speculativeLoop(alloc, init.io, model_path, use_metal, draft_model orelse return error.ExpectedDraftModel, prompt_profile)
         else if (draft_trace != null) return error.DraftStatsUnsupported else try run(inkling2_spec, alloc, init.io, &mapped, use_metal),
-        // Qwen4's CPU reference is checked by its module and trace gates;
-        // no session check runs it here.
-        .qwen4exp => return error.UnsupportedFamily,
+        .qwen4exp => if (vision_check != null or audio_check != null or draft_trace != null or flash_trace != null or draft_stats or speculative_check)
+            return error.UnsupportedFamily
+        else
+            try run(qwen4_spec, alloc, init.io, &mapped, use_metal),
     }
     // The ordinary run's engine-level addition, backend-independent like
     // `speculativeLoop`, so the Metal run covers it.
@@ -2172,17 +2189,13 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
     defer half_chunked.deinit();
     try half_chunked.prefill(&tokens, actual, null, null, null, null, null);
     try compareChunked("F16 KV chunk", 32, tokens.len, expected, actual, bounds.half_max_abs, bounds.half_rel_rms, bounds.greedy);
-    // And through a Q8_0 cache: decode reads the blocks, the chunk an F16
-    // expansion of them (the session holds about half the F16 bytes).
-    var q8_stepped = try Plan.init(alloc, b, view, binding, 128, 32, .q8_0, false, false);
-    defer q8_stepped.deinit();
-    if (q8_stepped.state.bytes() >= half_stepped.state.bytes()) return error.Q8CacheNotSmaller;
-    for (tokens, 0..) |t, i| try q8_stepped.step(t, if (i + 1 == tokens.len) actual else null, null, null, null, null);
-    try compareQ8("Q8_0 KV stepped", 1, tokens.len, expected, actual, bounds);
-    var q8_chunked = try Plan.init(alloc, b, view, binding, 128, 32, .q8_0, false, false);
-    defer q8_chunked.deinit();
-    try q8_chunked.prefill(&tokens, actual, null, null, null, null, null);
-    try compareQ8("Q8_0 KV chunk", 32, tokens.len, expected, actual, bounds);
+    if (!bounds.q8_offered) {
+        if (Plan.init(alloc, b, view, binding, 128, 32, .q8_0, false, false)) |refused| {
+            var plan = refused;
+            plan.deinit();
+            return error.ExpectedQ8Refusal;
+        } else |err| if (err != error.UnsupportedConfiguration) return err;
+    } else try checkQ8Cache(spec, alloc, b, view, binding, &tokens, expected, actual, half_stepped.state.bytes());
     // 60 more tokens do not fit the remaining 58 positions: refused before any work.
     if (chunked.prefill(tokens[0..60], null, null, null, null, null, null)) |_| return error.ExpectedContextFull else |err| if (err != error.ContextFull) return err;
     if (chunked.state.position != tokens.len) return error.PositionMismatch;
@@ -2191,6 +2204,23 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
     // A per-layer observer is a per-token contract: prefill refuses it.
     var context: u8 = 0;
     if (stepped.prefill(tokens[0..1], null, null, null, null, null, .{ .context = &context, .layer = cancel })) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
+}
+
+/// The 70 tokens through a Q8_0 cache, stepped and chunked, against the F32
+/// stepped logits: decode reads the blocks, the chunk an F16 expansion of
+/// them (the session holds about half the F16 bytes).
+fn checkQ8Cache(comptime spec: Spec, alloc: std.mem.Allocator, b: *inference.metal.Backend, view: inference.weights.View, binding: spec.Family.Binding, tokens: []const u32, expected: []f32, actual: []f32, half_bytes: usize) !void {
+    const Plan = spec.Family.Plan;
+    const bounds = boundsOf(spec, binding);
+    var q8_stepped = try Plan.init(alloc, b, view, binding, 128, 32, .q8_0, false, false);
+    defer q8_stepped.deinit();
+    if (q8_stepped.state.bytes() >= half_bytes) return error.Q8CacheNotSmaller;
+    for (tokens, 0..) |t, i| try q8_stepped.step(t, if (i + 1 == tokens.len) actual else null, null, null, null, null);
+    try compareQ8("Q8_0 KV stepped", 1, tokens.len, expected, actual, bounds);
+    var q8_chunked = try Plan.init(alloc, b, view, binding, 128, 32, .q8_0, false, false);
+    defer q8_chunked.deinit();
+    try q8_chunked.prefill(tokens, actual, null, null, null, null, null);
+    try compareQ8("Q8_0 KV chunk", 32, tokens.len, expected, actual, bounds);
 }
 
 /// The distance between two logit rows: max abs, relative RMS, and each

@@ -35,6 +35,17 @@ pub const View = struct {
         if (start > s.file.len or tensor.bytes > s.file.len - start) return error.TensorOutOfBounds;
         return s.file[@intCast(start)..][0..@intCast(tensor.bytes)]; // checked: `start` and `tensor.bytes` are bounded by `s.file.len`, the line above
     }
+    /// Hints that `tensor`'s pages are read at random (`MADV_RANDOM`): a
+    /// lookup table touched a few rows per token, where read-ahead only
+    /// evicts pages that are needed. Best effort; a refused hint changes
+    /// nothing.
+    pub fn adviseRandom(self: View, tensor: *const gguf.Tensor) void {
+        const region = self.bytes(tensor) catch return;
+        if (region.len == 0) return;
+        const start = std.mem.alignBackward(usize, @intFromPtr(region.ptr), std.heap.pageSize());
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(start);
+        std.posix.madvise(ptr, @intFromPtr(region.ptr) + region.len - start, std.posix.MADV.RANDOM) catch {};
+    }
     pub fn matrix(self: View, tensor: *const gguf.Tensor) !cpu.Matrix {
         if (tensor.dimensions.len != 2) return error.InvalidShape;
         return .{ .columns = std.math.cast(usize, tensor.dimensions[0]) orelse return error.Overflow, .rows = std.math.cast(usize, tensor.dimensions[1]) orelse return error.Overflow, .encoding = tensor.encoding_id, .bytes = try self.bytes(tensor) };

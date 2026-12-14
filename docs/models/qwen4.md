@@ -56,13 +56,13 @@ Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-se
 | Region | Layers | Geometry | At 65,536 tokens |
 | --- | ---: | --- | ---: |
 | Attention KV (F16) | 10 (+1 MTP) | 2 KV heads × 256 × K,V (2,048 B/tok/layer) | 1.342 GB (1.476 GB with MTP) |
-| Indexer block keys (F16, the Metal target) | 10 (+1 MTP) | 1 × 128 per 4-token block (256 B/block) + 3-row F32 tail; the CPU reference keeps raw F32 keys, 512 B per token per layer | 41.9 MB (46.1 MB with MTP); CPU 335.5 MB |
+| Indexer raw keys (F32) | 10 (+1 MTP) | 1 × 128 per token (512 B/tok/layer), on both backends; pooled block keys are recomputed from them | 335.5 MB (369.1 MB with MTP) |
 | DeltaNet matrix + conv (F32) | 30 | 32 × 128 × 128 matrix + 3 × 8,192 conv history | 62.9 MB + 2.95 MB |
 | Engram conv + ids (F32) | 1 (block 1) | **9 × 8,192** dilated conv history (`(4−1)×3`) + 2 token ids | 295 KB |
 
 ## CPU reference
 
-[qwen4.zig](../../inference/src/models/qwen4.zig) binds the set: every `qwen4exp.*` key against the pinned configuration (per-layer arrays, the engram's offsets as running sums of its sizes, the table's rows as that sum rounded up to 512) and all 912 tensors by name, shape, and encoding, each departure a typed rejection. [qwen4_runtime.zig](../../inference/src/models/qwen4_runtime.zig) runs the forward above over `cpu.hyper` and `cpu.engram` ([cpu-reference.md](../engine/cpu-reference.md)), the DeltaNet and attention primitives, and the gathered experts. `nuclis validate` reports the MTP block bound only, and a Metal open is refused (`MetalPlanUnavailable`). The tiny variant `qwen4` ([§ Tiny models](README.md#tiny-models)) runs this forward in every `zig build test`, over two shards and past the selection budget.
+[qwen4.zig](../../inference/src/models/qwen4.zig) binds the set: every `qwen4exp.*` key against the pinned configuration (per-layer arrays, the engram's offsets as running sums of its sizes, the table's rows as that sum rounded up to 512) and all 912 tensors by name, shape, and encoding, each departure a typed rejection. [qwen4_runtime.zig](../../inference/src/models/qwen4_runtime.zig) runs the forward above over `cpu.hyper` and `cpu.engram` ([cpu-reference.md](../engine/cpu-reference.md)), the DeltaNet and attention primitives, and the gathered experts. `nuclis validate` reports the MTP block bound only. With `--kv f16` or `q8_0` the runtime rounds each attention key and value row as a GPU cache of that precision stores it (`cache_rounding`), the reference the Metal F16 cache is held to. The tiny variant `qwen4` ([§ Tiny models](README.md#tiny-models)) runs this forward in every `zig build test`, over two shards and past the selection budget.
 
 - **Sparse attention** stores each token's raw index key (`indexer.k_proj · u`, 128 floats) in a keys-only session region and, once a query has more than 512 complete blocks, pools each block's four keys, normalizes and rotates them at the block's first row, scores them (dot products and the head sum in F64, rounded once to F32, so an F32 implementation may order a near-tie differently), and attends over the 512 chosen blocks and the trailing partial block, gathered in ascending row order ([`cpu.sparse`](../../inference/src/backends/cpu/sparse.zig)). Below that every causal row is selected, so it attends densely without scoring. Block keys are recomputed from the stored raw keys at every step: a step at row `t` costs `⌊(t+1)/4⌋` pooled keys per attention layer, which keeps rewinds and snapshots plain row copies.
 - **Session layout:** 51 regions. Layers `i mod 4 ≠ 3` hold DeltaNet state (3 × 8,192 conv history, 32 × 128 × 128 matrix), the other ten an attention cache of 512-wide rows; region 40 is the engram's 9 × 8,192 dilated conv history with its two prior token ids in the matrix slot, stored as `id + 1` so a reset's zeros mean an empty segment; regions 41–50 are the ten attention layers' raw index keys, 128 per row, with no values. A draft request is refused.
@@ -71,6 +71,25 @@ Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-se
 **Validated (2026-12-12, on `d517dbc` with this reference).** `qwen4-modules-cpu` passes every stage against the pinned fixtures: hash rows exactly (four sequences, and ten positions across the end-of-text reset), the router's top-8 ids exactly and in order, every float stage within relative RMS 1.1e-6 (bound 2e-5): engram gather, value, gates, conv, and residual; both hyper-connection reads and writes and the output head's read; the DeltaNet slices; and the MTP input (`enorm`, ungrouped `hnorm`, `eh_proj` per stream, `hc_head`). Greedy on the CPU, `The capital of France is` continues ` Paris. The capital of Germany`, and `Hello,` at effort `off` answers `Hey`; that run's first three positions and logits are `tests/fixtures/qwen4-chat/`, the payload of `qwen4-trace-cpu`. Layer 3's indexer and sparse attention over 3,000 rows match too: the selected blocks at five probes exactly (ties to the lower block), block keys, scores, and index queries (text and three-axis positions) within relative RMS 4.1e-6, the attention output within 2.0e-6. `tests/fixtures/qwen4-long/` pins the last three positions and logits of a 2,648-token prompt (662 complete blocks at the last row, 150 past the budget; greedy next token `I`), the oracle for Metal's long traces.
 
 **Cost (measured 2026-12-12; M4 Pro, 12 cores, ReleaseFast, F32 cache, warm page cache, two runs).** A decode step takes 0.16–0.19 s; opening the set and the 25-token chat prompt, 10.7 s. Past the budget a step pools every complete block's key again: the 2,648-token trace, writing all 105,920 layer files, took 22 minutes.
+
+## Metal
+
+[qwen4_metal.zig](../../inference/src/models/qwen4_metal.zig) runs the CPU reference's schedule as one command buffer per token and per prompt chunk; a step is a chunk of one row, so both paths share `recordLayers`. What each piece reuses, and the kernels it adds, is in [metal-backend.md § Qwen4's pieces](../engine/metal-backend.md#qwen4s-pieces).
+
+- **The engram stays off the GPU.** The table (shard 2, 11.52 GB) is never wrapped. Per row the plan hashes the token with its segment's prior ids and decodes the 16 rows of 128 on the CPU (`cpu.engram.gather`) into a shared buffer before the command buffer runs; the key and value projections, the gate, and the dilated conv run on the GPU. The table's mapping is advised `MADV_RANDOM` (`weights.View.adviseRandom`), as a token reads 16 scattered rows. Gemma 4 E4B's per-layer table (`per_layer_token_embd`, 10,752 × 262,144) is wrapped: it sits in the model's one file and the embed kernel reads its one row a token on the GPU. Wrapping this table would put 11.52 GB in every command buffer's residency set for 16 rows of 128 a token, which the CPU decodes before the command buffer runs; unwrapped, only shard 1 and the session are GPU-resident.
+- **Dense attention, capped.** Every attention row attends to every causal row, which is the selection while a query's complete blocks fit the 512-block budget. The plan's session therefore holds at most `top_k` = 2,048 rows and refuses a longer context before any write (`ContextFull`); its layout is the CPU runtime's 51 regions, and each row's raw index key is stored, so a snapshot moves between the backends and selection can start from the history. No layer is sliding, so no region keeps a window.
+- **No Q8_0 cache.** Rounding the keys and values to Q8_0 moves this model far more than F16 does (the CPU reference on the prompt of `tests/fixtures/qwen4-chat`, against its F32 trace; [record](../benchmarks/record/qwen4.md#cache-rounding-on-the-cpu-reference-2026-12-13)):
+
+  | Rows rounded to | Layer 39, positions 0–2 (max abs / rel RMS) | Logits (max abs / rel RMS) | Top 5 |
+  | --- | --- | --- | --- |
+  | F16 | 1.8e-3 / 4.7e-5 | 0.0151 / 1.07e-3 | the same |
+  | Q8_0 | 0.398 / 1.06e-2 | 6.02 / 0.493 | two change |
+
+  `Plan.init` refuses `--kv q8_0` (`UnsupportedConfiguration`); F32 and F16 are offered. `qwen4-trace-f16` compares Metal's F16 cache against the CPU trace rounded alike (`tests/fixtures/qwen4-chat-f16`).
+- **Chunks.** A prompt runs in chunks of 1,024 rows (`Plan.preferredChunk`). A one-row chunk takes the decode matvecs, kernels, and split attention; longer chunks the batched tiles, the verify pass up to 16 rows, and the materialized attention past 16. Experts route through the gathered kernels: up to 32 rows (`matvec_expert_rows`) each slot's matvec, beyond that the per-expert lists and the K-quant tiles.
+- **Router near-ties.** The router's 8th and 9th logits are often within 1e-3, so the half-operand tiles' rounding swaps experts, and the swaps compound: chunked prefill and recovery sit up to 8.3e-2 relative RMS from the steps on random tokens, with the greedy token kept, while the generic F32 tiles match them to 1e-5. The CPU reference with its `Q8_0` weights rounded to F16 moves as far, and perplexity does not move, so the specialized tiles stay ([record](../benchmarks/record/qwen4.md#why-the-half-tiles-move-this-model-so-far-2026-12-14)).
+
+**Numbers** ([first look](../benchmarks/record/qwen4.md#metal-plan-first-look-2026-12-14), F16 cache): prefill 547 tok/s at 512 tokens and 583 at 1,920; decode 48.1 and 47.5 tok/s; 26.15 GB resident, the engram's 11.52 GB shard not among it.
 
 ## Files and encodings
 
@@ -116,6 +135,9 @@ Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-se
 | `qwen4-vocabulary` | `verify` | qwen4 | [qwen4.md § prompt-profile](qwen4.md#prompt-profile) |
 | `qwen4-modules-cpu` | `verify-cpu` | qwen4 | [qwen4.md § cpu-reference](qwen4.md#cpu-reference) |
 | `qwen4-trace-cpu` | `verify-cpu` | qwen4 | [qwen4.md § cpu-reference](qwen4.md#cpu-reference) |
+| `qwen4-trace-f32` | `verify` | qwen4 | [qwen4.md § metal](qwen4.md#metal) |
+| `qwen4-trace-f16` | `verify` | qwen4 | [qwen4.md § metal](qwen4.md#metal) |
+| `qwen4-generation-metal` | `verify` | qwen4 | [qwen4.md § metal](qwen4.md#metal) |
 <!-- /gen -->
 
 ## Sources

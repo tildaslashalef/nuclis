@@ -175,7 +175,7 @@ pub const family = struct {
     pub const Binding = @import("qwen4.zig").Binding;
     pub const bind = @import("qwen4.zig").bind;
     pub const Runtime = @import("qwen4_runtime.zig").Runtime;
-    pub const Plan = @import("qwen4_runtime.zig").Plan;
+    pub const Plan = @import("qwen4_metal.zig").Plan;
 };
 
 const IntegerSetting = struct { key: []const u8, value: u64 };

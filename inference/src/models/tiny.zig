@@ -146,8 +146,8 @@ pub const variants = [_]Variant{
     .{ .name = "gemma4-mix", .emit = emitGemmaDense, .encodings = &.{12}, .cycle = &.{ 12, 13, 2, 8 }, .active = false },
     // Two shards, the engram table alone in the second; BF16 indexer and
     // engram projections, an F16 engram conv, IQ4_NL token embeddings and
-    // engram table. The family has no Metal plan.
-    .{ .name = "qwen4", .emit = emitQwen4, .encodings = &.{ 8, 0, 12, 13, 14, 30 }, .forward = .cpu },
+    // engram table.
+    .{ .name = "qwen4", .emit = emitQwen4, .encodings = &.{ 8, 0, 12, 13, 14, 30 } },
 };
 
 pub fn find(name: []const u8) ?*const Variant {

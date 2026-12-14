@@ -382,6 +382,8 @@
    "inference/src/backends/cpu/hyper.zig",
    "inference/src/backends/cpu/engram.zig",
    "inference/src/backends/cpu/sparse.zig",
+   "inference/src/backends/metal/ops/hyper.zig",
+   "inference/src/backends/metal/kernels/hyper.metal",
    "inference/qwen4-modules-check.zig"
   ]
  },
@@ -3770,6 +3772,105 @@
     "max_relative_rms": 0.0001
    },
    "evidence": "docs/models/qwen4.md#cpu-reference"
+  },
+  {
+   "name": "qwen4-trace-f32",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{nuclis}",
+    "generate",
+    "--backend",
+    "metal",
+    "--model",
+    "{model}",
+    "--kv",
+    "f32",
+    "--prompt-tokens",
+    "tests/fixtures/qwen4-chat/prompt-tokens.json",
+    "--max-tokens",
+    "1",
+    "--ctx-size",
+    "32",
+    "--temperature",
+    "0",
+    "--logits",
+    "{trace}/logits.f32",
+    "--trace-dir",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "tests/fixtures/qwen4-chat",
+    "positions": 3,
+    "embedding": 8192,
+    "layers": 40,
+    "vocab": 248320
+   },
+   "bounds": {
+    "max_absolute": 0.002,
+    "max_relative_rms": 0.0001
+   },
+   "evidence": "docs/models/qwen4.md#metal"
+  },
+  {
+   "name": "qwen4-trace-f16",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{nuclis}",
+    "generate",
+    "--backend",
+    "metal",
+    "--model",
+    "{model}",
+    "--kv",
+    "f16",
+    "--prompt-tokens",
+    "tests/fixtures/qwen4-chat/prompt-tokens.json",
+    "--max-tokens",
+    "1",
+    "--ctx-size",
+    "32",
+    "--temperature",
+    "0",
+    "--logits",
+    "{trace}/logits.f32",
+    "--trace-dir",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "tests/fixtures/qwen4-chat-f16",
+    "positions": 3,
+    "embedding": 8192,
+    "layers": 40,
+    "vocab": 248320
+   },
+   "bounds": {
+    "max_absolute": 0.004,
+    "max_relative_rms": 0.00025
+   },
+   "evidence": "docs/models/qwen4.md#metal"
+  },
+  {
+   "name": "qwen4-generation-metal",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/qwen4.md#metal"
   }
  ]
 }

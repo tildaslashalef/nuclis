@@ -113,8 +113,7 @@ of the text.
 
 The artifact check (`inference/vocabulary-check.zig`) selects its
 expectations through the profile the template digest names, so the
-`<family>-vocabulary` gate (`make gate NAME=<family>-vocabulary`) runs once <!-- ok: placeholder for the family's gate -->
-§ 3 has registered the profile.
+`<family>-vocabulary` gate (`make gate NAME=<family>-vocabulary`) runs once § 3 has registered the profile. <!-- ok: placeholder for the family's gate -->
 
 ## 3. Prompt profile
 
@@ -445,7 +444,7 @@ Qwen4, its emitter at the production constants writes the pinned set).
 | `gemma4-experts` | 7 layers, 16 experts of 64 (active) | F32, Q4_0, Q5_0, Q5_1, Q8_0, Q3_K to Q6_K, IQ3_S, IQ4_NL, IQ4_XS; `ffn_down_exps` in Q5_0 under a 256-block file | <!-- ok: tiny-build variant, not a gate -->
 | `gemma4-e4b` | 12 layers, per-layer embedding (active) | Q4_0, Q4_K, F32; its projection BF16 under Q4_K |
 | `inkling2` | 18 stored blocks as 24 applications, 256 wide, 16 experts of 64 (active); the CPU forward and its hybrid session, the Metal plan stepped and chunked | Q8_0, F32, with NVFP4 experts and BF16 projections |
-| `qwen4` | 8 layers and the MTP block, 256 wide, 4 streams of rank 32, 16 experts of 256, a 32-wide engram; two shards, the engram table alone in the second; sparse attention past its budget of 4 blocks (active); the CPU forward only | Q8_0, F32, Q4_K, Q5_K, Q6_K, BF16; IQ4_NL token embeddings and engram table, F16 engram conv, BF16 indexer and engram projections; the rank-32 maps in Q8_0 under a K-quant file |
+| `qwen4` | 8 layers and the MTP block, 256 wide, 4 streams of rank 32, 16 experts of 256, a 32-wide engram; two shards, the engram table alone in the second; sparse attention past its budget of 4 blocks (active); the CPU forward, and the Metal plan stepped and chunked over the 16 rows its dense attention admits | Q8_0, F32, Q4_K, Q5_K, Q6_K, BF16; IQ4_NL token embeddings and engram table, F16 engram conv, BF16 indexer and engram projections; the rank-32 maps in Q8_0 under a K-quant file |
 
 That is every encoding each adapter accepts. Bounds are about three times the
 worst of three seeds over every encoding on the M4 Pro, in absolute logit
@@ -458,6 +457,7 @@ error and RMS relative to the reference's logits:
 | Gemma 4 | 1.5e-4, 3e-5 | 2e-2, 6e-3 | 3e-2, 6e-3 | 1.5e-1, 5e-2 |
 | Inkling 2 | 3e-5, 7e-6 | 3e-5, 7e-6 (F32 tiles) | 2e0, 5e-1 | 2e0, 5e-1 |
 | Gemma 4 experts | 4e-4, 1.2e-4 | 2, 5e-1 | 2, 5e-1 | 2, 5e-1 |
+| Qwen4 (16 rows) | 6e-5, 3e-5 | 5e-2, 3e-2 | 4e-2, 2e-2 | refused |
 
 Stepped runs F32 activations on both sides, so what is left is F32 rounding,
 amplified by a random network. Chunked adds the half-operand tiles of the

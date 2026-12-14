@@ -26,6 +26,7 @@ pub const inkling2 = @import("inkling2.zig");
 pub const inkling2_runtime = @import("inkling2_runtime.zig");
 pub const qwen4 = @import("qwen4.zig");
 pub const qwen4_runtime = @import("qwen4_runtime.zig");
+pub const qwen4_metal = @import("qwen4_metal.zig");
 /// Muse Glimmer's DFlash draft companion (an architecture of its own, not a
 /// registry family: the target binds it).
 pub const dflash = @import("dflash.zig");
@@ -170,6 +171,7 @@ test {
     _ = inkling2_runtime;
     _ = qwen4;
     _ = qwen4_runtime;
+    _ = qwen4_metal;
     _ = muse_glimmer_metal;
     _ = modernbert;
     _ = modernbert_runtime;

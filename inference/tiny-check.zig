@@ -476,6 +476,12 @@ const Bounds = struct {
     /// top-k turns the half tiles' rounding into swaps the size of a
     /// corruption, the row then holds the chunk schedule alone.
     generic_chunk: bool = false,
+    /// The plan refuses a Q8_0 cache (`UnsupportedConfiguration`), which
+    /// the row then checks in place of `q8`.
+    q8_refused: bool = false,
+    /// The prompt rows the Metal plan admits, when it caps its context
+    /// below the prompt's length; the reference runs the same rows.
+    rows: ?usize = null,
 };
 
 const qwen_bounds: Bounds = .{
@@ -518,7 +524,20 @@ const inkling_bounds: Bounds = .{
     .q8 = .{ .max_abs = 2e0, .rel_rms = 5e-1 },
 };
 
+/// Qwen4's dense plan holds `top_k` rows (16 here: four complete blocks,
+/// where dense attention is the selection), so the prompt is cut to them.
+/// No seed measured swapped an expert. The Q8_0 cache is not offered.
+const qwen4_bounds: Bounds = .{
+    .step = .{ .max_abs = 6e-5, .rel_rms = 3e-5 },
+    .chunk = .{ .max_abs = 5e-2, .rel_rms = 3e-2 },
+    .half = .{ .max_abs = 4e-2, .rel_rms = 2e-2 },
+    .q8 = .{},
+    .q8_refused = true,
+    .rows = inference.models.qwen4.top_k,
+};
+
 fn boundsOf(variant: *const tiny.Variant) *const Bounds {
+    if (std.mem.eql(u8, variant.name, "qwen4")) return &qwen4_bounds;
     if (std.mem.eql(u8, variant.name, "inkling2")) return &inkling_bounds;
     if (std.mem.eql(u8, variant.name, "gemma4-experts")) return &gemma_experts_bounds;
     if (std.mem.startsWith(u8, variant.name, "gemma4")) return &gemma_bounds;
@@ -536,17 +555,18 @@ const Reference = struct {
     /// does, in a family whose runtime can (`cache_rounding`); null when
     /// it cannot. `half_reads` adds the F16 expansion a chunk's attention
     /// reads a Q8_0 cache through.
-    fn init(gpa: Allocator, io: std.Io, path: []const u8, rounding: Precision, half_reads: bool) !?Reference {
+    fn init(gpa: Allocator, io: std.Io, path: []const u8, rounding: Precision, half_reads: bool, admitted: ?usize) !?Reference {
         var engine = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
         defer engine.deinit();
         if (rounding != .f32) switch (engine.model.exec) {
             inline else => |*e| {
                 if (!@hasField(@TypeOf(e.cpu), "cache_rounding")) return null;
                 e.cpu.cache_rounding = rounding;
-                e.cpu.cache_half_reads = half_reads;
+                if (@hasField(@TypeOf(e.cpu), "cache_half_reads")) e.cpu.cache_half_reads = half_reads else if (half_reads) return null;
             },
         };
-        const tokens = try promptTokens(gpa, &engine);
+        const all = try promptTokens(gpa, &engine);
+        const tokens = if (admitted) |n| if (n < all.len) try gpa.realloc(all, n) else all else all;
         errdefer gpa.free(tokens);
         const vocabulary = engine.vocab.tokens.len;
         const rows = try gpa.alloc(f32, tokens.len * vocabulary);
@@ -640,7 +660,7 @@ fn corruptBlock(gpa: Allocator, bytes: []u8) !void {
     var reader: std.Io.Reader = .fixed(bytes);
     var doc = try inference.gguf.parse(gpa, &reader, bytes.len, .{});
     defer doc.deinit();
-    for ([_][]const u8{ "blk.0.ffn_up.weight", "blk.0.attn_q.weight" }) |name| for (doc.tensors) |tensor| {
+    for ([_][]const u8{ "blk.0.ffn_up.weight", "blk.0.attn_q.weight", "blk.0.ffn_up_shexp.weight" }) |name| for (doc.tensors) |tensor| {
         if (!std.mem.eql(u8, tensor.name, name)) continue;
         const middle: usize = @intCast(doc.data_offset + tensor.offset + tensor.bytes / 2);
         for (bytes[middle..][0..64]) |*byte| byte.* ^= 0x10;
@@ -658,7 +678,7 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
         defer gpa.free(bytes);
         const path = try writeFile(gpa, io, dir, prefix, "model.gguf", bytes);
         defer gpa.free(path);
-        const reference = (try Reference.init(gpa, io, path, .f32, false)).?;
+        const reference = (try Reference.init(gpa, io, path, .f32, false, bounds.rows)).?;
         defer reference.deinit(gpa);
         const run = metalRun(gpa, io, path, reference, null, .f32, bounds.generic_chunk) catch |err| {
             try out.print("{s:<16} {s:>8} {t}\n", .{ variant.name, encoding_name, err });
@@ -672,15 +692,21 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
         if (index == 0) {
             // The two lossy caches, once per variant.
             for ([_]Precision{ .f16, .q8_0 }, [_]Deviation{ bounds.half, bounds.q8 }) |kv, bound| {
+                if (kv == .q8_0 and bounds.q8_refused) {
+                    const refused = if (metalRun(gpa, io, path, reference, null, kv, bounds.generic_chunk)) |_| false else |err| err == error.UnsupportedConfiguration;
+                    passed = passed and refused;
+                    try out.print("{s:<16} {s:>8} {s:>39} {s}\n", .{ variant.name, @tagName(kv), "", if (refused) "refused" else "NOT REFUSED" });
+                    continue;
+                }
                 // Against a reference whose cache rounds the same way, where
                 // the family can: Inkling 2's clipped keys amplify a cache's
                 // rounding past anything a bound against F32 could hold.
-                const rounded = try Reference.init(gpa, io, path, kv, false);
+                const rounded = try Reference.init(gpa, io, path, kv, false, bounds.rows);
                 defer if (rounded) |r| r.deinit(gpa);
                 // A chunk past the few-row pass reads a Q8_0 cache through
                 // an F16 expansion; decode reads the codes.
                 const expanded = kv == .q8_0 and rounded != null and reference.tokens.len > inference.metal.Backend.verify_max_rows;
-                const half_reads = if (expanded) try Reference.init(gpa, io, path, kv, true) else null;
+                const half_reads = if (expanded) try Reference.init(gpa, io, path, kv, true, bounds.rows) else null;
                 defer if (half_reads) |r| r.deinit(gpa);
                 const cached = try metalRun(gpa, io, path, rounded orelse reference, half_reads, kv, bounds.generic_chunk);
                 const worst = cached.stepped.merge(cached.chunked);

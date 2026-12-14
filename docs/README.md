@@ -199,6 +199,7 @@ never edited after, one file per document it came from.
 | [prompt-profile.md](benchmarks/record/prompt-profile.md) | Prompt profiles: the record |
 | [qwen3-tts.md](benchmarks/record/qwen3-tts.md) | Qwen3-TTS: the record |
 | [qwen3.8.md](benchmarks/record/qwen3.8.md) | Qwen3.8-27B: the record |
+| [qwen4.md](benchmarks/record/qwen4.md) | Qwen4 35B-A3B: the record |
 | [safetensors.md](benchmarks/record/safetensors.md) | Safetensors: the record |
 | [saluki.md](benchmarks/record/saluki.md) | Underdog Saluki 27B: the record |
 | [sampling.md](benchmarks/record/sampling.md) | Generation and sampling: the record |
