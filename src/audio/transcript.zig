@@ -3,17 +3,22 @@
 //! decodes and feeds a recording in pieces of `piece_samples`, a
 //! `Segmenter` groups the transcriber's timed tokens into segments and
 //! words as they become final, and `writeSrt`/`writeVtt` write subtitles.
-//! Times are the rows that emitted the tokens (80 ms each), not a forced
-//! alignment. docs/guide/api-transcription.md § Transcription (files).
+//! Nemotron's times are the rows that emitted the tokens (80 ms each);
+//! Cohere Transcribe's are a forced alignment's, taken chunk by chunk
+//! (`Segmenter.takeChunks`). docs/guide/api-transcription.md § Transcription (files).
 const std = @import("std");
 const inference = @import("inference");
 
 const audio = inference.audio.audio;
 const asr = inference.audio.nemotron_asr;
 const rnnt = inference.audio.nemotron_rnnt;
+const cohere = inference.audio.cohere_transcribe;
+const alignment = inference.audio.cohere_align;
 
-/// One encoder row, the unit of every time here.
+/// One encoder row, the unit of a transducer's times.
 pub const row_ms = 80;
+/// One mel frame, the unit of an aligner's.
+pub const frame_ms = 10;
 /// A pause between words that ends a segment: 1.04 s. At 0.8 s, 14 of the
 /// speech corpus's 60 one-sentence clips split mid-sentence; at 1.04 s, 4
 /// (docs/guide/api-transcription.md § Segments).
@@ -23,6 +28,10 @@ pub const pause_rows = 13;
 pub const settle_rows = 50;
 /// A segment ends at the next word once it is this long: 30 s.
 pub const max_segment_rows = 375;
+/// The same two bounds from the end of the last word's sound and from the
+/// segment's start: a token sounds for one row.
+const pause_ms = (pause_rows - 1) * row_ms;
+const max_segment_ms = max_segment_rows * row_ms;
 /// Samples decoded and pushed per step: 2.56 s, 32 rows.
 pub const piece_samples = 32 * 1280;
 /// Encoded bytes `nuclis transcribe` reads, and the route's default bound.
@@ -81,12 +90,20 @@ pub const Segmenter = struct {
     text: std.ArrayList(u8) = .empty,
     word: std.ArrayList(u8) = .empty,
     scratch: std.ArrayList(u8) = .empty,
+    /// Aligned text without a time that the next word's segment begins with,
+    /// and the span of the chunks it came in.
+    lead: std.ArrayList(u8) = .empty,
+    lead_start_ms: u64 = 0,
+    lead_end_ms: u64 = 0,
+    /// What `writeText` puts between segments; none in Chinese and Japanese.
+    separator: []const u8 = " ",
 
     const Open = struct {
-        first_row: u32,
-        /// The last token's row, and the last one with a letter or digit.
-        last_row: u32,
-        sound_row: u32,
+        first_ms: u64,
+        /// When the last token came, and the end of the last one with a
+        /// letter or digit.
+        last_ms: u64,
+        sound_ms: u64,
         language: ?[]const u8 = null,
         first_word: usize,
         /// The text ends a sentence.
@@ -94,8 +111,8 @@ pub const Segmenter = struct {
         /// A piece of spaces alone came since the last word piece.
         space: bool = false,
         word_open: bool = false,
-        word_row: u32 = 0,
-        word_last: u32 = 0,
+        word_ms: u64 = 0,
+        word_end_ms: u64 = row_ms,
     };
 
     /// `language`: the prompt's locale when it is not `auto`; borrowed.
@@ -109,6 +126,7 @@ pub const Segmenter = struct {
         self.text.deinit(self.gpa);
         self.word.deinit(self.gpa);
         self.scratch.deinit(self.gpa);
+        self.lead.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -155,31 +173,134 @@ pub const Segmenter = struct {
             return;
         }
         const starts = piece.text[0] == ' ' or (if (self.open) |o| o.space else false);
-        if (self.open) |o| if (starts and (o.closed or piece.row >= o.sound_row + pause_rows or piece.row >= o.first_row + max_segment_rows))
-            try self.close();
-        if (self.open == null) self.open = .{ .first_row = piece.row, .last_row = piece.row, .sound_row = piece.row, .first_word = self.words.items.len };
+        const start_ms = @as(u64, piece.row) * row_ms;
+        const end_ms = start_ms + row_ms;
+        if (self.open) |o| if (starts and (o.closed or breaks(o, start_ms))) try self.close();
+        if (self.open == null) self.open = .{ .first_ms = start_ms, .last_ms = start_ms, .sound_ms = end_ms, .first_word = self.words.items.len };
         const o = &self.open.?;
         if (starts or !o.word_open) {
             try self.closeWord();
             o.word_open = true;
-            o.word_row = piece.row;
+            o.word_ms = start_ms;
         }
         try appendCollapsed(self.gpa, &self.text, piece.text, starts);
         try appendCollapsed(self.gpa, &self.word, piece.text, false);
-        o.last_row = piece.row;
+        o.last_ms = start_ms;
         if (sounds(piece.text)) {
-            o.sound_row = piece.row;
-            o.word_last = piece.row;
+            o.sound_ms = end_ms;
+            o.word_end_ms = end_ms;
         }
         o.space = false;
         o.closed = endsSentence(self.text.items);
+    }
+
+    /// Whether a word at `start_ms` comes after a pause, or once the open
+    /// segment is as long as one may be.
+    fn breaks(o: Open, start_ms: u64) bool {
+        return start_ms >= o.sound_ms + pause_ms or start_ms >= o.first_ms + max_segment_ms;
+    }
+
+    /// The aligned chunks of a whole recording, so every segment is final;
+    /// segments break as `take`'s do, across chunks too. A word without
+    /// labels (punctuation alone) stays in the text and out of `words`. A
+    /// chunk whose words could not be aligned is one segment over
+    /// its span without words, so that no time is made up and no text lost.
+    /// `spaced`: the chunks join with a space.
+    pub fn takeChunks(self: *Segmenter, chunks: []const cohere.Chunk, spaced: bool) !void {
+        if (!spaced) self.separator = "";
+        for (chunks) |c| {
+            const start_ms = @as(u64, c.span.start) * 1000 / cohere.sample_rate;
+            const end_ms = @as(u64, c.span.end) * 1000 / cohere.sample_rate;
+            const words = if (c.aligned) |a| a.words else &.{};
+            const unaligned = for (words) |w| {
+                if (w.unaligned()) break true;
+            } else c.aligned == null;
+            if (unaligned) {
+                try self.takeUntimed(c.text, start_ms, end_ms);
+                continue;
+            }
+            if (self.lead.items.len == 0) self.lead_start_ms = start_ms;
+            self.lead_end_ms = end_ms;
+            for (words, 0..) |w, i| try self.takeWord(w, if (i == 0) spaced else w.space, start_ms);
+        }
+        try self.finishTimed();
+    }
+
+    /// One aligned word of a chunk that begins at `offset_ms`.
+    fn takeWord(self: *Segmenter, w: alignment.Word, space: bool, offset_ms: u64) !void {
+        const time = w.time orelse {
+            // Closing punctuation belongs to the open segment, an opening
+            // bracket after a sentence to the next one.
+            if (self.lead.items.len == 0) if (self.open) |*o| if (!o.closed or !opens(w.text)) {
+                try appendCollapsed(self.gpa, &self.text, w.text, space);
+                o.closed = o.closed or endsSentence(self.text.items);
+                return;
+            };
+            return appendCollapsed(self.gpa, &self.lead, w.text, space);
+        };
+        const start_ms = offset_ms + @as(u64, time.start) * frame_ms;
+        const end_ms = offset_ms + @as(u64, time.end) * frame_ms;
+        if (self.open) |o| {
+            const decimal = !space and self.lead.items.len == 0 and splitsNumber(self.text.items, w.text);
+            if ((o.closed and !decimal) or breaks(o, start_ms)) try self.close();
+        }
+        if (self.open == null) self.open = .{ .first_ms = start_ms, .last_ms = start_ms, .sound_ms = end_ms, .first_word = self.words.items.len };
+        const o = &self.open.?;
+        const led = self.lead.items.len > 0;
+        if (led) try appendCollapsed(self.gpa, &self.text, self.lead.items, space);
+        self.lead.clearRetainingCapacity();
+        try appendCollapsed(self.gpa, &self.text, w.text, space);
+        o.last_ms = start_ms;
+        o.sound_ms = end_ms;
+        o.closed = endsSentence(self.text.items);
+        try self.words.append(self.gpa, .{ .word = try self.arena.allocator().dupe(u8, w.text), .start_ms = start_ms, .end_ms = end_ms });
+    }
+
+    /// Text whose words have no time, over the span it was heard in.
+    fn takeUntimed(self: *Segmenter, text: []const u8, start_ms: u64, end_ms: u64) !void {
+        if (text.len == 0) return;
+        if (self.open != null) try self.finishTimed();
+        const led = self.lead.items.len > 0;
+        const whole = try std.mem.concat(self.arena.allocator(), u8, &.{ self.lead.items, if (led) self.separator else "", text });
+        self.lead.clearRetainingCapacity();
+        try self.appendUntimed(whole, start_ms, end_ms);
+    }
+
+    /// `text` is the arena's.
+    fn appendUntimed(self: *Segmenter, text: []const u8, start_ms: u64, end_ms: u64) !void {
+        try self.segments.append(self.gpa, .{
+            .id = self.segments.items.len,
+            .start_ms = start_ms,
+            .end_ms = end_ms,
+            .text = text,
+            .language = if (self.language) |l| try self.arena.allocator().dupe(u8, l) else null,
+            .first_word = self.words.items.len,
+            .words = 0,
+        });
+    }
+
+    /// Closes the open segment with the punctuation after it. Without one the
+    /// punctuation goes to the last segment, or, when no word was heard at
+    /// all, is one itself.
+    fn finishTimed(self: *Segmenter) !void {
+        if (self.open != null) {
+            try appendCollapsed(self.gpa, &self.text, self.lead.items, self.lead.items.len > 0 and self.separator.len > 0);
+            self.lead.clearRetainingCapacity();
+            return self.close();
+        }
+        if (self.lead.items.len == 0) return;
+        defer self.lead.clearRetainingCapacity();
+        const arena = self.arena.allocator();
+        if (self.segments.items.len == 0) return self.appendUntimed(try arena.dupe(u8, self.lead.items), self.lead_start_ms, self.lead_end_ms);
+        const last = &self.segments.items[self.segments.items.len - 1];
+        last.text = try std.mem.concat(arena, u8, &.{ last.text, self.separator, self.lead.items });
     }
 
     /// Closes the open segment once no later token can join it, or at the end.
     pub fn settle(self: *Segmenter, rows: usize, final: bool) !void {
         const o = self.open orelse return;
         const wait: usize = if (o.closed) pause_rows else settle_rows;
-        if (final or rows >= @as(usize, o.last_row) + wait) try self.close();
+        if (final or rows * row_ms >= o.last_ms + wait * row_ms) try self.close();
     }
 
     fn closeWord(self: *Segmenter) !void {
@@ -191,8 +312,8 @@ pub const Segmenter = struct {
         if (text.len == 0) return;
         try self.words.append(self.gpa, .{
             .word = try self.arena.allocator().dupe(u8, text),
-            .start_ms = @as(u64, o.word_row) * row_ms,
-            .end_ms = (@as(u64, o.word_last) + 1) * row_ms,
+            .start_ms = o.word_ms,
+            .end_ms = o.word_end_ms,
         });
     }
 
@@ -207,8 +328,8 @@ pub const Segmenter = struct {
         const language = o.language orelse self.language;
         try self.segments.append(self.gpa, .{
             .id = self.segments.items.len,
-            .start_ms = @as(u64, o.first_row) * row_ms,
-            .end_ms = (@as(u64, o.sound_row) + 1) * row_ms,
+            .start_ms = o.first_ms,
+            .end_ms = o.sound_ms,
             .text = try arena.dupe(u8, std.mem.trim(u8, self.text.items, " ")),
             .language = if (language) |l| try arena.dupe(u8, l) else null,
             .first_word = o.first_word,
@@ -220,10 +341,10 @@ pub const Segmenter = struct {
         return self.words.items[segment.first_word..][0..segment.words];
     }
 
-    /// The final segments' texts joined by spaces: the transcript.
+    /// The final segments' texts joined by `separator`: the transcript.
     pub fn writeText(self: *const Segmenter, out: *std.Io.Writer) std.Io.Writer.Error!void {
         for (self.segments.items, 0..) |s, i| {
-            if (i > 0) try out.writeByte(' ');
+            if (i > 0) try out.writeAll(self.separator);
             try out.writeAll(s.text);
         }
     }
@@ -270,6 +391,19 @@ fn endsSentence(text: []const u8) bool {
     }
     for (terminals) |t| if (std.mem.endsWith(u8, rest, t)) return true;
     return false;
+}
+
+/// Whether `text` opens what comes after it: a bracket, a quote, a dash.
+fn opens(text: []const u8) bool {
+    const openers = [_][]const u8{ "(", "[", "{", "\"", "'", "¿", "¡", "«", "„", "“", "‘", "–", "—", "-", "「", "『", "（", "【", "《", "〈", "〔", "［" };
+    for (openers) |o| if (std.mem.startsWith(u8, text, o)) return true;
+    return false;
+}
+
+/// Whether `next` goes on with the number `text` ends in: "3." then "5".
+fn splitsNumber(text: []const u8, next: []const u8) bool {
+    return text.len >= 2 and text[text.len - 1] == '.' and std.ascii.isDigit(text[text.len - 2]) and
+        next.len > 0 and std.ascii.isDigit(next[0]);
 }
 
 /// A recording fed to a transcriber a piece at a time, each piece
@@ -327,22 +461,35 @@ pub fn seconds(ms: u64) f64 {
 pub fn writeSrt(out: *std.Io.Writer, segments: []const Segment) std.Io.Writer.Error!void {
     for (segments, 1..) |s, n| {
         try out.print("{d}\n", .{n});
-        try writeCue(out, s, ',');
+        try writeCue(out, s, ',', false);
     }
 }
 
-/// WebVTT: the header, then cues with times `HH:MM:SS.mmm`.
+/// WebVTT: the header, then cues with times `HH:MM:SS.mmm`. Cue text is
+/// markup there, so `&`, `<` and `>` are escaped.
 pub fn writeVtt(out: *std.Io.Writer, segments: []const Segment) std.Io.Writer.Error!void {
     try out.writeAll("WEBVTT\n\n");
-    for (segments) |s| try writeCue(out, s, '.');
+    for (segments) |s| try writeCue(out, s, '.', true);
 }
 
-fn writeCue(out: *std.Io.Writer, s: Segment, separator: u8) std.Io.Writer.Error!void {
-    try writeTime(out, s.start_ms, separator);
+/// WebVTT wants every cue to end after it starts. A last word cut at its
+/// chunk's end can have no length: its cue starts a frame earlier, so it ends
+/// inside the recording.
+fn writeCue(out: *std.Io.Writer, s: Segment, separator: u8, escape: bool) std.Io.Writer.Error!void {
+    const instant = s.end_ms < s.start_ms + frame_ms;
+    try writeTime(out, if (instant) s.end_ms -| frame_ms else s.start_ms, separator);
     try out.writeAll(" --> ");
-    try writeTime(out, s.end_ms, separator);
-    // A blank line ends a cue, so the text never holds one.
-    try out.print("\n{s}\n\n", .{s.text});
+    try writeTime(out, if (instant) @max(s.end_ms, frame_ms) else s.end_ms, separator);
+    try out.writeByte('\n');
+    // A blank line ends a cue, so line breaks in the text become one space.
+    for (s.text, 0..) |c, i| switch (c) {
+        '\r', '\n' => if (i == 0 or (s.text[i - 1] != '\r' and s.text[i - 1] != '\n')) try out.writeByte(' '),
+        '&' => try out.writeAll(if (escape) "&amp;" else "&"),
+        '<' => try out.writeAll(if (escape) "&lt;" else "<"),
+        '>' => try out.writeAll(if (escape) "&gt;" else ">"),
+        else => try out.writeByte(c),
+    };
+    try out.writeAll("\n\n");
 }
 
 pub fn writeTime(out: *std.Io.Writer, ms: u64, separator: u8) std.Io.Writer.Error!void {
@@ -517,6 +664,117 @@ test "words: a leading space starts one, punctuation joins it, times span its so
     try std.testing.expectEqual(@as(u64, 800), words[2].end_ms);
 }
 
+fn alignedAs(words: []const alignment.Word, source: alignment.Source) alignment.Aligned {
+    return .{ .words = words, .source = source };
+}
+
+test "aligned chunks: words at 10 ms, punctuation kept in the text, segments across the cut" {
+    var s: Segmenter = .init(std.testing.allocator, "de");
+    defer s.deinit();
+    const label = [_]u32{7};
+    const first = [_]alignment.Word{
+        .{ .text = "–", .space = false, .labels = &.{} },
+        .{ .text = "Ja,", .space = true, .labels = &label, .time = .{ .start = 12, .end = 30 } },
+        .{ .text = "gut.", .space = true, .labels = &label, .time = .{ .start = 30, .end = 61 } },
+        .{ .text = "–", .space = true, .labels = &.{} },
+        .{ .text = "Und", .space = true, .labels = &label, .time = .{ .start = 70, .end = 90 } },
+    };
+    const second = [_]alignment.Word{
+        .{ .text = "dann?", .space = false, .labels = &label, .time = .{ .start = 5, .end = 40 } },
+        .{ .text = "Später", .space = true, .labels = &label, .time = .{ .start = 60, .end = 80 } },
+        .{ .text = "mehr", .space = true, .labels = &label, .time = .{ .start = 176, .end = 190 } },
+    };
+    try s.takeChunks(&.{
+        .{ .span = .{ .start = 0, .end = 16_000 }, .tokens = &.{}, .text = "", .truncated = false, .aligned = alignedAs(&first, .boundary) },
+        .{ .span = .{ .start = 16_000, .end = 48_000 }, .tokens = &.{}, .text = "", .truncated = false, .aligned = alignedAs(&second, .ctc) },
+    }, true);
+    const segments = s.segments.items;
+    try std.testing.expectEqual(@as(usize, 4), segments.len);
+    try std.testing.expectEqualStrings("– Ja, gut.", segments[0].text);
+    try std.testing.expectEqual(@as(u64, 120), segments[0].start_ms);
+    try std.testing.expectEqual(@as(u64, 610), segments[0].end_ms);
+    try std.testing.expectEqual(@as(usize, 2), segments[0].words);
+    // The second chunk's times are from its own start.
+    try std.testing.expectEqualStrings("– Und dann?", segments[1].text);
+    try std.testing.expectEqual(@as(u64, 700), segments[1].start_ms);
+    try std.testing.expectEqual(@as(u64, 1400), segments[1].end_ms);
+    try std.testing.expectEqualStrings("dann?", s.wordsOf(segments[1])[1].word);
+    try std.testing.expectEqual(@as(u64, 1050), s.wordsOf(segments[1])[1].start_ms);
+    // 0.96 s without sound ends a segment, as 13 rows do.
+    try std.testing.expectEqualStrings("Später", segments[2].text);
+    try std.testing.expectEqualStrings("mehr", segments[3].text);
+    try std.testing.expectEqualStrings("de", segments[3].language.?);
+}
+
+test "aligned chunks without spaces, and one that could not be aligned" {
+    var s: Segmenter = .init(std.testing.allocator, null);
+    defer s.deinit();
+    const label = [_]u32{7};
+    const words = [_]alignment.Word{
+        .{ .text = "約", .space = false, .labels = &label, .time = .{ .start = 0, .end = 8 } },
+        .{ .text = "3.", .space = false, .labels = &label, .time = .{ .start = 8, .end = 16 } },
+        .{ .text = "5", .space = false, .labels = &label, .time = .{ .start = 16, .end = 24 } },
+        .{ .text = "。", .space = false, .labels = &.{} },
+        .{ .text = "」", .space = false, .labels = &.{} },
+        .{ .text = "「", .space = false, .labels = &.{} },
+        .{ .text = "AI", .space = false, .labels = &label, .time = .{ .start = 24, .end = 40 } },
+        .{ .text = "と", .space = true, .labels = &label, .time = .{ .start = 40, .end = 48 } },
+        .{ .text = "。", .space = false, .labels = &.{} },
+        .{ .text = "「", .space = false, .labels = &.{} },
+    };
+    const lost = [_]alignment.Word{.{ .text = "話", .space = false, .labels = &label }};
+    try s.takeChunks(&.{
+        .{ .span = .{ .start = 0, .end = 16_000 }, .tokens = &.{}, .text = "", .truncated = false, .aligned = alignedAs(&words, .boundary) },
+        .{ .span = .{ .start = 16_000, .end = 17_600 }, .tokens = &.{}, .text = "話", .truncated = false, .aligned = alignedAs(&lost, .none) },
+        .{ .span = .{ .start = 17_600, .end = 17_700 }, .tokens = &.{}, .text = "", .truncated = false, .aligned = alignedAs(&.{}, .boundary) },
+    }, false);
+    const segments = s.segments.items;
+    try std.testing.expectEqual(@as(usize, 3), segments.len);
+    try std.testing.expectEqualStrings("約3.5。」", segments[0].text);
+    try std.testing.expectEqualStrings("「AI と。「", segments[1].text);
+    // Its own span, and no words.
+    try std.testing.expectEqualStrings("話", segments[2].text);
+    try std.testing.expectEqual(@as(u64, 1000), segments[2].start_ms);
+    try std.testing.expectEqual(@as(u64, 1100), segments[2].end_ms);
+    try std.testing.expectEqual(@as(usize, 0), segments[2].words);
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    try s.writeText(&text.writer);
+    try std.testing.expectEqualStrings("約3.5。」「AI と。「話", text.written());
+}
+
+test "aligned chunks of punctuation alone: no cue of their own beside words, no text lost" {
+    const label = [_]u32{7};
+    const dots = [_]alignment.Word{.{ .text = "...", .space = false, .labels = &.{} }};
+    const yes = [_]alignment.Word{.{ .text = "Ja", .space = false, .labels = &label, .time = .{ .start = 10, .end = 40 } }};
+    const no = [_]alignment.Word{.{ .text = "Nein.", .space = false, .labels = &label, .time = .{ .start = 10, .end = 40 } }};
+    const lost = [_]alignment.Word{.{ .text = "Doch", .space = false, .labels = &label }};
+    const Case = struct { chunks: []const struct { []const u8, []const alignment.Word, alignment.Source }, segments: []const struct { []const u8, u64, u64 } };
+    const cases = [_]Case{
+        // Between words: the open segment goes on over the chunk.
+        .{ .chunks = &.{ .{ "Ja", &yes, .boundary }, .{ "...", &dots, .boundary } }, .segments = &.{.{ "Ja ...", 100, 400 }} },
+        .{ .chunks = &.{ .{ "...", &dots, .boundary }, .{ "Nein.", &no, .boundary } }, .segments = &.{.{ "... Nein.", 1100, 1400 }} },
+        // Nothing else was heard: one cue over the chunks it came in.
+        .{ .chunks = &.{ .{ "...", &dots, .boundary }, .{ "...", &dots, .boundary } }, .segments = &.{.{ "... ...", 0, 2000 }} },
+        // Beside words without times.
+        .{ .chunks = &.{ .{ "Doch", &lost, .none }, .{ "...", &dots, .boundary } }, .segments = &.{.{ "Doch ...", 0, 1000 }} },
+        .{ .chunks = &.{ .{ "...", &dots, .boundary }, .{ "Doch", &lost, .none } }, .segments = &.{.{ "... Doch", 1000, 2000 }} },
+    };
+    for (cases) |case| {
+        var s: Segmenter = .init(std.testing.allocator, "de");
+        defer s.deinit();
+        var chunks: [2]cohere.Chunk = undefined;
+        for (&chunks, case.chunks, 0..) |*c, given, i| c.* = .{ .span = .{ .start = i * 16_000, .end = (i + 1) * 16_000 }, .tokens = &.{}, .text = given[0], .truncated = false, .aligned = alignedAs(given[1], given[2]) };
+        try s.takeChunks(&chunks, true);
+        try std.testing.expectEqual(case.segments.len, s.segments.items.len);
+        for (case.segments, s.segments.items) |want, got| {
+            try std.testing.expectEqualStrings(want[0], got.text);
+            try std.testing.expectEqual(want[1], got.start_ms);
+            try std.testing.expectEqual(want[2], got.end_ms);
+        }
+    }
+}
+
 test "srt and vtt: numbered cues, times by separator, the WEBVTT header" {
     const segments = [_]Segment{
         .{ .id = 0, .start_ms = 0, .end_ms = 1520, .text = "Hello world.", .language = "en-US", .first_word = 0, .words = 0 },
@@ -532,6 +790,51 @@ test "srt and vtt: numbered cues, times by separator, the WEBVTT header" {
     out.clearRetainingCapacity();
     try writeVtt(&out.writer, &.{});
     try std.testing.expectEqualStrings("WEBVTT\n\n", out.written());
+    // Cue text is markup in WebVTT alone.
+    const marked = [_]Segment{.{ .id = 0, .start_ms = 0, .end_ms = 1000, .text = "R&D: a <b> --> c", .language = null, .first_word = 0, .words = 0 }};
+    out.clearRetainingCapacity();
+    try writeVtt(&out.writer, &marked);
+    try std.testing.expectEqualStrings("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nR&amp;D: a &lt;b&gt; --&gt; c\n\n", out.written());
+    out.clearRetainingCapacity();
+    try writeSrt(&out.writer, &marked);
+    try std.testing.expectEqualStrings("1\n00:00:00,000 --> 00:00:01,000\nR&D: a <b> --> c\n\n", out.written());
+}
+
+test "srt and vtt: line breaks in the text do not end the cue" {
+    const segments = [_]Segment{
+        .{ .id = 0, .start_ms = 0, .end_ms = 1000, .text = "one\n\ntwo\r\nthree\rfour", .language = null, .first_word = 0, .words = 0 },
+        .{ .id = 1, .start_ms = 1000, .end_ms = 2000, .text = "\n五\n", .language = null, .first_word = 0, .words = 0 },
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeSrt(&out.writer, &segments);
+    try std.testing.expectEqualStrings("1\n00:00:00,000 --> 00:00:01,000\none two three four\n\n2\n00:00:01,000 --> 00:00:02,000\n 五 \n\n", out.written());
+    out.clearRetainingCapacity();
+    try writeVtt(&out.writer, &segments);
+    try std.testing.expectEqualStrings("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\none two three four\n\n00:00:01.000 --> 00:00:02.000\n 五 \n\n", out.written());
+}
+
+test "srt and vtt: a word without length still makes a cue of 10 ms that ends where it does" {
+    const gpa = std.testing.allocator;
+    // 420 ms: the second word, cut at the chunk's end, is empty there.
+    var words = [_]alignment.Word{
+        .{ .text = "One.", .space = false, .labels = &.{1}, .time = .{ .start = 10, .end = 42 } },
+        .{ .text = "Two.", .space = true, .labels = &.{2}, .time = .{ .start = 42, .end = 42 } },
+    };
+    const chunks = [_]cohere.Chunk{.{ .span = .{ .start = 0, .end = 6720 }, .tokens = &.{}, .text = "One. Two.", .truncated = false, .aligned = .{ .words = &words, .source = .ctc } }};
+    var s: Segmenter = .init(gpa, null);
+    defer s.deinit();
+    try s.takeChunks(&chunks, true);
+    const segments = s.segments.items;
+    try std.testing.expectEqual(@as(usize, 2), segments.len);
+    try std.testing.expectEqual(segments[1].start_ms, segments[1].end_ms);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeVtt(&out.writer, segments);
+    try std.testing.expectEqualStrings("WEBVTT\n\n00:00:00.100 --> 00:00:00.420\nOne.\n\n00:00:00.410 --> 00:00:00.420\nTwo.\n\n", out.written());
+    out.clearRetainingCapacity();
+    try writeSrt(&out.writer, segments[1..]);
+    try std.testing.expectEqualStrings("1\n00:00:00,410 --> 00:00:00,420\nTwo.\n\n", out.written());
 }
 
 test "a segment as JSON, with and without its words" {

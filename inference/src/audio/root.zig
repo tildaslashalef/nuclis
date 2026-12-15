@@ -41,6 +41,12 @@ pub const cohere_decoder = @import("cohere_decoder.zig");
 pub const cohere_transcribe = @import("cohere_transcribe.zig");
 /// Cohere Transcribe's encoder and decoder on Metal.
 pub const cohere_metal = @import("cohere_metal.zig");
+/// Cohere Transcribe's timestamp heads on the CPU, and a chunk's word times.
+pub const cohere_heads = @import("cohere_heads.zig");
+/// Forced alignment of its text: CTC labels, the best path, word boundaries.
+pub const cohere_align = @import("cohere_align.zig");
+/// The boundary head on Metal, in the encoder's command buffer.
+pub const cohere_heads_metal = @import("cohere_heads_metal.zig");
 
 test {
     _ = audio;
@@ -68,4 +74,8 @@ test {
     _ = cohere_decoder;
     _ = cohere_transcribe;
     _ = cohere_metal;
+    _ = cohere_heads;
+    _ = cohere_align;
+    _ = cohere_heads_metal;
+    _ = @import("../tokenizer/fold.zig");
 }

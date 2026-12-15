@@ -111,14 +111,14 @@ stay whole; the contraction folds `ſ` to `s`. Cases and the comparison:
 Category data comes from pinned llama.cpp `unicode-data.cpp`, not the host's
 Unicode library. The compact checked-in table contains 1,921 five-byte range
 records (9,605 bytes) for letter, mark, number, and whitespace membership.
-The table's provenance is recorded in [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
-The table was written by the retired `tokenizer-unicode.py` (at
-tag `v0.11.0`), which verified source SHA-256
-`95170cd1c105a5b41a1b2dce73b0fae8ce8011ef7897600828bb2babe8b26e5d`.
-The generated table SHA-256 is
-`462abaa4ae40898a30bdde54e46ea081a917c77ec7c786a0a7f7cdcc74c26ebd`.
-Case is a second table, [case_table.zig](../../inference/src/tokenizer/case_table.zig)
-(1,322 Lu/Lt and Ll ranges from UCD 17.0.0, by `scripts/fixtures/tokenizer-case.py`).
+The retired `tokenizer-unicode.py` (at tag `v0.11.0`) wrote it after verifying
+source SHA-256 `95170cd1c105a5b41a1b2dce73b0fae8ce8011ef7897600828bb2babe8b26e5d`;
+its own is `462abaa4ae40898a30bdde54e46ea081a917c77ec7c786a0a7f7cdcc74c26ebd`
+([THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)). Two more tables come from UCD 17.0.0:
+case, [case_table.zig](../../inference/src/tokenizer/case_table.zig) (1,322 Lu/Lt and Ll
+ranges, by `scripts/fixtures/tokenizer-case.py`), and full case folding,
+[fold_table.zig](../../inference/src/tokenizer/fold_table.zig) (by `tokenizer-fold.py`),
+which `fold.zig` applies to the words Cohere Transcribe's aligner labels.
 
 Encoding defaults bound input to 1 MiB, output to 1,048,576 IDs, special-marker
 search to a conservative 1 GiB comparison budget (each marker's pass over the

@@ -783,9 +783,10 @@ fn transcribe(p: *Page) !void {
     try plain(p, "up to 256 MB). Pull the model with `nuclis model pull");
     try plain(p, "nemotron-asr-0.6b`. Cohere Transcribe (a preview)");
     try plain(p, "holds the whole recording: one over 35 s is cut at its quietest moments");
-    try plain(p, "into pieces of at most 35 s, each transcribed alone. It writes no times,");
-    try plain(p, "so --stream, --lookahead, --phrase, --alternatives, --segments, and the");
-    try plain(p, "srt and vtt formats are Nemotron ASR's. Under auto it does not name the");
+    try plain(p, "into pieces of at most 35 s, each transcribed alone. With --segments, srt");
+    try plain(p, "or vtt its words are aligned to the audio, to 10 ms; Chinese and Japanese");
+    try plain(p, "are timed token by token. --stream, --lookahead, --phrase, and");
+    try plain(p, "--alternatives are Nemotron ASR's. Under auto it does not name the");
     try plain(p, "language.");
     try p.end();
 }

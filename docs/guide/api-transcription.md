@@ -234,7 +234,8 @@ What a list costs and gains: [record, 2026-10-30](../benchmarks/record/api.md#se
   the one chosen, where OpenAI writes a name (`english`).
 - `srt` (`text/plain`) and `vtt` (`text/vtt`): one cue per segment,
   `HH:MM:SS,mmm` and `HH:MM:SS.mmm`, numbered from 1 in SRT, under a
-  `WEBVTT` header in VTT.
+  `WEBVTT` header in VTT, whose text has `&`, `<` and `>` escaped. A cue
+  lasts at least 10 ms: one that would not starts that much earlier.
 
 A segment is `{"id", "start", "end", "text", "language"}`, a word
 `{"word", "start", "end"}`, times in seconds. The text is the segments'

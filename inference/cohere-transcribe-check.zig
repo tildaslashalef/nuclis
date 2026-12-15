@@ -9,22 +9,29 @@
 //! features and from the samples: every step's token, and the logits of the
 //! trace's five largest. On Metal each encoder stage is held to the CPU's
 //! rows too, and so are the stages and tokens of one full chunk
-//! (`checkFullChunk`), after which a short clip must come out unchanged. `--part encoder` or `--part decoder` checks one half (the bank,
-//! front end and stages, or the decoding). FIXTURES defaults to
+//! (`checkFullChunk`), after which a short clip must come out unchanged.
+//! `--part encoder` or `--part decoder` checks one half (the bank, front end
+//! and stages, or the decoding), and `--part times` the words: the labels of
+//! pinned texts, the two timestamp heads' logits, and each clip's word times
+//! against the authors' (`times.json`); on Metal also the heads' logits and
+//! a full chunk's words against the CPU's. Without `--part` the CPU checks
+//! everything, Metal everything but the words. FIXTURES defaults to
 //! `tests/fixtures/cohere-transcribe`, read at run time.
 //!
 //! `--bench` times the front end, the encoder and the decoder instead, over
 //! the trace's clips or each `--clip FILE`; with `--metal`, `--steps K` sets
 //! the decoder steps per command buffer, `--profile` adds the GPU time per
-//! kernel, and `--capture PATH` records one decoder command buffer.
+//! kernel, and `--capture PATH` records one decoder command buffer. With
+//! `--part times` it times the words: transcription with and without them.
 //! `--compare` decodes each `--clip FILE` on both backends and reports the
-//! first differing token of a chunk. `--batch` holds groups of chunks to each
-//! chunk alone, on Metal (`batched`); `--group B` limits the bench's table to
-//! one group size. `--clips DIR` names every .flac and .wav of a directory,
-//! and `--minutes M` adds to `--batch` a recording of that length joined from
-//! the clips. `--half` runs the encoder's Q8_0 products on the half tile, for
-//! an A/B. `--language CODE` is the clips' prompt (detection by default).
-//! Results: docs/benchmarks/record/cohere-transcribe.md.
+//! first differing token of a chunk, and with `--part times` each word whose
+//! time moved. `--batch` holds groups of chunks to each chunk alone, on Metal
+//! (`batched`), with `--part times` their words too; `--group B` limits the
+//! bench's table to one group size. `--clips DIR` names every .flac and .wav of
+//! a directory, and `--minutes M` adds to `--batch` a recording of that length
+//! joined from the clips. `--half` runs the encoder's Q8_0 products on the half
+//! tile, for an A/B. `--language CODE` is the clips' prompt (detection by
+//! default). Results: docs/benchmarks/record/cohere-transcribe.md.
 const std = @import("std");
 const inference = @import("inference");
 const check_stats = @import("check_stats.zig");
@@ -33,6 +40,8 @@ const mel = audio.mel;
 const cohere = audio.cohere;
 const encoder_mod = audio.cohere_encoder;
 const transcribe = audio.cohere_transcribe;
+const heads_mod = audio.cohere_heads;
+const alignment = audio.cohere_align;
 
 /// Bounds relative to magnitude: the largest difference over the largest
 /// reference value, and the difference's RMS over the reference's. About
@@ -50,6 +59,9 @@ const own_bound: Bound = .{ .max = 2.5e-5, .rms = 2.5e-5 };
 /// blocks to 1.6e-2 at the projector on the first run (2026-12-15); about
 /// three times that. Tokens hold it in the decoder's gate.
 const requantized_bound: Bound = .{ .max = 5e-2, .rms = 5e-2 };
+/// The timestamp heads' logits from the pinned features: the rows they read
+/// are held to `stage_bound`, and so are they.
+const heads_bound: Bound = stage_bound;
 /// The logits at the trace's five largest of each step: about six times
 /// the BF16 file's first run's worst (2026-12-15), 7.9e-7 and 3.5e-7.
 const logits_bound: Bound = .{ .max = 5e-6, .rms = 5e-6 };
@@ -291,7 +303,7 @@ pub fn main(init: std.process.Init) !void {
         } else try positional.append(arena, a);
     }
     if (positional.items.len < 1 or positional.items.len > 2) {
-        std.debug.print("usage: cohere-transcribe-check MODEL.gguf [FIXTURES] [--metal] [--part encoder|decoder] [--bench [--steps K] [--group B] [--profile] [--capture PATH] | --compare | --batch [--minutes M]] [--half] [--clip FILE | --clips DIR]... [--language CODE]\n", .{});
+        std.debug.print("usage: cohere-transcribe-check MODEL.gguf [FIXTURES] [--metal] [--part encoder|decoder|times] [--bench [--steps K] [--group B] [--profile] [--capture PATH] | --compare | --batch [--minutes M]] [--half] [--clip FILE | --clips DIR]... [--language CODE]\n", .{});
         return error.ExpectedModelFile;
     }
     const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/cohere-transcribe";
@@ -302,8 +314,8 @@ pub fn main(init: std.process.Init) !void {
     const view = model.view();
     if (backend == .metal or mode == .compare or mode == .batch) try model.openMetal();
     if (model.metal) |plan| plan.half_products = options.half;
-    if (mode == .compare) return compare(io, model, files.items, options);
-    if (mode == .batch) return batched(io, model, files.items, options);
+    if (mode == .compare) return if (part == .times) compareTimes(io, model, files.items, options) else compare(io, model, files.items, options);
+    if (mode == .batch) return batched(io, model, files.items, options, part == .times);
     var transcriber: transcribe.Transcriber = try .init(gpa, io, model, backend);
     defer transcriber.deinit();
     const bank = transcriber.bank;
@@ -316,6 +328,10 @@ pub fn main(init: std.process.Init) !void {
         var clips: std.ArrayList(Timed) = .empty;
         for (files.items) |path| try clips.append(arena, .{ .name = std.fs.path.basename(path), .samples = try readFile(arena, io, path), .language = options.language });
         if (files.items.len == 0) for (index.clips) |clip| try clips.append(arena, .{ .name = clip.name, .samples = try readClip(&check, clip), .language = clip.language });
+        if (part == .times) {
+            if (files.items.len == 0) try clips.append(arena, .{ .name = "the clips repeated", .samples = try fullChunk(&check, index.clips), .language = null });
+            return benchmarkTimes(arena, io, &transcriber, clips.items, options.group);
+        }
         for (clips.items) |clip| try benchmark(arena, io, &transcriber, clip, options);
         return;
     }
@@ -325,6 +341,13 @@ pub fn main(init: std.process.Init) !void {
         else => false,
     };
     std.debug.print("matrices {s}: {s} bounds\n", .{ if (exact) "as the checkpoint's" else "requantized", if (exact) "the trace's" else "requantized" });
+
+    if (part == .times) {
+        try checkTimes(&check, index, &transcriber, exact);
+        if (check.failed) return error.CheckFailed;
+        std.debug.print("ok\n", .{});
+        return;
+    }
 
     // The file's bank (`[filters][bins]`) and window are the authors' F32
     // rounding of the same formulas.
@@ -386,6 +409,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    if (part == .all and transcriber.run == .cpu) try checkTimes(&check, index, &transcriber, exact);
     if (transcriber.run == .metal) try checkFullChunk(&check, &transcriber, index.clips, part);
     if (check.failed) return error.CheckFailed;
     std.debug.print("ok\n", .{});
@@ -430,15 +454,7 @@ const Outcome = struct {
 /// plan before it and after it, and must not change.
 fn checkFullChunk(check: *Check, transcriber: *transcribe.Transcriber, clips: []const Clip, part: Part) !void {
     const arena = check.arena;
-    const samples = try arena.alloc(f32, transcribe.chunk_samples);
-    var filled: usize = 0;
-    var next: usize = 0;
-    while (filled < samples.len) : (next += 1) {
-        const pcm = try readClip(check, clips[next % clips.len]);
-        const n = @min(pcm.len, samples.len - filled);
-        @memcpy(samples[filled..][0..n], pcm[0..n]);
-        filled += n;
-    }
+    const samples = try fullChunk(check, clips);
     const short = try featuresOf(arena, transcriber, try readClip(check, clips[0]));
     const long = try featuresOf(arena, transcriber, samples);
     const frames = long.len / mel.filters;
@@ -477,6 +493,20 @@ fn checkFullChunk(check: *Check, transcriber: *transcribe.Transcriber, clips: []
     std.debug.print("  {s} after it: {d} stages, {d} steps {s}\n", .{ clips[0].name, after.recorder.stages.size, after.steps.logits.items.len, if (unchanged) "bit for bit as before" else "CHANGED" });
 }
 
+/// The clips' samples repeated to `chunk_samples`.
+fn fullChunk(check: *Check, clips: []const Clip) ![]const f32 {
+    const samples = try check.arena.alloc(f32, transcribe.chunk_samples);
+    var filled: usize = 0;
+    var next: usize = 0;
+    while (filled < samples.len) : (next += 1) {
+        const pcm = try readClip(check, clips[next % clips.len]);
+        const n = @min(pcm.len, samples.len - filled);
+        @memcpy(samples[filled..][0..n], pcm[0..n]);
+        filled += n;
+    }
+    return samples;
+}
+
 /// The normalized log-mel rows of `pcm`.
 fn featuresOf(arena: std.mem.Allocator, transcriber: *const transcribe.Transcriber, pcm: []const f32) ![]const f32 {
     const frames = Spec.frameCount(pcm.len);
@@ -501,6 +531,331 @@ fn checkStages(check: *Check, got: *const Recorder, want: *const Recorder) !void
         if (check_stats.exceeds(stats.scaled(), device_bound.max) or check_stats.exceeds(stats.rms(), device_bound.rms)) check.failed = true;
     }
     if (worst) |w| check.report(try std.fmt.allocPrint(check.arena, "CPU's, worst {s}", .{w.name}), w.stats, device_bound);
+}
+
+/// `times.json`: the authors' words (`cohere-trace.py --times`).
+const Times = struct {
+    clips: []const TimesClip,
+    labels: []const struct { language: ?[]const u8, text: []const u8, words: []const struct { text: []const u8, labels: []const u32 } },
+};
+const TimesClip = struct {
+    name: []const u8,
+    wav: []const u8,
+    wav_sha256: []const u8,
+    samples: usize,
+    /// Texts the clip does not say, aligned to it: more labels than rows.
+    given: []const struct { text: []const u8, source: alignment.Source, words: []const TimedWord, path: ?Path = null } = &.{},
+    prompts: std.json.ArrayHashMap(struct { text: []const u8, words: []const TimedWord }),
+};
+/// The authors' CTC path of a text whose rows are cut in `steps`: their F32
+/// log probabilities, a row of `columns` (labels, the blank last) each 80 ms,
+/// and `forced_align`'s span of each label, in steps.
+const Path = struct { columns: []const u32, steps: usize, log_probs: []const []const f32, spans: []const [2]u32 };
+const TimedWord = struct { text: []const u8, labels: []const u32, start: i64, end: i64 };
+
+/// How far a word's start or end may lie from the authors', in 10 ms frames.
+const times_bound = 1;
+
+/// The words: the labels of the pinned texts, the two heads' logits from the
+/// pinned features, and every clip's words and times from its samples.
+fn checkTimes(check: *Check, index: Index, transcriber: *transcribe.Transcriber, exact: bool) !void {
+    const arena = check.arena;
+    const model = transcriber.model;
+    var timing = try model.timing(transcriber.gpa, check.io);
+    defer timing.deinit();
+    const text = try std.Io.Dir.cwd().readFileAlloc(check.io, try std.fs.path.join(arena, &.{ check.fixtures, "times.json" }), arena, .limited(16 << 20));
+    const times = try std.json.parseFromSliceLeaky(Times, arena, text, .{ .ignore_unknown_fields = true });
+    if (times.clips.len == 0 or times.labels.len == 0) return error.NoClips;
+
+    var labelled: usize = 0;
+    for (times.labels) |want| {
+        const prompt: transcribe.Prompt = .{ .language = if (want.language) |l| model.names.language(l) orelse return error.ClipMismatch else null };
+        const words = try timing.labeler.words(arena, want.text, model.spaced(prompt, want.text));
+        var n: usize = 0;
+        for (words) |w| {
+            if (w.labels.len == 0) continue;
+            if (n < want.words.len and std.mem.eql(u8, w.text, want.words[n].text) and std.mem.eql(u32, w.labels, want.words[n].labels)) {
+                n += 1;
+                continue;
+            }
+            check.failed = true;
+            std.debug.print("  \"{s}\": word {d} is \"{s}\" {any}, the authors' \"{s}\" {any}  DIFFERS\n", .{ want.text, n, w.text, w.labels, if (n < want.words.len) want.words[n].text else "", if (n < want.words.len) want.words[n].labels else &.{} });
+            break;
+        } else if (n != want.words.len) {
+            check.failed = true;
+            std.debug.print("  \"{s}\": {d} labelled words, the authors' {d}  DIFFERS\n", .{ want.text, n, want.words.len });
+        }
+        labelled += n;
+    }
+    std.debug.print("labels: {d} words of {d} texts\n", .{ labelled, times.labels.len });
+
+    const metal = transcriber.run == .metal;
+    var cpu: ?transcribe.Transcriber = if (metal) try .init(transcriber.gpa, check.io, model, .cpu) else null;
+    defer if (cpu) |*t| t.deinit();
+    for (index.clips) |clip| {
+        std.debug.print("{s}: the heads from the pinned features\n", .{clip.name});
+        const features = (try check.read(try find(clip, "features")))[0 .. clip.valid_frames * mel.filters];
+        const got: HeadLogits = try .of(arena, transcriber, &timing, features, clip.valid_frames);
+        const ids = try check.readIds(try find(clip, "ctc_top_ids"));
+        const top = try check.read(try find(clip, "ctc_top_logits"));
+        if (ids.len != top.len or ids.len % clip.rows != 0) return error.UnsupportedFixture;
+        var ctc: Stats = .{};
+        const k = ids.len / clip.rows;
+        for (ids, top, 0..) |id, want, i| ctc.add(&.{got.ctc[i / k * cohere.ctc_classes + id]}, &.{want});
+        check.report("ctc, five largest", ctc, if (exact) heads_bound else requantized_bound);
+        var stats: Stats = .{};
+        stats.add(got.boundary, (try check.read(try find(clip, "boundary")))[0..got.boundary.len]);
+        check.report("boundary", stats, if (exact) heads_bound else requantized_bound);
+        if (cpu) |*t| got.compare(check, try .of(arena, t, &timing, features, clip.valid_frames));
+    }
+    // Before the clips' words, so that they follow the longest chunk.
+    if (cpu) |*t| try checkFullTimes(check, transcriber, t, &timing, index.clips);
+
+    transcriber.timing = &timing;
+    defer transcriber.timing = null;
+    for (times.clips) |clip| {
+        const pcm = try readWav(check, clip.wav, clip.wav_sha256, clip.samples);
+        for (clip.prompts.map.keys(), clip.prompts.map.values()) |key, want| {
+            const prompt: transcribe.Prompt = .{ .language = if (std.mem.eql(u8, key, "auto")) null else model.names.language(key) orelse return error.ClipMismatch };
+            const got = try transcriber.transcribe(arena, pcm, prompt);
+            if (got.chunks.len != 1) return error.ClipMismatch;
+            const aligned = got.chunks[0].aligned orelse return error.ClipMismatch;
+            compareWords(check, try std.fmt.allocPrint(arena, "{s} {s}", .{ clip.name, key }), aligned, .boundary, "the authors'", want.words, std.mem.eql(u8, got.text, want.text));
+        }
+        for (clip.given, 0..) |want, i| {
+            // The clip's rows are those of the last transcription.
+            const aligned = try timing.alignText(arena, want.text, true);
+            if (want.path) |path| try checkPath(check, arena, path, aligned.words, want.words, @intCast(timing.frames));
+            compareWords(check, try std.fmt.allocPrint(arena, "{s} given {d} ({s})", .{ clip.name, i, @tagName(want.source) }), aligned, want.source, "the authors'", want.words, true);
+        }
+    }
+}
+
+/// Block 8's rows of a chunk, the CTC head's logits of every class from them,
+/// computed on the CPU whatever encoded the chunk, and the boundary head's.
+const HeadLogits = struct {
+    block8: []const f32,
+    ctc: []const f32,
+    boundary: []const f32,
+
+    fn of(arena: std.mem.Allocator, transcriber: *transcribe.Transcriber, timing: *heads_mod.Timing, features: []const f32, frames: usize) !HeadLogits {
+        const rows = encoder_mod.rowsFor(frames);
+        const ctc = try arena.alloc(f32, rows * cohere.ctc_classes);
+        switch (transcriber.run) {
+            .cpu => |*r| {
+                const out = try arena.alloc(f32, rows * cohere.decoder_width);
+                try r.encoder.encode(features, frames, out, try timing.watch(features, frames));
+                const boundary = try arena.alloc(f32, frames * 2);
+                try timing.heads.ctcLogits(timing.block8.items, ctc);
+                try timing.heads.boundaryLogits(timing.block18.items, features, frames, boundary);
+                return .{ .block8 = try arena.dupe(f32, timing.block8.items), .ctc = ctc, .boundary = boundary };
+            },
+            .metal => |plan| {
+                try plan.openHeads(&transcriber.model.binding);
+                plan.timed = true;
+                defer plan.timed = false;
+                try plan.encode(0, features, frames, null);
+                const s = plan.times.?.scored(0, frames);
+                try timing.heads.ctcLogits(s.block8, ctc);
+                return .{ .block8 = try arena.dupe(f32, s.block8), .ctc = ctc, .boundary = try arena.dupe(f32, s.boundary) };
+            },
+        }
+    }
+
+    /// Every value against the CPU's.
+    fn compare(self: HeadLogits, check: *Check, want: HeadLogits) void {
+        for ([_][]const u8{ "CPU's block 8", "ctc from each", "CPU's boundary" }, [_][]const f32{ self.block8, self.ctc, self.boundary }, [_][]const f32{ want.block8, want.ctc, want.boundary }) |label, g, w| {
+            var stats: Stats = .{};
+            stats.add(g, w);
+            check.report(label, stats, device_bound);
+        }
+    }
+};
+
+/// The longest chunk on Metal: block 8's rows, the boundary head's logits and
+/// the words the CPU's, and the transcript bit for bit what it is without them.
+fn checkFullTimes(check: *Check, transcriber: *transcribe.Transcriber, cpu: *transcribe.Transcriber, timing: *heads_mod.Timing, clips: []const Clip) !void {
+    const arena = check.arena;
+    const samples = try fullChunk(check, clips);
+    const features = try featuresOf(arena, transcriber, samples);
+    const frames = features.len / mel.filters;
+    std.debug.print("full chunk: {d} mel frames, {d} rows (auto)\n", .{ frames, encoder_mod.rowsFor(frames) });
+    const got: HeadLogits = try .of(arena, transcriber, timing, features, frames);
+    got.compare(check, try .of(arena, cpu, timing, features, frames));
+
+    const plain: Outcome = try .of(arena, transcriber, features, frames, .decoder);
+    transcriber.timing = timing;
+    defer transcriber.timing = null;
+    const timed: Outcome = try .of(arena, transcriber, features, frames, .decoder);
+    const unchanged = plain.same(&timed);
+    if (!unchanged) check.failed = true;
+    std.debug.print("  with the heads: {d} steps {s}\n", .{ timed.steps.logits.items.len, if (unchanged) "bit for bit as without" else "CHANGED" });
+
+    const words = (try transcriber.transcribe(arena, samples, .{})).chunks[0];
+    cpu.timing = timing;
+    defer cpu.timing = null;
+    const want = (try cpu.transcribe(arena, samples, .{})).chunks[0];
+    const reference = want.aligned orelse return error.ClipMismatch;
+    compareWords(check, "full chunk", words.aligned orelse return error.ClipMismatch, reference.source, "the CPU's", try timedWords(arena, reference), std.mem.eql(u8, words.text, want.text));
+}
+
+fn sourceName(aligned: alignment.Aligned) []const u8 {
+    return if (aligned.source) |s| @tagName(s) else "no labels";
+}
+
+/// Whether two alignments hold the same words at the same frames.
+fn sameWords(a: alignment.Aligned, b: alignment.Aligned) bool {
+    if (a.source != b.source or a.words.len != b.words.len) return false;
+    for (a.words, b.words) |x, y| if (!std.mem.eql(u8, x.text, y.text) or !std.mem.eql(u32, x.labels, y.labels) or !std.meta.eql(x.time, y.time)) return false;
+    return true;
+}
+
+/// The words that have a time.
+fn timedWords(arena: std.mem.Allocator, aligned: alignment.Aligned) ![]const TimedWord {
+    var out: std.ArrayList(TimedWord) = .empty;
+    for (aligned.words) |w| if (w.time) |t| try out.append(arena, .{ .text = w.text, .labels = w.labels, .start = t.start, .end = t.end });
+    return out.items;
+}
+
+/// `viterbi` on the authors' own log probabilities: every label's span theirs,
+/// and the words' times cut from those theirs too.
+fn checkPath(check: *Check, arena: std.mem.Allocator, want: Path, words: []const alignment.Word, timed: []const TimedWord, frames: u32) !void {
+    var labels: std.ArrayList(u32) = .empty;
+    for (words) |w| try labels.appendSlice(arena, w.labels);
+    if (want.spans.len != labels.items.len or timed.len == 0 or want.columns.len == 0) return error.UnsupportedFixture;
+    const scores = try arena.alloc(f32, want.log_probs.len * (labels.items.len + 1));
+    for (want.log_probs, 0..) |from, r| {
+        if (from.len != want.columns.len) return error.UnsupportedFixture;
+        const to = scores[r * (labels.items.len + 1) ..][0 .. labels.items.len + 1];
+        for (to[0..labels.items.len], labels.items) |*s, label| s.* = from[std.mem.indexOfScalar(u32, want.columns, label) orelse return error.UnsupportedFixture];
+        to[labels.items.len] = from[from.len - 1];
+    }
+    var same = alignment.stepsPerRow(want.log_probs.len, labels.items) == want.steps;
+    const path = try alignment.viterbi(arena, scores, want.log_probs.len, want.steps, labels.items);
+    var moved: usize = 0;
+    for (path, want.spans) |got, span| moved += @intFromBool(got.start != span[0] or got.end != span[1]);
+    const spans = try alignment.wordSpans(arena, words, path, @intCast(cohere.subsampling_factor / want.steps));
+    if (spans.len != timed.len) return error.UnsupportedFixture;
+    for (spans, timed) |anchor, w| {
+        const got = anchor.within(frames);
+        if (got.start != w.start or got.end != w.end) same = false;
+    }
+    same = same and moved == 0;
+    if (!same) check.failed = true;
+    std.debug.print("  the authors' log probabilities: {d} labels on {d} rows cut in {d}, {d} moved (bound 0){s}\n", .{ path.len, want.log_probs.len, want.steps, moved, if (same) "" else "  DIFFERS" });
+}
+
+/// Aligned words against `whose`, the authors' or the CPU's: texts and labels exactly, times
+/// within `times_bound`. Times kept from the CTC head on rows cut in two are
+/// held to their order alone: the halves of a row score the same, so noise
+/// of 1e-7 on the logits moves the authors' own by hundreds of milliseconds
+/// (`checkPath` pins them). `same_text`: the transcript was theirs.
+fn compareWords(check: *Check, label: []const u8, got: alignment.Aligned, source: ?alignment.Source, whose: []const u8, want: []const TimedWord, same_text: bool) void {
+    const ordered_only = source == .ctc;
+    var last: u32 = 0;
+    var worst: u64 = 0;
+    var moved: usize = 0;
+    var n: usize = 0;
+    var same = same_text and got.source == source;
+    for (got.words) |w| {
+        const time = w.time orelse {
+            if (w.unaligned() and source != .none) same = false;
+            continue;
+        };
+        if (n == want.len or !std.mem.eql(u8, w.text, want[n].text) or !std.mem.eql(u32, w.labels, want[n].labels)) {
+            same = false;
+            break;
+        }
+        if (time.start < last or time.end < time.start) same = false;
+        last = time.end;
+        n += 1;
+        if (ordered_only) continue;
+        const theirs = want[n - 1];
+        const off = @max(@abs(time.start - theirs.start), @abs(time.end - theirs.end));
+        moved += @intFromBool(off > 0);
+        if (off > times_bound) std.debug.print("    \"{s}\" {d}-{d}, {s} {d}-{d}\n", .{ w.text, time.start, time.end, whose, theirs.start, theirs.end });
+        worst = @max(worst, off);
+    }
+    if (n != want.len) same = false;
+    const bad = !same or worst > times_bound;
+    if (bad) check.failed = true;
+    const verdict = if (!same) "  DIFFERS" else if (bad) "  OVER" else "";
+    if (ordered_only)
+        std.debug.print("  {s}: {d} of {d} words {s}, in order{s}\n", .{ label, n, want.len, whose, verdict })
+    else
+        std.debug.print("  {s}: {d} of {d} words {s}, {d} moved, at most {d} frames (bound {d}){s}\n", .{ label, n, want.len, whose, moved, worst, times_bound, verdict });
+}
+
+/// What the words cost: each clip transcribed with and without them, the
+/// encoder's command buffer with and without the heads on Metal, and for the
+/// last chunk the alignment and, on the CPU, each head. Best of five.
+fn benchmarkTimes(arena: std.mem.Allocator, io: std.Io, transcriber: *transcribe.Transcriber, clips: []const Timed, only: ?usize) !void {
+    const gpa = transcriber.gpa;
+    const model = transcriber.model;
+    const started = std.Io.Clock.awake.now(io);
+    var timing = try model.timing(gpa, io);
+    defer timing.deinit();
+    std.debug.print("vocabularies read in {d:.1} ms\n", .{elapsedMs(io, started)});
+    defer transcriber.timing = null;
+    for (clips) |clip| {
+        const prompt = try promptOf(model, clip.language);
+        const spans = try transcribe.split(arena, clip.samples);
+        if (transcriber.run == .metal and spans.len > 1) {
+            for ([_]usize{ 1, 2, 4, 8 }) |size| {
+                if (only) |o| if (o != size) continue;
+                for ([_]?*heads_mod.Timing{ null, &timing }) |t| {
+                    transcriber.timing = t;
+                    try benchmarkGroups(io, transcriber, clip, spans, prompt, size, 5);
+                }
+            }
+            continue;
+        }
+        // Without the words, then with them.
+        var whole: [2]f64 = @splat(std.math.inf(f64));
+        var encoder: [2]f64 = @splat(std.math.inf(f64));
+        var gpu: [2]f64 = @splat(std.math.inf(f64));
+        var aligned = std.math.inf(f64);
+        var ctc = std.math.inf(f64);
+        var boundary = std.math.inf(f64);
+        var words: usize = 0;
+        for (0..5) |_| {
+            var each: std.heap.ArenaAllocator = .init(gpa);
+            defer each.deinit();
+            const scratch = each.allocator();
+            var last: transcribe.Chunk = undefined;
+            for (0..2) |i| {
+                transcriber.timing = if (i == 0) null else &timing;
+                if (transcriber.run == .metal) transcriber.run.metal.stats = .{};
+                const t0 = std.Io.Clock.awake.now(io);
+                const result = try transcriber.transcribe(scratch, clip.samples, prompt);
+                whole[i] = @min(whole[i], elapsedMs(io, t0));
+                last = result.chunks[result.chunks.len - 1];
+                if (transcriber.run == .metal) {
+                    encoder[i] = @min(encoder[i], nsToMs(transcriber.run.metal.stats.encoder_ns));
+                    gpu[i] = @min(gpu[i], transcriber.run.metal.stats.encoder_gpu * 1000);
+                }
+            }
+            var t0 = std.Io.Clock.awake.now(io);
+            const again = try timing.alignText(scratch, last.text, model.spaced(prompt, last.text));
+            aligned = @min(aligned, elapsedMs(io, t0));
+            words = again.words.len;
+            if (transcriber.run != .cpu) continue;
+            var labels: std.ArrayList(u32) = .empty;
+            for (again.words) |w| try labels.appendSlice(scratch, w.labels);
+            t0 = std.Io.Clock.awake.now(io);
+            _ = try timing.heads.labelScores(scratch, timing.block8.items, labels.items);
+            ctc = @min(ctc, elapsedMs(io, t0));
+            const logits = try scratch.alloc(f32, timing.frames * 2);
+            t0 = std.Io.Clock.awake.now(io);
+            try timing.heads.boundaryLogits(timing.block18.items, timing.features.items, timing.frames, logits);
+            boundary = @min(boundary, elapsedMs(io, t0));
+        }
+        std.debug.print("{s}: {d:.2} s transcribed in {d:.1} ms, with words {d:.1} ms ({d:.1} % more); its last chunk's {d} words: ", .{ clip.name, @as(f64, @floatFromInt(clip.samples.len)) / mel.sample_rate, whole[0], whole[1], (whole[1] / whole[0] - 1) * 100, words });
+        if (transcriber.run == .metal)
+            std.debug.print("encoder {d:.1} ms ({d:.1} GPU), with the heads {d:.1} ({d:.1} GPU), labels and alignment {d:.2} ms\n", .{ encoder[0], gpu[0], encoder[1], gpu[1], aligned })
+        else
+            std.debug.print("labels, heads and alignment {d:.1} ms, the CTC head {d:.1}, the boundary head {d:.1}\n", .{ aligned, ctc, boundary });
+    }
 }
 
 /// The front end against the pinned features, each encoder stage from the
@@ -556,17 +911,21 @@ fn encode(transcriber: *transcribe.Transcriber, features: []const f32, frames: u
     }
 }
 
-const Part = enum { all, encoder, decoder };
+const Part = enum { all, encoder, decoder, times };
 
 const Spec = mel.Spec.cohere;
 
-/// The clip's samples, its WAV's digest checked against the index.
 fn readClip(check: *Check, clip: Clip) ![]const f32 {
-    const path = try std.fs.path.join(check.arena, &.{ check.fixtures, clip.wav });
+    return readWav(check, clip.wav, clip.wav_sha256, clip.samples);
+}
+
+/// A clip's samples, its WAV's digest checked against the index.
+fn readWav(check: *Check, name: []const u8, sha256: []const u8, samples: usize) ![]const f32 {
+    const path = try std.fs.path.join(check.arena, &.{ check.fixtures, name });
     const wav = try std.Io.Dir.cwd().readFileAlloc(check.io, path, check.arena, .limited(16 << 20));
-    try expectDigest(wav, clip.wav_sha256, path);
+    try expectDigest(wav, sha256, path);
     const pcm = try audio.audio.decodeWav(check.arena, wav, std.math.maxInt(u32));
-    if (pcm.samples.len != clip.samples) return error.ClipMismatch;
+    if (pcm.samples.len != samples) return error.ClipMismatch;
     return pcm.samples;
 }
 
@@ -761,8 +1120,8 @@ fn benchmark(arena: std.mem.Allocator, io: std.Io, transcriber: *transcribe.Tran
     try printProfile(arena, profile, try std.fmt.allocPrint(arena, "decoder, the first {d} chunks together", .{size}));
 }
 
-/// A recording in groups of `size` chunks, the front end in its own task:
-/// the round with the fastest whole, its longest group, and the first chunk's
+/// A recording in groups of `size` chunks, the front end in its own task and
+/// the words timed when the transcriber has its `timing`: the round with the fastest whole, its longest group, and the first chunk's
 /// latency when it is a group of its own.
 fn benchmarkGroups(io: std.Io, transcriber: *transcribe.Transcriber, clip: Timed, spans: []const transcribe.Span, prompt: transcribe.Prompt, size: usize, rounds: usize) !void {
     const plan = transcriber.run.metal;
@@ -770,7 +1129,10 @@ fn benchmarkGroups(io: std.Io, transcriber: *transcribe.Transcriber, clip: Timed
     defer for (&group) |*d| d.tokens.deinit(transcriber.gpa);
     var best: struct { whole: f64 = std.math.inf(f64), longest: f64 = 0, stats: audio.cohere_metal.Stats = .{}, tokens: usize = 0 } = .{};
     var first = std.math.inf(f64);
+    var arena_state: std.heap.ArenaAllocator = .init(transcriber.gpa);
+    defer arena_state.deinit();
     for (0..rounds) |_| for ([_]bool{ false, true }) |only_first| {
+        _ = arena_state.reset(.retain_capacity);
         var slices: transcribe.Slices = .{ .samples = clip.samples, .spans = spans };
         plan.stats = .{};
         const began = std.Io.Clock.awake.now(io);
@@ -780,7 +1142,10 @@ fn benchmarkGroups(io: std.Io, transcriber: *transcribe.Transcriber, clip: Timed
         var longest: f64 = 0;
         var tokens: usize = 0;
         while (true) {
-            for (&group) |*d| d.tokens.clearRetainingCapacity();
+            for (&group) |*d| {
+                d.tokens.clearRetainingCapacity();
+                d.arena = arena_state.allocator();
+            }
             const t0 = std.Io.Clock.awake.now(io);
             const n = try recording.next(group[0..if (only_first) 1 else size]);
             if (only_first) {
@@ -796,11 +1161,10 @@ fn benchmarkGroups(io: std.Io, transcriber: *transcribe.Transcriber, clip: Timed
     };
     const s = best.stats;
     const decoder = nsToMs(s.decoder_ns);
-    std.debug.print("  groups of {d}: {d:.1} ms whole ({d:.1}x real time, best of {d}); longest group {d:.1} ms, first chunk alone {d:.1} ms; encoder {d:.1} ms, decoder {d:.1} ms ({d:.1} GPU) for {d} tokens, {d:.3} ms each; {d} steps, {d:.3} ms each; {d:.1} MB of device buffers\n", .{
-        size,                                                best.whole,                                                @as(f64, @floatFromInt(clip.samples.len)) / mel.sample_rate / best.whole * 1000, rounds,
-        best.longest,                                        first,                                                     nsToMs(s.encoder_ns),                                                            decoder,
-        s.decoder_gpu * 1000,                                best.tokens,                                               decoder / @as(f64, @floatFromInt(best.tokens)),                                  s.steps,
-        decoder / @as(f64, @floatFromInt(@max(1, s.steps))), @as(f64, @floatFromInt(plan.backend.created_bytes)) / 1e6,
+    std.debug.print("  groups of {d}{s}: {d:.1} ms whole ({d:.1}x real time, best of {d}); longest group {d:.1} ms, first chunk alone {d:.1} ms; encoder {d:.1} ms, decoder {d:.1} ms ({d:.1} GPU) for {d} tokens, {d:.3} ms each; {d} steps, {d:.3} ms each; {d:.1} MB of device buffers\n", .{
+        size,         if (transcriber.timing != null) " with words" else "", best.whole,           @as(f64, @floatFromInt(clip.samples.len)) / mel.sample_rate / best.whole * 1000, rounds,
+        best.longest, first,                                                 nsToMs(s.encoder_ns), decoder,                                                                         s.decoder_gpu * 1000,
+        best.tokens,  decoder / @as(f64, @floatFromInt(best.tokens)),        s.steps,              decoder / @as(f64, @floatFromInt(@max(1, s.steps))),                             @as(f64, @floatFromInt(plan.backend.created_bytes)) / 1e6,
     });
 }
 
@@ -883,7 +1247,12 @@ fn compare(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
 /// has a last group that is not full. A group must also take the decoder steps
 /// of its longest stream, not of all, and on Q8_0 and BF16 every step's largest
 /// logit must be the same float.
-fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, options: BenchOptions) !void {
+///
+/// With `timed`, every chunk's words are timed too: each time and where it
+/// comes from must be the ones the chunk gives alone, the tokens still those
+/// without the words, and in a last run of groups of 8 every third chunk asks
+/// for none and gets none.
+fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, options: BenchOptions, timed: bool) !void {
     const gpa = model.gpa;
     if (files.len == 0) return error.NoClips;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -921,7 +1290,9 @@ fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
     }
     if (chunks.items.len % 2 == 0) try chunks.append(arena, silence);
 
-    const Alone = struct { tokens: []const u32, truncated: bool, steps: []const Tops.Top };
+    var timing = try model.timing(gpa, io);
+    defer timing.deinit();
+    const Alone = struct { tokens: []const u32, truncated: bool, steps: []const Tops.Top, aligned: ?alignment.Aligned = null };
     const alone = try arena.alloc(Alone, chunks.items.len);
     var steps: usize = 0;
     var smallest = std.math.inf(f64);
@@ -935,6 +1306,20 @@ fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
         for (tops.steps.items) |s| smallest = @min(smallest, s.margin());
     }
     std.debug.print("{d} chunks of {d} files alone: {d} steps, the smallest margin {e:.2}\n", .{ chunks.items.len, files.len, steps, smallest });
+    if (timed) {
+        transcriber.timing = &timing;
+        var words: usize = 0;
+        for (chunks.items, alone) |chunk, *a| {
+            var d: transcribe.Decoded = .{ .arena = arena };
+            defer d.tokens.deinit(gpa);
+            try transcriber.decodeBatch(&.{chunk}, prompt, (&d)[0..1]);
+            if (!std.mem.eql(u32, a.tokens, d.tokens.items)) return error.CheckFailed;
+            a.aligned = d.aligned;
+            for (d.aligned.?.words) |w| words += @intFromBool(w.time != null);
+        }
+        std.debug.print("{d} words timed\n", .{words});
+        if (words == 0) return error.NoTokens;
+    }
     const plan = model.metal.?;
     if (alone[0].tokens.len == 0) return error.NoTokens;
     defer plan.also_end = null;
@@ -947,12 +1332,15 @@ fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
     };
 
     var failed = false;
-    for ([_]struct { size: usize, limit: usize = transcribe.max_generated, end: ?u32 = null }{ .{ .size = 2 }, .{ .size = 4 }, .{ .size = 8 }, .{ .size = 8, .limit = 20 }, .{ .size = 8, .end = alone[0].tokens[0] } }) |run| {
+    for ([_]struct { size: usize, limit: usize = transcribe.max_generated, end: ?u32 = null, some: bool = false }{ .{ .size = 2 }, .{ .size = 4 }, .{ .size = 8 }, .{ .size = 8, .limit = 20 }, .{ .size = 8, .end = alone[0].tokens[0] }, .{ .size = 8, .some = true } }) |run| {
+        if (run.some and !timed) continue;
         transcriber.limit = run.limit;
         plan.also_end = run.end;
         var at_once: usize = 0;
         var differing: usize = 0;
         var truncated: usize = 0;
+        var moved: usize = 0;
+        var untimed: usize = 0;
         var worst: f64 = 0;
         var group_steps: usize = 0;
         var first: usize = 0;
@@ -961,7 +1349,10 @@ fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
             var tops: [transcribe.max_group]Tops = @splat(.{ .arena = arena });
             var out: [transcribe.max_group]transcribe.Decoded = @splat(.{});
             defer for (&out) |*d| d.tokens.deinit(gpa);
-            for (out[0..n], tops[0..n]) |*d, *t| d.observer = t.observer();
+            for (out[0..n], tops[0..n], first..) |*d, *t, index| {
+                d.observer = t.observer();
+                if (timed and (!run.some or index % 3 != 2)) d.arena = arena;
+            }
             plan.stats = .{};
             try transcriber.decodeBatch(chunks.items[first..][0..n], prompt, out[0..n]);
             // Together, a group runs its longest stream's steps, in whole
@@ -986,6 +1377,14 @@ fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
                 const want = a.tokens[0..@min(ends, run.limit)];
                 const cut = ends >= run.limit;
                 if (t.steps.items.len == 1) at_once += 1;
+                if (timed) {
+                    if (d.arena == null) untimed += 1;
+                    const same = if (d.arena == null) d.aligned == null else want.len < a.tokens.len or sameWords(d.aligned.?, a.aligned.?);
+                    if (!same) {
+                        moved += 1;
+                        std.debug.print("  groups of {d}, chunk {d}: its words are not those it gives alone  DIFFERS\n", .{ run.size, index });
+                    }
+                }
                 if (std.mem.eql(u32, want, d.tokens.items) and d.truncated == cut) continue;
                 differing += 1;
                 const s = std.mem.findDiff(u32, want, d.tokens.items) orelse want.len;
@@ -1000,6 +1399,8 @@ fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
         }
         if (differing > 0) failed = true;
         std.debug.print("groups of {d}, at most {d} tokens, also ended by {?d}: {d} of {d} chunks differ, {d} cut at the limit, {d} ended at once; {d} decoder steps, the largest logit within {e:.2}\n", .{ run.size, run.limit, run.end, differing, chunks.items.len, truncated, at_once, group_steps, worst });
+        if (timed) std.debug.print("  the words of {d} chunks differ; {d} chunks asked for none\n", .{ moved, untimed });
+        if (moved > 0 or (run.some and untimed == 0)) failed = true;
         if (same_sums and worst != 0) {
             std.debug.print("a step's largest logit is not the float it is alone\n", .{});
             failed = true;
@@ -1015,6 +1416,52 @@ fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
     }
     if (failed) return error.CheckFailed;
     std.debug.print("ok\n", .{});
+}
+
+/// Each recording's words on both backends: those Metal moved, and fails
+/// past `times_bound` or when the words themselves differ.
+fn compareTimes(io: std.Io, model: *transcribe.Model, files: []const []const u8, options: BenchOptions) !void {
+    const gpa = model.gpa;
+    if (files.len == 0) return error.NoClips;
+    var engines: [2]transcribe.Transcriber = .{ try .init(gpa, io, model, .cpu), try .init(gpa, io, model, .metal) };
+    defer for (&engines) |*e| e.deinit();
+    var timing = try model.timing(gpa, io);
+    defer timing.deinit();
+    for (&engines) |*e| e.timing = &timing;
+    const prompt = try promptOf(model, options.language);
+    var chunks: usize = 0;
+    var differing: usize = 0;
+    var words: usize = 0;
+    var moved: usize = 0;
+    var worst: u64 = 0;
+    for (files) |path| {
+        var each: std.heap.ArenaAllocator = .init(gpa);
+        defer each.deinit();
+        const arena = each.allocator();
+        const samples = try readFile(arena, io, path);
+        const want = (try engines[0].transcribe(arena, samples, prompt)).chunks;
+        const got = (try engines[1].transcribe(arena, samples, prompt)).chunks;
+        for (want, got, 0..) |w, g, i| {
+            chunks += 1;
+            const theirs = try timedWords(arena, w.aligned.?);
+            const ours = try timedWords(arena, g.aligned.?);
+            if (!std.mem.eql(u32, w.tokens, g.tokens) or w.aligned.?.source != g.aligned.?.source or ours.len != theirs.len) {
+                differing += 1;
+                std.debug.print("{s} chunk {d} DIFFERS: {d} words ({s}), the CPU's {d} ({s})\n", .{ std.fs.path.basename(path), i, ours.len, sourceName(g.aligned.?), theirs.len, sourceName(w.aligned.?) });
+                continue;
+            }
+            words += theirs.len;
+            for (ours, theirs, 0..) |a, b, n| {
+                const off = @max(@abs(a.start - b.start), @abs(a.end - b.end));
+                if (off == 0) continue;
+                moved += 1;
+                worst = @max(worst, off);
+                std.debug.print("{s} chunk {d} word {d}: {d}-{d}, the CPU's {d}-{d}\n", .{ std.fs.path.basename(path), i, n, a.start, a.end, b.start, b.end });
+            }
+        }
+    }
+    std.debug.print("{d} files, {d} chunks, {d} words: {d} chunks differ, {d} words moved, at most {d} frames (bound {d})\n", .{ files.len, chunks, words, differing, moved, worst, times_bound });
+    if (differing > 0 or worst > times_bound) return error.CheckFailed;
 }
 
 /// The two largest logits of every step.

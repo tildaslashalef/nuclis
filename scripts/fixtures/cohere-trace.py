@@ -13,6 +13,13 @@ Usage (in .reference/venv-transformers):
       NAME=WAV:LANGUAGE[:SOURCE_JSON] ...
 LANGUAGE is a code the model knows; every clip is also decoded with the
 language left to the model (prompt <|unklang|>). WAV is 16-bit mono 16 kHz.
+
+  python -I scripts/fixtures/cohere-trace.py --times CHECKPOINT_DIR OUT_DIR \
+      NAME=WAV:LANGUAGE[:SOURCE_JSON] ...
+
+writes OUT_DIR/times.json alone (torchaudio needed): per clip and prompt the
+words align_word_timestamps times in the text generate returned, with their
+CTC labels, and the labels of the sentences in LABEL_TEXTS.
 """
 
 # numpy, torch and transformers exist only in .reference/venv-transformers.
@@ -74,7 +81,191 @@ def edge_rows(n):
     return sorted(set(range(min(EDGE_ROWS, n))) | set(range(max(0, n - EDGE_ROWS), n)))
 
 
+# Texts whose words and labels are pinned without audio, by language: what the
+# alignment tokenizer's normalizer and BPE do that a token-by-token map does
+# not (capitals, "ß", the final sigma, decimals, symbols, byte fallback).
+LABEL_TEXTS = [
+    ("en", "Well, I'd pay $3.50 (or 1,200.75) for version 2.0 -- wouldn't you?"),
+    ("en", "The U.S.A. e-mail: info@example.com, 50% off... #1 AT&T"),
+    ("de", "Die Straße in Österreich ist 12,5 km lang – Grüße aus Köln!"),
+    ("fr", "L'Œuvre d'Émile coûte 3,20 €, n'est-ce pas ?"),
+    ("es", "¿Dónde están los Estados Unidos? ¡Aquí, señor Ñúñez!"),
+    ("it", "Perché l'Unione Europea è così? È già il 25 aprile."),
+    ("pt", "A Comissão Europeia e a União: não há opções."),
+    ("nl", "Zo'n 's-Hertogenbosch, zei IJsbrand."),
+    ("pl", "Źródło, Łódź i Żółć są w Świętokrzyskiem."),
+    ("el", "Ο Οδυσσέας και οι Έλληνες της Ευρωπαϊκής Ένωσης."),
+    ("el", "Στις 5 Μαΐου πραΰνω τον θυμό. Τῶν ἀνθρώπων τῇ ᾠδῇ."),
+    ("es", "El n.º 5, la 1.ª vez, 10 m² y 3.½ tazas."),
+    ("pt", "A 2ª Guerra, o 3º lugar, H₂O, x³ e ¾ de 25 ℃."),
+    ("en", "Acme™ № 7: ⅔ cup, 2⁵, and ＡＢＣ１２．５."),
+    ("vi", "Ở Việt Nam, Ổ khóa và Đường Ấn Độ rất đẹp."),
+    ("ko", "안녕하세요, 저는 3.5킬로미터를 뛰었습니다. 뷁!"),
+    ("ar", "أهلاً وسهلاً، كيف حالُكَ؟ عندي meeting الساعة 10:30."),
+    ("ar", "قال: «مُحَمَّدٌ» ذهب إلى القاهرة ٣٫٥ مرات ؟"),
+    ("ja", "東京タワーは333メートル、つまり0.333kmです。「AI と ML」の話。"),
+    ("zh", "他说：“龘字很难写”，价格是3.14元。OK吗？"),
+    (None, "これは日本語です。"),
+    (None, "This is mostly English, 日本."),
+    ("en", "... -- !?"),
+]
+
+
+# Texts too long for the first clip: its own this many times over (one fits, one
+# needs the rows cut in two, one cannot be aligned), and 100 short words that
+# have no room for the shortest word and keep the CTC head's times.
+GIVEN_REPEATS = (4, 6, 9)
+GIVEN_SHORT = " ".join(["a", "be"] * 50)
+
+
+def path_of(processor, text, logits, mask, language):
+    """The CTC path _align_row takes for `text`, with the F32 log probabilities it is taken on."""
+    from torchaudio.functional import forced_align, merge_tokens
+
+    blank = processor.alignment_tokenizer.convert_tokens_to_ids(processor.word_start_token)
+    rows = -(-int(mask[0].sum()) // processor.subsampling_factor)
+    _, labels, repeats = processor._alignment_targets(text, language)
+    steps = next(n for n in (1, 2) if rows * n >= len(labels) + repeats)
+    log_probs = logits.word_timestamp_logits[0, :rows].detach().float().log_softmax(-1).cpu()
+    path, scores = forced_align(log_probs.repeat_interleave(steps, dim=0)[None], torch.tensor([labels]), blank=blank)
+    columns = sorted(set(labels)) + [blank]
+    return {
+        "columns": columns,
+        "steps": steps,
+        "log_probs": log_probs[:, columns].tolist(),
+        "spans": [[s.start, s.end] for s in merge_tokens(path[0], scores[0], blank=blank)],
+    }
+
+
+def given(processor, text, logits, mask, language):
+    aligned = processor.align_word_timestamps(text, logits, mask, language=language)
+    if aligned["unaligned_words"]:
+        return {"text": text, "source": "none", "words": []}
+    source = "ctc" if aligned["alignment_error"] else "boundary"
+    entry = {"text": text, "source": source, "words": words_of(processor, aligned, text, language)}
+    if source == "ctc":
+        entry["path"] = path_of(processor, text, logits, mask, language)
+    return entry
+
+
+def label_words(processor, text, language):
+    """Each word of `text` with its labels, as the text writes it: the processor gives its NFKC ("n.o" for "n.º")."""
+    no_space = language in ("ja", "zh") or (language is None and is_chinese_or_japanese(text))
+    words = processor._map_to_ctc_labels(text, no_space)
+    written = [w for w, _ in words]
+    if not no_space and len(text.split()) == len(words):
+        written = text.split()
+    return [{"text": w, "labels": ids} for w, (_, ids) in zip(written, words) if ids]
+
+
+def words_of(processor, aligned, text, language):
+    no_space = language in ("ja", "zh") or (language is None and is_chinese_or_japanese(text))
+    words = [(w, labels) for w, labels in processor._map_to_ctc_labels(text, no_space) if labels]
+    timed = aligned["chunks"]
+    if [w for w, _ in words] != [c["text"] for c in timed]:
+        raise SystemExit(f"{text}: not every word was timed")
+    return [
+        {"text": w, "labels": labels, "start": round(c["timestamp"][0] * 100), "end": round(c["timestamp"][1] * 100)}
+        for (w, labels), c in zip(words, timed)
+    ]
+
+
+def is_chinese_or_japanese(text):
+    from transformers.models.cohere_asr_v2 import processing_cohere_asr_v2 as processing
+
+    return processing._is_chinese_or_japanese_script(text)
+
+
+def times(checkpoint, out, specs):
+    import torchaudio
+
+    torch.manual_seed(0)
+    processor = AutoProcessor.from_pretrained(checkpoint)
+    processor.feature_extractor.dither = 0.0
+    model = CohereAsrV2ForConditionalGeneration.from_pretrained(checkpoint, dtype=torch.float32)
+    model.eval()
+    clips = []
+    for spec in specs:
+        name, rest = spec.split("=", 1)
+        parts = rest.split(":")
+        wav, language = parts[0], parts[1]
+        samples = read_wav(wav)
+        prompts = {}
+        fitted = []
+        for prompt_language in (language, None):
+            inputs = processor.apply_transcription_request(
+                audio=samples, language=prompt_language, transcript_mode="verbatim", sampling_rate=16000
+            )
+            if inputs["audio_chunk_index"] != [(0, None)]:
+                raise SystemExit(f"{name}: chunked; the trace pins clips of one chunk")
+            with torch.no_grad():
+                result = model.generate(
+                    input_features=inputs["input_features"],
+                    attention_mask=inputs["attention_mask"],
+                    decoder_input_ids=inputs["decoder_input_ids"],
+                    return_alignment_logits=True,
+                    do_sample=False,
+                    num_beams=1,
+                )
+            text = processor.decode(result.sequences[0], skip_special_tokens=True)
+            aligned = processor.align_word_timestamps(
+                text, result.alignment_logits, inputs["attention_mask"], language=prompt_language
+            )
+            if aligned["unaligned_words"] or aligned["alignment_error"]:
+                raise SystemExit(f"{name}: {aligned['alignment_error']}")
+            if not clips and prompt_language:
+                texts = [" ".join([text] * n) for n in GIVEN_REPEATS] + [GIVEN_SHORT]
+                fitted = [
+                    given(processor, t, result.alignment_logits, inputs["attention_mask"], prompt_language)
+                    for t in texts
+                ]
+                print(name, [(len(g["words"]), sum(len(w["labels"]) for w in g["words"]), g["source"]) for g in fitted])
+            prompts[prompt_language or "auto"] = {
+                "text": text,
+                "words": words_of(processor, aligned, text, prompt_language),
+            }
+        clip = {
+            "name": name,
+            "wav": os.path.relpath(os.path.abspath(wav), os.path.abspath(out)),
+            "wav_sha256": sha256(wav),
+            "samples": int(samples.shape[0]),
+            "language": language,
+            "prompts": prompts,
+        }
+        if fitted:
+            clip["given"] = fitted
+        if len(parts) > 2:
+            clip["source"] = json.loads(open(parts[2]).read())
+        clips.append(clip)
+        print(name, {k: [(w["text"], w["start"], w["end"]) for w in v["words"]] for k, v in prompts.items()})
+    labels = [
+        {"language": language, "text": text, "words": label_words(processor, text, language)}
+        for language, text in LABEL_TEXTS
+    ]
+    index = {
+        "$comment": "Cohere Transcribe 2.0 Nano word times: scripts/fixtures/cohere-trace.py --times. Per clip and prompt language (auto: <|unklang|>), the text generate returned and align_word_timestamps's words: CTC labels, start and end in 10 ms frames. given: texts aligned to the clip though it does not say them, with where the times come from; path, for times kept from the CTC head: the F32 log probabilities by row (columns: labels, the blank last), the steps each row is cut in, and forced_align's span of each label in steps. labels: the words of texts without audio. Words without a label are left out, as the processor leaves them out.",
+        "model": {
+            "repository": "CohereLabs/cohere-transcribe-2.0-nano",
+            "revision": "d99838e261282b5198596c33d7a106ca66230ff0",
+            "sha256": sha256(os.path.join(checkpoint, "model.safetensors")),
+            "alignment_tokenizer_sha256": sha256(os.path.join(checkpoint, "alignment_tokenizer", "tokenizer.json")),
+        },
+        "transformers": transformers.__version__,
+        "torch": torch.__version__,
+        "torchaudio": torchaudio.__version__,
+        "numpy": np.__version__,
+        "dither": 0.0,
+        "clips": clips,
+        "labels": labels,
+    }
+    with open(os.path.join(out, "times.json"), "w") as f:
+        json.dump(index, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+
+
 def main():
+    if len(sys.argv) > 4 and sys.argv[1] == "--times":
+        return times(sys.argv[2], sys.argv[3], sys.argv[4:])
     if len(sys.argv) < 4:
         raise SystemExit(__doc__)
     checkpoint, out = sys.argv[1], sys.argv[2]

@@ -112,6 +112,24 @@ as a cross-check, never copied.
   time, the front end ahead in a task of its own), and `Transcriber`: one
   chunk, `decodeBatch` for ready ones, and a whole recording's joined text,
   which `nuclis transcribe` drives ([cohere-transcribe.md](../models/cohere-transcribe.md)).
+  With its `timing` set, each chunk that brings an arena also gets its words
+  and their times.
+- `cohere_heads.zig`: the two timestamp heads on the CPU (`Heads`:
+  `ctcLogits`, `labelScores`, `boundaryLogits`, and `time`, which times a
+  chunk's words from blocks 8 and 18 and the mel frames) and `Timing`, what
+  a `Transcriber` holds to keep those rows as the encoder runs.
+- `cohere_heads_metal.zig`: the boundary head on Metal and a copy of block
+  8's rows (`Heads`), which `Plan.encode` records into its own command
+  buffer when a chunk is timed. Weights and scratch are made on the first
+  timed chunk. The text is known only after decoding, so each stream of a
+  group keeps those rows and the boundary logits; `cohere_heads.Heads.time`
+  then computes the CTC head's columns for the text's labels and aligns them,
+  on the CPU, before `Recording.next` returns. The
+  kernels are `kernels/cohere_heads.metal`, `ops/cohere_heads.zig`.
+- `cohere_align.zig`: the alignment, without I/O or the model's weights:
+  `Labeler` (a text's words and their CTC labels), `viterbi` (the path of
+  the labels over the rows), `place` (the word boundaries near it)
+  ([cohere-transcribe.md § Word times](../models/cohere-transcribe.md#word-times)).
 - `nemotron_asr.zig`: the family opened from its directory (`Model`: the
   encoder, the transducer, the piece table, the language prompts, and the
   Metal plan once `openMetal` built it) and `Transcriber`, one utterance

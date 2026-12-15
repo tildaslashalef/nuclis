@@ -19,6 +19,8 @@ const encoder_mod = @import("cohere_encoder.zig");
 const decoder_mod = @import("cohere_decoder.zig");
 const cohere_metal = @import("cohere_metal.zig");
 const audio = @import("audio.zig");
+const heads_mod = @import("cohere_heads.zig");
+const alignment = @import("cohere_align.zig");
 
 pub const sample_rate = cohere.sample_rate;
 /// The longest chunk: 35 s.
@@ -95,6 +97,12 @@ pub const Model = struct {
 
     pub fn view(self: *const Model) weights.View {
         return self.mapped.view();
+    }
+
+    /// What times words for a `Transcriber` of this model; the caller owns it.
+    pub fn timing(self: *const Model, gpa: std.mem.Allocator, io: std.Io) heads_mod.Error!heads_mod.Timing {
+        const doc = &self.mapped.document;
+        return .init(gpa, io, doc, self.mapped.mapping.memory[0..@intCast(doc.directory_bytes)], self.view(), &self.binding);
     }
 
     /// The decoder prompt's six ids.
@@ -215,6 +223,9 @@ pub const Chunk = struct {
     text: []const u8,
     /// Whether it stopped at `max_generated` without `<|endoftext|>`.
     truncated: bool,
+    /// The text's words with their times from the chunk's start; null
+    /// without `Transcriber.timing`.
+    aligned: ?alignment.Aligned = null,
 };
 
 pub const Transcript = struct {
@@ -222,7 +233,7 @@ pub const Transcript = struct {
     chunks: []const Chunk,
 };
 
-pub const Error = encoder_mod.Error || decoder_mod.Error || cohere_metal.Error || error{ ClipTooShort, MetalNotOpen } || Source.Error || std.Io.Writer.Error;
+pub const Error = encoder_mod.Error || decoder_mod.Error || cohere_metal.Error || heads_mod.Error || error{ ClipTooShort, MetalNotOpen } || Source.Error || std.Io.Writer.Error;
 
 /// The most chunks decoded together.
 pub const max_group = cohere_metal.max_streams;
@@ -237,6 +248,13 @@ pub const Decoded = struct {
     /// Whether it stopped at `max_generated` without `<|endoftext|>`.
     truncated: bool = false,
     observer: ?StepObserver = null,
+    /// An arena for `text` and `aligned`; without it neither is given.
+    arena: ?std.mem.Allocator = null,
+    /// The text of `tokens`.
+    text: []const u8 = "",
+    /// The text's words with their times from the chunk's start, with the
+    /// transcriber's `timing`.
+    aligned: ?alignment.Aligned = null,
 };
 
 /// A recording's chunks in order, cut as `split` cuts them.
@@ -486,7 +504,8 @@ pub const Recording = struct {
 
     /// Decodes the next chunks, as many as `out` holds (at most
     /// `max_group`; one on the CPU) and the source still has, and returns
-    /// how many; 0 past the last. Appends to each `tokens`.
+    /// how many; 0 past the last. Appends to each `tokens`, and gives the
+    /// text and the words where there is an `arena`.
     pub fn next(self: *Recording, out: []Decoded) Error!usize {
         if (out.len == 0 or out.len > max_group) return error.InvalidShape;
         const t = self.transcriber;
@@ -496,12 +515,14 @@ pub const Recording = struct {
                 defer self.front.drop();
                 out[0].samples = slot.samples;
                 out[0].truncated = if (slot.frames == 0) false else try t.decodeFeatures(slot.features(), slot.frames, self.prompt, &out[0].tokens, out[0].observer);
+                try t.describe(self.prompt, &out[0]);
                 return 1;
             },
             .metal => |plan| plan,
         };
         // The streams of the chunks that have frames to decode.
         var of: [max_group]usize = undefined;
+        var frames: [max_group]usize = undefined;
         var streams: usize = 0;
         var count: usize = 0;
         while (count < out.len) : (count += 1) {
@@ -514,15 +535,26 @@ pub const Recording = struct {
             // 1, 2, 4, 8 as streams arrive: the caches stay with the plan, so
             // a short recording must not allocate a full group's.
             try plan.reserve(std.math.ceilPowerOfTwoAssert(usize, streams + 1));
+            plan.timed = t.timing != null and out[count].arena != null;
+            if (plan.timed) try plan.openHeads(&t.model.binding);
             try plan.encode(streams, slot.features(), slot.frames, null);
             of[streams] = count;
+            frames[streams] = slot.frames;
             streams += 1;
         }
-        if (streams == 0) return count;
-        var group: [max_group]cohere_metal.Stream = undefined;
-        for (group[0..streams], of[0..streams]) |*g, i| g.* = .{ .tokens = &out[i].tokens, .observer = out[i].observer };
-        try plan.generate(t.gpa, t.model.promptIds(self.prompt), t.limit, group[0..streams]);
-        for (group[0..streams], of[0..streams]) |g, i| out[i].truncated = g.truncated;
+        if (streams > 0) {
+            var group: [max_group]cohere_metal.Stream = undefined;
+            for (group[0..streams], of[0..streams]) |*g, i| g.* = .{ .tokens = &out[i].tokens, .observer = out[i].observer };
+            try plan.generate(t.gpa, t.model.promptIds(self.prompt), t.limit, group[0..streams]);
+            for (group[0..streams], of[0..streams]) |g, i| out[i].truncated = g.truncated;
+        }
+        var stream: usize = 0;
+        for (out[0..count], 0..) |*d, i| {
+            const decoded = stream < streams and of[stream] == i;
+            if (decoded and d.arena != null) if (t.timing) |timing| timing.take(plan.times.?.scored(stream, frames[stream]));
+            try t.describe(self.prompt, d);
+            if (decoded) stream += 1;
+        }
         return count;
     }
 };
@@ -561,6 +593,10 @@ pub const Transcriber = struct {
     /// Tokens a chunk may generate, at most `max_generated`; less only in a
     /// check.
     limit: usize = max_generated,
+    /// Times the words of every chunk that has an `arena`, and of every chunk
+    /// of a `Transcript`, when set (`Model.timing`); borrowed. The Metal
+    /// plan makes its boundary head for the first one and keeps it.
+    timing: ?*heads_mod.Timing = null,
 
     /// `.metal` needs `model.openMetal()` first.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, model: *const Model, backend: Backend) Error!Transcriber {
@@ -592,7 +628,10 @@ pub const Transcriber = struct {
         const r = switch (self.run) {
             .cpu => |*r| r,
             .metal => |plan| {
+                if (self.timing != null) try plan.openHeads(&self.model.binding);
+                plan.timed = self.timing != null;
                 try plan.encode(0, features, frames, null);
+                if (self.timing) |t| t.take(plan.times.?.scored(0, frames));
                 var streams = [_]cohere_metal.Stream{.{ .tokens = tokens, .observer = observer }};
                 try plan.generate(self.gpa, ids, self.limit, &streams);
                 return streams[0].truncated;
@@ -600,7 +639,7 @@ pub const Transcriber = struct {
         };
         const encoded = try self.gpa.alloc(f32, rows * cohere.decoder_width);
         defer self.gpa.free(encoded);
-        try r.encoder.encode(features, frames, encoded, null);
+        try r.encoder.encode(features, frames, encoded, if (self.timing) |t| try t.watch(features, frames) else null);
         try r.decoder.start(encoded, rows);
         for (ids, 0..) |id, i| try r.decoder.feed(id, if (i + 1 == ids.len) r.logits else null);
         var step: usize = 0;
@@ -640,6 +679,16 @@ pub const Transcriber = struct {
         while (done < out.len) done += try recording.next(out[done..]);
     }
 
+    /// Fills in what `d.arena` asks for, its chunk being the last that
+    /// `timing` watched or took.
+    fn describe(self: *Transcriber, prompt: Prompt, d: *Decoded) Error!void {
+        d.text = "";
+        d.aligned = null;
+        const arena = d.arena orelse return;
+        d.text = try textOf(arena, &self.model.table, d.tokens.items);
+        if (self.timing) |t| d.aligned = try t.alignText(arena, d.text, self.model.spaced(prompt, d.text));
+    }
+
     /// A whole recording, split into chunks; strings and slices in `arena`.
     pub fn transcribe(self: *Transcriber, arena: std.mem.Allocator, samples: []const f32, prompt: Prompt) Error!Transcript {
         var slices: Slices = .{ .samples = samples, .spans = try split(arena, samples) };
@@ -663,13 +712,16 @@ pub const Transcriber = struct {
         defer for (&group) |*d| d.tokens.deinit(self.gpa);
         var at: usize = 0;
         while (true) {
-            for (&group) |*d| d.tokens.clearRetainingCapacity();
+            for (&group) |*d| {
+                d.tokens.clearRetainingCapacity();
+                d.arena = arena;
+            }
             const n = try recording.next(&group);
             if (n == 0) break;
             for (group[0..n]) |d| {
                 const span: Span = .{ .start = at, .end = at + d.samples };
                 at = span.end;
-                try chunks.append(arena, .{ .span = span, .tokens = try arena.dupe(u32, d.tokens.items), .text = try textOf(arena, &self.model.table, d.tokens.items), .truncated = d.truncated });
+                try chunks.append(arena, .{ .span = span, .tokens = try arena.dupe(u32, d.tokens.items), .text = d.text, .truncated = d.truncated, .aligned = d.aligned });
             }
             if (progress) |p| try p.done(p.context, at);
         }

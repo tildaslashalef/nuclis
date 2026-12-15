@@ -357,10 +357,13 @@
    "inference/src/audio/cohere*.zig",
    "inference/src/backends/metal/kernels/cohere.metal",
    "inference/src/backends/metal/ops/cohere.zig",
+   "inference/src/backends/metal/kernels/cohere_heads.metal",
+   "inference/src/backends/metal/ops/cohere_heads.zig",
    "inference/src/backends/metal/kernels/asr.metal",
    "inference/src/backends/metal/ops/asr.zig",
    "tests/fixtures/cohere-transcribe/**",
    "inference/src/tokenizer/pieces.zig",
+   "inference/src/tokenizer/fold*.zig",
    "scripts/gate/wer.py",
    "tests/fixtures/speech-corpus.json"
   ]
@@ -2637,6 +2640,25 @@
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
+   "name": "cohere-transcribe-times-cpu",
+   "family": "cohere-transcribe",
+   "tier": "verify-cpu",
+   "model": "cohere_transcribe_bf16",
+   "command": [
+    "{zig-cpu}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--part",
+    "times"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "word times against the authors' align_word_timestamps (times.json): the words and CTC labels of 23 texts exactly; the CTC head's five largest logits a row and the boundary head's logits from the pinned features within 2e-5 of the largest (first run 2026-12-15: 4.9e-6); the words of four clips (en, de, ja, ar) from their samples, under the clip's language and under <|unklang|>, every start and end within one 10 ms frame (first run: none moved); and four texts the clip does not say: two within the same frame, one that cannot be aligned, and one that keeps the CTC head's times on rows cut in two, where noise of 1e-7 moves the authors' own times by up to 64 frames: for it the spans and times from the authors' pinned log probabilities exactly, and from the audio its words, labels, source and order",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
    "name": "cohere-transcribe-wer-cpu",
    "family": "cohere-transcribe",
    "tier": "verify-cpu",
@@ -2727,6 +2749,26 @@
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
+   "name": "cohere-transcribe-times-metal",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_bf16",
+   "command": [
+    "{zig-metal}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--part",
+    "times",
+    "--metal"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "word times from a chunk encoded on Metal, whose command buffer also copies block 8's rows and runs the boundary head; the CTC head's product and the alignment are the CPU's, from the copied rows. From the pinned features of three clips (en, de, ja), the CTC head's five largest logits a row and the boundary head's logits within the CPU gate's 2e-5 of the trace, and block 8's rows, the CTC logits of every class computed from them and the boundary head's logits of every frame within 2e-4 of the all-CPU path's; on the clips repeated to a full 35 s chunk (438 rows) the same against the CPU, its words the CPU's with every start and end within one 10 ms frame, and its tokens and logits bit for bit what they are when no words are timed; then, after that chunk, the CPU gate's words of four clips (en, de, ja, ar) and of the texts they do not say, within one frame of the authors' (first run 2026-12-15: no start or end moves anywhere; the largest differences 3.5e-6 and 1.4e-5 of the trace's CTC and boundary logits; from the CPU 5.1e-6 in block 8's rows, 1.6e-5 and 2.7e-5 in the two heads' logits)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
    "name": "cohere-transcribe-wer-metal",
    "family": "cohere-transcribe",
    "tier": "verify",
@@ -2753,6 +2795,41 @@
     "kind": "exit"
    },
    "note": "nuclis transcribe --backend metal on the catalogue's Q8_0 file (verbatim, each clip under its language code) over the speech corpus (make speech-corpus) without its Russian clips, a language the model does not speak: 40 LibriSpeech test-clean and 25 FLEURS clips in German, French, Spanish (5 each) and Egyptian Arabic (10); the word error rate over all must stay at most 4.5 % (first run 2026-12-15: 46 errors in 1278 words, 3.60 %, every clip's tokens the CPU's; the bound allows eleven more)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-times-batch",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_q8_0",
+   "data": [
+    "speech-corpus"
+   ],
+   "command": [
+    "{zig-metal}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--batch",
+    "--part",
+    "times",
+    "--clips",
+    ".reference/speech/librispeech",
+    "--clips",
+    ".reference/speech/fleurs/de_de",
+    "--clips",
+    ".reference/speech/fleurs/fr_fr",
+    "--clips",
+    ".reference/speech/fleurs/es_419",
+    "--clips",
+    ".reference/speech/fleurs/ar_eg",
+    "--minutes",
+    "10"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "cohere-transcribe-check --batch --part times on the catalogue's Q8_0 file under language detection: the checks of cohere-transcribe-batch over the corpus and a 10-minute recording joined from it, with every chunk's words timed too, in groups of 2, 4 and 8. Each word, its start, its end and where the times come from must be the ones the chunk gives alone, the tokens and largest logits those without the words; and in one more run of groups of 8, to the end of every text, every third chunk asks for no words and must get none, the others still theirs, so what a stream keeps is its own until its text is decoded (first run 2026-12-15: 89 chunks, 2,699 words, none differs)",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {

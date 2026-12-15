@@ -23,6 +23,7 @@ const rnnt = inference.audio.nemotron_rnnt;
 const lookaheads = inference.audio.nemotron_encoder.lookaheads;
 const boost = inference.audio.boost;
 const cohere = inference.audio.cohere_transcribe;
+const cohere_heads = inference.audio.cohere_heads;
 
 /// One `--stream` piece: 80 ms, one encoder row.
 const piece_samples = 1280;
@@ -363,13 +364,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, o: Options
     const v = kit.values;
     try kit.blocks.header(out, ui, std.fs.path.basename(directory), try std.fmt.allocPrint(arena, "{s} · lookahead {d} ({d} ms)", .{ report.backend, report.lookahead, (report.lookahead + 1) * 80 }));
     if (o.segments) {
-        for (segmenter.segments.items) |seg| {
-            try out.writeAll(ui.on(.muted));
-            try transcript.writeTime(out, seg.start_ms, '.');
-            try out.print(" {s} ", .{ui.glyphs.arrow});
-            try transcript.writeTime(out, seg.end_ms, '.');
-            try out.print("{s}{s}{s}  {s}\n", .{ if (seg.language != null) "  " else "", seg.language orelse "", ui.off(.muted), seg.text });
-        }
+        try writeSegments(out, ui, segmenter.segments.items);
     } else try out.print("{s}\n", .{report.text});
     try out.writeByte('\n');
     try kit.blocks.detail(out, ui, &.{.{ .fields = &.{
@@ -394,7 +389,18 @@ const CohereReport = struct {
     model: []const u8,
     audio_seconds: f64,
     chunks: []const ChunkReport,
+    /// With `--segments`, else null.
+    segments: ?Segments = null,
+    /// With `--segments`: the words no time was found for, whose text is in
+    /// a segment without words; else null.
+    unaligned_words: ?[]const UnalignedWord = null,
     timings: Timings,
+};
+
+const UnalignedWord = struct {
+    word: []const u8,
+    /// The chunk it was heard in, an index of `chunks`.
+    chunk: usize,
 };
 
 const ChunkReport = struct {
@@ -404,6 +410,10 @@ const ChunkReport = struct {
     tokens: []const u32,
     /// It stopped at the token limit, not at its end.
     truncated: bool,
+    /// Where its word times come from: `boundary` (10 ms), `ctc` (80 ms),
+    /// or `none` (more text than rows); null without `--segments` and for a
+    /// chunk with no word to time, as silence.
+    word_times: ?[]const u8 = null,
 };
 
 /// The live line of a recording's groups.
@@ -423,15 +433,11 @@ const CohereProgress = struct {
 
 /// Cohere Transcribe on the GGUF at `model_path`: the recording split into
 /// chunks of at most 35 s as it decodes, each decoded greedily, on Metal
-/// several together.
+/// several together, its words timed when the output shows times.
 fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
     const nemotron_only: ?[]const u8 = if (o.stream) "--stream" else if (o.lookahead_named) "--lookahead" else if (o.phrase_count > 0) "--phrase" else if (o.alternatives) "--alternatives" else null;
     if (nemotron_only) |flag| {
         diag.set("{s} is Nemotron ASR's; Cohere Transcribe transcribes whole recordings", .{flag});
-        return error.InvalidOptionValue;
-    }
-    if (o.segments or o.format == .srt or o.format == .vtt) {
-        diag.set("--segments and the srt and vtt formats need word times, which nuclis does not compute for Cohere Transcribe", .{});
         return error.InvalidOptionValue;
     }
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -486,6 +492,9 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         .metal => .metal,
     });
     defer transcriber.deinit();
+    var timing_state: ?cohere_heads.Timing = if (o.segments or o.format == .srt or o.format == .vtt) try model.timing(gpa, io) else null;
+    defer if (timing_state) |*t| t.deinit();
+    if (timing_state) |*t| transcriber.timing = t;
     var progress: CohereProgress = .{ .step = step, .total = @as(f64, @floatFromInt(reader.total)) / audio.sample_rate };
     progress.show(0);
     const result = transcriber.transcribeFrom(arena, source.source(), prompt, .{ .context = &progress, .done = CohereProgress.done }) catch |err| {
@@ -496,10 +505,24 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
     const transcribe_ns = timing.lap(io, &started);
     const seconds = @as(f64, @floatFromInt(source.samples)) / audio.sample_rate;
 
+    var segmenter: transcript.Segmenter = .init(gpa, if (prompt.language != null) prompt_name else null);
+    defer segmenter.deinit();
+    if (timing_state != null) try segmenter.takeChunks(result.chunks, model.spaced(prompt, result.text));
+    var unaligned: std.ArrayList(UnalignedWord) = .empty;
     const chunks = try arena.alloc(ChunkReport, result.chunks.len);
-    for (result.chunks, chunks) |c, *r| {
+    for (result.chunks, chunks, 0..) |c, *r, i| {
         r.* = .{ .start = @as(f64, @floatFromInt(c.span.start)) / audio.sample_rate, .end = @as(f64, @floatFromInt(c.span.end)) / audio.sample_rate, .text = c.text, .tokens = c.tokens, .truncated = c.truncated };
+        if (c.aligned) |a| {
+            if (a.source) |s| r.word_times = @tagName(s);
+            for (a.words) |w| if (w.unaligned()) try unaligned.append(arena, .{ .word = w.text, .chunk = i });
+        }
         if (c.truncated) std.log.warn("the chunk at {d:.1} s stopped at {d} tokens, before its end", .{ r.start, cohere.max_generated });
+    }
+    if (unaligned.items.len > 0) std.log.warn("{d} words have no time of their own: their chunk is too short for its text", .{unaligned.items.len});
+    switch (o.format) {
+        .srt => return transcript.writeSrt(out, segmenter.segments.items),
+        .vtt => return transcript.writeVtt(out, segmenter.segments.items),
+        .text, .json => {},
     }
     const report: CohereReport = .{
         .text = result.text,
@@ -510,6 +533,8 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         .model = model_path,
         .audio_seconds = seconds,
         .chunks = chunks,
+        .segments = if (o.segments) .{ .segmenter = &segmenter } else null,
+        .unaligned_words = if (o.segments) unaligned.items else null,
         .timings = .{
             .load_ms = timing.ms(load_ns),
             .decode_audio_ms = timing.ms(decode_ns),
@@ -523,13 +548,27 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
     }
     const v = kit.values;
     try kit.blocks.header(out, ui, std.fs.path.basename(model_path), try std.fmt.allocPrint(arena, "{s} · {s}", .{ report.backend, report.mode }));
-    try out.print("{s}\n\n", .{report.text});
+    if (o.segments) {
+        try writeSegments(out, ui, segmenter.segments.items);
+        try out.writeByte('\n');
+    } else try out.print("{s}\n\n", .{report.text});
     try kit.blocks.detail(out, ui, &.{.{ .fields = &.{
         .{ .key = "Language", .value = report.language orelse "detected (the model does not name it)" },
         .{ .key = "Audio", .value = try std.fmt.allocPrint(arena, "{f} in {f} · {d:.2}x real time", .{ v.duration(seconds), v.duration(report.timings.transcribe_ms / 1000), report.timings.real_time_factor }), .role = .emphasis },
         .{ .key = "Chunks", .value = try std.fmt.allocPrint(arena, "{d} (35 s at most each)", .{chunks.len}) },
         .{ .key = "Load", .value = try std.fmt.allocPrint(arena, "{f}", .{v.duration(report.timings.load_ms / 1000)}) },
     } }});
+}
+
+/// One line a segment: its times, its language when known, its text.
+fn writeSegments(out: *std.Io.Writer, ui: kit.Ui, segments: []const transcript.Segment) !void {
+    for (segments) |seg| {
+        try out.writeAll(ui.on(.muted));
+        try transcript.writeTime(out, seg.start_ms, '.');
+        try out.print(" {s} ", .{ui.glyphs.arrow});
+        try transcript.writeTime(out, seg.end_ms, '.');
+        try out.print("{s}{s}{s}  {s}\n", .{ if (seg.language != null) "  " else "", seg.language orelse "", ui.off(.muted), seg.text });
+    }
 }
 
 /// The file stopped decoding after `samples`.
@@ -583,7 +622,7 @@ test "transcribe's options: one file, the lookaheads the checkpoint has, cpu or 
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "a.wav", "--clean", "--clean" }, &diag));
 }
 
-test "Cohere Transcribe refuses Nemotron's options and the formats that need word times, before opening the file" {
+test "Cohere Transcribe refuses Nemotron's options before opening the file" {
     var diag: config.Diagnostic = .{};
     var buffer: [64]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buffer);
@@ -592,8 +631,6 @@ test "Cohere Transcribe refuses Nemotron's options and the formats that need wor
         .{ .{ .file = "a.wav", .stream = true }, "--stream is Nemotron" },
         .{ .{ .file = "a.wav", .lookahead = 3, .lookahead_named = true }, "--lookahead is Nemotron" },
         .{ .{ .file = "a.wav", .alternatives = true }, "--alternatives is Nemotron" },
-        .{ .{ .file = "a.wav", .format = .srt }, "word times" },
-        .{ .{ .file = "a.wav", .segments = true }, "word times" },
     };
     for (cases) |case| {
         try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/model.gguf", case[0], &out, .plain, &step, &diag));

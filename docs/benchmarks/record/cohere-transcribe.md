@@ -588,3 +588,208 @@ Decoding the file now overlaps the device.
 - **A file that stops decoding late fails late**: `nuclis transcribe` used
   to decode the whole file before the first chunk ran; now the groups before
   the damage have run when it fails, with the same error and no transcript.
+
+## Word times (2026-12-15)
+
+The definition is `align_word_timestamps` of transformers 5.27.1
+(`processing_cohere_asr_v2.py`) with torchaudio 2.11.1's `forced_align`; the
+trace is `scripts/fixtures/cohere-trace.py --times`.
+
+**The alignment vocabulary.** The processor aligns with a tokenizer of its
+own, which the GGUF does not hold whole. It can be rebuilt: its vocabulary is
+the 14,715 pieces that `stt.cohere_v2.ctc.vocab` and the decoder share, with
+"▁" as the blank 14,964 (249 CTC labels are never written), and its 21,107
+merges are the decoder's 23,069 in the same order without those that leave
+it. `stt.cohere_v2.ctc.token_to_label` lowercases token by token and gives
+other labels, so it is not used. The tokenizer's normalizer changes no
+character of the vocabulary and is left out.
+
+**Ties.** `forced_align` moves on only for a score above both others. When
+entering a label from the blank and from the label before score the same,
+which happens often when rows are counted twice, it stays, though staying
+scores less. A path that resolved the tie to either move scored higher
+(−83,546 against −83,569) and gave 85 of 100 words other times. `viterbi`
+follows the authors' rule: in 3,000 random cases of it written out in
+Python, every span was `forced_align`'s.
+
+That text, 100 short words on 64 rows cut in two, keeps the CTC head's times,
+and they are not stable: a label scores the same on both halves of its row,
+so in the authors' own code relative noise of 1e-7 on the log probabilities moves up
+to all 100 labels, by up to 64 frames. Times from nuclis's own logits prove
+nothing there. `times.json` pins the authors' F32 log probabilities for it
+(three columns by 64 rows), on which `viterbi` must give `forced_align`'s
+span of every label and the words the authors' times, with no tolerance;
+from the audio only its words, labels, source and order are checked.
+
+**Labels.** The processor takes a word through NFKC, then case folding, then
+its tokenizer's normalizer, which joins a letter and one mark that folding
+took apart ("ῶ") and leaves a letter and two marks apart ("ΐ"). nuclis
+does the same with NFC and a map of the likely compatibility characters.
+
+**No normalisation.** The authors' scores are log probabilities, each logit
+less the log Σ exp of its row over the 14,965 classes. That sum is one number
+a row, and every path visits every row equally often (once, or twice when
+rows are cut in two), so at any step it has added the same to all the scores
+that are compared: no path changes, and it is not computed. `labelScores`
+takes the text's own columns and the blank's, less the largest of them in the
+row, which cancels the same way and keeps the F32 sums small. Against the
+normalised scores, label by label:
+
+| | Labels | Spans that differ | Words whose time differs |
+| --- | ---: | ---: | ---: |
+| the texts of `--part times`, BF16 and Q8_0, but for the next row | all | 0 | 0 |
+| its 100 short words on rows cut in two, BF16 | 100 | 1, by half a row | not compared |
+| 65 corpus clips, Q8_0 | 2,147 | 0 | 0 |
+| 11 recordings of Egyptian Arabic, Q8_0 on Metal | 18,850 | 30, in 11 of 99 chunks | 7 of 7,213, in 2 chunks |
+
+Where they differ, rounding decides: on the recordings a path summed in F64
+is the same from either scores, and it is the one the new scores give in F32
+in all 99 chunks; the normalised F32 sums, large where the text misses part
+of the speech, left it in those 11. Of the seven words, two move by 1 frame
+and five, in one chunk, by up to 73. The authors sum normalised F32 scores
+too, so on such a chunk their times may be the other ones; that was not run.
+
+**One deviation.** CTC times are cut at the chunk's end. The authors cut only
+a word's end, so when the last row holds one to three frames (a chunk of 41
+to 43) a word on that row's second half ends before it begins, 44 to 41.
+nuclis cuts the start too, and the word is empty at the chunk's end.
+
+**Against the authors.** BF16 and Q8_0 on the CPU; a frame is 10 ms.
+
+| | BF16 | Q8_0 |
+| --- | ---: | ---: |
+| labels of 23 texts (209 words) | the same | the same |
+| CTC head, five largest logits a row, largest difference | 4.9e-6 | 9.4e-3 |
+| boundary head, largest difference | 3.6e-6 | 9.7e-3 |
+| four pinned clips (51 words), language and `auto` | none moved | none moved |
+| 38 corpus clips (721 words), the same | none moved | 6 moved: five by 1 frame, one by 10 |
+| seven recordings, 45–79 s (861 words) | none moved | 10 moved or differ, at most 39 frames |
+| English and German at 2 and 3 times the speed (93 words) | none moved | one text differs; else 3 moved, at most 5 frames |
+
+Logit differences are of the largest. The seven recordings are corpus clips
+joined (en, de, ar, fr, ja) and two of Egyptian Arabic conversation; each is
+cut once or twice, and every word lies after the one before it and inside the
+recording. Labels of more texts: the same for 1,565 of clips and of vocabulary
+pieces, for 480 over every Greek, Latin and Vietnamese letter, and for 763
+with the mapped compatibility characters in five languages. They differ for
+50 of 200 texts of random letters (other compatibility characters), for 109
+of 138 Japanese texts with mapped characters (split into words elsewhere:
+"¼" is one word, the authors' is two), and for 114 of 529 decomposed texts,
+where the tokenizer's normalizer loses an accent.
+
+**Cost on the CPU** (`--part times --bench`, Q8_0, ReleaseFast, M4 Pro 48 GB, other jobs
+on the machine at a load of 11–13, best of 3): labels, both heads and the
+alignment take 22 and 31 ms for the two clips of 5 s, 53 ms for 10 s and
+136 ms for a 35 s chunk, 2.2–3.8 % of the chunk's transcription. The labels
+are 0.02 ms, the CTC head 64 ms and the boundary head 73 ms of the 136.
+Reading the vocabularies is 3.6 ms, once.
+
+**On Metal** blocks 8 and 18 are the encoder's; its command buffer also holds
+a copy of block 8's rows and the whole boundary head. The CTC head does not
+run there: once the group's texts are known, the CPU computes the columns of
+each text's labels from the kept rows, then aligns. Against the CPU (Q8_0,
+`--part times --compare`), no start or end moves:
+
+| Recordings | Chunks | Words | Moved |
+| --- | ---: | ---: | ---: |
+| 65 corpus clips (en, de, fr, es, ar) | 65 | 1,272 | 0 |
+| 11 of Egyptian Arabic, 5 s to 30 minutes | 99 | 7,213 | 0 |
+
+On BF16 (a 35 s chunk) the largest difference from the CPU is 5.1e-6 of the
+largest value in block 8's rows and 2.7e-5 of the largest boundary logit. The
+CTC logits of every class, computed on the CPU from either's rows, are within
+1.6e-5 of each other. From the authors' trace the CTC and boundary logits are
+within 3.5e-6 and 1.4e-5. With words timed, every token and logit of the
+transcript is the one without them.
+
+Words of chunks decoded in groups of 2, 4 and 8 (`--batch --part times`) are
+those each chunk gives alone, to the frame: 0 of 125 chunks (5,516 words; the
+corpus and a 30-minute recording joined from it) differ, also in groups of 8
+where every third chunk asks for no words.
+
+**What a stream keeps until its text is known.** The encoders of a group run
+before its first text is decoded, so each timed chunk needs its scores until
+then. Ways to keep them, on the 30-minute recording (56 chunks, 12,158 tokens; best
+of 5, ReleaseFast, M4 Pro 48 GB, load average 0.4–5.5; without words 8.35 s
+and 303.0 MB):
+
+| Kept for each stream | Chunks together | Whole | Device buffers |
+| --- | ---: | ---: | ---: |
+| every class's logits, 26 MB | 8 | 8.85 s | 547.6 MB |
+| the same | 4 | 9.47 s | 343.3 MB |
+| block 8's rows and each row's log sum, 1.4 MB | 8 | 8.88 s | 347.2 MB |
+
+What runs is the last without the log sums, which need the whole CTC head on
+the device, 64 rows at a time, and decide nothing (above): block 8's rows are
+kept, and the CPU computes the columns of the text's own labels from them
+once the text is decoded, under 1 ms for 103 words, the alignment included.
+The next table has both.
+
+**Cost on Metal** (`--part times --bench`, Q8_0, ReleaseFast, best of two
+rounds of 5; `nuclis transcribe` ReleaseSafe, best of two rounds of 5 but
+one for the log sums; load average 1.2–2.7). The audio is English: corpus
+clips joined to 79 s, repeated, and cut to length. "With log sums" is the
+same code with the device computing them, on the same files that day:
+
+| | Without words | With words | | With log sums |
+| --- | ---: | ---: | ---: | ---: |
+| 34.98 s, one chunk | 214.4 ms | 219.1 ms | + 2.2 % | 223.8 ms, + 4.6 % |
+| 10.03 s | 70.2 ms | 72.3 ms | + 3.0 % | 73.5 ms, + 4.1 % |
+| 30 minutes, groups of 8 | 7,275 ms | 7,573 ms | + 4.1 % | 7,668 ms, + 7.2 % |
+| longest group of 8 | 1,100 ms | 1,147 ms | | 1,161 ms |
+| device buffers, one chunk | 133.8 MB | 164.5 MB | | 168.4 MB |
+| device buffers, eight streams | 303.0 MB | 343.3 MB | | 347.2 MB |
+| `nuclis transcribe`, 34.98 s | 226.9 ms | 239.4 ms | + 5.5 % | 245.7 ms, + 7.7 % |
+| `nuclis transcribe`, 10.03 s | 78.6 ms | 86.3 ms | + 9.8 % | 88.0 ms, + 12.8 % |
+| `nuclis transcribe`, 30 minutes | 7,243 ms | 7,467 ms | + 3.1 % | 7,835 ms, + 7.4 % |
+| peak resident memory, 30 minutes | 520 MB | 561 MB | | 565 MB |
+
+Each percentage is of the same program without words. The two rounds of the
+34.98 s chunk gave + 2.2 and + 3.1 %, those of 30 minutes + 4.1 and + 4.0 %.
+The target was at most 15 % on a 35 s chunk. The boundary head and the copy
+add 4–5 ms to a full chunk's encoder, 9 with the log sums. A run of the
+command line also pays once for the vocabularies (3.5 ms) and for making the
+head, which a short clip shows.
+
+**The transcript alone** costs what it did before the heads existed, measured
+against the commit before in the same rounds (`nuclis transcribe`): 226.9 ms
+against 227.7 for the 34.98 s chunk, 78.6 against 77.8 for 10.03 s and 7,243
+against 7,310 for 30 minutes, with the same tokens and the same 303.0 MB of
+device buffers. A model loads in 40–41 ms on both. The first load after a
+build, when the system compiles every kernel, showed nothing of the heads'
+(1.73–1.78 s against 1.77–1.80, three builds each, measured with the log
+sum's kernel among them).
+
+**Nemotron ASR.** Its segments share the code that changed
+(`src/audio/transcript.zig`): 22 outputs of `nuclis transcribe` on seven
+recordings (JSON with segments, `srt`, `vtt`, and one streamed) are the same
+bytes before and after, the timings apart.
+
+**Decisions.**
+- **Words are timed only when asked for** (`--segments`, `srt`, `vtt`): the
+  transcript alone costs what it did.
+- **No made-up times.** Words of a chunk that cannot be aligned are listed,
+  and their text spans the chunk.
+- **Case folding is full Unicode folding from the UCD**, not a lowercase
+  table: "ß" must become "ss" and "ς" "σ" to give the authors' labels.
+- **On Metal the boundary head reads the encoder's own rows**, recorded right
+  after block 18 in its command buffer, with no second submission. It is
+  built by the first chunk that is timed.
+- **The CTC head stays on the CPU**: a text needs a few dozen of its 14,965
+  columns, and only after decoding.
+- **A stream keeps block 8's rows, not every class's logits**: less than
+  a fifth of the added memory at the same speed, and groups stay at 8.
+- **The aligner needs no samples and no mel frames of its own.** A
+  recording's samples are not held, so the boundary head reads the chunk's
+  mel frames while they are there for the encoder: on Metal from the plan's
+  buffer, in the same command buffer; on the CPU from a copy `Timing` takes
+  of the front end's slot.
+- **Words come with the group that decodes them**: `Recording.next` and
+  `decodeBatch` time them before they return, for the chunks that bring an
+  arena, so no caller can read a stream's scores after the next chunk has
+  overwritten them.
+- **The alignment stays on the CPU**: it is serial, and small beside the
+  heads.
+- **A subtitle cue lasts at least 10 ms.** A last word cut at the chunk's end
+  can be empty, and WebVTT refuses a cue that ends where it starts; its cue
+  starts one frame earlier. The JSON keeps the word's own times.

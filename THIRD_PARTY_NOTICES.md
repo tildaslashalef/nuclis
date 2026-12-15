@@ -50,11 +50,13 @@ inputs; none implements assistant prefill.
   Copyright © Unicode, Inc.): `inference/src/tokenizer/unicode-ranges.bin`
   (character classes, by way of llama.cpp's `unicode-data.cpp` at the
   revision above); `inference/src/tokenizer/nfc_table.zig`,
-  `inference/src/tokenizer/case_table.zig`, and `src/tui/graphemes_table.zig`,
+  `inference/src/tokenizer/case_table.zig`,
+  `inference/src/tokenizer/fold_table.zig`, and `src/tui/graphemes_table.zig`,
   generated from UCD 17.0.0 by `scripts/fixtures/tokenizer-nfc.py`,
-  `scripts/fixtures/tokenizer-case.py`, and `scripts/fixtures/grapheme-table.py`;
+  `scripts/fixtures/tokenizer-case.py`, `scripts/fixtures/tokenizer-fold.py`,
+  and `scripts/fixtures/grapheme-table.py`;
   and `src/tui/fixtures/GraphemeBreakTest.txt`, the conformance file. The
-  pre-tokenizers, NFC, and grapheme rules over that data are written
+  pre-tokenizers, NFC, case folding, and grapheme rules over that data are written
   independently.
 
 ### Presentation

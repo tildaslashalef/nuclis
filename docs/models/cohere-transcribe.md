@@ -8,7 +8,8 @@ Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish,
 Portuguese, Spanish, Vietnamese), with language detection, a verbatim or a
 clean transcript, and word times. It is nuclis's second transcription
 model, beside [Nemotron 3.5 ASR](nemotron-asr.md); unlike Nemotron it does
-not stream. It runs on Metal and on the CPU. The file is transcribe.cpp's GGUF,
+not stream, and its word times are a forced alignment to 10 ms. It runs on
+Metal and on the CPU. The file is transcribe.cpp's GGUF,
 `handy-computer/cohere-transcribe-2.0-nano-gguf`, in Q8_0. The format as
 read from the file and the authors' definition:
 [record, 2026-12-15](../benchmarks/record/cohere-transcribe.md).
@@ -32,6 +33,36 @@ cut into chunks of at most 35 s, each ending at the start of the quietest
 100 ms window in its last 5 s (the final window of the 5 s is not
 scanned); each chunk is transcribed alone and the texts are joined with a
 space, or with none in Chinese and Japanese.
+
+## Word times
+
+With `--segments`, `srt` or `vtt` (only then do the two heads run), each
+chunk's text is aligned to its audio as the authors' processor does it
+([files](../engine/audio.md)).
+
+1. The text is split at white space; Chinese and Japanese (by the prompt's
+   language, or by the text's letters under `auto`) into the decoder's BPE
+   pieces, each timed alone.
+2. A word's CTC labels are the BPE pieces of the word case-folded ("ß" to
+   "ss"), with ordinals, raised and lowered digits, fractions, full-width
+   ASCII, №, ™, ℃ and ℉ written out ("1.ª" is "1a", "m²" "m2"), and
+   without punctuation, symbols and control characters, but for a decimal
+   point between digits. The vocabulary is the pieces of
+   `stt.cohere_v2.ctc.vocab` the decoder also has, with the decoder's merges
+   among them, not the file's `ctc.token_to_label`, which gives other labels.
+3. The best path of the labels over the CTC head's 80 ms rows puts each
+   word; speech with more labels than rows has each row counted twice.
+4. The boundary head moves each start and end within 48 frames of 10 ms, at
+   a cost of 0.05 a frame, words in order and each at least 60 ms long.
+   Where no such placement exists the words keep the CTC head's times, cut at
+   the chunk's end (the JSON's `word_times`: `ctc`, null without words).
+
+A word of punctuation alone has no label: it stays in the segment's text and
+out of `words`, and is a segment only when nothing else was heard. A chunk
+with more than two labels a row cannot be aligned (`none`): its text becomes
+one segment over the chunk's span and its words are listed in
+`unaligned_words`, so no time is made up and no text lost. Segments break
+[as Nemotron's do](../guide/api-transcription.md#segments), also across chunks.
 
 ## Files and encodings
 
@@ -72,13 +103,14 @@ no tag. The names are read from the directory image when the model opens
 nuclis model pull cohere-transcribe-2.0-nano
 nuclis transcribe talk.wav --model cohere-transcribe-2.0-nano --language ar
 nuclis transcribe talk.wav --model cohere-transcribe-2.0-nano --clean --json
+nuclis transcribe talk.wav --model cohere-transcribe-2.0-nano --format srt > talk.srt
 ```
 
 `--language` takes one of the 14 codes or `auto` (the default), `--clean`
 asks for the clean style, and a recording of any length is cut into 35 s
 chunks as above. It runs on Metal where the build has it, or with
 `--backend cpu` on the CPU reference; `--stream`, `--lookahead`,
-`--phrase`, `--segments` and subtitles are refused by name.
+`--phrase` and `--alternatives` are refused by name.
 
 ## Verified
 
@@ -89,11 +121,14 @@ chunks as above. It runs on Metal where the build has it, or with
 | `cohere-transcribe-encoder-q8_0-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-trace-cpu` | `verify-cpu` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-trace-q8_0-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-times-cpu` | `verify-cpu` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-arabic-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-trace-metal` | `verify` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-trace-q8_0-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-times-metal` | `verify` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-wer-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-times-batch` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-batch` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-egyptian-roundtrip-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 <!-- /gen -->
@@ -107,12 +142,21 @@ Three recordings of 40–78 s are cut where the authors' processor cuts them,
 and on the BF16 file their texts are the authors' to the character
 ([record](../benchmarks/record/cohere-transcribe.md#decoder-and-transcription-2026-12-15)).
 
+Word times against the authors' `align_word_timestamps`: on the BF16 file
+every word, label, start and end of the four pinned clips (en, de, ja, ar),
+38 corpus clips and seven recordings of 45–79 s is theirs. On Q8_0 six words
+of the 38 clips' 721 move, five by 10 ms and one by 100
+([record](../benchmarks/record/cohere-transcribe.md#word-times-2026-12-15)).
+On Metal every time is the CPU's, over 65 corpus clips and 50 minutes of
+Egyptian Arabic, and chunks decoded together give the times each gives alone.
+
 The front end and the encoder on the CPU, against a trace of the authors'
 code on three clips (en, de, ja): the BF16 file agrees with it to 4.1e-6
 of the largest value at every stage, the Q8_0 file to 1.6e-2, its
 requantization (gates `cohere-transcribe-encoder-cpu` and
 `cohere-transcribe-encoder-q8_0-cpu`;
 [record](../benchmarks/record/cohere-transcribe.md#front-end-and-encoder-against-the-trace-2026-12-15)).
+
 ## Current numbers
 
 Word error rate of `nuclis transcribe` on the Q8_0 file, CPU, verbatim,
@@ -144,6 +188,8 @@ alone and with the same tokens (`cohere-transcribe-batch`): 30 minutes take
 8.4 s, 215 times real time, when the file is already at 16 kHz; a 44.1 kHz
 MP3 takes 16.9 s, most of it resampling
 ([record](../benchmarks/record/cohere-transcribe.md#batched-decoding-2026-12-15)).
+Word times add 2–3 % to a 35 s chunk on Metal and 4 % to 30 minutes, and
+40 MB for eight chunks together; without them nothing is spent.
 
 The binding, on the Q8_0 file's inventory
 (`inference/src/audio/fixtures/cohere-transcribe-q8_0.json`): a bind, one
@@ -154,12 +200,16 @@ transcription model and reports the binding's verdict.
 
 ## Known limits
 
-- **No word times** (the two timestamp heads are bound and not run), no
-  streaming, and not on the server's transcription routes, which refuse it
-  by name.
+- **No streaming**, and not on the server's transcription routes, which
+  refuse it by name.
+- **Rare compatibility characters have rough labels.** The processor labels
+  a word's NFKC; nuclis writes out only those named under
+  [Word times](#word-times). Others (circled digits, "㎡", "ϖ", a lone "¨") are
+  labelled by their bytes or not at all, and have no time in Chinese and Japanese.
 - **Q8_0 is not the authors' text word for word**: on long recordings two
   of six first chunks differ from the BF16 file's ("Cochamotal" for
-  "Cochamu-Tal", a missing 。), the requantization's.
+  "Cochamu-Tal", a missing 。), the requantization's. Its word times are
+  usually the BF16 file's to 10 ms, but a word can move by up to 0.4 s.
 - **English words in Arabic speech come out in Arabic letters**, which a
   word error rate counts as errors.
 - **No dither.** The authors' extractor adds Gaussian noise of 10⁻⁵ seeded

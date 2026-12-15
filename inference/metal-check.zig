@@ -359,6 +359,179 @@ fn checkCohereKernels(alloc: std.mem.Allocator, b: *Backend) !void {
     std.debug.print("Cohere Transcribe kernels vs the CPU reference: padded convolutions, activations, residual, and over up to 438 rows the flattening, the GLU convolution with BatchNorm folded in, the normed and rotated heads and one token's attention for one and eight streams; the few-row Q8_0 product; argmaxes and embedding rows by slot, and the Q8_0 F32 tile (against the generic one) bit for bit\n", .{});
 }
 
+/// What Cohere Transcribe's word times take from Metal, at the longest chunk
+/// (438 rows, 3,500 frames) and at one row: each kernel of the boundary head
+/// against the CPU reference's function or the same sum in F64, then the head
+/// whole, on random weights, against `cohere_heads.Heads`, and block 8's rows
+/// as they were, each chunk in a stream of its own.
+fn checkCohereHeads(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
+    const cpu = inference.cpu;
+    const cohere = inference.audio.cohere;
+    const reference = inference.audio.cohere_heads;
+    const device = inference.audio.cohere_heads_metal;
+    const rowsFor = inference.audio.cohere_encoder.rowsFor;
+    const bins = inference.audio.mel.filters;
+    const width = cohere.encoder_width;
+    const hidden = cohere.boundary_width;
+    const taps = cohere.boundary_kernel;
+    const most = inference.audio.cohere_transcribe.max_rows;
+    const longest = 3500;
+    var prng = std.Random.DefaultPrng.init(0x71e5);
+    const random = prng.random();
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fill = struct {
+        fn values(r: std.Random, out: []f32, scale: f32, shift: f32) void {
+            for (out) |*x| x.* = r.floatNorm(f32) * scale + shift;
+        }
+    }.values;
+
+    const x = try arena.alloc(f32, longest * hidden);
+    fill(random, x, 2, 3);
+    const features = try arena.alloc(f32, longest * bins);
+    fill(random, features, 1, 0);
+    const rows_in = try arena.alloc(f32, most * width);
+    fill(random, rows_in, 1, 0);
+    const small = try arena.alloc(f32, 8 * hidden);
+    fill(random, small, 1, 0);
+    const weight = small[0..hidden];
+    const bias = small[hidden..][0..hidden];
+    const given = .{ .x = try upload(b, x), .features = try upload(b, features), .weight = try upload(b, weight), .bias = try upload(b, bias), .small = try upload(b, small) };
+
+    const gathered = try arena.alloc(f32, longest * hidden * taps);
+    const normed = try arena.alloc(f32, longest * hidden);
+    for ([_]usize{ longest, 5, 1 }) |frames| {
+        const plain = try b.create(frames * bins * taps * 4);
+        const out = try b.create(frames * hidden * taps * 4);
+        const moments = try b.create(frames * 2 * 4);
+        const stats = try b.create(2 * 4);
+        const sum = try upload(b, x[0 .. frames * hidden]);
+        const gelu = try upload(b, x[0 .. frames * hidden]);
+        const pair = try b.create(frames * 2 * 4);
+        for (cohere.boundary_dilations) |dilation| {
+            try b.begin();
+            try b.cohereGather(given.features, null, plain, bins, frames, taps, dilation);
+            try b.cohereMoments(given.x, moments, stats, hidden, frames, cohere.batch_norm_eps);
+            try b.cohereGather(given.x, .{ .weight = given.weight, .bias = given.bias, .stats = stats }, out, hidden, frames, taps, dilation);
+            try b.commit();
+            reference.gather(features[0 .. frames * bins], bins, frames, dilation, gathered[0 .. frames * bins * taps]);
+            if (!std.mem.eql(f32, plain.floats(), gathered[0 .. frames * bins * taps])) {
+                std.debug.print("cohere_gather: {d} frames, dilation {d}\n", .{ frames, dilation });
+                return error.MetalMismatch;
+            }
+            reference.groupNorm(x[0 .. frames * hidden], weight, bias, normed[0 .. frames * hidden]);
+            reference.gather(normed[0 .. frames * hidden], hidden, frames, dilation, gathered[0 .. frames * hidden * taps]);
+            for (out.floats(), gathered[0 .. frames * hidden * taps]) |got, want| try expectClose("cohere_norm_gather", got, want, 1e-5 * @max(1, @abs(want)));
+        }
+        // `rows_in`'s first values stand for the projected rows.
+        const projected = rows_in[0 .. rowsFor(frames) * hidden];
+        try b.begin();
+        try b.cohereSubframes(sum, given.weight, try upload(b, projected), given.bias, given.small, hidden, frames, cohere.subsampling_factor);
+        try b.cohereBiasGelu(gelu, given.bias, hidden, frames);
+        try b.cohereClassify(given.x, given.small, given.bias, pair, hidden, frames, 2);
+        try b.commit();
+        for (0..frames) |t| {
+            for (0..hidden) |i| {
+                const v = x[t * hidden + i];
+                const total = @as(f64, v) + weight[i] + projected[t / cohere.subsampling_factor * hidden + i] + bias[i] + small[t % cohere.subsampling_factor * hidden + i];
+                try expectClose("cohere_subframes", sum.floats()[t * hidden + i], @floatCast(total), 3e-6 * @max(1, @as(f32, @floatCast(@abs(total)))));
+                const active = cpu.geluErf(v + bias[i]);
+                try expectClose("cohere_bias_gelu", gelu.floats()[t * hidden + i], active, 2e-6 * @max(1, @abs(active)));
+            }
+            for (0..2) |o| {
+                var dot: f64 = bias[o];
+                var size: f64 = @abs(bias[o]);
+                for (x[t * hidden ..][0..hidden], small[o * hidden ..][0..hidden]) |a, w| {
+                    dot += @as(f64, a) * w;
+                    size += @abs(@as(f64, a) * w);
+                }
+                try expectClose("cohere_classify", pair.floats()[t * 2 + o], @floatCast(dot), @floatCast(1e-6 * size));
+            }
+        }
+    }
+
+    // The head on a file of random F32 tensors, each output's weights of unit
+    // length or so.
+    const file = try std.heap.page_allocator.alloc(u8, 8 << 20);
+    defer std.heap.page_allocator.free(file);
+    var tensors: [40]inference.gguf.Tensor = undefined;
+    const Take = struct {
+        file: []u8,
+        tensors: []inference.gguf.Tensor,
+        random: std.Random,
+        used: usize = 0,
+        at: usize = 0,
+
+        fn next(self: *@This(), outputs: usize, inputs: usize) !*const inference.gguf.Tensor {
+            const bytes = outputs * inputs * 4;
+            if (self.at + bytes > self.file.len or self.used == self.tensors.len) return error.OutOfMemory;
+            const values: []f32 = @ptrCast(@alignCast(self.file[self.at..][0..bytes]));
+            fill(self.random, values, 1 / @sqrt(@as(f32, @floatFromInt(inputs))), 0);
+            const tensor = &self.tensors[self.used];
+            tensor.* = .{ .name = "", .dimensions = &.{}, .encoding_id = 0, .offset = self.at, .bytes = bytes, .elements = outputs * inputs };
+            self.used += 1;
+            self.at = std.mem.alignForward(usize, self.at + bytes, 32);
+            return tensor;
+        }
+    };
+    var take: Take = .{ .file = file, .tensors = &tensors, .random = random };
+    var binding: cohere.Binding = undefined;
+    binding.boundary = .{
+        .encoder_projection = try take.next(hidden, width),
+        .encoder_projection_bias = try take.next(hidden, 1),
+        .subframes = try take.next(cohere.subsampling_factor * hidden, 1),
+        .mel_projection = try take.next(hidden, bins * taps),
+        .mel_projection_bias = try take.next(hidden, 1),
+        .blocks = undefined,
+        .classifier = try take.next(2, hidden),
+        .classifier_bias = try take.next(2, 1),
+    };
+    for (&binding.boundary.blocks) |*block| block.* = .{
+        .norm_weight = try take.next(hidden, 1),
+        .norm_bias = try take.next(hidden, 1),
+        .conv = try take.next(hidden, hidden * taps),
+        .conv_bias = try take.next(hidden, 1),
+        .pointwise = try take.next(hidden, hidden),
+        .pointwise_bias = try take.next(hidden, 1),
+    };
+    const view: inference.weights.View = .{ .file = file, .data_offset = 0 };
+    defer for (tensors[0..take.used]) |*t| b.unwrap(view.bytes(t) catch unreachable);
+    const heads: reference.Heads = .{ .gpa = alloc, .io = io, .view = view, .binding = &binding };
+    var on_device: device.Heads = try .init(alloc, b, view, &binding, most);
+    const block_rows = try b.create(Backend.matmulPadded(most) * width * 4);
+    @memcpy(block_rows.floats()[0..rows_in.len], rows_in);
+    // A stream whose buffers could not be made has none, and can have them
+    // later.
+    var failing: std.testing.FailingAllocator = .init(alloc, .{ .fail_index = 0 });
+    const before = b.created_bytes;
+    if (on_device.reserve(failing.allocator(), b, 0)) |_| return error.CreatedNotExercised else |err| if (err != error.OutOfMemory) return err;
+    if (on_device.outputs[0] != null or b.created_bytes != before) return error.CreatedLeaked;
+    var worst: f64 = 0;
+    // Each in a stream of its own, all read only after the last has run.
+    const lengths = [_]usize{ longest, 5, 1 };
+    for (lengths, 0..) |frames, stream| {
+        try on_device.reserve(alloc, b, stream);
+        try b.begin();
+        for ([_]usize{ cohere.ctc_layer, cohere.boundary_layer }) |block| try on_device.record(b, stream, block, block_rows, given.features, frames);
+        try b.commit();
+    }
+    for (lengths, 0..) |frames, stream| {
+        const rows = rowsFor(frames);
+        const got = on_device.scored(stream, frames);
+        const boundary = try arena.alloc(f32, frames * 2);
+        try heads.boundaryLogits(rows_in[0 .. rows * width], features[0 .. frames * bins], frames, boundary);
+        if (!std.mem.eql(f32, got.block8, rows_in[0 .. rows * width])) return error.MetalMismatch;
+        var largest: f32 = 0;
+        for (boundary) |w| largest = @max(largest, @abs(w));
+        for (got.boundary, boundary) |v, w| {
+            try expectClose("the boundary head", v, w, 2e-5 * largest);
+            worst = @max(worst, @abs(@as(f64, v) - w) / largest);
+        }
+    }
+    std.debug.print("Cohere Transcribe's boundary head vs the CPU reference at 3500 frames and at one row: GroupNorm, dilated taps, subframes, GELU and classifier; the head whole, worst relative {e:.2} (bound 2e-5); block 8's rows kept bit for bit in three streams; a stream whose buffers failed made again\n", .{worst});
+}
+
 /// A head's RMS norm times `weight` and, with a position, its rotation.
 fn normedHead(x: []const f32, weight: []const f32, position: ?usize, out: []f32) !void {
     try inference.cpu.rmsNorm(x, out, inference.audio.cohere.rms_norm_eps);
@@ -5795,6 +5968,7 @@ pub fn main(init: std.process.Init) !void {
     try checkAudioKernels(alloc, b);
     try checkAsrKernels(alloc, b);
     try checkCohereKernels(alloc, b);
+    try checkCohereHeads(alloc, io, b);
     try @import("tts-metal-check.zig").check(alloc, b);
 
     // 8c. Chunkwise DeltaNet: a 70-token layer chunk (sub-chunks of

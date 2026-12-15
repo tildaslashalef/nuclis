@@ -19,6 +19,7 @@ const mel = @import("mel.zig");
 const cohere = @import("cohere.zig");
 const encoder = @import("cohere_encoder.zig");
 const transcribe = @import("cohere_transcribe.zig");
+const heads_metal = @import("cohere_heads_metal.zig");
 
 const Tensor = gguf.Tensor;
 const Backend = metal.Backend;
@@ -169,6 +170,10 @@ pub const Plan = struct {
     /// A measurement's: see `Stats.cross_ns`.
     split_cross: bool = false,
     stats: Stats = .{},
+    /// Whether `encode` also records what the word times read, into `times`,
+    /// which `openHeads` built.
+    timed: bool = false,
+    times: ?heads_metal.Heads = null,
 
     conv0: Conv,
     depthwise: [2]Conv,
@@ -339,6 +344,11 @@ pub const Plan = struct {
         for ([_]Buffer{ old.ids, old.logits, old.x, old.n, old.raw, old.attended, old.o, old.hidden, old.up } ++ old.self_k ++ old.self_v ++ old.cross_k ++ old.cross_v) |buffer| try self.backend.release(buffer);
     }
 
+    /// Builds `times`, once; nothing of theirs exists before.
+    pub fn openHeads(self: *Plan, binding: *const cohere.Binding) Error!void {
+        if (self.times == null) self.times = try .init(self.alloc, &self.backend, self.view, binding, self.max_rows);
+    }
+
     pub fn destroy(self: *Plan) void {
         const alloc = self.alloc;
         self.attention.deinit(alloc);
@@ -474,6 +484,7 @@ pub const Plan = struct {
         @memcpy(self.features.floats()[0..features.len], features);
         try self.attention.plan(&[_]spans.Window{.{ .begin = 0, .count = @intCast(n) }}, n, heads);
         self.rows[stream] = 0;
+        if (self.timed) try self.times.?.reserve(self.alloc, b, stream);
 
         const started = std.Io.Clock.awake.now(self.io);
         const gpu = b.gpuSeconds();
@@ -483,9 +494,8 @@ pub const Plan = struct {
         try self.keep(observer, 0, n);
         for (&self.blocks, 0..) |*blk, i| {
             try self.recordBlock(blk, n);
-            // The timestamp heads read blocks `cohere.ctc_layer`'s and
-            // `cohere.boundary_layer`'s rows: `x` holds them here, and the
-            // next block overwrites it.
+            // `x` holds the block's rows until the next one overwrites it.
+            if (self.timed) try self.times.?.record(b, stream, i, self.x, self.features, frames);
             try self.keep(observer, 1 + i, n);
         }
         try self.norm(self.x, self.encoder_norm, self.n, n);
