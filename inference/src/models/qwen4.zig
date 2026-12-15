@@ -25,6 +25,8 @@ pub const profile = "qwen4_35b_a3b";
 pub const layers = if (tiny_models) 8 else 40;
 pub const blocks = layers + 1;
 pub const mtp_block = layers;
+/// The longest chain the prediction block proposes.
+pub const max_draft_proposals = 7;
 pub const hidden = if (tiny_models) 256 else 2048;
 pub const streams = 4;
 pub const residual = streams * hidden;
@@ -160,11 +162,16 @@ pub const Binding = struct {
     /// `per_layer_token_embd`, the second shard's only tensor.
     engram_table: *const Tensor,
     hash: cpu.engram.Hash,
-    mtp: Mtp,
+    /// The prediction block, which the pinned file always carries.
+    draft: ?Mtp,
     summary: Summary,
 
     pub fn layersOf(self: *const Binding) []const Layer {
         return &self.layer_slots;
+    }
+    /// A text layer, or the prediction block's at `mtp_block`.
+    pub fn layerAt(self: *const Binding, il: usize) *const Layer {
+        return if (il == mtp_block) &self.draft.?.layer else &self.layer_slots[il];
     }
 };
 
@@ -176,6 +183,7 @@ pub const family = struct {
     pub const executableEncoding = @import("qwen4.zig").executableEncoding;
     pub const Binding = @import("qwen4.zig").Binding;
     pub const bind = @import("qwen4.zig").bind;
+    pub const embedded_draft = true;
     pub const Runtime = @import("qwen4_runtime.zig").Runtime;
     pub const Plan = @import("qwen4_metal.zig").Plan;
 };
@@ -422,7 +430,7 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
     const text_tensors = binder.tensors;
     const text_bytes = binder.bytes;
     const m = mtp_block;
-    result.mtp = .{
+    result.draft = .{
         .layer = try binder.layer(m, true),
         .eh_proj = try binder.weight(m, "nextn.eh_proj.weight", &.{ 2 * hidden, hidden }, .matrix),
         .enorm = try binder.weight(m, "nextn.enorm.weight", &.{hidden}, .f32),
@@ -439,7 +447,6 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
         .decoder_layers = layers,
         .layer_kinds = &layer_kinds,
         .auxiliary_prediction_layers = 1,
-        .draft_executable = false,
         .text_tensors = text_tensors,
         .auxiliary_tensors = binder.tensors - text_tensors,
         .text_tensor_bytes = text_bytes,
@@ -520,7 +527,7 @@ test "the pinned set binds: 912 tensors over two shards, 40 layers and the MTP b
         try std.testing.expectEqual(isAttention(il), layer.mixer == .sparse_attention);
     }
     try std.testing.expectEqual(@as(u32, 1), binding.engram.conv.encoding_id);
-    try std.testing.expectEqualStrings("blk.40.nextn.hc_head_up.weight", binding.mtp.head.up.name);
+    try std.testing.expectEqualStrings("blk.40.nextn.hc_head_up.weight", binding.draft.?.head.up.name);
 }
 
 const Mutation = union(enum) {

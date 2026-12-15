@@ -463,7 +463,7 @@ fn checkMtp(ctx: Context) !void {
     var t: [names.len][]f32 = undefined;
     for (&t, names) |*x, name| x.* = try f.tensor(gpa, name);
     defer for (t) |x| gpa.free(x);
-    const m = ctx.binding.mtp;
+    const m = ctx.binding.draft.?;
     const enorm = try ctx.vector(m.enorm);
     defer gpa.free(enorm);
     const hnorm = try ctx.vector(m.hnorm);
@@ -483,9 +483,8 @@ fn checkMtp(ctx: Context) !void {
         const e = ours[0][r * w ..][0..w];
         try cpu.rmsNorm(t[0][r * w ..][0..w], e, qwen4.rms_epsilon);
         for (e, enorm) |*x, g| x.* *= g;
-        // One RMS over all four streams, unlike every grouped norm.
         const h = ours[1][r * n ..][0..n];
-        try cpu.rmsNorm(t[1][r * n ..][0..n], h, qwen4.rms_epsilon);
+        for (0..qwen4.streams) |c| try cpu.rmsNorm(t[1][r * n + c * w ..][0..w], h[c * w ..][0..w], qwen4.rms_epsilon);
         for (h, hnorm) |*x, g| x.* *= g;
         @memcpy(paired[0..w], e);
         for (0..qwen4.streams) |c| {
@@ -495,7 +494,7 @@ fn checkMtp(ctx: Context) !void {
         try cpu.hyper.read(ctx.io, head, t[5][r * n ..][0..n], qwen4.rms_epsilon, ours[3][r * w ..][0..w], null, scratch);
     }
     report("enorm(embedding)", ours[0], t[2]);
-    report("hnorm(trunk), ungrouped", ours[1], t[3]);
+    report("hnorm(trunk), one RMS a stream", ours[1], t[3]);
     report("eh_proj per stream", ours[2], t[4]);
     report("hc_head read", ours[3], t[6]);
 }

@@ -375,6 +375,134 @@ test "Qwen4's two-shard set runs on the CPU, past the sparse selection budget" {
     }
 }
 
+/// What one `draftRun` leaves: the logits of a step after its last
+/// recovery, the prediction block's at the same position, and every
+/// proposal it made.
+const DraftRun = struct {
+    const family = inference.models.qwen4;
+    const prefix = 6;
+    /// Rows of each verify batch the target "accepts", and those it feeds.
+    const rounds = [_][2]usize{ .{ 1, 5 }, .{ 4, 8 }, .{ 2, 2 }, .{ 5, 6 }, .{ 1, 1 }, .{ 3, 8 } };
+    const proposed = 3;
+    logits: []f32,
+    block: []f32,
+    proposals: [rounds.len * proposed]u32,
+
+    fn tokenAt(i: usize) u32 {
+        return @intCast((i * 97 + 3) % family.vocabulary);
+    }
+    fn deinit(self: DraftRun, gpa: Allocator) void {
+        gpa.free(self.logits);
+        gpa.free(self.block);
+    }
+};
+
+/// Qwen4's speculative calls over a fixed token stream, as the generation
+/// loop makes them: the prompt's rows committed to the prediction block,
+/// then rounds of propose, a verify batch whose rows past the accepted ones
+/// are wrong tokens, recovery, and commit. Every accepted row must choose
+/// `greedy`'s token. `serial` feeds and commits the same tokens one at a
+/// time instead, the reference for the state the rounds leave; both end
+/// past the selection budget.
+fn draftRun(gpa: Allocator, io: std.Io, path: []const u8, backend: inference.engine.Backend, greedy: ?[]const u32, serial: bool) !DraftRun {
+    const family = DraftRun.family;
+    const n = family.residual;
+    var engine = try Engine.open(gpa, io, path, backend, capacity, .f32, null, .embedded);
+    defer engine.deinit();
+    const model = &engine.model;
+    if (model.gpu()) |gpu| gpu.generic_only = true;
+    var run: DraftRun = .{ .logits = try gpa.alloc(f32, family.vocabulary), .block = &.{}, .proposals = undefined };
+    errdefer run.deinit(gpa);
+    run.block = try gpa.alloc(f32, family.vocabulary);
+    const h_rows = try gpa.alloc(f32, 8 * n);
+    defer gpa.free(h_rows);
+    var tokens: [8]u32 = undefined;
+    for (tokens[0..DraftRun.prefix], 0..) |*token, i| token.* = DraftRun.tokenAt(i);
+    var at: usize = DraftRun.prefix;
+    if (serial) {
+        for (tokens[0..at]) |token| {
+            try model.prefill(&.{token}, null, null, null, null, h_rows[0..n], null);
+            try model.commitDraft(&.{token}, h_rows[0..n]);
+        }
+    } else {
+        try model.prefill(tokens[0..at], null, null, null, null, h_rows[0 .. at * n], null);
+        try model.commitDraft(tokens[0..at], h_rows[0 .. at * n]);
+    }
+    for (DraftRun.rounds, 0..) |round, r| {
+        const kept, const count = round;
+        if (try model.propose(DraftRun.tokenAt(at), run.proposals[r * DraftRun.proposed ..][0..DraftRun.proposed], .{}) != DraftRun.proposed) return error.ShortProposal;
+        for (tokens[0..count], 0..) |*token, i| token.* = if (i < kept) DraftRun.tokenAt(at + i) else @intCast((i * 31 + 5) % family.vocabulary);
+        if (serial) {
+            for (tokens[0..kept]) |token| {
+                try model.prefill(&.{token}, null, null, null, null, h_rows[0..n], null);
+                try model.commitDraft(&.{token}, h_rows[0..n]);
+            }
+        } else {
+            var choices: [8]u32 = undefined;
+            try model.checkpointForVerify();
+            try model.verifyGreedy(tokens[0..count], choices[0..count], h_rows[0 .. count * n], null);
+            if (greedy) |expected| if (!std.mem.eql(u32, choices[0..kept], expected[at..][0..kept])) return error.GreedyMismatch;
+            _ = try model.recover(io, tokens[0..kept]);
+            try model.commitDraft(tokens[0..kept], h_rows[0 .. kept * n]);
+        }
+        at += kept;
+        if (model.session().position != at) return error.PositionMismatch;
+    }
+    const next = DraftRun.tokenAt(at);
+    switch (model.exec.qwen4exp) {
+        .cpu => |*runtime| try runtime.draftForward(runtime.draft_pending_h, next, at, run.block),
+        .metal => |*m| try m.plan.draftForwardHost(model.drafter().?.carried(), next, at, null, null, run.block),
+    }
+    try model.step(next, run.logits, null, null, null, null);
+    try expectFinite(run.logits);
+    return run;
+}
+
+/// The greedy choice after each of the stream's tokens, stepped on the CPU
+/// with no drafter, and the last row's logits.
+fn draftGreedy(gpa: Allocator, io: std.Io, path: []const u8, choices: []u32, last: []f32) !void {
+    var engine = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
+    defer engine.deinit();
+    for (choices, 0..) |*choice, i| {
+        try engine.model.step(DraftRun.tokenAt(i), last, null, null, null, null);
+        choice.* = @intCast(std.mem.findMax(f32, last));
+    }
+}
+const draft_rows = blk: {
+    var total: usize = DraftRun.prefix + 1;
+    for (DraftRun.rounds) |round| total += round[0];
+    break :blk total;
+};
+
+test "Qwen4's prediction block on the CPU: speculative rounds leave what serial commits leave" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(prefix);
+    const variant = tiny.find("qwen4").?;
+    const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
+    defer gpa.free(bytes);
+    const path = try writeFile(gpa, io, tmp.dir, prefix, "qwen4.gguf", bytes);
+    defer gpa.free(path);
+    var greedy: [draft_rows]u32 = undefined;
+    const last = try gpa.alloc(f32, inference.models.qwen4.vocabulary);
+    defer gpa.free(last);
+    try draftGreedy(gpa, io, path, &greedy, last);
+    const serial = try draftRun(gpa, io, path, .cpu, null, true);
+    defer serial.deinit(gpa);
+    const rounds = try draftRun(gpa, io, path, .cpu, &greedy, false);
+    defer rounds.deinit(gpa);
+    // The drafter and the rejected rows leave no mark on the target, and
+    // the same arithmetic gives the block the same state bit for bit.
+    try std.testing.expect(same(last, serial.logits) and same(last, rounds.logits));
+    try std.testing.expect(same(serial.block, rounds.block));
+    try std.testing.expectEqual(serial.proposals, rounds.proposals);
+    try std.testing.expect(!same(serial.block, serial.logits));
+    try std.testing.expect(draft_rows / DraftRun.family.compress_ratio > DraftRun.family.top_k / DraftRun.family.compress_ratio);
+}
+
 /// A prompt with one image span for Qwen4's tiny model: text, 12 rows of
 /// made-up features on a 4 × 3 grid that start inside a block, then text.
 /// The span crosses the selection budget (4 blocks of 4 rows), and block
@@ -780,6 +908,64 @@ fn imageRun(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
     return worst;
 }
 
+/// Qwen4's batched greedy verify on Metal: a batch after a stepped prefix
+/// must choose what the CPU's steps choose at every row, report its routing,
+/// and leave the session where those steps leave it (the next step's
+/// logits).
+fn verifyRun(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
+    const family = inference.models.qwen4;
+    const prefix = 6;
+    const batch = 4;
+    var tokens: [prefix + batch + 1]u32 = undefined;
+    for (&tokens, 0..) |*token, i| token.* = @intCast((i * 37 + 11) % family.vocabulary);
+    const rows = try gpa.alloc(f32, 2 * family.vocabulary);
+    defer gpa.free(rows);
+    const want, const got = .{ rows[0..family.vocabulary], rows[family.vocabulary..] };
+    var choices: [batch]u32 = undefined;
+    {
+        var cpu = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
+        defer cpu.deinit();
+        for (tokens, 0..) |token, i| {
+            try cpu.model.step(token, want, null, null, null, null);
+            if (i >= prefix and i < prefix + batch) choices[i - prefix] = @intCast(std.mem.findMax(f32, want));
+        }
+    }
+    var metal = try Engine.open(gpa, io, path, .metal, capacity, .f32, null, .none);
+    defer metal.deinit();
+    if (!metal.model.verifiesAlone()) return error.UnsupportedVerify;
+    metal.model.gpu().?.generic_only = true;
+    for (tokens[0..prefix]) |token| try metal.model.step(token, null, null, null, null, null);
+    var routed: usize = 0;
+    const Tap = struct {
+        fn experts(context: *anyopaque, routing: inference.observer.Routing) !void {
+            const total: *usize = @ptrCast(@alignCast(context));
+            if (routing.batch != .verify or routing.layer * batch * routing.k != total.*) return error.RoutingMismatch;
+            total.* += routing.indices.len;
+        }
+    };
+    var chosen: [batch]u32 = undefined;
+    try metal.model.verifyGreedy(tokens[prefix..][0..batch], &chosen, null, .{ .context = &routed, .experts = Tap.experts });
+    if (!std.mem.eql(u32, &chosen, &choices)) return error.GreedyMismatch;
+    if (routed != family.layers * batch * family.experts_used) return error.RoutingMismatch;
+    try metal.model.step(tokens[prefix + batch], got, null, null, null, null);
+    return .of(got, want);
+}
+
+/// Qwen4's speculative rounds on Metal against the CPU's serial commits: the
+/// taped batches, their replay, and the block's batched commits.
+fn draftDeviation(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
+    var greedy: [draft_rows]u32 = undefined;
+    const last = try gpa.alloc(f32, DraftRun.family.vocabulary);
+    defer gpa.free(last);
+    try draftGreedy(gpa, io, path, &greedy, last);
+    const serial = try draftRun(gpa, io, path, .cpu, null, true);
+    defer serial.deinit(gpa);
+    const rounds = try draftRun(gpa, io, path, .metal, &greedy, false);
+    defer rounds.deinit(gpa);
+    if (!std.mem.eql(u32, &serial.proposals, &rounds.proposals)) return error.ProposalMismatch;
+    return Deviation.of(rounds.logits, serial.logits).merge(.of(rounds.block, serial.block));
+}
+
 /// A run of 64 bytes in the middle of `blk.0.ffn_up.weight` changed (of
 /// `blk.0.attn_q.weight` in a family without one), a block or so of one
 /// early matrix: what a decoder wrong in a corner would do. The stepped
@@ -848,6 +1034,14 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 const fine = image.within(bounds.step);
                 passed = passed and fine;
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "image", image.max_abs, image.rel_rms, "", if (fine) "ok" else "OUT OF BOUNDS" });
+                const batch = try verifyRun(gpa, io, path);
+                const held = batch.within(bounds.step);
+                const drafted = try draftDeviation(gpa, io, path);
+                const kept = drafted.within(bounds.step);
+                passed = passed and kept;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "draft", drafted.max_abs, drafted.rel_rms, "", if (kept) "ok" else "OUT OF BOUNDS" });
+                passed = passed and held;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "verify", batch.max_abs, batch.rel_rms, "", if (held) "ok" else "OUT OF BOUNDS" });
             }
             try corruptBlock(gpa, bytes);
             const mutated = try writeFile(gpa, io, dir, prefix, "mutated.gguf", bytes);

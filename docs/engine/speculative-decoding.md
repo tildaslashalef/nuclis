@@ -2,11 +2,11 @@
 # Speculative decoding: recovery contract, draft sources, measurements
 
 The draft contract, how the session recovers a partly accepted batch, the
-five draft sources, the verify batch, the loop, and the switch. The
+six draft sources, the verify batch, the loop, and the switch. The
 requirements: [spec § 5.6](../spec.md#56-speculative-decoding); how each
 piece was built and measured: [the record](../benchmarks/record/speculative-decoding.md).
 
-Every catalogue entry with a draft source is measured, and its defaults
+Every catalogue entry with a draft source but Qwen4's is measured, and its defaults
 follow the record
 ([re-priced verdicts, 2026-10-01](../benchmarks/record/speculative-decoding.md#the-re-priced-verdicts-2026-10-01),
 [the DFlash2 drafter, 2026-10-21](../benchmarks/record/speculative-decoding.md#the-qwen-dflash2-drafter-2026-10-21),
@@ -21,6 +21,7 @@ follow the record
 | Gemma 4 12B QAT (archived) | on at draft 5 | its assistant head |
 | Muse Glimmer | on at draft 6 | its DFlash drafter |
 | Inkling 2 Mini | on at draft 3, to 32,768 | its DSpark drafter |
+| Qwen4 35B-A3B | off; not measured yet | its `nextn` block |
 
 ## The draft contract
 
@@ -59,8 +60,8 @@ recover differently:
   copied; rows past it are ignored by contract. Gemma 4 and Muse Glimmer
   (attention-only) recover this way, in about a microsecond.
 - **Recurrent state is restored from the verify tape.** Qwen3.8's 48
-  DeltaNet layers and Inkling 2's 48 convolution histories are a function
-  of every token fed; truncating the position alone would leave them at
+  DeltaNet layers, Qwen4's 30 with its engram's convolution, and Inkling 2's
+  48 convolution histories are a function of every token fed; truncating the position alone would leave them at
   `P + k + 1`. The verify batch keeps a frozen state and a per-token tape,
   and recovery replays the accepted prefix from it
   ([session.md § Pending rows and the verify tape](session.md#pending-rows-and-the-verify-tape)).
@@ -113,6 +114,15 @@ mapping for the block's tensors, so the draft forward has one path.
 `.preferred` keeps a file's own block and takes the companion only for a
 file without one; `.file` replaces an embedded block. A rotated (Bonsai)
 target is refused with `DraftSourceMismatch`.
+
+### Qwen4's prediction block
+
+Block 40 of the main file: a sparse-attention and expert layer over the
+target's four residual streams. It pairs the token at `p` with the target's
+8,192-float residual at `p − 1`, before the output head's read, so a commit
+row is 8,192 floats; a chained draft pairs with that row plus the block's
+residuals since. Its index keys and KV cache follow the target's regions in
+the session ([the card](../models/qwen4.md#drafter)).
 
 ### Gemma 4's assistant heads
 
@@ -367,6 +377,7 @@ and the external evidence surveyed are in
 | `qwen38-draft-stats` | per-depth and per-`p_max` acceptance on two fixed code prompts |
 | `qwen38-speculative-{metal,cpu}` | greedy equivalence and the loop's edges: partial acceptance, budget, EOS, cancellation, context |
 | `qwen38-dflash2-{trace,speculative}-{metal,cpu}` | DFlash2 on Metal against the CPU rows in `tests/fixtures/qwen38-dflash2`; the same loop checks |
+| `qwen4-{draft-trace,speculative}-{metal,cpu}`, `qwen4-draft-stats`, `qwen4-verify-depth-{512,4k,16k,32k,64k}` | the same for Qwen4's block (`inference/src/models/fixtures/qwen4-mtp/`); a 4-row batch against steps at depth, the specialized tiles' rows up to the first expert swap |
 | `gemma4-e4b-draft-trace-{metal,cpu}` | the E4B head's rows (`inference/src/models/fixtures/gemma4-mtp-e4b/`) and every `verify` row against the stepped logits |
 | `inkling2-dspark-{trace-cpu,trace-metal,trace-metal-generic,speculative-cpu,speculative-metal}` | the DSpark block's rows and greedy chain against `tests/fixtures/inkling2-dspark`; the loop checks |
 
@@ -376,23 +387,10 @@ and the external evidence surveyed are in
 
 ## Why it is this way
 
-- Why recurrent state is not truncated, and what recovery cost before the
-  tape: [record, 2026-09-19](../benchmarks/record/speculative-decoding.md#the-recovery-contract-2026-09-19),
-  [2026-09-20](../benchmarks/record/speculative-decoding.md#recovery-by-accepted-length-2026-09-20).
-- Why acceptance draws from the target rather than `min(1, p/q)`:
-  [record, 2026-09-20](../benchmarks/record/speculative-decoding.md#the-verify-batch-and-the-loop-2026-09-20).
+- Why recurrent state is not truncated, and what recovery cost before the tape: [record, 2026-09-19](../benchmarks/record/speculative-decoding.md#the-recovery-contract-2026-09-19), [2026-09-20](../benchmarks/record/speculative-decoding.md#recovery-by-accepted-length-2026-09-20).
+- Why acceptance draws from the target rather than `min(1, p/q)`: [record, 2026-09-20](../benchmarks/record/speculative-decoding.md#the-verify-batch-and-the-loop-2026-09-20).
 - Why `draft_p_min` is 0.7 and the adaptive length was dropped: [record, 2026-09-20](../benchmarks/record/speculative-decoding.md#the-proposal-policy-2026-09-20); Inkling's chain product: [2026-11-27](../benchmarks/record/inkling2.md#the-drafters-policy-and-verdict-2026-11-27).
-- Why the multi-row matvec takes only small batches and the wide tile was
-  not adopted: [record, 2026-09-20](../benchmarks/record/speculative-decoding.md#small-batches-the-multi-row-matvec-and-the-2-row-routing-2026-09-20),
-  [the tile experiment](../benchmarks/record/speculative-decoding.md#the-small-batch-tile-experiment-2026-09-20-closed-negative).
-- Why DFlash2 is not the default:
-  [record, 2026-10-21](../benchmarks/record/speculative-decoding.md#the-qwen-dflash2-drafter-2026-10-21).
-- Why Gemma 4 26B-A4B was off, and what turned it on (a verify batch's
-  experts through the gathered matvec):
-  [record, 2026-10-01](../benchmarks/record/speculative-decoding.md#the-re-priced-verdicts-2026-10-01),
-  [2026-11-18](../benchmarks/record/gemma4.md#what-the-experts-cost-2026-11-18).
-- How each draft source was traced and validated:
-  [Qwen's block](../benchmarks/record/speculative-decoding.md#the-qwen38-draft-head-2026-09-20),
-  [the MTP companion](../benchmarks/record/speculative-decoding.md#the-qwen-mtp-companion-2026-10-21),
-  [Gemma's heads](../benchmarks/record/speculative-decoding.md#the-gemma-4-assistant-heads-2026-09-21),
-  [Muse's drafter](../benchmarks/record/speculative-decoding.md#the-muse-glimmer-dflash-drafter-2026-09-21).
+- Why the multi-row matvec takes only small batches and the wide tile was not adopted: [record, 2026-09-20](../benchmarks/record/speculative-decoding.md#small-batches-the-multi-row-matvec-and-the-2-row-routing-2026-09-20), [the tile experiment](../benchmarks/record/speculative-decoding.md#the-small-batch-tile-experiment-2026-09-20-closed-negative).
+- Why DFlash2 is not the default: [record, 2026-10-21](../benchmarks/record/speculative-decoding.md#the-qwen-dflash2-drafter-2026-10-21).
+- Why Gemma 4 26B-A4B was off, and what turned it on (a verify batch's experts through the gathered matvec): [record, 2026-10-01](../benchmarks/record/speculative-decoding.md#the-re-priced-verdicts-2026-10-01), [2026-11-18](../benchmarks/record/gemma4.md#what-the-experts-cost-2026-11-18).
+- How each draft source was traced and validated: [Qwen's block](../benchmarks/record/speculative-decoding.md#the-qwen38-draft-head-2026-09-20), [the MTP companion](../benchmarks/record/speculative-decoding.md#the-qwen-mtp-companion-2026-10-21), [Gemma's heads](../benchmarks/record/speculative-decoding.md#the-gemma-4-assistant-heads-2026-09-21), [Muse's drafter](../benchmarks/record/speculative-decoding.md#the-muse-glimmer-dflash-drafter-2026-09-21).

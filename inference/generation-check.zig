@@ -38,6 +38,18 @@ const Bounds = struct {
 const Draft = struct {
     tokens: [2]u32,
     greedy: [2]u32,
+    /// Floats of the block's hidden row, and of the target row it pairs
+    /// with and `commit` reads.
+    hidden: usize,
+    commit: usize,
+    p0_h: []const u8,
+    p1_h: []const u8,
+    p1_hprev: []const u8,
+    /// The block's rows and logits against the trace and between its own
+    /// paths, and the target rows of a prefill against a verify's.
+    max_abs: f64 = 2e-2,
+    rel_rms: f64 = 1e-3,
+    rows_max_abs: f64 = 1e-3,
 };
 const Spec = struct {
     Family: type,
@@ -59,7 +71,15 @@ const Spec = struct {
     /// stepped against chunked (`checkSparseChunks`).
     sparse_budget: ?usize = null,
 };
-const qwen35_spec: Spec = .{ .Family = inference.models.qwen35.family, .vocabulary = inference.models.qwen35_metal.vocabulary, .tokens = .{ 9419, 11 }, .bounds = .{ .chunk_max_abs = 2e-2, .chunk_rel_rms = 1e-3, .half_max_abs = 2e-2, .half_rel_rms = 1e-3, .q8 = .{ .max_abs = 6e-2, .rel_rms = 3e-3 } }, .draft = .{ .tokens = .{ 9419, 11 }, .greedy = .{ 9419, 271 } } };
+const qwen35_spec: Spec = .{ .Family = inference.models.qwen35.family, .vocabulary = inference.models.qwen35_metal.vocabulary, .tokens = .{ 9419, 11 }, .bounds = .{ .chunk_max_abs = 2e-2, .chunk_rel_rms = 1e-3, .half_max_abs = 2e-2, .half_rel_rms = 1e-3, .q8 = .{ .max_abs = 6e-2, .rel_rms = 3e-3 } }, .draft = .{
+    .tokens = .{ 9419, 11 },
+    .greedy = .{ 9419, 271 },
+    .hidden = 5120,
+    .commit = 5120,
+    .p0_h = @embedFile("src/models/fixtures/qwen35-mtp/p0-h.f32"),
+    .p1_h = @embedFile("src/models/fixtures/qwen35-mtp/p1-h.f32"),
+    .p1_hprev = @embedFile("src/models/fixtures/qwen35-mtp/p1-hprev.f32"),
+} };
 // Gemma's F16 tolerance is the model's own sensitivity to rounding keys
 // (unscaled attention scores; gemma4.md), not the kernels': the same
 // kernels are within 2e-4 of the CPU over the rounded operands (test-metal).
@@ -107,6 +127,15 @@ const qwen4_spec: Spec = .{
     .bounds = .{ .chunk_max_abs = 2.5, .chunk_rel_rms = 2.5e-1, .half_max_abs = 2, .half_rel_rms = 2.5e-1, .q8 = null, .q8_offered = false },
     .routed = true,
     .sparse_budget = inference.models.qwen4.top_k,
+    .draft = .{
+        .tokens = .{ 9419, 11 },
+        .greedy = .{ 55173, 110867 },
+        .hidden = inference.models.qwen4.hidden,
+        .commit = inference.models.qwen4.residual,
+        .p0_h = @embedFile("src/models/fixtures/qwen4-mtp/p0-h.f32"),
+        .p1_h = @embedFile("src/models/fixtures/qwen4-mtp/p1-h.f32"),
+        .p1_hprev = @embedFile("src/models/fixtures/qwen4-mtp/p1-residual.f32"),
+    },
 };
 /// The bounds of the bound configuration: the expert ones when the family
 /// declares them and the file is an expert configuration.
@@ -319,8 +348,14 @@ pub fn main(init: std.process.Init) !void {
                 try visionCompare(alloc, init.io, projector, image, vision_oracle, use_metal, null)
             else
                 try visionCheck(alloc, init.io, model_path, projector, use_metal)
-        else if (audio_check != null or draft_trace != null or flash_trace != null or draft_stats or speculative_check)
+        else if (audio_check != null or flash_trace != null or draft_model != null)
             return error.UnsupportedFamily
+        else if (draft_trace) |dir|
+            try draftTrace(qwen4_spec, alloc, init.io, &mapped, use_metal, dir, null)
+        else if (draft_stats)
+            try draftStats(qwen4_spec, alloc, init.io, &mapped, use_metal, null)
+        else if (speculative_check)
+            try speculativeCheck(qwen4_spec, alloc, init.io, &mapped, model_path, use_metal, null, prompt_profile)
         else if (long_history) |tokens_path|
             if (use_metal) return longHistory(qwen4_spec, alloc, init.io, &mapped, tokens_path) else return error.LongHistoryNeedsMetal
         else
@@ -776,18 +811,16 @@ fn recoveryCheck(comptime spec: Spec, comptime Model: type, alloc: std.mem.Alloc
 /// (docs/engine/speculative-decoding.md).
 fn checkDraft(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, view: inference.weights.View, binding: spec.Family.Binding, draft: Draft, backend: ?*inference.metal.Backend) !void {
     const Runtime = spec.Family.Runtime;
-    const hidden = 5120;
-    const p0_h = @embedFile("src/models/fixtures/qwen35-mtp/p0-h.f32");
-    const p1_h = @embedFile("src/models/fixtures/qwen35-mtp/p1-h.f32");
-    const p1_hprev = @embedFile("src/models/fixtures/qwen35-mtp/p1-hprev.f32");
+    const hidden = draft.hidden;
+    const width = draft.commit;
     const logits = try alloc.alloc(f32, spec.vocabulary);
     defer alloc.free(logits);
-    const zeros = try alloc.alloc(f32, hidden);
+    const zeros = try alloc.alloc(f32, width);
     defer alloc.free(zeros);
     @memset(zeros, 0);
-    const h_prev = try alloc.alloc(f32, hidden);
+    const h_prev = try alloc.alloc(f32, width);
     defer alloc.free(h_prev);
-    for (h_prev, 0..) |*v, i| v.* = std.mem.bytesToValue(f32, p1_hprev[i * 4 ..][0..4]);
+    for (h_prev, 0..) |*v, i| v.* = std.mem.bytesToValue(f32, draft.p1_hprev[i * 4 ..][0..4]);
 
     // One executor per run: the CPU reference, or the plan alone when a
     // backend is given (the CPU half is the CPU tier's gate).
@@ -795,10 +828,10 @@ fn checkDraft(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, view: i
         var runtime = try Runtime.init(alloc, io, view, binding, 4, false, true);
         defer runtime.deinit();
         try runtime.draftForward(zeros, draft.tokens[0], 0, logits);
-        try compareDraft("cpu position 0", p0_h, runtime.draft_h, 2e-2, 1e-3);
+        try compareDraft("cpu position 0", draft.p0_h, runtime.draft_h, draft.max_abs, draft.rel_rms);
         if (argmax(logits) != draft.greedy[0]) return error.DraftGreedyMismatch;
         try runtime.draftForward(h_prev, draft.tokens[1], 1, logits);
-        try compareDraft("cpu position 1", p1_h, runtime.draft_h, 2e-2, 1e-3);
+        try compareDraft("cpu position 1", draft.p1_h, runtime.draft_h, draft.max_abs, draft.rel_rms);
         if (argmax(logits) != draft.greedy[1]) return error.DraftGreedyMismatch;
     }
 
@@ -807,10 +840,10 @@ fn checkDraft(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, view: i
         var plan = try Plan.init(alloc, b, view, binding, 4, 4, .f32, false, true);
         defer plan.deinit();
         try plan.draftForwardHost(zeros, draft.tokens[0], 0, null, null, logits);
-        try compareDraft("metal f32 position 0", p0_h, plan.draft_h.floats()[0..hidden], 2e-2, 1e-3);
+        try compareDraft("metal f32 position 0", draft.p0_h, plan.draft_h.floats()[0..hidden], draft.max_abs, draft.rel_rms);
         if (argmax(logits) != draft.greedy[0]) return error.DraftGreedyMismatch;
         try plan.draftForwardHost(h_prev, draft.tokens[1], 1, null, null, logits);
-        try compareDraft("metal f32 position 1", p1_h, plan.draft_h.floats()[0..hidden], 2e-2, 1e-3);
+        try compareDraft("metal f32 position 1", draft.p1_h, plan.draft_h.floats()[0..hidden], draft.max_abs, draft.rel_rms);
         if (argmax(logits) != draft.greedy[1]) return error.DraftGreedyMismatch;
 
         // The F16 cache's rounding of the block's keys and values at the
@@ -819,19 +852,19 @@ fn checkDraft(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, view: i
         var half = try Plan.init(alloc, b, view, binding, 4, 4, .f16, false, true);
         defer half.deinit();
         try half.draftForwardHost(zeros, draft.tokens[0], 0, null, null, logits);
-        try compareDraft("metal f16 position 0", p0_h, half.draft_h.floats()[0..hidden], bounds.half_max_abs, bounds.half_rel_rms);
+        try compareDraft("metal f16 position 0", draft.p0_h, half.draft_h.floats()[0..hidden], bounds.half_max_abs, bounds.half_rel_rms);
         if (argmax(logits) != draft.greedy[0]) return error.DraftGreedyMismatch;
         try half.draftForwardHost(h_prev, draft.tokens[1], 1, null, null, logits);
-        try compareDraft("metal f16 position 1", p1_h, half.draft_h.floats()[0..hidden], bounds.half_max_abs, bounds.half_rel_rms);
+        try compareDraft("metal f16 position 1", draft.p1_h, half.draft_h.floats()[0..hidden], bounds.half_max_abs, bounds.half_rel_rms);
         if (argmax(logits) != draft.greedy[1]) return error.DraftGreedyMismatch;
 
-        // `prefill` yields the post-`output_norm` hidden of every row (the
+        // `prefill` yields the target row of every token (the
         // drafter's commit input); it must reproduce `verify`'s rows, which
         // are already checked.
         const rows = draft.tokens.len;
-        const prefill_hidden = try alloc.alloc(f32, rows * hidden);
+        const prefill_hidden = try alloc.alloc(f32, rows * width);
         defer alloc.free(prefill_hidden);
-        const verify_hidden = try alloc.alloc(f32, rows * hidden);
+        const verify_hidden = try alloc.alloc(f32, rows * width);
         defer alloc.free(verify_hidden);
         const verify_rows = try alloc.alloc(f32, rows * spec.vocabulary);
         defer alloc.free(verify_rows);
@@ -843,8 +876,8 @@ fn checkDraft(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, view: i
         try verified.verify(&draft.tokens, verify_rows, null, verify_hidden, null);
         var hidden_max_abs: check_stats.Worst = .{};
         for (verify_hidden, prefill_hidden) |e, a| hidden_max_abs.observe(@abs(@as(f64, e) - a));
-        if (!hidden_max_abs.within(1e-3)) {
-            std.debug.print("Prefill hidden rows differ from verify's: max abs {e:.3} (bound 1e-3).\n", .{hidden_max_abs.shown()});
+        if (!hidden_max_abs.within(draft.rows_max_abs)) {
+            std.debug.print("Prefill hidden rows differ from verify's: max abs {e:.3} (bound {e:.0}).\n", .{ hidden_max_abs.shown(), draft.rows_max_abs });
             return error.PrefillHiddenMismatch;
         }
         std.debug.print("Prefill hidden check passed: {d} rows match verify (max abs {e:.3}).\n", .{ rows, hidden_max_abs.shown() });
@@ -859,15 +892,14 @@ fn checkDraft(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, view: i
 /// null selects the CPU reference).
 fn draftRecoveryCheck(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, backend: ?*inference.metal.Backend, view: inference.weights.View, binding: spec.Family.Binding, draft: Draft) !void {
     const Family = spec.Family;
-    const hidden = 5120;
-    const p1_hprev = @embedFile("src/models/fixtures/qwen35-mtp/p1-hprev.f32");
-    const zeros = try alloc.alloc(f32, hidden);
+    const width = draft.commit;
+    const zeros = try alloc.alloc(f32, width);
     defer alloc.free(zeros);
     @memset(zeros, 0);
-    const h_prev = try alloc.alloc(f32, hidden);
+    const h_prev = try alloc.alloc(f32, width);
     defer alloc.free(h_prev);
-    for (h_prev, 0..) |*v, i| v.* = std.mem.bytesToValue(f32, p1_hprev[i * 4 ..][0..4]);
-    const before = try alloc.alloc(f32, hidden);
+    for (h_prev, 0..) |*v, i| v.* = std.mem.bytesToValue(f32, draft.p1_hprev[i * 4 ..][0..4]);
+    const before = try alloc.alloc(f32, draft.hidden);
     defer alloc.free(before);
 
     var first: DraftRunner(spec) = if (backend) |b|
@@ -917,7 +949,7 @@ fn draftRecoveryCheck(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io,
 /// driven with.
 fn draftBatchCommitCheck(comptime spec: Spec, alloc: std.mem.Allocator, b: *inference.metal.Backend, view: inference.weights.View, binding: spec.Family.Binding) !void {
     const Plan = spec.Family.Plan;
-    const hidden = 5120;
+    const hidden = spec.draft.?.commit;
     const count = 16;
     const draft_n = 4;
     const tokens = try alloc.alloc(u32, count);
@@ -956,7 +988,7 @@ fn draftBatchCommitCheck(comptime spec: Spec, alloc: std.mem.Allocator, b: *infe
     defer alloc.free(logits_b);
     try batched.draftForwardHost(batched.draft_pending_h.floats()[0..hidden], seed_token, count, null, null, logits_a);
     try serial.draftForwardHost(serial.draft_pending_h.floats()[0..hidden], seed_token, count, null, null, logits_b);
-    try compareDraft("batched vs serial commit", std.mem.sliceAsBytes(logits_b), logits_a, 2e-2, 1e-3);
+    try compareDraft("batched vs serial commit", std.mem.sliceAsBytes(logits_b), logits_a, spec.draft.?.max_abs, spec.draft.?.rel_rms);
     std.debug.print("Batched commit check passed: {d} tokens batched match the serial commit ({d} drafts identical).\n", .{ count, na });
 }
 
@@ -978,7 +1010,7 @@ fn speculativeCheck(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, m
     }
     const Family = spec.Family;
     const draft = spec.draft.?;
-    const hidden = 5120;
+    const hidden = draft.commit;
     const block_drafts = 4;
     const generated = 12;
     const capacity = spec.tokens.len + generated + block_drafts + 2;
@@ -1185,7 +1217,10 @@ fn prefillIdentity(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8,
 const DepthBounds = struct { max_abs: f64, rel_rms: f64, same_argmax: bool };
 /// One comparison of the depth check: `generic` runs both sides through the
 /// generic F32 tiles and matvecs instead of the specialized kernels.
-const DepthPass = struct { label: []const u8, generic: bool, bounds: DepthBounds };
+/// `routed` holds the rows before the first whose experts differ from the
+/// step's, and at least one: past it the two run different experts, and
+/// every later row reads what that row left in the caches.
+const DepthPass = struct { label: []const u8, generic: bool, bounds: DepthBounds, routed: bool = false };
 // Twice the worst measured on both attention routes (1.8e-2 max abs at 4K,
 // 1.02e-3 relative RMS at 32K: the multi-row weight tiles' half operands,
 // flat with depth); a causal limit off by the batch reads 4.7e-2 relative
@@ -1203,6 +1238,41 @@ const gemma4_expert_depth = [_]DepthPass{
     .{ .label = "generic F32", .generic = true, .bounds = .{ .max_abs = 1.5e-2, .rel_rms = 8e-4, .same_argmax = true } },
 };
 
+// Twice the worst over 512 to 65,407 tokens (docs/benchmarks/record/qwen4.md
+// § The prediction block). The specialized tiles' rounding swaps a nearly
+// tied expert on some rows, which moves the logits by up to half their RMS,
+// so that pass stops at the first swap; the generic pass holds every row.
+const qwen4_depth = [_]DepthPass{
+    .{ .label = "specialized", .generic = false, .bounds = .{ .max_abs = 8.5e-2, .rel_rms = 4.7e-3, .same_argmax = true }, .routed = true },
+    .{ .label = "generic F32", .generic = true, .bounds = .{ .max_abs = 2e-3, .rel_rms = 1.4e-4, .same_argmax = true } },
+};
+
+/// A batch's and its steps' experts, one sorted set a layer and row.
+const DepthRouting = struct {
+    const rows = 4;
+    const max_layers = 64;
+    const max_k = 16;
+    const Sets = [max_layers][rows][max_k]u32;
+    sets: *Sets,
+    row: usize = 0,
+
+    fn experts(context: *anyopaque, routing: inference.observer.Routing) !void {
+        const self: *DepthRouting = @ptrCast(@alignCast(context));
+        if (routing.layer >= max_layers or routing.k > max_k or self.row + routing.rows > rows) return error.InvalidShape;
+        for (0..routing.rows) |r| {
+            const set = self.sets[routing.layer][self.row + r][0..routing.k];
+            @memcpy(set, routing.indices[r * routing.k ..][0..routing.k]);
+            std.mem.sort(u32, set, {}, std.sort.asc(u32));
+        }
+    }
+
+    /// The first row and layer whose sets differ.
+    fn firstSwap(a: *const Sets, b: *const Sets) ?struct { row: usize, layer: usize } {
+        for (0..rows) |r| for (0..max_layers) |il| if (!std.mem.eql(u32, &a[il][r], &b[il][r])) return .{ .row = r, .layer = il };
+        return null;
+    }
+};
+
 /// The depth check's passes for the file: the family from its architecture,
 /// and on Gemma whether it is an expert configuration.
 fn depthPasses(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ![]const DepthPass {
@@ -1212,6 +1282,7 @@ fn depthPasses(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ![]
     return switch (try inference.models.select(architecture)) {
         .qwen35 => &qwen35_depth,
         .gemma4 => if (mapped.document.get("gemma4.expert_count") != null) &gemma4_expert_depth else &gemma4_dense_depth,
+        .qwen4exp => &qwen4_depth,
         else => error.VerifyDepthUnsupported,
     };
 }
@@ -1265,27 +1336,38 @@ fn verifyAtDepth(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, d
     defer alloc.free(verified);
     const stepped = try alloc.alloc(f32, rows * vocabulary);
     defer alloc.free(stepped);
+    const routing = try alloc.create([2]DepthRouting.Sets);
+    defer alloc.destroy(routing);
     var failed = false;
     for (passes) |pass| {
         gpu.generic_only = pass.generic;
         defer gpu.generic_only = false;
+        routing.* = @splat(@splat(@splat(@splat(0))));
+        var taps = [2]DepthRouting{ .{ .sets = &routing[0] }, .{ .sets = &routing[1] } };
+        const observers: [2]?inference.observer.Observer = if (pass.routed) .{ .{ .context = &taps[0], .experts = DepthRouting.experts }, .{ .context = &taps[1], .experts = DepthRouting.experts } } else .{ null, null };
         try eng.model.restore(&snap);
-        try eng.model.verify(&batch, vocabulary, .{ .rows = verified }, null, null);
+        try eng.model.verify(&batch, vocabulary, .{ .rows = verified }, null, observers[0]);
         try eng.model.restore(&snap);
-        for (batch, 0..) |token, i| try eng.model.step(token, stepped[i * vocabulary ..][0..vocabulary], null, null, null, null);
+        for (batch, 0..) |token, i| {
+            taps[1].row = i;
+            try eng.model.step(token, stepped[i * vocabulary ..][0..vocabulary], null, null, null, observers[1]);
+        }
+        const swap = DepthRouting.firstSwap(&routing[0], &routing[1]);
+        const held = if (swap) |s| s.row else rows;
         var max_abs: f64 = 0;
         var rel_rms: f64 = 0;
         var flipped: usize = 0;
-        for (0..rows) |i| {
+        for (0..held) |i| {
             const d = Difference.of(stepped[i * vocabulary ..][0..vocabulary], verified[i * vocabulary ..][0..vocabulary]);
             if (!(d.max_abs <= max_abs)) max_abs = d.max_abs;
             if (!(d.rel_rms <= rel_rms)) rel_rms = d.rel_rms;
             flipped += @intFromBool(d.arg_expected != d.arg_actual);
         }
         const b = pass.bounds;
-        const ok = max_abs <= b.max_abs and rel_rms <= b.rel_rms and (!b.same_argmax or flipped == 0);
+        const ok = held > 0 and max_abs <= b.max_abs and rel_rms <= b.rel_rms and (!b.same_argmax or flipped == 0);
         failed = failed or !ok;
-        std.debug.print("  {s}: {d} rows, worst max abs {e:.3}, relative RMS {e:.3}, argmax differs on {d} (bounds {e:.1} / {e:.1}{s}){s}\n", .{ pass.label, rows, max_abs, rel_rms, flipped, b.max_abs, b.rel_rms, if (b.same_argmax) ", same argmax" else "", if (ok) "" else " FAILED" });
+        if (swap) |s| std.debug.print("  {s}: row {d} takes another expert than its step from layer {d} on; the rows before it are held\n", .{ pass.label, s.row, s.layer });
+        std.debug.print("  {s}: {d} rows, worst max abs {e:.3}, relative RMS {e:.3}, argmax differs on {d} (bounds {e:.1} / {e:.1}{s}){s}\n", .{ pass.label, held, max_abs, rel_rms, flipped, b.max_abs, b.rel_rms, if (b.same_argmax) ", same argmax" else "", if (ok) "" else " FAILED" });
     }
     if (failed) return error.VerifyDepthMismatch;
 }
@@ -1603,7 +1685,10 @@ fn pmaxBin(p: f64) u8 {
 /// statistics and traces.
 fn DraftRunner(comptime spec: Spec) type {
     const Family = spec.Family;
-    const hidden = 5120;
+    const hidden = spec.draft.?.hidden;
+    const commit_width = spec.draft.?.commit;
+    // A block fed the target's residual streams declares the row itself.
+    const residual = @hasDecl(Family.Runtime, "commitRow");
     return union(enum) {
         cpu: Family.Runtime,
         metal: Family.Plan,
@@ -1613,11 +1698,18 @@ fn DraftRunner(comptime spec: Spec) type {
                 .metal => |*p| try p.step(token, logits, null, null, null, null),
             }
         }
-        /// The post-`output_norm` hidden of the last step: the block's `h`.
+        /// The target row of the last step: the block's `h`.
         fn lastHidden(self: *@This()) []const f32 {
             return switch (self.*) {
-                .cpu => |*r| r.h,
-                .metal => |*p| p.normalized.floats()[0..hidden],
+                .cpu => |*r| if (comptime residual) r.commitRow() else r.h,
+                .metal => |*p| if (comptime residual) p.commitRow() else p.normalized.floats()[0..hidden],
+            };
+        }
+        /// What the last block row hands the next one of a chain.
+        fn chainHidden(self: *@This()) []const f32 {
+            if (comptime !residual) return self.blockHidden();
+            return switch (self.*) {
+                inline else => |*x| x.chainRow(),
             };
         }
         /// Runs one block row with a host `h_prev`, the block's hidden
@@ -1644,7 +1736,7 @@ fn DraftRunner(comptime spec: Spec) type {
         fn pendingHidden(self: *@This()) []const f32 {
             return switch (self.*) {
                 .cpu => |*r| r.draft_pending_h,
-                .metal => |*p| p.draft_pending_h.floats()[0..hidden],
+                .metal => |*p| p.draft_pending_h.floats()[0..commit_width],
             };
         }
         fn propose(self: *@This(), token: u32, out: []u32, stop: inference.draft.Stop) !usize {
@@ -1737,7 +1829,7 @@ fn DraftRunner(comptime spec: Spec) type {
 
 fn draftStats(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.Mapped, use_metal: bool, draft_model: ?[]const u8) !void {
     const Family = spec.Family;
-    const hidden = 5120;
+    const hidden = spec.draft.?.commit;
     var backend: ?inference.metal.Backend = null;
     defer if (backend) |*b| b.deinit();
     if (use_metal) {
@@ -1821,7 +1913,7 @@ fn draftStats(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped:
                 drafts[j * max_drafts + k] = draft;
                 bin_of_draft[j * max_drafts + k] = pmaxBin(pmax);
                 next_draft = draft;
-                h_prev = runner.blockHidden();
+                h_prev = runner.chainHidden();
             }
             propose_ns += @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
             proposed += k;
@@ -1933,6 +2025,7 @@ fn flashTrace(alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.M
 fn bindDraftSource(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.Mapped, draft_model: ?[]const u8, companion: *?inference.weights.Mapped) !Family.Binding {
     var binding = try Family.bind(alloc, &mapped.document);
     const path = draft_model orelse return binding;
+    if (comptime !@hasDecl(Family, "attachDraft")) return error.DraftSourceUnsupported;
     companion.* = try inference.weights.Mapped.open(alloc, io, path);
     const c = &companion.*.?;
     _ = try Family.attachDraft(alloc, &c.document, c.view(), mapped.view(), &binding, true);
@@ -1946,7 +2039,7 @@ fn bindDraftSource(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, 
 /// this is an independent capture, not a replay of the pinned `hprev`.
 fn draftTrace(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.Mapped, use_metal: bool, directory: []const u8, draft_model: ?[]const u8) !void {
     const Family = spec.Family;
-    const hidden = 5120;
+    const hidden = spec.draft.?.commit;
     const tokens = spec.draft.?.tokens;
     var backend: ?inference.metal.Backend = null;
     defer if (backend) |*b| b.deinit();
@@ -1984,7 +2077,8 @@ fn draftTrace(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped:
     try runner.step(tokens[1], logits);
     try runner.forward(h_prev, tokens[1], 1, logits, null);
     try writeFloats(io, directory, "p1-h.f32", runner.blockHidden());
-    try writeFloats(io, directory, "p1-hprev.f32", h_prev);
+    // The gate compares the rows of the block's own width.
+    try writeFloats(io, directory, if (comptime spec.draft.?.commit == spec.draft.?.hidden) "p1-hprev.f32" else "p1-residual.f32", h_prev);
     greedy[1] = argmax(logits);
 
     var path: [4096]u8 = undefined;
@@ -2459,7 +2553,7 @@ fn visionFixture(projector: *const inference.vision.Projector) error{Unsupported
         // width; decode after the image against one prefill is the family's
         // chunk-against-step spread (`qwen4_spec.bounds`).
         .qwen3vl => |b| if (b.output_width == 2048)
-            .{ .features = @embedFile("src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-3, .rel_rms = 1e-4 }
+            .{ .features = @embedFile("src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-5, .rel_rms = 1e-5 }
         else
             .{ .features = @embedFile("src/vision/fixtures/qwen3vl-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen3vl-synthetic/greedy.txt"), .max_abs = 0.5, .rel_rms = 1e-2 },
         // `--image-min-tokens 4`: 3×2 tokens. The reference's own spread is

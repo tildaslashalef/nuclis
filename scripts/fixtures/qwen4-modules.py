@@ -821,16 +821,16 @@ def generate_mtp_head(cfg: Any, weights_dir: Path, out_dir: Path) -> dict[str, A
     seed_post = 0x5157_454E_000A
 
     embed_in = torch.from_numpy(splitmix64_array(seed_e, seq_len, 2048))  # [4, 2048]
-    # Scale the 4 streams by [0.5, 1.0, 2.0, 4.0] so a grouped-RMSNorm bug on
-    # nextn.hnorm diverges immediately from whole-8192 RMSNorm.
+    # Scale the 4 streams by [0.5, 1.0, 2.0, 4.0] so one RMS over all
+    # 8,192 values diverges immediately from nextn.hnorm's one RMS a stream.
     trunk_base = torch.from_numpy(splitmix64_array(seed_h, seq_len, 8192)).reshape(seq_len, 4, 2048)
     stream_scales = torch.tensor([0.5, 1.0, 2.0, 4.0], dtype=torch.float32).view(1, 4, 1)
     trunk_hidden = (trunk_base * stream_scales).reshape(seq_len, 8192)
     post_block_hidden = torch.from_numpy(splitmix64_array(seed_post, seq_len, 8192)).unsqueeze(0)
 
     enorm = Qwen4MoeTextRMSNorm(2048, group_size=None, eps=cfg.rms_norm_eps).float().eval()
-    # Whole-8192 RMSNorm (group_size=None), verified against Qwen4 MTP spec.
-    hnorm = Qwen4MoeTextRMSNorm(8192, group_size=None, eps=cfg.rms_norm_eps).float().eval()
+    # One RMS a stream, as transformers' MtpLayerHC builds it.
+    hnorm = Qwen4MoeTextRMSNorm(8192, group_size=2048, eps=cfg.rms_norm_eps).float().eval()
     hc_head = Qwen4MoeTextGatedResidual(cfg, use_combine=False).float().eval()
 
     eh_proj_w = load_f32(weights_dir / "blk40_nextn_eh_proj.f32", (2048, 4096))
@@ -878,7 +878,7 @@ def generate_mtp_head(cfg: Any, weights_dir: Path, out_dir: Path) -> dict[str, A
         "dtype": "f32",
         "data_file": "mtp-head.f32",
         "data_sha256": bin_sha,
-        "hnorm_grouped": False,
+        "hnorm_grouped": True,
         "hc_head_norm_grouped": True,
         "eh_proj_packing": "[fc_embedding(0:2048) | fc_hidden(2048:4096)]",
         "stream_scales": [0.5, 1.0, 2.0, 4.0],

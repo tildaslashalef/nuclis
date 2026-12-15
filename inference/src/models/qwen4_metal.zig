@@ -9,7 +9,10 @@
 //! each row's raw index key and each completed block's key in the session,
 //! whose layout is the CPU runtime's; once a row's complete blocks exceed
 //! the budget it scores and selects them on the GPU and attends over the
-//! chosen rows. docs/models/qwen4.md § Metal.
+//! chosen rows. With a drafter the prediction block runs over its own caches
+//! in the same session, and a verify batch leaves the recurrent state alone:
+//! it tapes what `replayRows` needs to apply the accepted rows.
+//! docs/models/qwen4.md § Metal.
 //!
 //! Ownership: the plan borrows the mapped weights and the `Backend`; it owns
 //! the session and the buffers it creates, which the backend releases.
@@ -24,6 +27,8 @@ const cpu = @import("../backends/cpu/root.zig");
 const chat_plan = @import("chat_plan.zig");
 const Tensor = @import("../formats/gguf.zig").Tensor;
 const Observer = runtime.Observer;
+const observer_types = @import("../runtime/observer.zig");
+const draft_source = @import("../runtime/draft.zig");
 const Buffer = metal.Buffer;
 
 const hidden = model.hidden;
@@ -44,6 +49,20 @@ const down_stride = std.mem.alignForward(usize, model.hc_rank + streams, 8);
 /// ones group the slot rows by expert for the gathered tiles. Measured: the
 /// matvec leads through 32 rows and ties at 48 (record/qwen4.md).
 pub const matvec_expert_rows = 32;
+/// The most rows `verifyGreedy` takes in one batch without a drafter.
+pub const max_verify_rows = metal.Backend.verify_max_rows;
+/// The most rows of a verify batch with one, which are also the tape's.
+pub const max_draft_rows = model.max_draft_proposals + 1;
+/// Rows of the prediction block one `commit` command buffer takes.
+const draft_chunk = 256;
+const delta_layers = model.layers - model.layers / 4;
+const engram_taps = cpu.engram.history_rows + 1;
+
+/// A DeltaNet layer's tape: `max_draft_rows` rows of convolution inputs,
+/// then what `deltaReplay` reads.
+const tape_shape: metal.Backend.DeltaRowsShape = .{ .qheads = model.ssm_groups, .vheads = vh, .keys = model.ssm_state, .values = model.ssm_state, .count = 0, .capacity = max_draft_rows, .in_stride = qkv, .gate_stride = vh, .out_stride = inner, .scale = 1.0 / @sqrt(@as(f32, model.ssm_state)) };
+const tape_mixed_floats = max_draft_rows * qkv;
+const tape_layer_floats = tape_mixed_floats + metal.Backend.deltaTapeFloats(tape_shape);
 
 /// A weight matrix ready for dispatch: its device range and description.
 const Weight = struct { buffer: Buffer, matrix: cpu.Matrix };
@@ -59,6 +78,24 @@ const LayerConstants = struct {
         delta_net: struct { conv: Buffer, a: Buffer, dt_bias: Buffer, norm: Buffer },
         sparse_attention: struct { query_norm: Buffer, key_norm: Buffer, index_query_norm: Buffer, index_key_norm: Buffer },
     },
+};
+/// The prediction block's weights beside its layer's, and its rows.
+const Draft = struct {
+    enorm: Buffer,
+    hnorm: Buffer,
+    head: Hyper,
+    /// Rows a commit's command buffer takes.
+    rows: usize,
+    /// The residuals the rows pair with: the host's for a commit, one row
+    /// the block's residuals accumulate in for a chain.
+    trunk: Buffer,
+    /// `eh_proj`'s inputs, `[row][stream][embedding | trunk]`.
+    pair: Buffer,
+    logits: Buffer,
+    /// The DeltaNet layers' tapes in layer order, then the engram's conv
+    /// inputs; `engram_history` is the copy a taped batch convolves over.
+    tape: Buffer,
+    engram_history: Buffer,
 };
 /// Blocks a row selects past the budget, and the indexer's widths.
 const budget = model.top_k / model.compress_ratio;
@@ -83,7 +120,7 @@ pub const Plan = struct {
     rope_table: Buffer,
     /// Rows of `rope_table` from here on were never written for a span.
     rope_text_from: usize,
-    readout: chat_plan.Readout(model.vocabulary, 1),
+    readout: chat_plan.Readout(model.vocabulary, max_draft_rows),
     chunk: usize,
     padded: usize,
     // Activations of up to `padded` rows ([row][feature]); a step uses row 0.
@@ -140,26 +177,52 @@ pub const Plan = struct {
     engram_gated: Buffer, // residual
     engram_conv_in: Buffer, // residual
     head: Buffer, // hidden
+    /// Every layer's routing for one batch (`layers × rows × k` u32),
+    /// created when an observer first asks for it.
+    expert_tap: ?Buffer,
+    tapping: bool,
+    /// A verify batch's logits and argmaxes without a drafter, created by
+    /// the first one.
+    verify_head: ?struct { logits: Buffer, choices: Buffer },
+    has_draft: bool,
+    draft: ?Draft,
+    /// The block's hidden after its head's read, and the trunk residual of
+    /// the last committed token, the first proposal's input; 4-byte
+    /// stand-ins without a draft.
+    draft_h: Buffer,
+    draft_pending_h: Buffer,
+    /// The batch being recorded leaves the recurrent state as it is and
+    /// writes the tape.
+    taping: bool,
+    /// The engram's prior ids after each row of the taped batch.
+    taped_ids: [max_draft_rows]cpu.engram.History,
+
+    /// `verifyGreedy` runs without a drafter.
+    pub const verifies_alone = true;
+    /// With one, every verify batch is taped, so a checkpoint before it
+    /// need not copy the recurrent state.
+    pub const verify_uses_tape = true;
 
     /// `chunk` bounds a prefill command buffer's rows. `kv`
     /// is the attention caches' precision, F32 or F16; the index keys and
     /// the recurrent state stay F32. A Q8_0 cache is refused: rounding the
     /// keys and values to it moves this model's logits by half their RMS
-    /// (docs/models/qwen4.md § Metal). A draft is refused (the MTP block is
-    /// not part of this plan).
+    /// (docs/models/qwen4.md § Metal). `draft` adds the prediction block, its
+    /// caches, and the verify batch's rows and tape.
     pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
-        if (draft) return error.NoDraftBlock;
+        if (draft and binding.draft == null) return error.NoDraftBlock;
         if (kv == .q8_0) return error.UnsupportedConfiguration;
         if (chunk == 0 or chunk > 4096) return error.InvalidShape;
         const rows = capacity;
-        var layouts = runtime.layouts();
-        for (layouts[0..model.layers]) |*layout| switch (layout.*) {
-            .attention => |*a| a.precision = kv,
-            .recurrent => {},
+        var layouts = runtime.draftLayouts();
+        for (0..model.blocks) |il| if (il == model.mtp_block or model.isAttention(il)) {
+            layouts[runtime.cacheSlot(il)].attention.precision = kv;
         };
-        var state = try session.Session.init(alloc, &layouts, rows, checkpoint);
+        const used = if (draft) layouts.len else runtime.indexSlot(model.mtp_block);
+        var state = try session.Session.init(alloc, layouts[0..used], rows, checkpoint);
         errdefer state.deinit();
-        const constants = try alloc.alloc(LayerConstants, model.layers);
+        // The prediction block's constants sit at `mtp_block`.
+        const constants = try alloc.alloc(LayerConstants, if (draft) model.blocks else model.layers);
         errdefer alloc.free(constants);
         var self: Plan = undefined;
         self.alloc = alloc;
@@ -175,20 +238,23 @@ pub const Plan = struct {
         // Read a few rows per token: read-ahead would only fill the page
         // cache with rows no token asks for.
         view.adviseRandom(binding.engram_table);
-        for (binding.layersOf(), constants) |layer, *c| c.* = .{
-            .attention_hc = try self.hyper(&created, layer.attention_hc),
-            .ffn_hc = try self.hyper(&created, layer.ffn_hc),
-            .shared_router = try self.constant(&created, layer.experts.shared_router),
-            .mixer = switch (layer.mixer) {
-                .delta_net => |d| .{ .delta_net = .{ .conv = try self.constant(&created, d.conv), .a = try self.constant(&created, d.a), .dt_bias = try self.constant(&created, d.dt_bias), .norm = try self.constant(&created, d.norm) } },
-                .sparse_attention => |s| .{ .sparse_attention = .{
-                    .query_norm = try self.constant(&created, s.query_norm),
-                    .key_norm = try self.constant(&created, s.key_norm),
-                    .index_query_norm = try self.constant(&created, s.indexer.query_norm),
-                    .index_key_norm = try self.constant(&created, s.indexer.key_norm),
-                } },
-            },
-        };
+        for (constants, 0..) |*c, il| {
+            const layer = binding.layerAt(il);
+            c.* = .{
+                .attention_hc = try self.hyper(&created, layer.attention_hc),
+                .ffn_hc = try self.hyper(&created, layer.ffn_hc),
+                .shared_router = try self.constant(&created, layer.experts.shared_router),
+                .mixer = switch (layer.mixer) {
+                    .delta_net => |d| .{ .delta_net = .{ .conv = try self.constant(&created, d.conv), .a = try self.constant(&created, d.a), .dt_bias = try self.constant(&created, d.dt_bias), .norm = try self.constant(&created, d.norm) } },
+                    .sparse_attention => |s| .{ .sparse_attention = .{
+                        .query_norm = try self.constant(&created, s.query_norm),
+                        .key_norm = try self.constant(&created, s.key_norm),
+                        .index_query_norm = try self.constant(&created, s.indexer.query_norm),
+                        .index_key_norm = try self.constant(&created, s.indexer.key_norm),
+                    } },
+                },
+            };
+        }
         self.output_hc = try self.hyper(&created, binding.output_hc);
         const e = binding.engram;
         self.engram = .{
@@ -203,7 +269,10 @@ pub const Plan = struct {
         self.rope_table = try created.create(rows * (model.rope_dimensions / 2) * 8);
         try metal.Backend.ropeTable(self.rope_table, rows, model.rope_dimensions, model.rope_base, null);
         self.rope_text_from = 0;
-        self.readout = try .init(&created, false);
+        self.expert_tap = null;
+        self.tapping = false;
+        self.verify_head = null;
+        self.readout = try .init(&created, draft);
         self.chunk = @min(chunk, rows);
         self.padded = metal.Backend.matmulPadded(self.chunk);
         const n = self.padded;
@@ -234,8 +303,30 @@ pub const Plan = struct {
         self.block_scores = try created.create(if (sparse) self.score_rows * self.max_blocks * 4 else 4);
         self.lists = try created.create(if (sparse) self.chunk * budget * 4 else 4);
         self.mask = try created.create(if (sparse) self.chunk * self.mask_words * 4 else 4);
+        self.has_draft = draft;
+        self.draft = if (draft) try self.initDraft(&created, binding.draft.?) else null;
+        self.draft_h = try created.create(if (draft) hidden * 4 else 4);
+        self.draft_pending_h = try created.create(if (draft) residual * 4 else 4);
+        @memset(self.draft_pending_h.floats(), 0);
+        self.taping = false;
         self.state = state;
         return self;
+    }
+    fn initDraft(self: *Plan, created: *metal.Created, block: model.Mtp) !Draft {
+        const rows = @min(self.chunk, draft_chunk);
+        const n = metal.Backend.matmulPadded(rows);
+        const d: Draft = .{
+            .enorm = try self.constant(created, block.enorm),
+            .hnorm = try self.constant(created, block.hnorm),
+            .head = try self.hyper(created, block.head),
+            .rows = rows,
+            .trunk = try created.create(n * residual * 4),
+            .pair = try created.create(n * 2 * residual * 4),
+            .logits = try created.create(model.vocabulary * 4),
+            .tape = try created.create((delta_layers * tape_layer_floats + max_draft_rows * residual) * 4),
+            .engram_history = try created.create(runtime.engram_history * 4),
+        };
+        return d;
     }
     /// Prefill rows per command buffer: 1,024 measured 30 % faster than the
     /// engine's 256 at 1,920 tokens; 2,048 adds 4 % for twice the
@@ -255,6 +346,7 @@ pub const Plan = struct {
     }
     pub fn reset(self: *Plan) void {
         self.state.reset();
+        @memset(self.draft_pending_h.floats(), 0);
     }
 
     /// A small F32 tensor copied into its own device buffer once.
@@ -353,9 +445,10 @@ pub const Plan = struct {
         if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
         if (topk) |top| if (!std.math.isFinite(top.temperature) or top.temperature <= 0) return error.InvalidShape;
         if (penalties) |p| try self.readout.syncPenalties(p);
+        try self.settle();
         try self.state.begin();
         errdefer self.state.fail();
-        try self.run(&.{token}, .{}, logits, greedy, topk, penalties, observer);
+        try self.run(&.{token}, .{}, .decode, logits, greedy, topk, penalties, observer);
         try self.state.commit();
     }
 
@@ -374,10 +467,11 @@ pub const Plan = struct {
     /// Consumes a prompt in chunks of at most `chunk` rows, one command
     /// buffer each, admitted whole before the first write. `logits`,
     /// `greedy`, and `topk` read the last row's head when given. Progress
-    /// is reported after every chunk.
-    pub fn prefill(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, hidden_rows: ?[]f32, observer: ?Observer) !void {
-        if (hidden_rows != null) return error.InvalidShape;
-        return self.prefillVision(tokens, &.{}, &.{}, logits, greedy, topk, penalties, observer);
+    /// is reported after every chunk. `h_rows` (`tokens.len × residual`),
+    /// when given, receives every row's four-stream residual, which
+    /// `commit` reads.
+    pub fn prefill(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, h_rows: ?[]f32, observer: ?Observer) !void {
+        return self.feed(tokens, &.{}, &.{}, logits, greedy, topk, penalties, h_rows, observer);
     }
 
     /// `prefill` of a prompt with image spans: each span is registered in
@@ -386,6 +480,10 @@ pub const Plan = struct {
     /// hidden`) in place of token embeddings. A chunk may hold text and
     /// image rows together: only the embedding differs.
     pub fn prefillVision(self: *Plan, tokens: []const u32, spans: []const model.VisionSpan, features: []const f32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
+        return self.feed(tokens, spans, features, logits, greedy, topk, penalties, null, observer);
+    }
+    fn feed(self: *Plan, tokens: []const u32, spans: []const model.VisionSpan, features: []const f32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, h_rows: ?[]f32, observer: ?Observer) !void {
+        if (h_rows) |h| if (h.len != tokens.len * residual) return error.InvalidShape;
         if (tokens.len == 0 or features.len != try model.spanFloats(tokens.len, spans)) return error.InvalidShape;
         if (observer) |o| if (o.layer != null) return error.InvalidShape;
         for (tokens) |t| if (t >= model.vocabulary) return error.InvalidTokenId;
@@ -394,6 +492,7 @@ pub const Plan = struct {
         if (self.state.status != .ready) return error.SessionNotReady;
         if (tokens.len > self.state.capacity - self.state.position) return error.ContextFull;
         if (penalties) |p| try self.readout.syncPenalties(p);
+        try self.settle();
         try model.addSpans(&self.state, spans);
         var offset: usize = 0;
         while (offset < tokens.len) {
@@ -401,7 +500,8 @@ pub const Plan = struct {
             const last = offset + count == tokens.len;
             try self.state.beginChunk(count);
             errdefer self.state.fail();
-            try self.run(tokens[offset..][0..count], .{ .spans = spans, .features = features, .first = offset }, if (last) logits else null, if (last) greedy else null, if (last) topk else null, if (last) penalties else null, observer);
+            try self.run(tokens[offset..][0..count], .{ .spans = spans, .features = features, .first = offset }, .prefill, if (last) logits else null, if (last) greedy else null, if (last) topk else null, if (last) penalties else null, observer);
+            if (h_rows) |h| @memcpy(h[offset * residual ..][0 .. count * residual], self.streams_rows.floats()[0 .. count * residual]);
             try self.state.commitChunk(count);
             offset += count;
             if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .prefill, .position = offset, .target = tokens.len });
@@ -411,8 +511,10 @@ pub const Plan = struct {
     /// Records the admitted rows `tokens` (at the session's position) into
     /// one command buffer, the head on the last row when a readback is
     /// asked for, and runs it.
-    fn run(self: *Plan, tokens: []const u32, images: Images, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
+    fn run(self: *Plan, tokens: []const u32, images: Images, batch: observer_types.Batch, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
         const count = tokens.len;
+        try self.beginTap(observer);
+        defer self.tapping = false;
         try self.engramRows(tokens);
         self.syncRope(self.state.position, count);
         for (0..count) |t| if (images.row(t)) |row| @memcpy(self.x.floats()[t * hidden ..][0..hidden], row);
@@ -427,7 +529,320 @@ pub const Plan = struct {
         }
         try b.commit();
         for (self.streams_rows.floats()[0 .. count * residual]) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        try self.reportTap(observer, batch, count);
         try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+    }
+
+    /// Feeds `tokens` as one batch with the output head over every row. Each
+    /// row's full scores go to `rows` (`tokens.len × vocabulary`) or its
+    /// best ones to `tops`, exactly one of them given; the scores stay
+    /// resident for `readVerifyRow`. Needs a drafter: the batch is taped,
+    /// and `replayRows` keeps the rows that were accepted. `h_rows`, when
+    /// given, receives the rows' four-stream residuals.
+    pub fn verify(self: *Plan, tokens: []const u32, rows: ?[]f32, tops: ?[]sampling.TopK, h_rows: ?[]f32, observer: ?Observer) !void {
+        if (!self.has_draft) return error.NoDraftBlock;
+        if ((rows == null) == (tops == null)) return error.InvalidShape;
+        if (rows) |r| if (r.len != tokens.len * model.vocabulary) return error.InvalidShape;
+        if (tops) |t| {
+            if (t.len != tokens.len) return error.InvalidShape;
+            for (t) |top| if (!std.math.isFinite(top.temperature) or top.temperature <= 0) return error.InvalidShape;
+        }
+        try self.verifyBatch(tokens, .{ .tops = tops }, h_rows, observer);
+        const count = tokens.len;
+        errdefer self.state.fail();
+        if (rows) |r| {
+            @memcpy(r, self.readout.verify_logits.floats()[0..r.len]);
+            for (r) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        }
+        if (tops) |out| for (out, 0..) |*top, i| try self.readout.readVerifyTopK(i, top);
+        try self.state.commitChunk(count);
+        try self.state.deferRows(count);
+    }
+
+    /// One row of the last `verify`'s scores, for a row its readback could
+    /// not decide; valid until the next batch.
+    pub fn readVerifyRow(self: *Plan, row: usize, out: []f32) !void {
+        return self.readout.readVerifyRow(row, out);
+    }
+
+    /// `verify`'s greedy sibling: every row's argmax into `out`. Without a
+    /// drafter it takes up to `max_verify_rows` rows, which stay consumed.
+    pub fn verifyGreedy(self: *Plan, tokens: []const u32, out: []u32, h_rows: ?[]f32, observer: ?Observer) !void {
+        if (out.len != tokens.len) return error.InvalidShape;
+        try self.verifyBatch(tokens, .{ .greedy = true }, h_rows, observer);
+        const count = tokens.len;
+        errdefer self.state.fail();
+        const choices = if (self.has_draft) self.readout.verify_argmax else self.verify_head.?.choices;
+        for (@as([*]const u32, @ptrCast(@alignCast(choices.host)))[0..count], out) |id, *token| {
+            if (id >= model.vocabulary) return error.NonFiniteResult;
+            token.* = id;
+        }
+        try self.state.commitChunk(count);
+        if (self.has_draft) try self.state.deferRows(count);
+    }
+
+    /// Runs one verify batch, taped with a drafter, and leaves its readback
+    /// to the caller, which commits the admitted rows.
+    fn verifyBatch(self: *Plan, tokens: []const u32, select: struct { greedy: bool = false, tops: ?[]const sampling.TopK = null }, h_rows: ?[]f32, observer: ?Observer) !void {
+        if (observer) |o| if (o.layer != null) return error.InvalidShape;
+        const count = tokens.len;
+        const most: usize = if (self.has_draft) max_draft_rows else max_verify_rows;
+        if (count == 0 or count > @min(self.chunk, most)) return error.InvalidShape;
+        if (h_rows) |h| if (h.len != count * residual) return error.InvalidShape;
+        for (tokens) |t| if (t >= model.vocabulary) return error.InvalidTokenId;
+        try self.settle();
+        if (self.state.status != .ready) return error.SessionNotReady;
+        if (count > self.state.capacity - self.state.position) return error.ContextFull;
+        const b = self.backend;
+        if (!self.has_draft and self.verify_head == null) self.verify_head = .{
+            .logits = try b.create(metal.Backend.matmulPadded(max_verify_rows) * model.vocabulary * 4),
+            .choices = try b.create(max_verify_rows * 4),
+        };
+        const scores = if (self.has_draft) self.readout.verify_logits else self.verify_head.?.logits;
+        const choices = if (self.has_draft) self.readout.verify_argmax else self.verify_head.?.choices;
+        try self.state.beginChunk(count);
+        errdefer self.state.fail();
+        self.taping = self.has_draft;
+        defer self.taping = false;
+        try self.beginTap(observer);
+        defer self.tapping = false;
+        try self.engramRows(tokens);
+        self.syncRope(self.state.position, count);
+        try b.begin();
+        errdefer b.discard();
+        try self.recordLayers(tokens, .{}, observer);
+        try self.hyperRead(self.output_hc, self.streams_rows, count, null, self.head);
+        try self.mm(self.binding.output, self.head, hidden, scores, model.vocabulary, count);
+        const r = self.readout;
+        if (select.greedy) for (0..count) |t| try b.argmax(rowOf(scores, t, model.vocabulary), model.vocabulary, r.argmax_values, r.argmax_indices, choices.slice(t * 4, 4));
+        if (select.tops) |tops| try self.readout.selectVerifyTopK(b, tops);
+        try b.commit();
+        const residuals = self.streams_rows.floats()[0 .. count * residual];
+        for (residuals) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        if (h_rows) |h| @memcpy(h, residuals);
+        try self.reportTap(observer, .verify, count);
+    }
+
+    /// Applies the first `kept` rows of the last verify batch's tape to the
+    /// DeltaNet layers and the engram's history and prior ids, and settles
+    /// the session there; zero drops the batch. A failed replay leaves the
+    /// session failed, as a failed forward does.
+    pub fn replayRows(self: *Plan, kept: usize) !void {
+        if (self.state.pending_rows == 0 or kept > self.state.pending_rows) return error.InvalidShape;
+        if (kept > 0) {
+            errdefer self.state.fail();
+            const b = self.backend;
+            try b.begin();
+            errdefer b.discard();
+            var shape = tape_shape;
+            shape.count = kept;
+            for (self.binding.layersOf(), 0..) |layer, il| if (layer.mixer == .delta_net) {
+                const state = self.state.layers[il].recurrent;
+                const tape = self.tapeOf(il);
+                try b.convolutionHistory(self.stateFloats(state.history), tape.mixed, qkv, model.ssm_conv, kept, qkv);
+                try b.deltaReplay(self.stateFloats(state.matrix), tape.delta, shape);
+            };
+            const engram = self.state.layers[runtime.engram_slot].recurrent;
+            try b.convolutionHistory(self.stateFloats(engram.history), self.engramTape(), residual, engram_taps, kept, residual);
+            try b.commit();
+            runtime.storeHistory(engram.matrix, self.taped_ids[kept - 1]);
+        }
+        try self.state.settleRows(kept);
+    }
+    /// Applies every pending row: what a forward needs when no recovery
+    /// chose a shorter prefix.
+    fn settle(self: *Plan) !void {
+        if (self.state.pending_rows > 0) try self.replayRows(self.state.pending_rows);
+    }
+    /// DeltaNet layer `il`'s tape; three of every four layers are one.
+    fn tapeOf(self: *Plan, il: usize) struct { mixed: Buffer, delta: Buffer } {
+        const layer = self.draft.?.tape.slice((il - il / 4) * tape_layer_floats * 4, tape_layer_floats * 4);
+        return .{ .mixed = layer.slice(0, tape_mixed_floats * 4), .delta = layer.slice(tape_mixed_floats * 4, (tape_layer_floats - tape_mixed_floats) * 4) };
+    }
+    fn engramTape(self: *Plan) Buffer {
+        return self.draft.?.tape.slice(delta_layers * tape_layer_floats * 4, max_draft_rows * residual * 4);
+    }
+
+    // --- the prediction block ------------------------------------------
+
+    /// Records the block's layer over `tokens` at cache rows `position ..`,
+    /// each paired with the residual of the row before it in `trunk`; the
+    /// block's own residual rows are left in `streams_rows`.
+    fn recordDraft(self: *Plan, d: Draft, tokens: []const u32, position: usize) !void {
+        const b = self.backend;
+        const count = tokens.len;
+        const eps = model.rms_epsilon;
+        const embedding = try self.weight(self.binding.token_embedding);
+        for (tokens, 0..) |token, t| try b.embed(embedding.buffer, embedding.matrix, token, rowOf(self.x, t, hidden));
+        for (0..streams) |c| try b.rmsNorm(self.x, d.enorm, d.pair.slice(c * 2 * hidden * 4, d.pair.len - c * 2 * hidden * 4), .{ .rows = count, .width = hidden, .in_stride = hidden, .out_stride = 2 * residual, .eps = eps });
+        // Grouped as the layers' norms are: one RMS a stream.
+        for (0..streams) |c| {
+            const at = (2 * c + 1) * hidden * 4;
+            try b.rmsNorm(d.trunk.slice(c * hidden * 4, d.trunk.len - c * hidden * 4), d.hnorm.slice(c * hidden * 4, hidden * 4), d.pair.slice(at, d.pair.len - at), .{ .rows = count, .width = hidden, .in_stride = residual, .out_stride = 2 * residual, .eps = eps });
+        }
+        try self.mm(self.binding.draft.?.eh_proj, d.pair, 2 * hidden, self.streams_rows, hidden, count * streams);
+        try self.recordLayer(model.mtp_block, position, count);
+    }
+
+    /// One row of the block at `position`, paired with the residual in
+    /// `Draft.trunk`'s first row, to which the block's own is then added: a
+    /// chained draft pairs with that sum. The shared output head's scores go to `logits`, their argmax to `greedy`, and its
+    /// softmax probability to `pmax`, each when given; the head's input is
+    /// left in `draft_h`.
+    fn draftForward(self: *Plan, token: u32, position: usize, greedy: ?*u32, pmax: ?*f32, logits: ?[]f32) !void {
+        const d = self.draft orelse return error.NoDraftBlock;
+        if (token >= model.vocabulary) return error.InvalidTokenId;
+        if (position >= self.state.capacity) return error.InvalidShape;
+        if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
+        self.syncRope(position, 1);
+        const b = self.backend;
+        const r = &self.readout;
+        try b.begin();
+        errdefer b.discard();
+        try self.recordDraft(d, &.{token}, position);
+        try b.add(d.trunk, self.streams_rows, residual);
+        try self.hyperRead(d.head, self.streams_rows, 1, null, self.draft_h);
+        try self.mm(self.binding.output, self.draft_h, hidden, d.logits, model.vocabulary, 1);
+        if (greedy != null) try b.argmax(d.logits, model.vocabulary, r.argmax_values, r.argmax_indices, r.argmax_result);
+        if (pmax != null) try b.topk(d.logits, model.vocabulary, 1, 1.0, r.topk);
+        try b.commit();
+        if (greedy) |out| {
+            out.* = @as(*const u32, @ptrCast(@alignCast(r.argmax_result.host))).*;
+            if (out.* >= model.vocabulary) return error.NonFiniteResult;
+        }
+        if (pmax) |out| {
+            // The partials sum exp(l − max) at temperature 1.
+            var total: f64 = 0;
+            for (r.topk.sums.floats()[0..metal.Backend.topk_partials]) |partial| total += partial;
+            for (@as([*]const u32, @ptrCast(@alignCast(r.topk.flags.host)))[0..metal.Backend.topk_partials]) |flag| if (flag != 0) return error.NonFiniteResult;
+            if (!(total > 0)) return error.NonFiniteResult;
+            out.* = @floatCast(1.0 / total);
+        }
+        if (logits) |out| {
+            @memcpy(out, d.logits.floats()[0..model.vocabulary]);
+            for (out) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        }
+    }
+
+    /// `draftForward` from a host row, which may be `chainRow`.
+    pub fn draftForwardHost(self: *Plan, h_prev: []const f32, token: u32, position: usize, greedy: ?*u32, pmax: ?*f32, logits: ?[]f32) !void {
+        if (h_prev.len != residual) return error.InvalidShape;
+        const d = self.draft orelse return error.NoDraftBlock;
+        const trunk = d.trunk.floats()[0..residual];
+        if (h_prev.ptr != trunk.ptr) @memcpy(trunk, h_prev);
+        try self.draftForward(token, position, greedy, pmax, logits);
+    }
+
+    /// The row `commit` reads for the last stepped token.
+    pub fn commitRow(self: *Plan) []const f32 {
+        return self.streams_rows.floats()[0..residual];
+    }
+
+    /// The row a chained draft pairs with after `draftForward`.
+    pub fn chainRow(self: *Plan) []const f32 {
+        return self.draft.?.trunk.floats()[0..residual];
+    }
+
+    /// Greedy candidates from the state after the last committed token, each
+    /// after the first paired with `chainRow`. `out.len` bounds the count; `stop` ends the chain on the
+    /// top candidate's probability.
+    pub fn propose(self: *Plan, token: u32, out: []u32, stop: draft_source.Stop) !usize {
+        const d = self.draft orelse return error.NoDraftBlock;
+        if (!stop.valid()) return error.InvalidShape;
+        try self.settle();
+        @memcpy(d.trunk.floats()[0..residual], self.draft_pending_h.floats()[0..residual]);
+        var next = token;
+        var chain: f64 = 1;
+        for (out, 0..) |*choice, i| {
+            var pmax: f32 = 0;
+            try self.draftForward(next, self.state.position + i, choice, if (stop.active()) &pmax else null, null);
+            if (stop.active()) if (stop.cut(&chain, i, pmax)) |count| return count;
+            next = choice.*;
+        }
+        return out.len;
+    }
+
+    /// Advances the block over tokens the model committed, whose four-stream
+    /// residuals are `h_rows` (`tokens.len × residual`). The block's cache
+    /// row is the token's position, so the accepted prefix ends at
+    /// `state.position`; the caller has already recovered the session.
+    pub fn commit(self: *Plan, tokens: []const u32, h_rows: []const f32) !void {
+        const d = self.draft orelse return error.NoDraftBlock;
+        try self.settle();
+        if (h_rows.len != tokens.len * residual or self.state.position < tokens.len) return error.InvalidShape;
+        for (tokens) |t| if (t >= model.vocabulary) return error.InvalidTokenId;
+        if (tokens.len == 0) return;
+        const start = self.state.position - tokens.len;
+        const pending = self.draft_pending_h.floats()[0..residual];
+        const b = self.backend;
+        var base: usize = 0;
+        while (base < tokens.len) {
+            const count = @min(d.rows, tokens.len - base);
+            const trunk = d.trunk.floats()[0 .. count * residual];
+            @memcpy(trunk[0..residual], pending);
+            const rows = h_rows[base * residual ..][0 .. count * residual];
+            @memcpy(trunk[residual..], rows[0 .. (count - 1) * residual]);
+            @memcpy(pending, rows[(count - 1) * residual ..]);
+            self.syncRope(start + base, count);
+            try b.begin();
+            errdefer b.discard();
+            try self.recordDraft(d, tokens[base..][0..count], start + base);
+            try b.commit();
+            base += count;
+        }
+    }
+
+    /// The contract value the engine holds, or null without a draft.
+    pub fn drafter(self: *Plan) ?draft_source.Drafter {
+        if (!self.has_draft) return null;
+        return .{ .host = self, .hidden = residual, .max_proposals = model.max_draft_proposals, .propose_fn = proposeFn, .commit_fn = commitFn, .reset_fn = resetDraft, .carried_fn = carriedDraft, .bytes_fn = draftBytes };
+    }
+    fn proposeFn(host: *anyopaque, token: u32, out: []u32, stop: draft_source.Stop) anyerror!usize {
+        const self: *Plan = @ptrCast(@alignCast(host));
+        return self.propose(token, out, stop);
+    }
+    fn commitFn(host: *anyopaque, tokens: []const u32, h_rows: []const f32) anyerror!void {
+        const self: *Plan = @ptrCast(@alignCast(host));
+        return self.commit(tokens, h_rows);
+    }
+    fn resetDraft(host: *anyopaque) void {
+        const self: *Plan = @ptrCast(@alignCast(host));
+        @memset(self.draft_pending_h.floats(), 0);
+    }
+    fn carriedDraft(host: *anyopaque) []f32 {
+        const self: *Plan = @ptrCast(@alignCast(host));
+        return self.draft_pending_h.floats()[0..residual];
+    }
+    fn draftBytes(host: *anyopaque) usize {
+        const self: *Plan = @ptrCast(@alignCast(host));
+        const d = self.draft orelse return 0;
+        return d.trunk.len + d.pair.len + d.logits.len + d.tape.len + d.engram_history.len + self.draft_h.len + self.draft_pending_h.len + self.readout.verify_logits.len;
+    }
+
+    /// Layer `il`'s slice of the routing tap for `count` rows, or null when
+    /// not tapping.
+    fn tapSlice(self: *Plan, il: usize, count: usize) ?Buffer {
+        if (!self.tapping) return null;
+        const tap = self.expert_tap orelse return null;
+        return tap.slice(il * self.padded * k_used * 4, count * k_used * 4);
+    }
+    /// Starts tapping the routing when `observer` asks for it.
+    fn beginTap(self: *Plan, observer: ?Observer) !void {
+        const o = observer orelse return;
+        if (o.experts == null) return;
+        if (self.expert_tap == null) self.expert_tap = try self.backend.create(model.layers * self.padded * k_used * 4);
+        self.tapping = true;
+    }
+    /// After the batch's command buffer: hands every layer's routing to the
+    /// observer.
+    fn reportTap(self: *Plan, observer: ?Observer, batch: observer_types.Batch, count: usize) !void {
+        if (!self.tapping) return;
+        const all = @as([*]const u32, @ptrCast(@alignCast(self.expert_tap.?.host)))[0 .. model.layers * self.padded * k_used];
+        for (0..model.layers) |il| {
+            const ids = all[il * self.padded * k_used ..][0 .. count * k_used];
+            for (ids) |id| if (id >= model.experts) return error.NonFiniteResult;
+            try observer.?.experts.?(observer.?.context, .{ .batch = batch, .layer = il, .rows = count, .k = k_used, .experts = model.experts, .indices = ids });
+        }
     }
 
     /// Hashes each row's token with its segment's prior ids and decodes the
@@ -442,8 +857,9 @@ pub const Plan = struct {
             const ids = cpu.engram.rows(self.binding.hash, token, history);
             try cpu.engram.gather(table, ids, out[t * model.engram_input ..][0..model.engram_input]);
             history = cpu.engram.advance(self.binding.hash, history, token);
+            if (self.taping) self.taped_ids[t] = history;
         }
-        runtime.storeHistory(slot.matrix, history);
+        if (!self.taping) runtime.storeHistory(slot.matrix, history);
     }
 
     /// Writes the rotary rows a forward over `count` rows at `position`
@@ -482,17 +898,9 @@ pub const Plan = struct {
         const embedding = try self.weight(self.binding.token_embedding);
         for (tokens, 0..) |token, t| if (images.row(t) == null) try b.embed(embedding.buffer, embedding.matrix, token, rowOf(self.x, t, hidden));
         try b.hyperExpand(self.streams_rows, self.x, streams, hidden, count, residual, hidden);
-        for (self.binding.layersOf(), self.constants, 0..) |layer, c, il| {
+        for (0..model.layers) |il| {
             if (il == model.engram_layer) try self.engramBlock(count);
-            try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
-            switch (layer.mixer) {
-                .delta_net => |d| try self.deltaNet(d, c, il, count),
-                .sparse_attention => |s| try self.attention(s, c, il, position, count),
-            }
-            try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
-            try self.hyperRead(c.ffn_hc, self.streams_rows, count, self.alpha, self.input);
-            try self.mixture(layer.experts, c, count);
-            try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
+            try self.recordLayer(il, position, count);
             if (observer) |o| {
                 if (o.check) |check| try check(o.context);
                 if (o.layer) |report| {
@@ -504,6 +912,23 @@ pub const Plan = struct {
                 }
             }
         }
+    }
+
+    /// Records layer `il` over `streams_rows`: the mixer and the experts,
+    /// each between a hyper-connection read and write.
+    fn recordLayer(self: *Plan, il: usize, position: usize, count: usize) !void {
+        const b = self.backend;
+        const layer = self.binding.layerAt(il);
+        const c = self.constants[il];
+        try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
+        switch (layer.mixer) {
+            .delta_net => |d| try self.deltaNet(d, c, il, count),
+            .sparse_attention => |s| try self.attention(s, c, il, position, count),
+        }
+        try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
+        try self.hyperRead(c.ffn_hc, self.streams_rows, count, self.alpha, self.input);
+        try self.mixture(layer.experts, c, il, count);
+        try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
     }
 
     /// Block 1's engram over the residual rows (`cpu.engram.block`): the
@@ -519,7 +944,14 @@ pub const Plan = struct {
         try b.hyperNorm(self.streams_rows, self.engram.norm_query, self.engram_query, streams, hidden, count, residual, residual, eps);
         try b.engramGate(self.engram_query, self.engram_key, self.engram_value, self.engram_gated, streams, hidden, count, residual, hidden);
         try b.hyperNorm(self.engram_gated, self.engram.norm_conv, self.engram_conv_in, streams, hidden, count, residual, residual, eps);
-        const history = self.stateFloats(self.state.layers[runtime.engram_slot].recurrent.history);
+        var history = self.stateFloats(self.state.layers[runtime.engram_slot].recurrent.history);
+        if (self.taping) {
+            // The conv advances the history it reads: give it a copy.
+            const d = self.draft.?;
+            try b.copy(d.engram_history, history, runtime.engram_history);
+            try b.copy(self.engramTape(), self.engram_conv_in, count * residual);
+            history = d.engram_history;
+        }
         try b.engramConv(self.engram_conv_in, self.engram_gated, self.streams_rows, history, self.engram.conv, residual, count, residual, cpu.engram.conv_taps, cpu.engram.conv_dilation);
     }
 
@@ -537,7 +969,17 @@ pub const Plan = struct {
         const matrix = self.stateFloats(state.matrix);
         const scale = 1.0 / @sqrt(@as(f32, model.ssm_state));
         const width = model.ssm_state;
-        if (count == 1) {
+        if (self.taping) {
+            const tape = self.tapeOf(il);
+            var shape = tape_shape;
+            shape.count = count;
+            try b.convolutionRows(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv, count, qkv);
+            try b.copy(tape.mixed, self.mixed, count * qkv);
+            try b.silu(self.convolved, count * qkv);
+            try b.l2NormRows(self.convolved, count, 2 * model.ssm_groups, width, width, qkv, 1e-6);
+            try b.deltaGatesRows(self.gates, self.beta, k.a, k.dt_bias, vh, count);
+            try b.deltaRows(matrix, self.convolved, self.gates, self.beta, self.mixed_out, tape.delta, shape);
+        } else if (count == 1) {
             try b.convolution(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv);
             try b.silu(self.convolved, qkv);
             try b.l2Norm(self.convolved, 2 * model.ssm_groups, width, width, 1e-6);
@@ -582,7 +1024,7 @@ pub const Plan = struct {
             try b.ropeRows(self.q, self.rope_table, heads, hs, dims, position, count, qw, .split_half);
             try b.ropeRows(self.k, self.rope_table, kv_heads, hs, dims, position, count, kw, .split_half);
         }
-        const cache = self.state.layers[il].attention;
+        const cache = self.state.layers[runtime.cacheSlot(il)].attention;
         const precision = cache.keys.precision;
         try b.storeRows(&.{ .{ .dst = self.stateSlice(cache.keys.range(position, count)), .src = self.k, .count = count * kw }, .{ .dst = self.stateSlice(cache.values.range(position, count)), .src = self.v, .count = count * kw } }, precision);
         const index = self.state.layers[runtime.indexSlot(il)].attention;
@@ -603,9 +1045,9 @@ pub const Plan = struct {
         if (count == 1 and !sparse) {
             try b.attentionDecode(keys, values, self.q, self.partials, self.mixed_out, .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hs, .value_width = hs, .visible = total, .scale = scale, .precision = precision });
         } else if (count <= metal.Backend.verify_max_rows) {
-            var verify = shape;
-            if (sparse) verify.index = .{ .blocks = self.lists, .block = ratio, .budget = budget };
-            try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, verify);
+            var few = shape;
+            if (sparse) few.index = .{ .blocks = self.lists, .block = ratio, .budget = budget };
+            try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, few);
         } else {
             var chunk = shape;
             if (sparse) {
@@ -649,27 +1091,28 @@ pub const Plan = struct {
     /// shared expert scaled by its sigmoid gate, over `input` rows into
     /// `output` rows. A few rows take each slot's gathered matvec; more are
     /// grouped by expert for the gathered tiles.
-    fn mixture(self: *Plan, e: model.Experts, c: LayerConstants, count: usize) !void {
+    fn mixture(self: *Plan, e: model.Experts, c: LayerConstants, il: usize, count: usize) !void {
         const b = self.backend;
         const n = count * k_used;
+        const indices = self.tapSlice(il, count) orelse self.indices;
         try self.mm(e.router, self.input, hidden, self.router_logits, model.experts, count);
-        try b.route(self.router_logits, model.experts, k_used, count, model.experts, self.indices, self.route_weights);
+        try b.route(self.router_logits, model.experts, k_used, count, model.experts, indices, self.route_weights);
         const gate = try self.expertWeight(e.gate);
         const up = try self.expertWeight(e.up);
         const down = try self.expertWeight(e.down);
         if (count <= matvec_expert_rows) {
-            try b.matvecExpertsGrouped(gate.buffer, gate.tensor, self.indices, n, self.input, hidden, k_used, self.expert_gate, ff);
-            try b.matvecExpertsGrouped(up.buffer, up.tensor, self.indices, n, self.input, hidden, k_used, self.expert_up, ff);
+            try b.matvecExpertsGrouped(gate.buffer, gate.tensor, indices, n, self.input, hidden, k_used, self.expert_gate, ff);
+            try b.matvecExpertsGrouped(up.buffer, up.tensor, indices, n, self.input, hidden, k_used, self.expert_up, ff);
             try b.siluMul(self.expert_gate, self.expert_up, n * ff);
-            try b.matvecExperts(down.buffer, down.tensor, self.indices, n, self.expert_gate, ff, self.expert_out, hidden);
+            try b.matvecExperts(down.buffer, down.tensor, indices, n, self.expert_gate, ff, self.expert_out, hidden);
         } else {
-            try b.expertLists(self.indices, count, k_used, model.experts, self.expert_lists);
+            try b.expertLists(indices, count, k_used, model.experts, self.expert_lists);
             try b.matmulExperts(gate.buffer, gate.tensor, self.expert_lists, count, k_used, self.input, hidden, k_used, self.expert_gate, ff);
             try b.matmulExperts(up.buffer, up.tensor, self.expert_lists, count, k_used, self.input, hidden, k_used, self.expert_up, ff);
             try b.siluMul(self.expert_gate, self.expert_up, n * ff);
             try b.matmulExperts(down.buffer, down.tensor, self.expert_lists, count, k_used, self.expert_gate, ff, 1, self.expert_out, hidden);
         }
-        try b.combineExperts(self.expert_out, self.route_weights, self.indices, null, self.output, .{ .columns = hidden, .slots = k_used, .rows = count, .experts = model.experts, .in_stride = hidden, .out_stride = hidden });
+        try b.combineExperts(self.expert_out, self.route_weights, indices, null, self.output, .{ .columns = hidden, .slots = k_used, .rows = count, .experts = model.experts, .in_stride = hidden, .out_stride = hidden });
         try self.mm(e.shared_gate, self.input, hidden, self.shared_gate, ff, count);
         try self.mm(e.shared_up, self.input, hidden, self.shared_up, ff, count);
         try b.siluMul(self.shared_gate, self.shared_up, count * ff);

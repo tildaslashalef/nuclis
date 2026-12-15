@@ -208,6 +208,14 @@ length of a 4- and an 8-row batch meets sequential F32 steps within the
 family's bounds, 5.1e-5 on the generic tiles (`make gate
 NAME=inkling2-generation-metal`).
 
+Qwen4's Metal plan tapes its 30 DeltaNet layers as Qwen3.8's does, in 8
+rows of 8,192 convolution inputs and 6,176 update floats a layer, and after
+them the engram's 8 rows of 8,192 convolution inputs; the batch convolves
+over a copy of the engram's history, and the plan keeps the prior token ids
+after each row. `replayRows` shifts the kept rows into both kinds of
+history, replays the matrices, and stores the ids of the last kept row. The
+tape is 14,055,424 bytes, only with the drafter.
+
 The tape replaced per-row recurrent checkpoints ([record, 2026-10-01](../benchmarks/record/session.md#the-row-checkpoints-the-tape-replaced-2026-10-01)).
 
 ## The agent's token cache

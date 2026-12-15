@@ -186,3 +186,112 @@ this section; the pinned 35B-A3B set and its `mmproj-BF16.gguf`.
   for Apple Silicon, written in Zig and Metal. The tagline reads "Right
   first. Then fast." with the website engine.nuclis.dev displayed at the
   bottom right." Every word it quotes is on the card.
+
+## What a verify batch costs (2026-12-15)
+
+M4 Pro, 48 GB, AC power; nuclis at `e9a4ac7` with the
+verify-batch bench, `ReleaseSafe`, Metal, F16
+cache, context 8,192, greedy; the arrays of
+`tests/fixtures/run-2026-12-15-qwen4`. `nuclis bench --verify-rows R`, 32
+batches a run, three runs after one warm-up, no drafter: the batch's
+forward and an argmax a row, every row kept. The plain column is 64 tokens
+of decode.
+
+| Depth | Plain step | R = 1 | 2 | 3 | 4 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 512, ms | 21.41 | 21.34 | 35.24 | 38.16 | 41.12 |
+| 512, decode steps | 1 | 1.00 | 1.65 | 1.78 | 1.92 |
+| 4,096, ms | 22.35 | 22.35 | 36.15 | 39.29 | 42.72 |
+| 4,096, decode steps | 1 | 1.00 | 1.62 | 1.76 | 1.91 |
+
+Three rows cost under the 2.5 steps the unit set as its stop line, so the
+drafter is built. The batch keeps no replay tape, so these are lower bounds.
+The second row costs 14 ms and each one after it about 3: where the jump
+comes from was not measured.
+
+**Routing** (`--expert-counts`, the same runs): R consecutive prompt rows
+touch 13.6, 18.3 and 22.5 distinct experts of 256 at R = 2, 3 and 4 (512
+tokens), and 14.0, 19.2 and 23.7 (4,096). A decode step shares 3.3 and 3.5
+of its 8 experts with the step before it.
+
+## The prediction block (2026-12-15)
+
+Block 40 as a draft source, on the CPU reference and Metal. M4 Pro, 48 GB;
+acceptance and log loss on the CPU, ReleaseFast, F32 cache.
+
+**`nextn.hnorm` is one RMS a stream.** The bring-up read it as one RMS over
+all 8,192 values and pinned a fixture made the same way, so the fixture could
+not refute it. The pinned `transformers` builds it grouped (`MtpLayerHC`), and
+the weights agree: the log loss of the next token but one, over the same
+positions of text, falls when grouped. The `mtp-head` fixture was made again;
+only `hnorm_out` and `block_input` changed.
+
+| Text | Positions | One RMS | One a stream | Difference (standard error) |
+| --- | --- | --- | --- | --- |
+| WikiText-2 | 209 | 2.5436 | 2.4728 | −0.0709 (0.0279) |
+| Zig source | 479 | 1.0558 | 1.0218 | −0.0340 (0.0115) |
+
+**What a second draft pairs with.** The same texts, teacher-forced, the block
+run a second time on each input; `h` is the target's residual, `b` the block's
+after the first draft:
+
+| Input | Right (208 + 478) | Log loss, WikiText-2 | Log loss, Zig |
+| --- | --- | --- | --- |
+| `b` | 53 + 218 | 4.4958 | 3.0145 |
+| `h` | 69 + 253 | 4.3446 | 2.3076 |
+| `h` and `b`, each at unit RMS, summed | 70 + 278 | 4.0537 | 2.0275 |
+| the same a stream | 69 + 273 | 4.0767 | 2.0740 |
+| `h + b` (chosen) | 71 + 265 | 4.1087 | 2.0697 |
+
+`h + b` against `b`: −0.387 (standard error 0.164) and −0.945 (0.097). The
+scaled sums are within 0.06 of it; it needs no norm of its own. No reference
+defines a second draft for this file, so this is a choice, not a fact about
+the model; a third draft extends the same sum, which was not compared.
+
+**Acceptance** (`generation-check --draft-stats`, greedy; 32 generated tokens a
+prompt, each draft against the token the target chose at that position):
+
+| Draft | `Write a Zig function that reverses a string.` | `def fibonacci(n):` |
+| --- | --- | --- |
+| 1st | 29/31 (93.5 %) | 31/31 (100 %) |
+| 2nd | 16/30 (53.3 %) | 27/30 (90.0 %) |
+| 3rd | 6/29 (20.7 %) | 15/29 (51.7 %) |
+| 4th | 0/28 (0.0 %) | 4/28 (14.3 %) |
+
+By the draft's top probability, both prompts together: 59 of 73 at 0.9 or
+more, 30 of 45 from 0.7, 22 of 40 from 0.5, and 17 of 78 below.
+
+**Tiny model** (`make test-tiny`, generic tiles, 22 tokens, past the selection
+budget). Six rounds of propose, a verify batch with wrong tokens after the
+accepted rows, recovery, and commit leave the next step's logits and the
+block's within 4.83e-6 (2.83e-6 relative RMS) of the CPU fed the same tokens
+one at a time, with the same proposals. On the CPU the two agree bit for bit.
+
+**The pinned rows** (`qwen4-draft-trace-metal`, specialized tiles, F32 cache):
+9.57e-3 max abs, 3.62e-4 relative RMS, the same two greedy tokens.
+
+**A 4-row batch against steps at depth** (`qwen4-verify-depth-*`, F16 cache),
+worst row:
+
+| Depth | Specialized tiles | Generic F32 tiles |
+| --- | --- | --- |
+| 511 | 2.22e-2 / 1.42e-3 | 7.78e-4 / 4.60e-5 |
+| 4,095 | 1.89e-2 / 1.51e-3 | 9.79e-4 / 6.77e-5 |
+| 16,383 | 4.13e-2 / 2.31e-3 | 8.70e-4 / 4.90e-5 |
+| 32,638 | 1.91e-2 / 1.23e-3 | 8.51e-4 / 6.89e-5 |
+| 65,406 | 6.70 / 5.37e-1 | 6.82e-4 / 5.30e-5 |
+
+The last specialized row is a router near-tie, not the depth. The batch's
+second row takes one other expert at layer 7, with every block and expert
+before it the same as the generic batch's; the rows after it differ in
+experts from layer 16 on, and two of the four choose another token. Of three
+other continuations from the same prefix, two stay within 3.3e-3 relative RMS
+of the steps on every row, and one swaps an expert at layer 31 (8.3e-2), by
+the same amount whichever of three unrelated components alone runs
+specialized. A generic batch can swap one too: on one of those continuations
+its fourth row is 1.8e-2 from the step's. The gate therefore holds the specialized rows before
+the first swap, at least one, and the generic batch on every row.
+
+**Vision on Metal** (`qwen4-vision-metal`): projector rows within 1.73e-6
+(2.84e-6 relative RMS) of the CPU's, the same eight greedy tokens, and seven
+steps after the image within 7.43e-3 of one prefill.

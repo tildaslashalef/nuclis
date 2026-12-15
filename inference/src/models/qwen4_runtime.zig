@@ -21,14 +21,21 @@ const quant_encode = @import("../quant/encode.zig");
 const quant_decode = @import("../quant/decode.zig");
 const Tensor = @import("../formats/gguf.zig").Tensor;
 
+const draft_source = @import("../runtime/draft.zig");
+
 pub const Observer = @import("../runtime/observer.zig").Observer;
 
 /// The session layout's index of the engram's state, after the 40 layers.
 pub const engram_slot = model.layers;
 /// The session layout's index of attention layer `il`'s index keys, after
-/// the engram's state.
+/// the engram's state; the prediction block's follow the text layers'.
 pub fn indexSlot(il: usize) usize {
     return engram_slot + 1 + il / 4;
+}
+/// The session layout's index of attention layer `il`'s keys and values:
+/// the layer's own, or for the prediction block the last.
+pub fn cacheSlot(il: usize) usize {
+    return if (il == model.mtp_block) indexSlot(model.mtp_block) + 1 else il;
 }
 /// Rows a sparse attention reads at most: the budget's blocks and a
 /// partial trailing block.
@@ -54,12 +61,22 @@ comptime {
 pub fn layouts() [model.layers + 1 + attention_layers]session.Layout {
     var out: [model.layers + 1 + attention_layers]session.Layout = undefined;
     for (out[0..model.layers], 0..) |*layout, il| layout.* = if (model.isAttention(il))
-        .{ .attention = .{ .key_row = model.kv_width, .value_row = model.kv_width } }
+        kv_layout
     else
         .{ .recurrent = .{ .history = (model.ssm_conv - 1) * model.qkv_width, .matrix = model.ssm_value_heads * model.ssm_state * model.ssm_state } };
     out[engram_slot] = .{ .recurrent = .{ .history = engram_history, .matrix = 2 } };
-    for (out[engram_slot + 1 ..]) |*layout| layout.* = .{ .attention = .{ .key_row = model.indexer_head_size, .value_row = block_key_share } };
+    for (out[engram_slot + 1 ..]) |*layout| layout.* = index_layout;
     return out;
+}
+const kv_layout: session.Layout = .{ .attention = .{ .key_row = model.kv_width, .value_row = model.kv_width } };
+const index_layout: session.Layout = .{ .attention = .{ .key_row = model.indexer_head_size, .value_row = block_key_share } };
+
+/// `layouts` with the prediction block's index keys and KV cache after them.
+pub fn draftLayouts() [model.layers + 1 + attention_layers + 2]session.Layout {
+    return layouts() ++ [2]session.Layout{ index_layout, kv_layout };
+}
+comptime {
+    std.debug.assert(indexSlot(model.mtp_block) == model.layers + 1 + attention_layers);
 }
 
 /// The engram's prior ids as stored: `id + 1`, 0 for none, so a zeroed
@@ -88,6 +105,20 @@ pub fn ropeAt(head: []f32, triple: [3]usize) !void {
 }
 
 /// Small F32 weights decoded once at init.
+/// The prediction block's weights beside its layer's, and its rows.
+const Draft = struct {
+    enorm: []f32,
+    hnorm: []f32,
+    head_norm: []f32,
+    /// One stream's `eh_proj` input: the normed embedding, then the
+    /// stream's normed trunk residual.
+    pair: []f32,
+    /// What the next draft of a chain pairs with: the trunk residual plus
+    /// every block residual since it.
+    chain: []f32,
+    logits: []f32,
+};
+
 const LayerConstants = struct {
     attention_hc_norm: []f32,
     ffn_hc_norm: []f32,
@@ -151,13 +182,19 @@ pub const Runtime = struct {
     gathered_keys: []f32,
     gathered_values: []f32,
     delta_scratch: []f64,
+    draft: ?Draft,
+    /// The block's hidden after its head's read, and the trunk residual of
+    /// the last committed token, the first proposal's input; empty without
+    /// a draft.
+    draft_h: []f32,
+    draft_pending_h: []f32,
 
-    /// `checkpoint` sizes the session's rewind region; a draft is refused
-    /// (the MTP block's forward is not part of this runtime).
+    /// `checkpoint` sizes the session's rewind region; `draft` adds the
+    /// prediction block with its own caches.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, checkpoint: bool, draft: bool) !Runtime {
-        if (draft) return error.NoDraftBlock;
-        const all = layouts();
-        var state = try session.Session.init(gpa, &all, capacity, checkpoint);
+        if (draft and binding.draft == null) return error.NoDraftBlock;
+        const all = draftLayouts();
+        var state = try session.Session.init(gpa, all[0..if (draft) all.len else indexSlot(model.mtp_block)], capacity, checkpoint);
         errdefer state.deinit();
         var storage: std.heap.ArenaAllocator = .init(gpa);
         errdefer storage.deinit();
@@ -206,22 +243,43 @@ pub const Runtime = struct {
         };
         // `[channel][tap]` in either stored encoding: a row per channel.
         for (0..model.residual) |ch| try view.row(binding.engram.conv, ch, r.engram.conv[ch * cpu.engram.conv_taps ..][0..cpu.engram.conv_taps]);
-        r.constants = try a.alloc(LayerConstants, model.layers);
-        for (binding.layersOf(), r.constants) |layer, *c| c.* = .{
-            .attention_hc_norm = try view.vector(a, layer.attention_hc.norm),
-            .ffn_hc_norm = try view.vector(a, layer.ffn_hc.norm),
-            .router = try view.vector(a, layer.experts.router),
-            .shared_router = try view.vector(a, layer.experts.shared_router),
-            .mixer = switch (layer.mixer) {
-                .delta_net => |d| .{ .delta_net = .{ .conv = try view.vector(a, d.conv), .a = try view.vector(a, d.a), .dt_bias = try view.vector(a, d.dt_bias), .norm = try view.vector(a, d.norm) } },
-                .sparse_attention => |s| .{ .sparse_attention = .{
-                    .query_norm = try view.vector(a, s.query_norm),
-                    .key_norm = try view.vector(a, s.key_norm),
-                    .index_query_norm = try view.vector(a, s.indexer.query_norm),
-                    .index_key_norm = try view.vector(a, s.indexer.key_norm),
-                } },
-            },
-        };
+        r.draft = null;
+        r.draft_h = &.{};
+        r.draft_pending_h = &.{};
+        if (draft) {
+            const block = binding.draft.?;
+            r.draft = .{
+                .enorm = try view.vector(a, block.enorm),
+                .hnorm = try view.vector(a, block.hnorm),
+                .head_norm = try view.vector(a, block.head.norm),
+                .pair = try a.alloc(f32, 2 * model.hidden),
+                .chain = try a.alloc(f32, model.residual),
+                .logits = try a.alloc(f32, model.vocabulary),
+            };
+            r.draft_h = try a.alloc(f32, model.hidden);
+            r.draft_pending_h = try a.alloc(f32, model.residual);
+            @memset(r.draft_pending_h, 0);
+        }
+        // The prediction block's constants sit at `mtp_block`.
+        r.constants = try a.alloc(LayerConstants, if (draft) model.blocks else model.layers);
+        for (r.constants, 0..) |*c, il| {
+            const layer = binding.layerAt(il).*;
+            c.* = .{
+                .attention_hc_norm = try view.vector(a, layer.attention_hc.norm),
+                .ffn_hc_norm = try view.vector(a, layer.ffn_hc.norm),
+                .router = try view.vector(a, layer.experts.router),
+                .shared_router = try view.vector(a, layer.experts.shared_router),
+                .mixer = switch (layer.mixer) {
+                    .delta_net => |d| .{ .delta_net = .{ .conv = try view.vector(a, d.conv), .a = try view.vector(a, d.a), .dt_bias = try view.vector(a, d.dt_bias), .norm = try view.vector(a, d.norm) } },
+                    .sparse_attention => |s| .{ .sparse_attention = .{
+                        .query_norm = try view.vector(a, s.query_norm),
+                        .key_norm = try view.vector(a, s.key_norm),
+                        .index_query_norm = try view.vector(a, s.indexer.query_norm),
+                        .index_key_norm = try view.vector(a, s.indexer.key_norm),
+                    } },
+                },
+            };
+        }
         r.storage = storage;
         r.state = state;
         r.view = view;
@@ -236,6 +294,7 @@ pub const Runtime = struct {
     }
     pub fn reset(self: *Runtime) void {
         self.state.reset();
+        @memset(self.draft_pending_h, 0);
     }
 
     fn matrix(self: *Runtime, tensor: *const Tensor) !cpu.Matrix {
@@ -282,17 +341,9 @@ pub const Runtime = struct {
         if (features) |row| @memcpy(self.input, row) else try self.view.row(self.binding.token_embedding, token, self.input);
         for (0..model.streams) |c| @memcpy(self.streams[c * model.hidden ..][0..model.hidden], self.input);
         const position = self.state.position;
-        for (self.binding.layersOf(), self.constants, 0..) |layer, constants, il| {
+        for (0..model.layers) |il| {
             if (il == model.engram_layer) try self.engramBlock(token);
-            try cpu.hyper.read(self.io, try self.hyperWeights(layer.attention_hc, constants.attention_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
-            switch (layer.mixer) {
-                .delta_net => |d| try self.deltaNet(d, constants.mixer.delta_net, il),
-                .sparse_attention => try self.sparseAttention(il, position),
-            }
-            try cpu.hyper.write(self.streams, self.output, self.alpha);
-            try cpu.hyper.read(self.io, try self.hyperWeights(layer.ffn_hc, constants.ffn_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
-            try self.mixture(layer.experts, constants);
-            try cpu.hyper.write(self.streams, self.output, self.alpha);
+            try self.layerForward(il, position);
             for (self.streams) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
             if (observer) |o| {
                 if (o.check) |check| try check(o.context);
@@ -306,6 +357,22 @@ pub const Runtime = struct {
             for (out) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
         }
         try self.state.commit();
+    }
+
+    /// Layer `il` over the streams at row `position`: the mixer and the
+    /// experts, each between a hyper-connection read and write.
+    fn layerForward(self: *Runtime, il: usize, position: usize) !void {
+        const layer = self.binding.layerAt(il);
+        const constants = self.constants[il];
+        try cpu.hyper.read(self.io, try self.hyperWeights(layer.attention_hc, constants.attention_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
+        switch (layer.mixer) {
+            .delta_net => |d| try self.deltaNet(d, constants.mixer.delta_net, il),
+            .sparse_attention => try self.sparseAttention(il, position),
+        }
+        try cpu.hyper.write(self.streams, self.output, self.alpha);
+        try cpu.hyper.read(self.io, try self.hyperWeights(layer.ffn_hc, constants.ffn_hc_norm), self.streams, model.rms_epsilon, self.input, self.alpha, self.hyper_scratch);
+        try self.mixture(layer.experts, constants);
+        try cpu.hyper.write(self.streams, self.output, self.alpha);
     }
 
     /// Block 1's engram over the streams: hash `token` with the segment's
@@ -377,7 +444,7 @@ pub const Runtime = struct {
     /// row while the complete blocks fit the budget, else over the selected
     /// blocks and the trailing partial one.
     pub fn sparseAttention(self: *Runtime, il: usize, position: usize) !void {
-        const s = self.binding.layersOf()[il].mixer.sparse_attention;
+        const s = self.binding.layerAt(il).mixer.sparse_attention;
         const c = self.constants[il].mixer.sparse_attention;
         const hs = model.head_size;
         try self.mm(s.query_gate, self.input, self.qg);
@@ -393,7 +460,7 @@ pub const Runtime = struct {
             try norm(k, k, c.key_norm);
             try self.ropeHead(k, position);
         }
-        const cache = self.state.layers[il].attention;
+        const cache = self.state.layers[cacheSlot(il)].attention;
         try roundRow(self.cache_rounding, self.k);
         try roundRow(self.cache_rounding, self.v);
         @memcpy(cache.keys.floats(position, 1), self.k);
@@ -454,7 +521,7 @@ pub const Runtime = struct {
     /// into `self.index_query`.
     pub fn indexQuery(self: *Runtime, il: usize, triple: [3]usize) !void {
         const width = model.indexer_head_size;
-        const s = self.binding.layersOf()[il].mixer.sparse_attention;
+        const s = self.binding.layerAt(il).mixer.sparse_attention;
         const c = self.constants[il].mixer.sparse_attention;
         try self.mm(s.indexer.query, self.input, self.index_query);
         for (0..model.indexer_heads) |h| {
@@ -521,6 +588,158 @@ pub const Runtime = struct {
         const shared_scale: f64 = cpu.sigmoid(@floatCast(dot));
         for (self.output, self.accumulator) |*y, acc| y.* = @floatCast(acc + shared_scale * y.*);
     }
+
+    // --- the prediction block ------------------------------------------
+
+    /// One row of the block at `position`: `token` paired with `h_prev`,
+    /// the four-stream residual of the row before it, through the block's
+    /// layer over its own caches. `h_prev` plus the block's residual is
+    /// left for a chained draft in `chainRow` (`h_prev` may be that slice),
+    /// the block's head read in `self.draft_h`, and the shared output
+    /// head's scores in `logits`.
+    pub fn draftForward(self: *Runtime, h_prev: []const f32, token: u32, position: usize, logits: ?[]f32) !void {
+        const d = self.draft orelse return error.NoDraftBlock;
+        const block = self.binding.draft.?;
+        const w = model.hidden;
+        if (token >= model.vocabulary) return error.InvalidTokenId;
+        if (h_prev.len != model.residual or position >= self.state.capacity) return error.InvalidShape;
+        if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
+        try self.view.row(self.binding.token_embedding, token, self.input);
+        try norm(self.input, d.pair[0..w], d.enorm);
+        for (0..model.streams) |c| {
+            // Grouped as the layers' norms are: one RMS a stream.
+            try norm(h_prev[c * w ..][0..w], d.pair[w..], d.hnorm[c * w ..][0..w]);
+            try self.mm(block.eh_proj, d.pair, self.streams[c * w ..][0..w]);
+        }
+        try self.layerForward(model.mtp_block, position);
+        for (self.streams) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        for (d.chain, h_prev, self.streams) |*next, trunk, x| next.* = trunk + x;
+        try cpu.hyper.read(self.io, try self.hyperWeights(block.head, d.head_norm), self.streams, model.rms_epsilon, self.draft_h, null, self.hyper_scratch);
+        if (logits) |out| {
+            try self.mm(self.binding.output, self.draft_h, out);
+            for (out) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+        }
+    }
+
+    /// The row `commit` reads for the last consumed token.
+    pub fn commitRow(self: *Runtime) []const f32 {
+        return self.streams;
+    }
+
+    /// The row a chained draft pairs with after `draftForward`.
+    pub fn chainRow(self: *Runtime) []const f32 {
+        return self.draft.?.chain;
+    }
+
+    /// Advances the block over tokens the model committed, whose four-stream
+    /// residuals are `h_rows` (`tokens.len × residual`). The block's cache
+    /// row is the token's position, so the accepted prefix ends at
+    /// `state.position`; the caller has already recovered the session.
+    pub fn commit(self: *Runtime, tokens: []const u32, h_rows: []const f32) !void {
+        const n = model.residual;
+        if (self.draft == null) return error.NoDraftBlock;
+        if (h_rows.len != tokens.len * n or self.state.position < tokens.len) return error.InvalidShape;
+        if (tokens.len == 0) return;
+        const start = self.state.position - tokens.len;
+        for (tokens, 0..) |token, i| try self.draftForward(if (i == 0) self.draft_pending_h else h_rows[(i - 1) * n ..][0..n], token, start + i, null);
+        @memcpy(self.draft_pending_h, h_rows[h_rows.len - n ..]);
+    }
+
+    /// Greedy candidates from the state after the last committed token, each
+    /// after the first paired with `chainRow`. `out.len` bounds the count; `stop` ends the chain on the
+    /// top candidate's softmax probability.
+    pub fn propose(self: *Runtime, token: u32, out: []u32, stop: draft_source.Stop) !usize {
+        const d = self.draft orelse return error.NoDraftBlock;
+        if (!stop.valid()) return error.InvalidShape;
+        var h_prev: []const f32 = self.draft_pending_h;
+        var next = token;
+        var chain: f64 = 1;
+        for (out, 0..) |*choice, i| {
+            try self.draftForward(h_prev, next, self.state.position + i, d.logits);
+            next = argmax(d.logits);
+            choice.* = next;
+            if (stop.active()) {
+                var total: f64 = 0;
+                for (d.logits) |x| total += @exp(@as(f64, x) - d.logits[next]);
+                if (stop.cut(&chain, i, 1.0 / total)) |count| return count;
+            }
+            h_prev = d.chain;
+        }
+        return out.len;
+    }
+
+    /// Consumes `tokens` one step each, the last one's scores into
+    /// `logits`; `h_rows`, when given, receives each row's four-stream
+    /// residual, which `commit` reads.
+    pub fn prefill(self: *Runtime, tokens: []const u32, logits: ?[]f32, h_rows: ?[]f32, observer: ?Observer) !void {
+        const n = model.residual;
+        if (tokens.len == 0) return error.InvalidShape;
+        if (h_rows) |h| if (h.len != tokens.len * n) return error.InvalidShape;
+        for (tokens, 0..) |token, i| {
+            try self.step(token, if (i + 1 == tokens.len) logits else null, observer);
+            if (h_rows) |h| @memcpy(h[i * n ..][0..n], self.streams);
+        }
+    }
+
+    /// Reference verify: one step per token, every row's scores in `rows`
+    /// and, when asked, its residual in `h_rows`.
+    pub fn verify(self: *Runtime, tokens: []const u32, rows: []f32, h_rows: ?[]f32, observer: ?Observer) !void {
+        const n = model.residual;
+        if (rows.len != tokens.len * model.vocabulary) return error.InvalidShape;
+        if (h_rows) |h| if (h.len != tokens.len * n) return error.InvalidShape;
+        for (tokens, 0..) |token, i| {
+            try self.step(token, rows[i * model.vocabulary ..][0..model.vocabulary], observer);
+            if (h_rows) |h| @memcpy(h[i * n ..][0..n], self.streams);
+        }
+    }
+
+    /// `verify`'s greedy sibling: each row's argmax.
+    pub fn verifyGreedy(self: *Runtime, tokens: []const u32, out: []u32, h_rows: ?[]f32, observer: ?Observer) !void {
+        const d = self.draft orelse return error.NoDraftBlock;
+        const n = model.residual;
+        if (out.len != tokens.len) return error.InvalidShape;
+        if (h_rows) |h| if (h.len != tokens.len * n) return error.InvalidShape;
+        for (tokens, out, 0..) |token, *choice, i| {
+            try self.step(token, d.logits, observer);
+            choice.* = argmax(d.logits);
+            if (h_rows) |h| @memcpy(h[i * n ..][0..n], self.streams);
+        }
+    }
+
+    fn argmax(values: []const f32) u32 {
+        var best: usize = 0;
+        for (values, 0..) |v, i| if (v > values[best]) {
+            best = i;
+        };
+        return @intCast(best);
+    }
+
+    /// The contract value the engine holds, or null without a draft.
+    pub fn drafter(self: *Runtime) ?draft_source.Drafter {
+        if (self.draft == null) return null;
+        return .{ .host = self, .hidden = model.residual, .max_proposals = model.max_draft_proposals, .propose_fn = proposeFn, .commit_fn = commitFn, .reset_fn = resetDraft, .carried_fn = carriedDraft, .bytes_fn = draftBytes };
+    }
+    fn proposeFn(host: *anyopaque, token: u32, out: []u32, stop: draft_source.Stop) anyerror!usize {
+        const self: *Runtime = @ptrCast(@alignCast(host));
+        return self.propose(token, out, stop);
+    }
+    fn commitFn(host: *anyopaque, tokens: []const u32, h_rows: []const f32) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(host));
+        return self.commit(tokens, h_rows);
+    }
+    fn resetDraft(host: *anyopaque) void {
+        const self: *Runtime = @ptrCast(@alignCast(host));
+        @memset(self.draft_pending_h, 0);
+    }
+    fn carriedDraft(host: *anyopaque) []f32 {
+        const self: *Runtime = @ptrCast(@alignCast(host));
+        return self.draft_pending_h;
+    }
+    fn draftBytes(host: *anyopaque) usize {
+        const self: *Runtime = @ptrCast(@alignCast(host));
+        const d = self.draft orelse return 0;
+        return (d.enorm.len + d.hnorm.len + d.head_norm.len + d.pair.len + d.chain.len + d.logits.len + self.draft_h.len + self.draft_pending_h.len) * 4;
+    }
 };
 
 test "the engram's prior ids survive the F32 slot, token 0 included" {
@@ -540,6 +759,12 @@ test "the session layout: DeltaNet state, KV every fourth layer, the engram last
     try std.testing.expectEqual(@as(usize, 32 * 128 * 128), all[0].recurrent.matrix);
     try std.testing.expectEqual(@as(usize, 3 * 8192), all[0].recurrent.history);
     try std.testing.expectEqual(@as(usize, 51), all.len);
+    // The prediction block adds its index keys, then its KV cache.
+    const drafted = draftLayouts();
+    try std.testing.expectEqual(@as(usize, 53), drafted.len);
+    try std.testing.expectEqual(@as(usize, 128), drafted[indexSlot(model.mtp_block)].attention.key_row);
+    try std.testing.expectEqual(@as(usize, 512), drafted[cacheSlot(model.mtp_block)].attention.key_row);
+    try std.testing.expectEqual(@as(usize, 39), cacheSlot(39));
     for (0..model.layers) |il| if (model.isAttention(il)) {
         const index = all[indexSlot(il)].attention;
         try std.testing.expect(index.key_row == 128 and index.value_row == 32 and index.window == null);

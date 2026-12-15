@@ -527,7 +527,8 @@ fn bench(p: *Page) !void {
     try more(p, "batches of R rows (a seed and R-1 fixed drafts)");
     try more(p, "from the prompt's depth, split into propose,");
     try more(p, "checkpoint, verify, recover, and commit; needs");
-    try more(p, "--speculative on");
+    try more(p, "--speculative on, except on a model that can");
+    try more(p, "verify without a drafter (the forward alone)");
     try row(p, "--accept <a>", "drafts each verify batch accepts, 0..R-1 (0)");
     try row(p, "--draft-p-min <p>", "the drafter's proposal threshold, 0..1, for the");
     try more(p, "speculative runs (the draft's verdict, else 0.7;");

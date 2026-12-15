@@ -370,7 +370,10 @@ about a minute per context instead of an eleven-minute 32K prefill:
   the prompt's depth, with fixed drafts (the prompt's first tokens) and `a`
   accepted: the calls a speculative batch makes, in its order
   (`inference.engine.forcedBatch`), so the batch cost C(R, depth) is read
-  without acceptance noise. The report splits C into propose, checkpoint,
+  without acceptance noise. A plan that can verify without a drafter
+  (`Model.verifiesAlone`, Qwen4's) runs without `--speculative on`: the
+  batch is then its greedy forward alone, every row kept
+  (`forwardBatch`). The report splits C into propose, checkpoint,
   verify, recover, and commit per batch; `--profile` then times only the
   verify command buffer, and `--capture` records one verify batch's.
 - **The A/B driver.** `make speed-base` builds and saves

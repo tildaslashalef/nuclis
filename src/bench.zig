@@ -689,11 +689,14 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
     var sampling_label: [192]u8 = undefined;
     const o = sampler.options;
     const sampling: []const u8 = if (o.temperature == 0 and !o.penaltiesActive()) "greedy" else try std.fmt.bufPrint(&sampling_label, "sampled: temperature {d}, top-k {d}, top-p {d}, min-p {d}, presence {d}, repetition {d}, seed {d}", .{ o.temperature, o.top_k, o.top_p, o.min_p, o.presence_penalty, o.repetition_penalty, options.seed orelse 0 });
-    const accept = options.accept orelse 0;
     if (options.accept != null and options.verify_rows == null) return error.AcceptNeedsVerifyRows;
+    // Without a drafter a batch is its greedy forward, every row kept.
+    const alone = options.verify_rows != null and !speculate;
+    const accept = options.accept orelse if (alone) options.verify_rows.? - 1 else 0;
     if (options.verify_rows) |rows| {
-        const d = eng.model.drafter() orelse return error.VerifyRowsNeedDrafter;
-        if (rows - 1 > d.max_proposals or accept >= rows) return error.InvalidDraftLength;
+        if (alone and (!eng.model.verifiesAlone() or accept != rows - 1 or o.temperature != 0)) return error.VerifyRowsNeedDrafter;
+        const most = if (eng.model.drafter()) |d| d.max_proposals else inference.engine.max_draft_length;
+        if (rows == 0 or rows - 1 > most or accept >= rows) return error.InvalidDraftLength;
         // Every run's last batch, and the capture's, still needs its rows' room.
         if (tokens.len - 1 + (limit - 1) * (accept + 1) + rows > capacity) return error.ContextFull;
     }
@@ -938,6 +941,7 @@ fn runVerify(alloc: std.mem.Allocator, eng: *engine.Engine, tokens: []const u32,
     var drafts: [inference.engine.max_draft_length]u32 = undefined;
     for (drafts[0 .. rows - 1], 0..) |*d, j| d.* = tokens[j % tokens.len];
     const temperature = base.sampling_options.temperature;
+    const alone = eng.model.drafter() == null;
     const gpu = eng.model.gpu();
     var completed: usize = 0;
     var cancelled = false;
@@ -953,7 +957,7 @@ fn runVerify(alloc: std.mem.Allocator, eng: *engine.Engine, tokens: []const u32,
                 cancelled = true;
                 break;
             };
-            const cost = try inference.engine.forcedBatch(eng, seed, drafts[0 .. rows - 1], accept, temperature, null);
+            const cost = if (alone) try inference.engine.forwardBatch(eng, seed, drafts[0 .. rows - 1], null) else try inference.engine.forcedBatch(eng, seed, drafts[0 .. rows - 1], accept, temperature, null);
             seed = cost.next;
             for (&sums, [_]std.Io.Duration{ cost.propose, cost.checkpoint, cost.verify, cost.recover, cost.commit, cost.total }) |*sum, d| sum.* += engine.milliseconds(d);
         }
@@ -987,7 +991,8 @@ fn runVerify(alloc: std.mem.Allocator, eng: *engine.Engine, tokens: []const u32,
         eng.model.reset();
         try eng.model.restore(prefix);
         var diagnostic: [1024]u8 = @splat(0);
-        _ = inference.engine.forcedBatch(eng, tokens[tokens.len - 1], drafts[0 .. rows - 1], accept, temperature, .{ .path = path, .diagnostic = &diagnostic }) catch |err| {
+        const taken: inference.engine.Capture = .{ .path = path, .diagnostic = &diagnostic };
+        _ = (if (alone) inference.engine.forwardBatch(eng, tokens[tokens.len - 1], drafts[0 .. rows - 1], taken) else inference.engine.forcedBatch(eng, tokens[tokens.len - 1], drafts[0 .. rows - 1], accept, temperature, taken)) catch |err| {
             std.log.err("{s}", .{std.mem.sliceTo(&diagnostic, 0)});
             return err;
         };

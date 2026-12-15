@@ -3,8 +3,8 @@
   "block": 40,
   "dtype": "f32",
   "data_file": "mtp-head.f32",
-  "data_sha256": "639132fd92059a3ef2b8c10e0833c081ab58952cf8bacd9ea3de3f0d9db94d35",
-  "hnorm_grouped": false,
+  "data_sha256": "beb6c489ab90750a05cac581eabef6eddf1dd54cfa9dad84f2b373e56db99ce5",
+  "hnorm_grouped": true,
   "hc_head_norm_grouped": true,
   "eh_proj_packing": "[fc_embedding(0:2048) | fc_hidden(2048:4096)]",
   "stream_scales": [
@@ -13,7 +13,7 @@
     2.0,
     4.0
   ],
-  "split_vs_fused_max_abs_diff": 3.933906555175781e-06,
+  "split_vs_fused_max_abs_diff": 3.635883331298828e-06,
   "seeds": {
     "embed_in": 89435266744328,
     "trunk_hidden_in": 89435266744329,
@@ -58,7 +58,7 @@
         8192
       ],
       "elements": 32768,
-      "sha256": "9e5d957bb0fde65fe2c9a58ad8a4b8ede70a36762faa67f68305ef27734ce237"
+      "sha256": "c16c20686043cd18fe40275bcab9e29e5d4e99b99faaca0a8767975575efe6f8"
     },
     "block_input": {
       "offset_bytes": 327680,
@@ -68,7 +68,7 @@
         8192
       ],
       "elements": 32768,
-      "sha256": "90a20b72a2aeac6c8d4e219438da524b9791fd16e826e92cc337f417ecbb8fdc"
+      "sha256": "5903160d182945338edf75d40082750c49d069d15f884e8ef8f3ae26bebf803c"
     },
     "post_block_hidden_in": {
       "offset_bytes": 458752,

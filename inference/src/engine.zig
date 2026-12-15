@@ -250,6 +250,13 @@ pub fn Executor(comptime Family: type) type {
                 .metal => @hasDecl(Family.Plan, "verify"),
             };
         }
+        /// Whether `verifyGreedy` runs with no drafter loaded.
+        pub fn verifiesAlone(self: *const Self) bool {
+            return switch (self.*) {
+                .cpu => false,
+                .metal => @hasDecl(Family.Plan, "verifies_alone"),
+            };
+        }
         /// `verify`'s greedy sibling: per-row argmax only, no logit readback
         /// where the family implements it.
         pub fn verifyGreedy(self: *Self, tokens: []const u32, out: []u32, h_rows: ?[]f32, observer: ?Observer) !void {
@@ -459,6 +466,12 @@ pub const Model = struct {
     pub fn supportsVerifyTopK(self: *const Model) bool {
         return switch (self.exec) {
             inline else => |*e| e.supportsVerifyTopK(),
+        };
+    }
+    /// Whether `verifyGreedy` runs with no drafter loaded (`forwardBatch`).
+    pub fn verifiesAlone(self: *const Model) bool {
+        return switch (self.exec) {
+            inline else => |*e| e.verifiesAlone(),
         };
     }
     pub fn verifyGreedy(self: *Model, tokens: []const u32, out: []u32, h_rows: ?[]f32, observer: ?Observer) !void {
@@ -2209,6 +2222,28 @@ pub fn forcedBatch(eng: *Engine, seed: u32, drafts: []const u32, accepted: usize
     try eng.model.commitDraft(batch[0 .. 1 + accepted], hidden[0 .. (1 + accepted) * drafter.hidden]);
     cost.commit = lap(io, &mark);
     cost.total = start.durationTo(mark);
+    return cost;
+}
+
+/// `forcedBatch` without a drafter (`Model.verifiesAlone`): the batch's
+/// greedy forward alone, every row kept, so a family's batch can be priced
+/// before it has a draft source. `cost.verify` is the whole cost; what a
+/// partial acceptance would add is not in it.
+pub fn forwardBatch(eng: *Engine, seed: u32, drafts: []const u32, capture: ?Capture) !BatchCost {
+    if (!eng.model.verifiesAlone()) return error.NoDrafter;
+    if (drafts.len > max_draft_length) return error.InvalidDraftLength;
+    var tokens: [max_draft_length + 1]u32 = undefined;
+    var choices: [max_draft_length + 1]u32 = undefined;
+    const count = drafts.len + 1;
+    tokens[0] = seed;
+    @memcpy(tokens[1..count], drafts);
+    if (capture) |c| try (eng.model.gpu() orelse return error.CaptureRequiresMetal).captureNext(c.path, c.diagnostic);
+    var cost: BatchCost = .{};
+    const start = std.Io.Clock.awake.now(eng.io);
+    try eng.model.verifyGreedy(tokens[0..count], choices[0..count], null, null);
+    cost.verify = start.durationTo(std.Io.Clock.awake.now(eng.io));
+    cost.total = cost.verify;
+    cost.next = choices[count - 1];
     return cost;
 }
 

@@ -374,6 +374,7 @@
    "inference/src/profiles/qwen4.zig",
    "inference/src/profiles/fixtures/qwen4-*.json",
    "inference/src/models/fixtures/qwen4*.json",
+   "inference/src/models/fixtures/qwen4-mtp/**",
    "inference/src/vision/fixtures/qwen4*/**",
    "inference/src/vision/fixtures/qwen4-mmproj.json",
    "inference/src/vision/qwen3vl*.zig",
@@ -3928,6 +3929,220 @@
     "kind": "exit"
    },
    "evidence": "docs/models/qwen4.md#vision"
+  },
+  {
+   "name": "qwen4-draft-trace-metal",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--draft-trace",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "inference/src/models/fixtures/qwen4-mtp",
+    "positions": 2,
+    "draft": true,
+    "embedding": 2048
+   },
+   "bounds": {
+    "max_absolute": 0.02,
+    "max_relative_rms": 0.001
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-draft-trace-cpu",
+   "family": "qwen4",
+   "tier": "verify-cpu",
+   "model": "qwen4",
+   "command": [
+    "{zig-cpu}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--draft-trace",
+    "{trace}"
+   ],
+   "comparator": {
+    "kind": "trace",
+    "reference": "inference/src/models/fixtures/qwen4-mtp",
+    "positions": 2,
+    "draft": true,
+    "embedding": 2048
+   },
+   "bounds": {
+    "max_absolute": 0.002,
+    "max_relative_rms": 0.0001
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-speculative-metal",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--speculative-check"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-speculative-cpu",
+   "family": "qwen4",
+   "tier": "verify-cpu",
+   "model": "qwen4",
+   "command": [
+    "{zig-cpu}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--speculative-check"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-draft-stats",
+   "family": "qwen4",
+   "tier": "verify-release",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--draft-stats"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "prints the per-depth acceptance table; a change to the block's forward or commit must reproduce it within one draft per cell",
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-verify-depth-512",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--verify-depth",
+    "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json",
+    "--prefix-cache",
+    ".zig-cache/speed/prefix"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-verify-depth-4k",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--verify-depth",
+    "tests/fixtures/run-2026-12-15-qwen4/prompt-4096.json",
+    "--prefix-cache",
+    ".zig-cache/speed/prefix"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-verify-depth-16k",
+   "family": "qwen4",
+   "tier": "verify-long",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--verify-depth",
+    "tests/fixtures/run-2026-12-15-qwen4/prompt-16384.json",
+    "--prefix-cache",
+    ".zig-cache/speed/prefix"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-verify-depth-32k",
+   "family": "qwen4",
+   "tier": "verify-long",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--verify-depth",
+    "tests/fixtures/run-2026-12-15-qwen4/prompt-32639.json",
+    "--prefix-cache",
+    ".zig-cache/speed/prefix"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-verify-depth-64k",
+   "family": "qwen4",
+   "tier": "verify-long",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--verify-depth",
+    "tests/fixtures/run-2026-12-15-qwen4/prompt-65407.json",
+    "--prefix-cache",
+    ".zig-cache/speed/prefix",
+    "--capacity",
+    "65536"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
   }
  ]
 }
