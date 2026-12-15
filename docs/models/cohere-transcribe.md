@@ -8,7 +8,7 @@ Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish,
 Portuguese, Spanish, Vietnamese), with language detection, a verbatim or a
 clean transcript, and word times. It is nuclis's second transcription
 model, beside [Nemotron 3.5 ASR](nemotron-asr.md); unlike Nemotron it does
-not stream. The file is transcribe.cpp's GGUF,
+not stream, and it runs on the CPU. The file is transcribe.cpp's GGUF,
 `handy-computer/cohere-transcribe-2.0-nano-gguf`, in Q8_0. The format as
 read from the file and the authors' definition:
 [record, 2026-12-15](../benchmarks/record/cohere-transcribe.md).
@@ -66,7 +66,41 @@ them; `verbatim` by default), and a language code's token
 no tag. The names are read from the directory image when the model opens
 (`cohere.Names`); the parser keeps those string arrays lazy.
 
+## Use
+
+```sh
+nuclis model pull cohere-transcribe-2.0-nano
+nuclis transcribe talk.wav --model cohere-transcribe-2.0-nano --language ar
+nuclis transcribe talk.wav --model cohere-transcribe-2.0-nano --clean --json
+```
+
+`--language` takes one of the 14 codes or `auto` (the default), `--clean`
+asks for the clean style, and a recording of any length is cut into 35 s
+chunks as above. It runs on the CPU; `--backend metal`, `--stream`,
+`--lookahead`, `--phrase`, `--segments` and subtitles are refused by name.
+
 ## Verified
+
+<!-- gen:gates-for:cohere-transcribe -->
+| Gate | Tier | Model | Evidence |
+| --- | --- | --- | --- |
+| `cohere-transcribe-encoder-cpu` | `verify-cpu` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-encoder-q8_0-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-trace-cpu` | `verify-cpu` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-trace-q8_0-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-arabic-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-egyptian-roundtrip-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+<!-- /gen -->
+
+Greedy decoding on the CPU against the authors' `generate` on the same
+three clips, under each clip's language and `<|unklang|>`, from their
+features and from nuclis's own: every step's token is theirs, and the
+logits agree to 7.9e-7 of the largest on the BF16 file and 4.1e-3 on Q8_0
+(`cohere-transcribe-trace-cpu`, `cohere-transcribe-trace-q8_0-cpu`).
+Three recordings of 40–78 s are cut where the authors' processor cuts them,
+and on the BF16 file their texts are the authors' to the character
+([record](../benchmarks/record/cohere-transcribe.md#decoder-and-transcription-2026-12-15)).
 
 The front end and the encoder on the CPU, against a trace of the authors'
 code on three clips (en, de, ja): the BF16 file agrees with it to 4.1e-6
@@ -74,7 +108,31 @@ of the largest value at every stage, the Q8_0 file to 1.6e-2, its
 requantization (gates `cohere-transcribe-encoder-cpu` and
 `cohere-transcribe-encoder-q8_0-cpu`;
 [record](../benchmarks/record/cohere-transcribe.md#front-end-and-encoder-against-the-trace-2026-12-15)).
-The front end takes 3.5 µs a frame on the M4 Pro.
+## Current numbers
+
+Word error rate of `nuclis transcribe` on the Q8_0 file, CPU, verbatim,
+each clip under its language (2026-12-15, M4 Pro 48 GB; the speech corpus
+without its Russian, which the model does not speak):
+
+| Language | Clips | Words | WER | Nemotron ASR |
+| --- | ---: | ---: | ---: | ---: |
+| English (LibriSpeech test-clean) | 40 | 828 | 1.93 % | 3.86 % |
+| German (FLEURS) | 5 | 96 | 6.25 % | 14.58 % |
+| French (FLEURS) | 5 | 97 | 10.31 % | 15.46 % |
+| Spanish, Latin American (FLEURS) | 5 | 95 | 3.16 % | 5.26 % |
+| Arabic, Egyptian speakers (FLEURS `ar_eg`) | 10 | 162 | 6.79 % | 10.49 % |
+| all | 65 | 1,278 | 3.60 % | |
+
+Under `auto` the first four give 3.05 % against 3.14 %, and Arabic the
+same 6.79 %. **Egyptian Arabic dialect**: the eight sentences of
+`tests/fixtures/omnivoice-roundtrip.json` (six Egyptian, two mixed with
+English) spoken by VoiceTut-TTS give 8.16 % WER and 9.69 % CER, three of the
+four errors English words written in Arabic letters ("ميتينج" for
+*meeting*); Nemotron ASR gives 34.69 % and 14.98 % on the same audio
+(`cohere-transcribe-egyptian-roundtrip-metal`). Speed: 3.1 µs a frame of
+front end, the encoder 0.48 s for 5 s of audio and 0.80 s for 10 s, the
+decoder 12.6–13.9 ms a token; a clip takes 0.12–0.15 of its length,
+model load excluded.
 
 The binding, on the Q8_0 file's inventory
 (`inference/src/audio/fixtures/cohere-transcribe-q8_0.json`): a bind, one
@@ -85,10 +143,14 @@ transcription model and reports the binding's verdict.
 
 ## Known limits
 
-- **nuclis does not transcribe with it yet**: the encoder runs on the CPU
-  in the check tool; nothing runs the decoder.
+- **The CPU only.** Metal, word times (the two timestamp heads are bound
+  and not run), streaming, and the server's transcription routes, which
+  refuse it by name.
+- **Q8_0 is not the authors' text word for word**: on long recordings two
+  of six first chunks differ from the BF16 file's ("Cochamotal" for
+  "Cochamu-Tal", a missing 。), the requantization's.
+- **English words in Arabic speech come out in Arabic letters**, which a
+  word error rate counts as errors.
 - **No dither.** The authors' extractor adds Gaussian noise of 10⁻⁵ seeded
   by torch's generator; the GGUF sets `stt.frontend.dither` to 0, the
   binding refuses another value, and nuclis adds none.
-- **`model pull --register` refuses it**: `transcribe.model` opens
-  Nemotron's checkpoints only.

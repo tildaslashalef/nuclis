@@ -4,7 +4,9 @@
 //! hf_json.zig is the encoder and refuses normalizers such as `Precompiled`).
 //! Decoding follows the library's `Metaspace` decoder: special added tokens
 //! are skipped, U+2581 becomes a space, and the first piece loses one
-//! leading space unless the scheme is `never`. docs/engine/tokenizer.md.
+//! leading space unless the scheme is `never`. `fromList` builds the same
+//! table from a GGUF vocabulary, whose `<0xNN>` pieces `decode` joins into
+//! bytes as the library's `ByteFallback` does. docs/engine/tokenizer.md.
 const std = @import("std");
 
 pub const Limits = struct {
@@ -32,6 +34,9 @@ pub const Table = struct {
     replacement: []const u8,
     /// The first decoded piece loses one leading replacement.
     strip_first: bool,
+    /// By id: the byte a byte-fallback piece (`<0xNN>`) stands for; empty
+    /// when the table has none.
+    bytes: []const ?u8 = &.{},
 
     pub fn deinit(self: *Table) void {
         self.arena.deinit();
@@ -50,14 +55,62 @@ pub const Table = struct {
         return id < self.special.len and self.special[id];
     }
 
-    /// Writes the text of `ids`: special and unknown ids skipped.
+    /// The byte a byte-fallback piece stands for, if `id` is one.
+    pub fn byteOf(self: *const Table, id: u32) ?u8 {
+        return if (id < self.bytes.len) self.bytes[id] else null;
+    }
+
+    /// Writes the text of `ids`: special and unknown ids skipped. A run of
+    /// byte pieces (specials between them skipped) is written as its bytes
+    /// when they are UTF-8, else as one U+FFFD a byte.
     pub fn decode(self: *const Table, ids: []const u32, out: *std.Io.Writer) std.Io.Writer.Error!void {
         var started = false;
-        for (ids) |id| try self.decodeNext(id, &started, out);
+        var i: usize = 0;
+        while (i < ids.len) {
+            if (self.byteOf(ids[i]) == null) {
+                try self.decodeNext(ids[i], &started, out);
+                i += 1;
+                continue;
+            }
+            var end = i;
+            while (end < ids.len and (self.byteOf(ids[end]) != null or self.isSpecial(ids[end]) or self.piece(ids[end]) == null)) end += 1;
+            try self.writeBytes(ids[i..end], out);
+            started = true;
+            i = end;
+        }
+    }
+
+    fn writeBytes(self: *const Table, run: []const u32, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        var valid = true;
+        var sequence: [4]u8 = undefined;
+        var have: usize = 0;
+        var need: usize = 0;
+        for (run) |id| {
+            const b = self.byteOf(id) orelse continue;
+            if (!valid) break;
+            if (have == 0) need = std.unicode.utf8ByteSequenceLength(b) catch {
+                valid = false;
+                break;
+            };
+            sequence[have] = b;
+            have += 1;
+            if (have == need) {
+                _ = std.unicode.utf8Decode(sequence[0..need]) catch {
+                    valid = false;
+                };
+                have = 0;
+            }
+        }
+        if (have != 0) valid = false;
+        for (run) |id| {
+            const b = self.byteOf(id) orelse continue;
+            if (valid) try out.writeByte(b) else try out.writeAll("\u{FFFD}");
+        }
     }
 
     /// One id of a decoding in progress; `started` (false at the start)
-    /// records whether a piece has been written yet.
+    /// records whether a piece has been written yet. Byte pieces are written
+    /// as their text: `decode` joins them.
     pub fn decodeNext(self: *const Table, id: u32, started: *bool, out: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.isSpecial(id)) return;
         var text = self.piece(id) orelse return;
@@ -141,6 +194,41 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!Ta
     return table;
 }
 
+/// How a listed piece decodes.
+pub const Kind = enum { normal, special, byte };
+
+/// A table from a vocabulary listed by id (a GGUF's `tokenizer.ggml.tokens`
+/// and its types): `special` ids are skipped, `byte` ones are `<0xNN>`.
+/// `words` may be freed after.
+pub fn fromList(gpa: std.mem.Allocator, words: []const []const u8, kinds: []const Kind, replacement: []const u8, limits: Limits) Error!Table {
+    if (words.len == 0 or words.len > limits.tokens) return error.LimitExceeded;
+    if (kinds.len != words.len or replacement.len == 0) return error.InvalidToken;
+    var table: Table = .{ .arena = .init(gpa), .pieces = &.{}, .special = &.{}, .replacement = &.{}, .strip_first = true };
+    errdefer table.arena.deinit();
+    const alloc = table.arena.allocator();
+    var remaining = limits.text_bytes;
+    const pieces = try alloc.alloc(?[]const u8, words.len);
+    @memset(pieces, null);
+    const special = try alloc.alloc(bool, words.len);
+    const bytes = try alloc.alloc(?u8, words.len);
+    for (words, kinds, 0..) |word, kind, id| {
+        try put(alloc, pieces, @intCast(id), word, &remaining);
+        special[id] = kind == .special;
+        bytes[id] = if (kind == .byte) try byteValue(word) else null;
+    }
+    table.pieces = pieces;
+    table.special = special;
+    table.bytes = bytes;
+    table.replacement = try alloc.dupe(u8, replacement);
+    return table;
+}
+
+/// The byte `<0xNN>` names.
+fn byteValue(word: []const u8) error{InvalidToken}!u8 {
+    if (word.len != 6 or !std.mem.startsWith(u8, word, "<0x") or word[5] != '>') return error.InvalidToken;
+    return std.fmt.parseInt(u8, word[3..5], 16) catch error.InvalidToken;
+}
+
 fn put(alloc: std.mem.Allocator, pieces: []?[]const u8, id: u32, text: []const u8, remaining: *usize) Error!void {
     if (pieces[id] != null) return error.DuplicateToken;
     if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidToken;
@@ -172,6 +260,28 @@ test "Metaspace decoding: specials skipped, U+2581 a space, the first one droppe
     out = .fixed(&buffer);
     try table.decode(&.{ 1, 2, 3, 4 }, &out);
     try std.testing.expectEqualStrings(" Hallo", out.buffered());
+}
+
+test "a listed vocabulary: byte pieces join into UTF-8, else one U+FFFD a byte" {
+    const gpa = std.testing.allocator;
+    const words = [_][]const u8{ "<unk>", "<|en|>", "▁", "▁Ha", "llo", "<0xE3>", "<0x81>", "<0x82>", "<0xFF>" };
+    const kinds = [_]Kind{ .special, .special, .normal, .normal, .normal, .byte, .byte, .byte, .byte };
+    var table = try fromList(gpa, &words, &kinds, "▁", .{});
+    defer table.deinit();
+    try std.testing.expectEqual(@as(?u8, 0xE3), table.byteOf(5));
+    try std.testing.expectEqual(@as(?u8, null), table.byteOf(4));
+    var buffer: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    // あ is E3 81 82; a special between its bytes does not break the run.
+    try table.decode(&.{ 1, 3, 4, 5, 6, 1, 7, 3 }, &out);
+    try std.testing.expectEqualStrings("Hallo\u{3042} Ha", out.buffered());
+    out = .fixed(&buffer);
+    try table.decode(&.{ 5, 6, 3, 8, 5 }, &out);
+    try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD} Ha\u{FFFD}\u{FFFD}", out.buffered());
+    const bad = [_][]const u8{ "<0xZZ>", "a" };
+    try std.testing.expectError(error.InvalidToken, fromList(gpa, &bad, &.{ .byte, .normal }, "▁", .{}));
+    try std.testing.expectError(error.InvalidToken, fromList(gpa, &bad, &.{.byte}, "▁", .{}));
+    try std.testing.expectError(error.LimitExceeded, fromList(gpa, &words, &kinds, "▁", .{ .tokens = 4 }));
 }
 
 test "other models and decoders, and clashing pieces, are refused" {

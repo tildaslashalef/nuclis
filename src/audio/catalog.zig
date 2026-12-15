@@ -1,7 +1,8 @@
 //! Speech and transcription models by name: a registry entry of the kind,
 //! an audio catalogue name (`qwen3-tts-1.7b-customvoice`, `drama-3`,
-//! `nemotron-asr-0.6b`), or, for the commands only, a checkpoint directory
-//! or a speech GGUF (Drama 3's whole model is one file). Shared by `nuclis speak`,
+//! `nemotron-asr-0.6b`, `cohere-transcribe-2.0-nano`), or, for the commands
+//! only, a checkpoint directory or a GGUF (Drama 3's and Cohere Transcribe's
+//! whole model is one file). Shared by `nuclis speak`,
 //! `nuclis transcribe`, and `nuclis serve`, which opens no path a client
 //! names. docs/models/catalogue.md § The catalogue.
 const std = @import("std");
@@ -36,8 +37,19 @@ pub const Error = error{ WrongKind, ModelNotFound, ModelFileNotFound, MissingHom
 /// The directory `name` names for a model of `kind`, without touching the
 /// disk. A model of another kind is `WrongKind`; with `paths` false (the
 /// server), a name the registry and the catalogue do not know is
-/// `ModelNotFound` instead of a directory.
+/// `ModelNotFound` instead of a directory, and so is a transcription GGUF.
 pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Models, name: []const u8, kind: Kind, paths: bool, diag: *config.Diagnostic) Error!Located {
+    const located = try resolveAny(arena, root, registry, name, kind, paths, diag);
+    // The server's transcription routes open Nemotron ASR checkpoints;
+    // Cohere Transcribe, one GGUF, runs in `nuclis transcribe`.
+    if (!paths and kind == .transcription and isFile(located.directory)) {
+        diag.set("{s} runs in `nuclis transcribe`, not on the server's transcription routes", .{name});
+        return error.ModelNotFound;
+    }
+    return located;
+}
+
+fn resolveAny(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Models, name: []const u8, kind: Kind, paths: bool, diag: *config.Diagnostic) Error!Located {
     if (registry.find(name)) |entry| {
         const entry_kind = entry.kind orelse .generation;
         if (entry_kind != kind.model()) {
@@ -273,6 +285,11 @@ test "names resolve by kind; another kind's name is refused by name; the server 
     try std.testing.expectEqualStrings("/r/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", voice.directory);
     try std.testing.expect(voice.entry.?.traits.instructions);
     const ears = try resolve(arena, "/r", .{}, "nemotron-asr-0.6b", .transcription, false, &diag);
+    // A transcription GGUF is the command's, not the server's.
+    const gguf_path = "/r/models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf";
+    try std.testing.expectEqualStrings(gguf_path, (try resolve(arena, "/r", .{}, "cohere-transcribe-2.0-nano", .transcription, true, &diag)).directory);
+    try std.testing.expectError(error.ModelNotFound, resolve(arena, "/r", .{}, "cohere-transcribe-2.0-nano", .transcription, false, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "nuclis transcribe") != null);
     try std.testing.expectEqualStrings("/r/models/nvidia/nemotron-3.5-asr-streaming-0.6b", ears.directory);
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "nemotron-asr-0.6b", .speech, true, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "transcription model") != null);

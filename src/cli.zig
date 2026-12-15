@@ -1299,6 +1299,7 @@ fn runTranscribe(alloc: std.mem.Allocator, io: std.Io, environ: *const std.proce
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const located = try audio_catalog.locate(arena_state.allocator(), io, root, loaded.config.models, options.model orelse loaded.config.transcribe.model, .transcription, true, diag);
+    previewNotice(located.directory);
     return transcribe.run(alloc, io, located.directory, options, out, ui, &step, diag);
 }
 

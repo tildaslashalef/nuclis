@@ -1,5 +1,5 @@
 {
- "$comment": "The gate registry: docs/development.md \u00a7 Gates. Run with tools/gates, zig-out/bin/nuclis-gates (make verify-auto, verify, verify-release, verify-long, verify-cpu, verify-changed, gate, sweep).",
+ "$comment": "The gate registry: docs/development.md § Gates. Run with tools/gates, zig-out/bin/nuclis-gates (make verify-auto, verify, verify-release, verify-long, verify-cpu, verify-changed, gate, sweep).",
  "build": {
   "metal_optimize": "ReleaseSafe",
   "cpu_optimize": "ReleaseFast",
@@ -83,11 +83,10 @@
   },
   "cohere_transcribe_bf16": {
    "path": "~/.nuclis/models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-BF16.gguf",
-   "note": "Cohere Transcribe enters the catalogue at its acceptance; until then its gates name the pulled files (docs/models/cohere-transcribe.md)"
+   "note": "the checkpoint's own values; the catalogue pins the Q8_0 file, so this gate names the BF16 file pulled beside it (docs/models/cohere-transcribe.md)"
   },
   "cohere_transcribe_q8_0": {
-   "path": "~/.nuclis/models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf",
-   "note": "Cohere Transcribe enters the catalogue at its acceptance; until then its gates name the pulled files (docs/models/cohere-transcribe.md)"
+   "artifact": "cohere-transcribe-2.0-nano"
   }
  },
  "data": {
@@ -326,7 +325,8 @@
    "inference/nemotron-asr-check.zig",
    "inference/src/audio/nemotron_*.zig",
    "tests/fixtures/nemotron-asr/**",
-   "tests/fixtures/speech-corpus.json"
+   "tests/fixtures/speech-corpus.json",
+   "inference/src/tokenizer/pieces.zig"
   ],
   "omnivoice": [
    "inference/omnivoice-check.zig",
@@ -355,7 +355,10 @@
   "cohere-transcribe": [
    "inference/cohere-transcribe-check.zig",
    "inference/src/audio/cohere*.zig",
-   "tests/fixtures/cohere-transcribe/**"
+   "tests/fixtures/cohere-transcribe/**",
+   "inference/src/tokenizer/pieces.zig",
+   "scripts/gate/wer.py",
+   "tests/fixtures/speech-corpus.json"
   ]
  },
  "aggregators": [
@@ -2562,7 +2565,9 @@
     "{zig-cpu}",
     "test-cohere-transcribe",
     "--",
-    "{model}"
+    "{model}",
+    "--part",
+    "encoder"
    ],
    "comparator": {
     "kind": "exit"
@@ -2579,12 +2584,136 @@
     "{zig-cpu}",
     "test-cohere-transcribe",
     "--",
-    "{model}"
+    "{model}",
+    "--part",
+    "encoder"
    ],
    "comparator": {
     "kind": "exit"
    },
    "note": "the same on the Q8_0 file, at the requantized bound justified by test-cross-encoding against the BF16 file (relative bounds in the check tool)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-trace-cpu",
+   "family": "cohere-transcribe",
+   "tier": "verify-cpu",
+   "model": "cohere_transcribe_bf16",
+   "command": [
+    "{zig-cpu}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--part",
+    "decoder"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "greedy decoding of three clips (en, de, ja) under the clip's language and under <|unklang|>, from the pinned features and from the samples: every step's token the trace's, the logits at the trace's five largest within 5e-6 of the largest (first run 2026-12-15: 7.9e-7), and the prompt, ids and text as the authors' generate gave them",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-trace-q8_0-cpu",
+   "family": "cohere-transcribe",
+   "tier": "verify-cpu",
+   "model": "cohere_transcribe_q8_0",
+   "command": [
+    "{zig-cpu}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--part",
+    "decoder"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the same on the catalogue's Q8_0 file: every token and text the trace's, the logits within 2e-2 of the largest (first run 2026-12-15: 4.1e-3, its requantization)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-wer-cpu",
+   "family": "cohere-transcribe",
+   "tier": "verify-cpu",
+   "model": "cohere_transcribe_q8_0",
+   "data": [
+    "speech-corpus"
+   ],
+   "command": [
+    "python3",
+    "scripts/gate/wer.py",
+    "--nuclis",
+    "{nuclis}",
+    "--model",
+    "{model}",
+    "--codes",
+    "--clips",
+    "librispeech-61-70968-0000,librispeech-4507-16021-0001,librispeech-6829-68769-0000,fleurs-de_de-1660,fleurs-fr_fr-1661,fleurs-es_419-1661",
+    "--max-wer",
+    "0.08"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "nuclis transcribe on the catalogue's Q8_0 file (the CPU, verbatim, each clip under its language code) over six clips of the speech corpus (make speech-corpus), three LibriSpeech test-clean and one FLEURS clip each in German, French and Spanish: the word error rate over all must stay at most 8 % (first run 2026-12-15: 7 errors in 126 words, 5.56 %; the bound allows three more)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-arabic-wer-cpu",
+   "family": "cohere-transcribe",
+   "tier": "verify-cpu",
+   "model": "cohere_transcribe_q8_0",
+   "data": [
+    "speech-corpus"
+   ],
+   "command": [
+    "python3",
+    "scripts/gate/wer.py",
+    "--nuclis",
+    "{nuclis}",
+    "--model",
+    "{model}",
+    "--codes",
+    "--clips",
+    "fleurs-ar_eg-1661,fleurs-ar_eg-1662,fleurs-ar_eg-1664,fleurs-ar_eg-1666,fleurs-ar_eg-1667,fleurs-ar_eg-1669,fleurs-ar_eg-1672,fleurs-ar_eg-1674,fleurs-ar_eg-1675,fleurs-ar_eg-1676",
+    "--max-wer",
+    "0.09"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "nuclis transcribe on the catalogue's Q8_0 file (the CPU, verbatim, language ar) over the speech corpus's ten FLEURS Egyptian Arabic clips (Egyptian speakers reading Modern Standard Arabic; make speech-corpus): the word error rate must stay at most 9 % (first run 2026-12-15: 11 errors in 162 words, 6.79 %, the same under auto; Nemotron ASR 17, 10.49 %; the bound allows three more)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-egyptian-roundtrip-metal",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_q8_0",
+   "baseline": "omnivoice",
+   "command": [
+    "python3",
+    "scripts/gate/wer.py",
+    "--nuclis",
+    "{nuclis}",
+    "--model",
+    "{model}",
+    "--codes",
+    "--speak",
+    "tests/fixtures/omnivoice-roundtrip.json",
+    "--tts-model",
+    "{baseline}",
+    "--tts-backend",
+    "metal",
+    "--own-voice",
+    "--max-wer",
+    "0.15"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "Egyptian Arabic dialect: the 8 pinned sentences (6 Egyptian, 2 Arabic-English code-switching) spoken by nuclis speak --model voicetut-tts --backend metal --seed 0, recognized by nuclis transcribe with the catalogue's Cohere Transcribe Q8_0 (the CPU, language ar): the word error rate must stay at most 15 % (first run 2026-12-15: 4 errors in 49 words, 8.16 %, CER 9.69 %, three of them English words written in Arabic script; Nemotron ASR on the same audio 34.69 %, CER 14.98 %; the bound allows three more)",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
@@ -2684,12 +2813,12 @@
     "--backend",
     "metal",
     "--max-wer",
-    "0.07"
+    "0.075"
    ],
    "comparator": {
     "kind": "exit"
    },
-   "note": "nuclis transcribe --backend metal (lookahead 3, each clip under its locale) over the whole speech corpus (make speech-corpus), 40 LibriSpeech test-clean and 20 FLEURS clips in German, French, Spanish and Russian: the word error rate over all must stay at most 7 % (first run 2026-10-27: 74 errors in 1211 words, 6.11 %, every transcript word for word the CPU's; the bound allows eleven more)",
+   "note": "nuclis transcribe --backend metal (lookahead 3, each clip under its locale) over the whole speech corpus (make speech-corpus), 40 LibriSpeech test-clean and 30 FLEURS clips in German, French, Spanish, Russian (5 each) and Egyptian Arabic (10): the word error rate over all must stay at most 7.5 % (first run 2026-10-27, without the Arabic clips: 74 errors in 1211 words, 6.11 %, every transcript word for word the CPU's; with them, 2026-12-15: 91 errors in 1373 words, 6.63 %, Arabic 17 in 162; the bound allows eleven more)",
    "evidence": "docs/benchmarks/record/nemotron-asr.md#on-metal-2026-10-27"
   },
   {

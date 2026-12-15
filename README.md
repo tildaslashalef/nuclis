@@ -100,6 +100,7 @@ measured.
 | Name | What it is | Size |
 | --- | --- | --- |
 | `nemotron-asr-0.6b` (default) | streaming recognition with punctuation and word times | 2.6 GB |
+| `cohere-transcribe-2.0-nano` | *preview:* 14 languages, language detection, a clean or verbatim transcript; whole recordings | 0.5 GB |
 
 Archived, still pulled and run by name; not offered: `gemma-4-12b-qat`, `gemma-4-26b-a4b`, `muse-glimmer-30b`, `laya-multilingual`, `qwen3-tts-0.6b-customvoice`, `qwen3-tts-1.7b-base`, `qwen3-tts-0.6b-base`, `qwen3-tts-1.7b-voicedesign`, `drama-3`.
 <!-- /gen -->
@@ -177,8 +178,9 @@ transcription ([api.md](docs/guide/api.md)).
 pipeline on the BF16 file ([embeddinggemma.md](docs/models/embeddinggemma.md)).
 
 **Speech.** `nuclis speak` (Qwen3-TTS, VoiceTut-TTS) and `nuclis transcribe`
-(Nemotron ASR) are a voice and ears beside the language model in `nuclis serve`
-([api-speech.md](docs/guide/api-speech.md), [qwen3-tts.md](docs/models/qwen3-tts.md), [omnivoice.md](docs/models/omnivoice.md), [nemotron-asr.md](docs/models/nemotron-asr.md)).
+(Nemotron ASR; Cohere Transcribe, in preview, on the CPU for 14 languages
+Arabic among them) are a voice and ears beside the language model in `nuclis serve`
+([api-speech.md](docs/guide/api-speech.md), [qwen3-tts.md](docs/models/qwen3-tts.md), [omnivoice.md](docs/models/omnivoice.md), [nemotron-asr.md](docs/models/nemotron-asr.md), [cohere-transcribe.md](docs/models/cohere-transcribe.md)).
 
 ## Design rules
 

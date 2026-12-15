@@ -1,14 +1,17 @@
-//! Explicit full-model check of Cohere Transcribe's front end and encoder
-//! (CPU reference) against the trace pinned from the authors' code
+//! Explicit full-model check of Cohere Transcribe on the CPU reference
+//! against the trace pinned from the authors' code
 //! (scripts/fixtures/cohere-trace.py, tests/fixtures/cohere-transcribe/).
 //! First the file's own mel filter bank and window against nuclis's. Then per
 //! clip: the normalized log-mel features of its WAV; the encoder from the
-//! pinned features, stage by stage at the pinned rows; and the encoder from
-//! nuclis's own features, which adds the front end's error. `--bench` times
-//! the front end and the encoder instead. Needs a cohere_v2 GGUF; FIXTURES
-//! defaults to `tests/fixtures/cohere-transcribe`, read at run time.
-//! Results: docs/benchmarks/record/cohere-transcribe.md § Front end and
-//! encoder against the trace.
+//! pinned features, stage by stage at the pinned rows; the encoder from
+//! nuclis's own features, which adds the front end's error; and greedy
+//! decoding under the clip's language and under detection, from the pinned
+//! features and from the samples: every step's token, and the logits of the
+//! trace's five largest. `--bench` times the front end, the encoder and the
+//! decoder instead; `--part encoder` or `--part decoder` checks one half
+//! (the bank, front end and stages, or the decoding). Needs a cohere_v2 GGUF; FIXTURES defaults to
+//! `tests/fixtures/cohere-transcribe`, read at run time. Results:
+//! docs/benchmarks/record/cohere-transcribe.md.
 const std = @import("std");
 const inference = @import("inference");
 const check_stats = @import("check_stats.zig");
@@ -16,6 +19,7 @@ const audio = inference.audio;
 const mel = audio.mel;
 const cohere = audio.cohere;
 const encoder_mod = audio.cohere_encoder;
+const transcribe = audio.cohere_transcribe;
 
 /// Bounds relative to magnitude: the largest difference over the largest
 /// reference value, and the difference's RMS over the reference's. About
@@ -33,6 +37,11 @@ const own_bound: Bound = .{ .max = 2.5e-5, .rms = 2.5e-5 };
 /// blocks to 1.6e-2 at the projector on the first run (2026-12-15); about
 /// three times that. Tokens hold it in the decoder's gate.
 const requantized_bound: Bound = .{ .max = 5e-2, .rms = 5e-2 };
+/// The logits at the trace's five largest of each step: about six times
+/// the BF16 file's first run's worst (2026-12-15), 7.9e-7 and 3.5e-7.
+const logits_bound: Bound = .{ .max = 5e-6, .rms = 5e-6 };
+/// Q8_0's first run: 4.1e-3 and 2.4e-3; about five times that.
+const requantized_logits_bound: Bound = .{ .max = 2e-2, .rms = 2e-2 };
 
 const Array = struct { name: []const u8, file: []const u8, shape: []const usize, dtype: []const u8, sha256: []const u8, rows: ?[]const usize = null };
 const Clip = struct {
@@ -45,7 +54,10 @@ const Clip = struct {
     rows: usize,
     language: []const u8,
     arrays: []const Array,
+    /// By prompt language: what the authors' `generate` returned.
+    decodes: std.json.ArrayHashMap(Decode),
 };
+const Decode = struct { prompt: []const u32, ids: []const u32, text: []const u8 };
 const Index = struct { clips: []const Clip };
 
 const Stats = struct {
@@ -93,6 +105,39 @@ const Check = struct {
         const values = try self.arena.alloc(f32, elements);
         for (values, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
         return values;
+    }
+
+    /// An array of 4-byte little-endian I32 values, its digest checked.
+    fn readIds(self: *Check, array: Array) ![]const u32 {
+        const path = try std.fs.path.join(self.arena, &.{ self.fixtures, array.file });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(1 << 20));
+        try expectDigest(bytes, array.sha256, path);
+        if (!std.mem.eql(u8, array.dtype, "i32") or bytes.len % 4 != 0) return error.UnsupportedFixture;
+        const values = try self.arena.alloc(u32, bytes.len / 4);
+        for (values, 0..) |*v, i| v.* = std.math.cast(u32, std.mem.readInt(i32, bytes[i * 4 ..][0..4], .little)) orelse return error.UnsupportedFixture;
+        return values;
+    }
+
+    /// Greedy steps against the trace's: each step's token is its first id
+    /// (the last `<|endoftext|>`), and the logits at its five ids within
+    /// `bound`.
+    fn compareSteps(self: *Check, label: []const u8, logits: []const []const f32, tokens: []const u32, truncated: bool, ids: []const u32, top: []const f32, bound: Bound) !void {
+        const k = 5;
+        if (ids.len % k != 0 or top.len != ids.len) return error.UnsupportedFixture;
+        const steps = ids.len / k;
+        var stats: Stats = .{};
+        var mismatch: ?usize = null;
+        for (0..@min(steps, logits.len)) |s| {
+            const want = if (s < tokens.len) tokens[s] else cohere.eos_token;
+            if (mismatch == null and want != ids[s * k]) mismatch = s;
+            for (0..k) |j| stats.add(&.{logits[s][ids[s * k + j]]}, &.{top[s * k + j]});
+        }
+        if (mismatch == null and (truncated or logits.len != steps)) mismatch = @min(steps, logits.len);
+        if (mismatch) |s| {
+            self.failed = true;
+            std.debug.print("  {s:<22} token {d} of {d}: {d}, the trace's {d}  DIFFERS\n", .{ label, s, steps, if (s < tokens.len) tokens[s] else cohere.eos_token, if (s < steps) ids[s * k] else cohere.eos_token });
+        } else std.debug.print("  {s:<22} {d} tokens as the trace's\n", .{ label, steps });
+        self.report(label, stats, bound);
     }
 
     fn report(self: *Check, label: []const u8, stats: Stats, bound: Bound) void {
@@ -144,6 +189,22 @@ const Recorder = struct {
     }
 };
 
+/// Every greedy step's logits.
+const Steps = struct {
+    arena: std.mem.Allocator,
+    logits: std.ArrayList([]const f32) = .empty,
+
+    fn observer(self: *Steps) transcribe.StepObserver {
+        return .{ .context = self, .step = step };
+    }
+
+    fn step(context: *anyopaque, index: usize, logits: []const f32) void {
+        const self: *Steps = @ptrCast(@alignCast(context));
+        std.debug.assert(index == self.logits.items.len);
+        self.logits.append(self.arena, self.arena.dupe(f32, logits) catch @panic("out of memory")) catch @panic("out of memory");
+    }
+};
+
 /// The trace's stages and the names the encoder shows them under.
 const stages = [_]struct { trace: []const u8, shown: []const u8, width: usize }{
     .{ .trace = "subsampling", .shown = "subsampling", .width = cohere.encoder_width },
@@ -164,31 +225,37 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     var positional: std.ArrayList([]const u8) = .empty;
     var bench = false;
-    for (args[1..]) |a| {
+    var part: Part = .all;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
         if (std.mem.eql(u8, a, "--bench")) {
             bench = true;
+        } else if (std.mem.eql(u8, a, "--part") and i + 1 < args.len) {
+            i += 1;
+            part = std.meta.stringToEnum(Part, args[i]) orelse return error.UnknownPart;
         } else try positional.append(arena, a);
     }
     if (positional.items.len < 1 or positional.items.len > 2) {
-        std.debug.print("usage: cohere-transcribe-check MODEL.gguf [FIXTURES] [--bench]\n", .{});
+        std.debug.print("usage: cohere-transcribe-check MODEL.gguf [FIXTURES] [--part encoder|decoder] [--bench]\n", .{});
         return error.ExpectedModelFile;
     }
     const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/cohere-transcribe";
 
-    var mapped = try inference.weights.Mapped.open(gpa, io, positional.items[0]);
-    defer mapped.deinit(io);
-    const binding = try cohere.bind(gpa, &mapped.document);
-    const view = mapped.view();
-    var encoder = try encoder_mod.Encoder.init(gpa, io, view, &binding);
-    defer encoder.deinit();
-    const bank = try arena.create(mel.Bank);
-    bank.init(.cohere);
+    const model = try transcribe.Model.open(gpa, io, positional.items[0]);
+    defer model.close(io);
+    const binding = &model.binding;
+    const view = model.view();
+    var transcriber: transcribe.Transcriber = try .init(gpa, io, model);
+    defer transcriber.deinit();
+    const encoder = &transcriber.encoder;
+    const bank = transcriber.bank;
 
     const index_text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, "index.json" }), arena, .limited(1 << 20));
     const index = try std.json.parseFromSliceLeaky(Index, arena, index_text, .{ .ignore_unknown_fields = true });
     if (index.clips.len == 0) return error.NoClips;
     var check: Check = .{ .arena = arena, .io = io, .fixtures = fixtures };
-    if (bench) return benchmark(arena, io, &check, index, bank, &encoder);
+    if (bench) return benchmark(arena, io, &check, index, &transcriber);
     // The checkpoint's own values are BF16; F32 holds them exactly.
     const exact = switch (binding.blocks[0].q.encoding_id) {
         0, 30 => true,
@@ -198,7 +265,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The file's bank (`[filters][bins]`) and window are the authors' F32
     // rounding of the same formulas.
-    {
+    if (part != .decoder) {
         const file_bank = try view.vector(arena, binding.mel_filterbank);
         var worst: check_stats.Worst = .{};
         var largest: f64 = 0;
@@ -226,38 +293,74 @@ pub fn main(init: std.process.Init) !void {
         if (want_features.len != clip.frames * mel.filters) return error.ClipMismatch;
         for (want_features[frames * mel.filters ..]) |v| if (v != 0) return error.ClipMismatch;
         const pinned = want_features[0 .. frames * mel.filters];
-        const features = try arena.alloc(f32, pinned.len);
-        try bank.features(pcm, features);
-        try mel.normalize(features, frames);
-        var feature_stats: Stats = .{};
-        feature_stats.add(features, pinned);
-        check.report("features", feature_stats, features_bound);
+        if (part != .decoder) try checkEncoder(&check, encoder, bank, clip, pcm, frames, pinned, exact);
+        if (part == .encoder) continue;
 
-        // From the pinned features: each stage alone.
-        var recorder: Recorder = .{ .arena = arena };
-        const out = try arena.alloc(f32, clip.rows * cohere.decoder_width);
-        try encoder.encode(pinned, frames, out, recorder.observer());
-        for (stages) |stage| {
-            const array = try find(clip, stage.trace);
-            const rows = array.rows orelse return error.UnsupportedFixture;
-            const want = try check.read(array);
-            if (want.len != rows.len * stage.width) return error.UnsupportedFixture;
-            var stats: Stats = .{};
-            stats.add(try recorder.pick(stage.shown, rows, stage.width), want);
-            check.report(stage.trace, stats, if (exact) stage_bound else requantized_bound);
+        for ([_][]const u8{ clip.language, "auto" }) |key| {
+            const prompt: transcribe.Prompt = .{ .language = if (std.mem.eql(u8, key, "auto")) null else model.names.language(key) orelse return error.ClipMismatch };
+            const ids = try check.readIds(try find(clip, try std.fmt.allocPrint(arena, "top_ids_{s}", .{key})));
+            const top = try check.read(try find(clip, try std.fmt.allocPrint(arena, "top_logits_{s}", .{key})));
+            for ([_]bool{ true, false }) |from_pinned| {
+                var steps: Steps = .{ .arena = arena };
+                var tokens: std.ArrayList(u32) = .empty;
+                const truncated = if (from_pinned)
+                    try transcriber.decodeFeatures(pinned, frames, prompt, &tokens, steps.observer())
+                else
+                    try transcriber.decodeSamples(pcm, prompt, &tokens, steps.observer());
+                const label = try std.fmt.allocPrint(arena, "decode {s}{s}", .{ key, if (from_pinned) "" else " (samples)" });
+                try check.compareSteps(label, steps.logits.items, tokens.items, truncated, ids, top, if (exact) logits_bound else requantized_logits_bound);
+                // The prompt, the ids and the text as the authors' generate gave them.
+                const decode = clip.decodes.map.get(key) orelse return error.MissingFixture;
+                const prompt_ids = model.promptIds(prompt);
+                const text = try transcribe.textOf(arena, &model.table, tokens.items);
+                const same = std.mem.eql(u32, &prompt_ids, decode.prompt) and decode.ids.len == tokens.items.len + 1 and
+                    std.mem.eql(u32, decode.ids[0..tokens.items.len], tokens.items) and std.mem.eql(u8, text, decode.text);
+                if (!same) {
+                    check.failed = true;
+                    std.debug.print("    \"{s}\", the authors' \"{s}\"  DIFFERS\n", .{ text, decode.text });
+                } else if (from_pinned) std.debug.print("    \"{s}\" as the authors'\n", .{text});
+            }
         }
-
-        // From nuclis's own features: the front end's error carried through.
-        var own: Recorder = .{ .arena = arena };
-        try encoder.encode(features, frames, out, own.observer());
-        const array = try find(clip, "projector");
-        var stats: Stats = .{};
-        stats.add(try own.pick("projector", array.rows.?, cohere.decoder_width), try check.read(array));
-        check.report("projector (own features)", stats, if (exact) own_bound else requantized_bound);
     }
     if (check.failed) return error.CheckFailed;
     std.debug.print("ok\n", .{});
 }
+
+/// The front end against the pinned features, each encoder stage from the
+/// pinned features, and the projector from nuclis's own.
+fn checkEncoder(check: *Check, encoder: *encoder_mod.Encoder, bank: *const mel.Bank, clip: Clip, pcm: []const f32, frames: usize, pinned: []const f32, exact: bool) !void {
+    const arena = check.arena;
+    const features = try arena.alloc(f32, pinned.len);
+    try bank.features(pcm, features);
+    try mel.normalize(features, frames);
+    var feature_stats: Stats = .{};
+    feature_stats.add(features, pinned);
+    check.report("features", feature_stats, features_bound);
+
+    // From the pinned features: each stage alone.
+    var recorder: Recorder = .{ .arena = arena };
+    const out = try arena.alloc(f32, clip.rows * cohere.decoder_width);
+    try encoder.encode(pinned, frames, out, recorder.observer());
+    for (stages) |stage| {
+        const array = try find(clip, stage.trace);
+        const rows = array.rows orelse return error.UnsupportedFixture;
+        const want = try check.read(array);
+        if (want.len != rows.len * stage.width) return error.UnsupportedFixture;
+        var stats: Stats = .{};
+        stats.add(try recorder.pick(stage.shown, rows, stage.width), want);
+        check.report(stage.trace, stats, if (exact) stage_bound else requantized_bound);
+    }
+
+    // From nuclis's own features: the front end's error carried through.
+    var own: Recorder = .{ .arena = arena };
+    try encoder.encode(features, frames, out, own.observer());
+    const array = try find(clip, "projector");
+    var stats: Stats = .{};
+    stats.add(try own.pick("projector", array.rows.?, cohere.decoder_width), try check.read(array));
+    check.report("projector (own features)", stats, if (exact) own_bound else requantized_bound);
+}
+
+const Part = enum { all, encoder, decoder };
 
 const Spec = mel.Spec.cohere;
 
@@ -271,7 +374,7 @@ fn readClip(check: *Check, clip: Clip) ![]const f32 {
     return pcm.samples;
 }
 
-fn benchmark(arena: std.mem.Allocator, io: std.Io, check: *Check, index: Index, bank: *const mel.Bank, encoder: *encoder_mod.Encoder) !void {
+fn benchmark(arena: std.mem.Allocator, io: std.Io, check: *Check, index: Index, transcriber: *transcribe.Transcriber) !void {
     const rounds = 5;
     for (index.clips) |clip| {
         const pcm = try readClip(check, clip);
@@ -280,7 +383,7 @@ fn benchmark(arena: std.mem.Allocator, io: std.Io, check: *Check, index: Index, 
         var front = std.math.inf(f64);
         for (0..rounds) |_| {
             const t0 = std.Io.Clock.awake.now(io);
-            try bank.features(pcm, features);
+            try transcriber.bank.features(pcm, features);
             try mel.normalize(features, frames);
             front = @min(front, elapsedMs(io, t0));
         }
@@ -288,11 +391,24 @@ fn benchmark(arena: std.mem.Allocator, io: std.Io, check: *Check, index: Index, 
         var encode = std.math.inf(f64);
         for (0..3) |_| {
             const t0 = std.Io.Clock.awake.now(io);
-            try encoder.encode(features, frames, out, null);
+            try transcriber.encoder.encode(features, frames, out, null);
             encode = @min(encode, elapsedMs(io, t0));
         }
+        // The whole transcription, the encoder included: decoding is the rest.
+        const prompt: transcribe.Prompt = .{ .language = transcriber.model.names.language(clip.language) };
+        var whole = std.math.inf(f64);
+        var generated: usize = 0;
+        for (0..3) |_| {
+            var tokens: std.ArrayList(u32) = .empty;
+            defer tokens.deinit(transcriber.gpa);
+            const t0 = std.Io.Clock.awake.now(io);
+            _ = try transcriber.decodeFeatures(features, frames, prompt, &tokens, null);
+            whole = @min(whole, elapsedMs(io, t0));
+            generated = tokens.items.len + 1;
+        }
+        const decode = whole - encode;
         const seconds = @as(f64, @floatFromInt(pcm.len)) / mel.sample_rate;
-        std.debug.print("{s}: {d:.2} s, {d} frames; front end {d:.2} ms ({d:.2} µs a frame), CPU encoder {d:.1} ms (best of {d} and 3)\n", .{ clip.name, seconds, frames, front, front * 1000 / @as(f64, @floatFromInt(frames)), encode, rounds });
+        std.debug.print("{s}: {d:.2} s, {d} frames; front end {d:.2} ms ({d:.2} µs a frame), CPU encoder {d:.1} ms, CPU decoder {d:.1} ms for {d} steps after the prompt ({d:.1} ms a step); real-time factor {d:.3} (best of {d}, 3 and 3)\n", .{ clip.name, seconds, frames, front, front * 1000 / @as(f64, @floatFromInt(frames)), encode, decode, generated, decode / @as(f64, @floatFromInt(generated)), (front + whole) / 1000 / seconds, rounds });
     }
 }
 

@@ -7,7 +7,8 @@ Runs the given binary (by default the fresh `./zig-out/bin/nuclis`) as
 
 over the clips of `tests/fixtures/speech-corpus.json` (fetched by `make
 speech-corpus` into `.reference/speech/`), each under its own locale unless
-`--auto`, and reports the word error rate per language and over all: the
+`--auto` (`--codes`: the locale's language code, `de-DE` as `de`, and no
+`--lookahead`, for Cohere Transcribe), and reports the word error rate per language and over all: the
 edits (substitutions, deletions, insertions) of a word-level alignment over
 the reference's words, summed over clips before dividing.
 
@@ -115,10 +116,12 @@ class Result:
 
 
 def recognize(
-    nuclis: str, model: str, path: pathlib.Path, language: str, lookahead: int, backend: str = "cpu"
+    nuclis: str, model: str, path: pathlib.Path, language: str, lookahead: int | None, backend: str = "cpu"
 ) -> dict[str, Any]:
-    """`nuclis transcribe --json --backend <backend>` of one file: its report."""
-    command = [nuclis, "transcribe", str(path), "--json", "--backend", backend, "--lookahead", str(lookahead)]
+    """`nuclis transcribe --json --backend <backend>` of one file: its report. No `--lookahead` when None."""
+    command = [nuclis, "transcribe", str(path), "--json", "--backend", backend]
+    if lookahead is not None:
+        command += ["--lookahead", str(lookahead)]
     command += ["--model", model, "--language", language]
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     if done.returncode != 0:
@@ -152,6 +155,7 @@ def transcribe(
     lookahead: int,
     backend: str,
     chat: bool = False,
+    codes: bool = False,
 ) -> Result:
     path = speech / clip["file"]
     if not path.is_file():
@@ -159,7 +163,8 @@ def transcribe(
     if chat:
         report = hear(nuclis, model, path, backend, clip["samples"])
     else:
-        report = recognize(nuclis, model, path, "auto" if auto else clip["language"], lookahead, backend)
+        language = "auto" if auto else clip["language"].split("-")[0] if codes else clip["language"]
+        report = recognize(nuclis, model, path, language, None if codes else lookahead, backend)
     reference = normalize(clip.get("normalized") or clip["text"])
     hypothesis = normalize(report["text"])
     return Result(
@@ -184,8 +189,10 @@ def speak_and_recognize(
     directory: pathlib.Path,
     lookahead: int,
     own_voice: bool,
+    codes: bool = False,
 ) -> Result:
-    """One sentence spoken, then recognized: its words against the text."""
+    """One sentence spoken, then recognized: its words against the text. With `codes`, the first
+    listed locale's language code and no `--lookahead`."""
     wav = directory / f"{sentence['id']}.wav"
     command = [
         nuclis,
@@ -201,7 +208,10 @@ def speak_and_recognize(
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         raise SystemExit(f"{' '.join(command)}: exit {done.returncode}\n{done.stderr}")
-    report = recognize(nuclis, asr_model, wav, sentence.get("asr_language") or plan["asr_language"], lookahead)
+    language = sentence.get("asr_language") or plan["asr_language"]
+    if codes:
+        language = language.split(",")[0].split("-")[0]
+    report = recognize(nuclis, asr_model, wav, language, None if codes else lookahead)
     reference = normalize(sentence["text"])
     hypothesis = normalize(report["text"])
     return Result(
@@ -257,6 +267,9 @@ def main() -> int:
     parser.add_argument("--auto", action="store_true", help="the prompt auto instead of each clip's locale")
     parser.add_argument("--lookahead", type=int, default=3, choices=(0, 3, 6, 13))
     parser.add_argument(
+        "--codes", action="store_true", help="each locale as its language code (de-DE as de), no --lookahead"
+    )
+    parser.add_argument(
         "--backend", default="cpu", choices=("cpu", "metal"), help="where transcribe runs (default cpu)"
     )
     parser.add_argument("--max-wer", type=float, help="fail when the overall word error rate exceeds this")
@@ -297,7 +310,7 @@ def main() -> int:
     results: list[Result] = []
     for clip in clips:
         result = transcribe(
-            args.nuclis, args.model, clip, args.speech, args.auto, args.lookahead, args.backend, args.chat
+            args.nuclis, args.model, clip, args.speech, args.auto, args.lookahead, args.backend, args.chat, args.codes
         )
         results.append(result)
         rate = result.errors / max(1, len(result.reference))
@@ -345,6 +358,7 @@ def round_trip(args: argparse.Namespace) -> int:
                 pathlib.Path(directory),
                 args.lookahead,
                 args.own_voice,
+                args.codes,
             )
             results.append(result)
             rate = result.errors / max(1, len(result.reference))

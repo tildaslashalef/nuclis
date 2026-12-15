@@ -94,6 +94,17 @@ as a cross-check, never copied.
 - `cohere_encoder.zig`: Cohere Transcribe's encoder, the CPU reference
   (`Encoder`: subsampling, 24 Conformer blocks, the final norm and the
   projector; an `Observer` sees each stage).
+- `cohere_decoder.zig`: its decoder on the CPU (`Decoder`: `start`
+  computes each layer's cross-attention keys and values from the encoder's
+  rows once, `feed` runs one token at the next position and gives its
+  logits; at most 512 positions).
+- `cohere_transcribe.zig`: the model opened from its GGUF (`Model`: the
+  binding, the names, and the piece table that `pieces.fromList` builds from
+  the token types, byte runs written as UTF-8 or one U+FFFD a byte),
+  `split` (35 s chunks cut at the
+  quietest 100 ms of each one's last 5 s), and `Transcriber`, greedy
+  decoding per chunk and the joined text, which `nuclis transcribe`
+  drives ([cohere-transcribe.md](../models/cohere-transcribe.md)).
 - `nemotron_asr.zig`: the family opened from its directory (`Model`: the
   encoder, the transducer, the piece table, the language prompts, and the
   Metal plan once `openMetal` built it) and `Transcriber`, one utterance

@@ -17,6 +17,11 @@ all, and refuses any clip whose digest differs. Standard library only.
 utterances, one per speaker, and 5 FLEURS test utterances in each of four
 languages, each the first in sorted order whose duration lies within bounds.
 It is run once, when the corpus is chosen; the JSON is the record.
+
+`add DIRECTORY` pins one more FLEURS language of `FLEURS` the same way and
+appends it, leaving the clips already pinned as they are: 10 Egyptian
+Arabic (`ar_eg`) utterances were added so, Egyptian speakers reading
+Modern Standard Arabic.
 """
 
 from __future__ import annotations
@@ -41,7 +46,13 @@ USER_AGENT = "nuclis-speech-corpus/1"
 FLEURS_REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
 FLEURS_BASE = f"https://huggingface.co/datasets/google/fleurs/resolve/{FLEURS_REVISION}/data"
 # FLEURS directory, the model's locale (`prompt_dictionary` key), clips taken.
-FLEURS = [("de_de", "de-DE", 5), ("fr_fr", "fr-FR", 5), ("es_419", "es-US", 5), ("ru_ru", "ru-RU", 5)]
+FLEURS = [
+    ("de_de", "de-DE", 5),
+    ("fr_fr", "fr-FR", 5),
+    ("es_419", "es-US", 5),
+    ("ru_ru", "ru-RU", 5),
+    ("ar_eg", "ar", 10),
+]
 LIBRISPEECH_URL = "https://www.openslr.org/resources/12/test-clean.tar.gz"
 # Duration bounds of a chosen clip, in samples at 16 kHz.
 MIN_SAMPLES = 4 * 16000
@@ -286,7 +297,8 @@ def pin(archives: pathlib.Path) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", nargs="?", default="fetch", choices=["fetch", "pin"])
+    parser.add_argument("command", nargs="?", default="fetch", choices=["fetch", "pin", "add"])
+    parser.add_argument("directory", nargs="?", help="with add: the FLEURS directory of `FLEURS` to pin")
     parser.add_argument("--out", type=pathlib.Path, default=OUT, help="where clips go (default .reference/speech)")
     args = parser.parse_args()
     if args.command == "pin":
@@ -295,6 +307,19 @@ def main() -> int:
         print(f"pinned {len(corpus['clips'])} clips into {CORPUS.relative_to(ROOT)}", file=sys.stderr)
         return 0
     corpus = json.loads(CORPUS.read_text())
+    if args.command == "add":
+        chosen = [f for f in FLEURS if f[0] == args.directory]
+        if not chosen:
+            parser.error(f"add takes a FLEURS directory of FLEURS: {', '.join(f[0] for f in FLEURS)}")
+        directory, locale, count = chosen[0]
+        if any(s["id"] == f"fleurs-{directory}-test" for s in corpus["sources"]):
+            parser.error(f"{directory} is pinned already")
+        source, clips = pin_fleurs(args.out / "archives", directory, locale, count)
+        corpus["sources"].append(source)
+        corpus["clips"] += clips
+        CORPUS.write_text(json.dumps(corpus, indent=1, ensure_ascii=False) + "\n")
+        print(f"pinned {len(clips)} {directory} clips into {CORPUS.relative_to(ROOT)}", file=sys.stderr)
+        return 0
     return 1 if fetch(corpus, args.out) else 0
 
 

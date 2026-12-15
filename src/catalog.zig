@@ -576,6 +576,23 @@ pub const artifacts = [_]Artifact{
         .quantization = "F32",
         .files = &.{.{ .role = .main, .path = "model.safetensors", .size = 2_552_062_944, .sha256 = "9eebdd6590289cb3030f310858f3df93256600a800a3e8200c5993d5f967e174", .support = &.{ "config.json", "generation_config.json", "processor_config.json", "tokenizer.json", "tokenizer_config.json" } }},
     },
+    // Cohere Labs' Cohere Transcribe 2.0 Nano as one Q8_0 GGUF holding the
+    // encoder, decoder, timestamp heads, and tokenizer
+    // (docs/models/cohere-transcribe.md).
+    .{
+        .name = "cohere-transcribe-2.0-nano",
+        .title = "Cohere Transcribe 2.0 Nano",
+        .kind = .transcription,
+        .support = .preview,
+        .summary = "14 languages, language detection, a clean or verbatim transcript; whole recordings",
+        .reason = "it runs on the CPU only, without word times",
+        .promote_when = "Metal, word times, the server's routes, and its word error rate and speed recorded",
+        .repo = "handy-computer/cohere-transcribe-2.0-nano-gguf",
+        .revision = "e964315c3683c5c767418452ccce0819f455ac11",
+        .architecture = "cohere_v2",
+        .quantization = "Q8_0",
+        .files = &.{.{ .role = .main, .path = "cohere-transcribe-2.0-nano-Q8_0.gguf", .size = 527_797_280, .sha256 = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89" }},
+    },
 };
 
 fn isHex(text: []const u8, len: usize) bool {
@@ -948,9 +965,11 @@ test "the picks: one default per kind, the extras, and the archived entries" {
     }
     const archived = [_][]const u8{ "gemma-4-12b-qat", "muse-glimmer-30b", "gemma-4-26b-a4b", "laya-multilingual", "qwen3-tts-0.6b-customvoice", "qwen3-tts-0.6b-base", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign", "drama-3" };
     for (archived) |name| try std.testing.expect(find(name).?.role == .extra and find(name).?.support == .archived);
+    const previews = [_][]const u8{"cohere-transcribe-2.0-nano"};
+    for (previews) |name| try std.testing.expect(find(name).?.role == .extra and find(name).?.support == .preview);
     var verified: usize = 0;
     for (&artifacts) |*a| verified += @intFromBool(a.support == .verified);
-    try std.testing.expectEqual(artifacts.len - archived.len, verified);
+    try std.testing.expectEqual(artifacts.len - archived.len - previews.len, verified);
     try std.testing.expectEqualStrings("k2-fsa/OmniVoice", find("voicetut-tts").?.base.?);
     for (&artifacts) |*a| try std.testing.expect(a.summary.len > 0 and a.summary.len <= summary_max);
 }

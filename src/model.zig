@@ -867,9 +867,7 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
                 if (std.mem.eql(u8, arch, "drama3") or audio_catalog.isOmniVoice(&doc)) {
                     registration.kind = .speech;
                 } else if (audio_catalog.isCohereTranscribe(&doc)) {
-                    // Registering would make it `transcribe.model`, which opens Nemotron only.
-                    diag.set("{s} is a transcription model (architecture \"{s}\") that nuclis binds but does not run; pulled, not registered", .{ std.fs.path.basename(p), arch });
-                    return error.NotRunnable;
+                    registration.kind = .transcription;
                 }
             }
         }
@@ -1753,7 +1751,7 @@ fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8
     if (std.mem.eql(u8, arch, inference.embed.architecture)) return .{ .kind = .embedding, .architecture = arch, .runnable = true };
     if (std.mem.eql(u8, arch, "drama3")) return .{ .kind = .speech, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };
     if (audio_catalog.isOmniVoice(&doc)) return .{ .kind = .speech, .architecture = inference.models.omnivoice.family_name, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else "Q8_0" };
-    if (audio_catalog.isCohereTranscribe(&doc)) return .{ .kind = .transcription, .architecture = arch, .runnable = false, .quantization = if (file_type) |t| fileTypeName(t) else null };
+    if (audio_catalog.isCohereTranscribe(&doc)) return .{ .kind = .transcription, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };
     const adapter = inference.models.adapterFor(arch);
     return .{
         .kind = if (adapter != null) .generation else null,
@@ -3266,7 +3264,7 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
             error.OutOfMemory => return err,
             else => return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); its binding rejects the file: {s}", .{ architecture, @errorName(err) }) },
         };
-        return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); the binding accepts the file, but nuclis does not run it yet", .{architecture}) };
+        return .{ .status = .runnable, .reason = try arena.print("transcription model (architecture \"{s}\"), run by `nuclis transcribe` on the CPU", .{architecture}) };
     }
     const adapter = inference.models.adapterFor(architecture) orelse {
         if (in_catalog and pinned.?.file.role != .main) return .{
@@ -3710,7 +3708,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expect(std.mem.indexOf(u8, text, "\nRegistry entries without a file\n  NAME  PATH\n  gone  unsloth/Gone-GGUF/gone.gguf\n→ nuclis config sync --prune removes them\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 4 files without a sidecar\n→ nuclis model adopt <path> verifies one and writes it\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 2 model files outside the <owner>/<repo>/ layout, not listed\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "\n→ 9 more in the catalogue: nuclis model ls --available\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n→ 10 more in the catalogue: nuclis model ls --available\n"));
     // No digest without -l; with it, 12 characters of each and the defaults.
     try std.testing.expect(std.mem.indexOf(u8, text, "1bce504dfecd") == null);
     out.clearRetainingCapacity();
@@ -3736,16 +3734,16 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expectEqualStrings("gone", parsed.value.object.get("missing").?.array.items[0].object.get("name").?.string);
 
     // The index view: grouped by kind, each kind's default first, installed
-    // ones marked, archived ones behind --all; every row shown is verified,
-    // so there is no SUPPORT column.
+    // ones marked, archived ones behind --all; SUPPORT marks a preview.
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true }, false, &out.writer, .plain);
     const view = out.written();
-    try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 10 entries, pinned and verified by name\n\nNAME   "));
+    try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 11 entries, pinned and verified by name\n\nNAME   "));
     try std.testing.expect(std.mem.indexOf(u8, view, "\nqwen3.8-27b                 chat           default  UD-Q4_K_M   16.56 GB  ✓ installed\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nlaya                        decision       default  F16         842.6 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nclef-flash                  decision       extra    Q4_K_M      ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, view, "SUPPORT") == null and std.mem.indexOf(u8, view, "gemma-4-12b-qat") == null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled  preview\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "gemma-4-12b-qat") == null);
     const order = [_][]const u8{ "\nqwen3.8-27b ", "\ngemma-4-e4b-qat ", "\ninkling-2-mini ", "\nqwen3-tts-1.7b-customvoice ", "\nvoicetut-tts ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
     try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 9 archived entries hidden: nuclis model ls --available --all\n") != null);
@@ -3859,11 +3857,12 @@ test "inspect knows Cohere Transcribe from its header and reports its binding" {
     defer doc.deinit();
     const id: Identity = .{ .name = null, .repo = "handy-computer/cohere-transcribe-2.0-nano-gguf", .file = "other.gguf", .requested_revision = "main", .revision = "main", .size = doc.file_bytes, .sha256 = "" };
     const accepted = try judge(arena, gpa, &doc, id);
-    try std.testing.expectEqual(.not_runnable, accepted.status);
-    try std.testing.expect(std.mem.indexOf(u8, accepted.reason, "the binding accepts the file") != null);
+    try std.testing.expectEqual(.runnable, accepted.status);
+    try std.testing.expect(std.mem.indexOf(u8, accepted.reason, "run by `nuclis transcribe`") != null);
     const tensor = @constCast(&doc.tensors[0]);
     tensor.name = "enc.pre_encode.conv.0.renamed";
     const rejected = try judge(arena, gpa, &doc, id);
+    try std.testing.expectEqual(.not_runnable, rejected.status);
     try std.testing.expect(std.mem.indexOf(u8, rejected.reason, "MissingTensor") != null);
 }
 
@@ -4240,7 +4239,7 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectEqual(std.enums.values(catalog.ModelKind).len, defaults.len);
     for (defaults) |e| try std.testing.expect(e.artifact.role == .default and e.present == 0);
     const empty = try catalogueSelection(arena, io, models, true);
-    try std.testing.expectEqual(@as(usize, 10), empty.len);
+    try std.testing.expectEqual(@as(usize, 11), empty.len);
     for (empty) |e| {
         try std.testing.expect(e.artifact.support != .archived);
         try std.testing.expectEqual(@as(u64, 0), e.present);
@@ -4264,7 +4263,7 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectEqual(files[0].size, after[0].present);
     var out: std.Io.Writer.Allocating = .init(arena);
     try renderCataloguePlan(arena, &out.writer, after, .plain);
-    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 10 entries, 20 files, 67.92 GB · ");
+    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 11 entries, 21 files, 68.44 GB · ");
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nqwen3.8-27b                 main mmproj dflash2  19.55 GB  ○ partly here\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya                        main                 842.6 MB  – to fetch\n") != null);
 }

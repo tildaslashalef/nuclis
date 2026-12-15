@@ -37,6 +37,8 @@ pub const nemotron_metal = @import("nemotron_metal.zig");
 /// Cohere Transcribe 2.0 Nano's GGUF: the checked metadata and the binding.
 pub const cohere = @import("cohere.zig");
 pub const cohere_encoder = @import("cohere_encoder.zig");
+pub const cohere_decoder = @import("cohere_decoder.zig");
+pub const cohere_transcribe = @import("cohere_transcribe.zig");
 
 test {
     _ = audio;
@@ -61,4 +63,6 @@ test {
     _ = nemotron_asr;
     _ = cohere;
     _ = cohere_encoder;
+    _ = cohere_decoder;
+    _ = cohere_transcribe;
 }

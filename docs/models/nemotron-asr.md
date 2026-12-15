@@ -134,6 +134,8 @@ word the CPU's):
 | Spanish, Latin American (FLEURS) | 5 | 95 | 5.26 % |
 | Russian (FLEURS) | 5 | 95 | 8.42 % |
 | all | 60 | 1,211 | 6.11 % |
+| Arabic, Egyptian speakers (FLEURS `ar_eg`, added 2026-12-15) | 10 | 162 | 10.49 % |
+| all with Arabic | 70 | 1,373 | 6.63 % |
 
 With the repeated-word rule (2026-11-01, Metal) the corpus gives 6.52,
 6.11, 6.44, and 6.36 % at r = 0, 3, 6, 13. Speed, Metal, an 11.70 s

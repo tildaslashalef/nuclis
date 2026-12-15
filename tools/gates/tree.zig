@@ -234,7 +234,8 @@ pub fn build(arena: Allocator, gpa: Allocator, m: *const Manifest, universe: []c
         while (stack.pop()) |path| {
             if (glob.matchesAny(m.aggregators, path)) continue;
             if ((try visited.getOrPut(arena, path)).found_existing) continue;
-            const file = &files.items[seen.get(path).?];
+            // A seed outside the sources (`src/`, a build file) is `lint`'s to report.
+            const file = &files.items[seen.get(path) orelse continue];
             file.families |= bit;
             try stack.appendSlice(arena, file.edges);
         }
@@ -259,6 +260,10 @@ pub fn lint(arena: Allocator, m: *const Manifest, tree: *const Tree, universe: [
             for (universe) |path| {
                 if (glob.matches(seed, path)) break;
             } else try problems.append(arena, try arena.print("families.{s}: {s} matches no file", .{ family.name, seed }));
+            for (universe) |path| {
+                if (contextScope(path) != null and glob.matches(seed, path))
+                    try problems.append(arena, try arena.print("families.{s}: {s} matches {s}, an application or build file no family owns", .{ family.name, seed, path }));
+            }
         }
     }
     for (m.aggregators) |aggregator| {
@@ -394,6 +399,21 @@ test "lint names a dead seed, a dead aggregator, and an unreached kernel" {
     const retired = try lint(a, &clean, &tree, universe);
     try testing.expectEqual(@as(usize, 1), retired.len);
     try testing.expect(std.mem.indexOf(u8, retired[0], "tests/fixtures/unused/y.f32: a fixture of the retired") != null);
+}
+
+test "a seed under src/ is a lint problem, not a crash" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var m = try sampleManifest(a);
+    const families = [_]manifest.Family{.{ .name = "a", .seeds = &.{ "inference/src/models/a*.zig", "src/main.zig" } }};
+    m.families = &families;
+    const universe = try sample_repository.universe(a);
+    const tree = try build(a, testing.allocator, &m, universe, sample_repository);
+    try testing.expect(tree.get("src/main.zig") == null);
+    const problems = try lint(a, &m, &tree, universe);
+    try testing.expectEqual(@as(usize, 1), problems.len);
+    try testing.expect(std.mem.indexOf(u8, problems[0], "src/main.zig, an application or build file") != null);
 }
 
 test "a removed file answers by its seeds" {

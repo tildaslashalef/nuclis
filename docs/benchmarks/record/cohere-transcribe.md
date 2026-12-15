@@ -289,3 +289,115 @@ Q8_0 file, and 1.46 s and 1.86 s on BF16, whose rows decode more slowly
   clip is computed.
 - **Two encoder gates**: the BF16 file at the trace's bounds, the Q8_0
   file at a requantized bound the cross-encoding check justifies.
+
+## Decoder and transcription (2026-12-15)
+
+`cohere_decoder.zig` runs the decoder on the CPU: per input, each layer's
+cross-attention keys and values from the projector's rows (a dequantized
+1,024 × 1,024 matrix and `dense.matmul`, then `k_norm` per head), kept
+for every step; per token, the embedding row, then for each layer the
+self-attention (`cpu.matvec` with F64 sums, the q and k norms, NeoX RoPE at
+the token's position, the cache of at most 512 rows, `cpu.attention.apply`
+over the visible tokens), the cross-attention over the valid rows, the
+SwiGLU, and after the final norm the logits from the tied embedding.
+`cohere_transcribe.zig` opens the model (`Model`, the binding, the names
+and the piece table read from `tokenizer.ggml.*`), cuts a recording into
+chunks, decodes each greedily from its prompt to `<|endoftext|>` or 506
+tokens, and joins the texts.
+
+**Against the trace.** `inference/cohere-transcribe-check.zig --part
+decoder` decodes the trace's three clips (en, de, ja) under each clip's
+language and under `<|unklang|>`, from the authors' features and from
+nuclis's own samples, and compares every step:
+
+| | BF16 | Q8_0 |
+| --- | ---: | ---: |
+| tokens equal to the authors' | 12 of 12 runs | 12 of 12 runs |
+| logits, worst, of the largest | 7.9e-7 | 4.1e-3 |
+| logits, worst relative RMS | 3.5e-7 | 2.4e-3 |
+| text equal to the authors' | 12 of 12 | 12 of 12 |
+
+The bounds are 5e-6 for BF16 and 2e-2 for Q8_0 (`cohere-transcribe-trace-cpu`,
+`cohere-transcribe-trace-q8_0-cpu`). The texts: "Also, a popular
+contrivance, whereby love-making may be suspended."; "Die Romantik hatte
+ein starkes kulturell-deterministisches Element."; "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。"
+
+**Long recordings.** Three recordings concatenated from the corpus, English
+77.58 s, German 46.02 s and Japanese 40.08 s, each under its language and
+under `auto`, against the authors' processor and `generate` (transformers
+5.27.1, CPU, F32): the split points are theirs in all six runs; on the
+BF16 file every chunk's text and every joined text are theirs to the
+character; on Q8_0 two first chunks differ ("Cochamotal" for
+"Cochamu-Tal", a missing 。).
+
+**Word error rate**, `scripts/gate/wer.py --codes`, the Q8_0 file on the
+CPU, verbatim, the speech corpus without Russian (55 clips, 457.5 s of
+audio, 63.1 s of wall time with a fresh process per clip):
+
+| Language | Clips | Words | Errors | WER |
+| --- | ---: | ---: | ---: | ---: |
+| English | 40 | 828 | 16 | 1.93 % |
+| German | 5 | 96 | 6 | 6.25 % |
+| French | 5 | 97 | 10 | 10.31 % |
+| Spanish | 5 | 95 | 3 | 3.16 % |
+| all | 55 | 1,116 | 35 | 3.14 % |
+
+Under `auto`, 3.05 %. `cohere-transcribe-wer-cpu` runs six of the clips
+(three English, one each German, French and Spanish): 7 errors in 126
+words, 5.56 %, bound 8 %.
+
+**Speed** (`--bench`, Q8_0, ReleaseFast, M4 Pro 48 GB, another job on
+the machine at a load of about 4.6): the front end 3.1–3.2 µs a frame, the
+encoder 478 ms for 5 s and 803 ms for 10 s, the decoder 12.6–13.9 ms a
+step; a clip 0.12–0.15 of its length.
+
+## Arabic (2026-12-15)
+
+**Clips.** The speech corpus gains FLEURS's `ar_eg` test split at the
+corpus's revision (`70bb2e84`, CC BY 4.0): Egyptian speakers reading
+Modern Standard Arabic, the first ten sentences in id order of 4–12 s
+(`scripts/fixtures/speech-corpus.py add ar_eg`; 93.2 s, 162 words). No
+openly licensed recording of the Egyptian dialect with a transcript was
+found: the MGB-3 and MASC derivatives on the Hub are non-commercial or
+state no license. The dialect is tested by the round trip instead: the
+eight sentences of `tests/fixtures/omnivoice-roundtrip.json` (six
+Egyptian, two Egyptian mixed with English), spoken by VoiceTut-TTS Q8_0
+on Metal with its own voice, seed 0.
+
+| | Cohere Transcribe Q8_0, CPU | Nemotron ASR, CPU, r = 3 |
+| --- | ---: | ---: |
+| FLEURS `ar_eg`, language `ar` | 11 / 162, 6.79 % | 17 / 162, 10.49 % |
+| FLEURS `ar_eg`, `auto` | 11 / 162, 6.79 % | |
+| Egyptian round trip, WER | 4 / 49, 8.16 % | 17 / 49, 34.69 % |
+| Egyptian round trip, CER | 22 / 227, 9.69 % | 34 / 227, 14.98 % |
+
+Nemotron on Metal gives the same 17 errors on the FLEURS clips.
+`wer.py`'s Arabic folds (the hamza forms of alif, waw and yaa, alif
+maqsura, taa marbuta, tatweel) apply to both. Cohere's FLEURS errors are a proper name
+("سوالينكي" for "سولانكي"), a German word the speaker spelled ("sie", heard
+as "c" and moved), and agreement letters ("توجد" for "يوجد"); in the round
+trip, "ازاك" for "ازيك" and three English words written in Arabic letters
+("ميتينج", "ابديت", "ديدلاين"). Nemotron splits "النهارده" into "النهار ده"
+and loses most of "ممكن كوباية شاي من فضلك". With the ten clips the whole
+corpus on Nemotron, Metal, is 91 errors in 1,373 words, 6.63 %;
+`nemotron-asr-wer-metal`'s bound moves from 7 % to 7.5 %, the same eleven
+errors of room.
+
+Gates: `cohere-transcribe-arabic-wer-cpu` (the ten clips, bound 9 %) and
+`cohere-transcribe-egyptian-roundtrip-metal` (the eight sentences, bound
+15 %).
+
+## Decisions: transcription (2026-12-15)
+
+- **The CPU first.** The decoder is the reference the Metal path will be
+  held to; a clip already costs less than a sixth of its length.
+- **Byte fallback in the piece table.** `pieces.fromList` builds the table
+  from the GGUF's tokens and types (6 is a byte piece, 2, 3 and 5
+  special); a run of byte pieces is written as UTF-8 when it is valid and
+  as one U+FFFD per byte when it is not.
+- **Verbatim by default**, as the authors' processor; `--clean` is the
+  other style. Nemotron refuses `--clean`, Cohere the streaming flags.
+- **Not on the server's routes** yet: the catalogue's resolver refuses a
+  transcription GGUF there by name rather than open it as Nemotron.
+- **A clip shorter than two frames** (320 samples) gives an empty text, not
+  an error.

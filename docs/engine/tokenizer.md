@@ -302,6 +302,7 @@ and the first piece written loses one leading `▁` unless the scheme is
 `limits.text_bytes`; a piece that is empty or not UTF-8, an id given twice,
 or an added token that contradicts the vocabulary is refused. Nemotron
 ASR's use: [nemotron-asr.md § Tokenizer](../benchmarks/record/nemotron-asr.md#tokenizer-2026-10-27).
+`pieces.fromList` builds a table with `<0xNN>` byte pieces from GGUF tokens ([audio.md](audio.md#the-package)).
 ## Vocabulary and merges files
 
 A `Qwen2Tokenizer` stored the slow way (Qwen3-TTS ships no

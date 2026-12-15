@@ -106,6 +106,7 @@ default; an `archived` one pulls, verifies, and runs by name, no gate needed. Th
 | `drama-3` | speech | extra | archived | Q4_K | 20.79 GB |
 | `voicetut-tts` | speech | extra | verified | Q8_0 | 1.35 GB |
 | `nemotron-asr-0.6b` | transcription | default | verified | F32 | 2.55 GB |
+| `cohere-transcribe-2.0-nano` | transcription | extra | preview | Q8_0 | 527.8 MB |
 <!-- /gen -->
 
 A command refuses another kind's model by name. What each entry is:
@@ -280,8 +281,8 @@ tokens, with no session ([models/embeddinggemma.md](models/embeddinggemma.md)).
 ### 5.11 The speech path
 
 `qwen3_tts_runtime`, `drama3_speech`, and `omnivoice_speech` speak and
-`nemotron_asr` hears (CPU or Metal), validated by data (§ 3): WER/CER against
-human transcripts and a round trip through the recognizer ([qwen3-tts.md](models/qwen3-tts.md), [drama3.md](models/drama3.md), [omnivoice.md](models/omnivoice.md), [nemotron-asr.md](models/nemotron-asr.md)).
+`nemotron_asr` (CPU or Metal) and `cohere_transcribe` (CPU) hear, validated by data (§ 3): WER/CER against
+human transcripts and a round trip through the recognizer ([qwen3-tts.md](models/qwen3-tts.md), [drama3.md](models/drama3.md), [omnivoice.md](models/omnivoice.md), [nemotron-asr.md](models/nemotron-asr.md), [cohere-transcribe.md](models/cohere-transcribe.md)).
 A voice **must** decode causally, its samples independent of chunking and
 of other work for the same text, voice, and seed; an instruction a model
 cannot take is refused. A clip streamed in any pieces **must** give the
@@ -308,7 +309,7 @@ The commands, and their usage as their help pages print it:
 | `embed` | Text, images, audio into vectors, by EmbeddingGemma 2 |
 | `speak` | Speech from text, by Qwen3-TTS |
 | `voice` | Saved voices for speak and the server |
-| `transcribe` | Text from speech, by Nemotron ASR |
+| `transcribe` | Text from speech, by Nemotron ASR or Cohere Transcribe |
 | `serve` | The nuclis API over HTTP, models kept open |
 | `config` | Write, show, or set a key of ~/.nuclis/nuclis.json |
 | `completion` | The shell completion script for fish, bash, or zsh |

@@ -83,8 +83,8 @@ are cut and rounded to 16-bit PCM.
 - **FLEURS** (Conneau et al., 2022;
   [google/fleurs `70bb2e84`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)):
   `tests/fixtures/nemotron-asr/fleurs-de/clip.wav` (German test sentence
-  1660) and 20 transcripts in German, French, Spanish, and Russian in the
-  same corpus file; `tests/fixtures/cohere-transcribe/fleurs-ja/clip.wav`
+  1660) and 30 transcripts in German, French, Spanish, Russian, and
+  Egyptian Arabic in the same corpus file; `tests/fixtures/cohere-transcribe/fleurs-ja/clip.wav`
   (a Japanese test clip as shipped, uncut, in
   [CohereLabs/cohere-transcribe-2.0-nano `d99838e2`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/tree/d99838e261282b5198596c33d7a106ca66230ff0)'s
   `tests/audio/ja_jp-1744__row_000641.wav`).

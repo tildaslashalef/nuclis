@@ -55,7 +55,7 @@
     },
     {
       "command": "transcribe",
-      "summary": "Text from speech, by Nemotron ASR"
+      "summary": "Text from speech, by Nemotron ASR or Cohere Transcribe"
     },
     {
       "command": "serve",
@@ -399,6 +399,7 @@
         "--stream",
         "--lookahead",
         "--language",
+        "--clean",
         "--phrase",
         "--model",
         "--backend",

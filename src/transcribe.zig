@@ -1,5 +1,7 @@
 //! `nuclis transcribe`: speech to text with Nemotron 3.5 ASR
-//! (`inference.audio.nemotron_asr`). The file is decoded in pieces and fed
+//! (`inference.audio.nemotron_asr`), or with Cohere Transcribe when the
+//! model is its GGUF (`runCohere`: the whole recording, on the CPU). For
+//! Nemotron the file is decoded in pieces and fed
 //! to one stream as the server's file route feeds it (`audio/transcript.zig`,
 //! so both give the same text), or in 80 ms pieces (`--stream`, printing each
 //! partial transcript as it changes). `--format` writes the transcript, the
@@ -13,12 +15,14 @@ const kit = @import("ui.zig");
 const config = @import("config.zig");
 const timing = @import("timing.zig");
 const transcript = @import("audio/transcript.zig");
+const audio_catalog = @import("audio/catalog.zig");
 
 const audio = inference.audio.audio;
 const asr = inference.audio.nemotron_asr;
 const rnnt = inference.audio.nemotron_rnnt;
 const lookaheads = inference.audio.nemotron_encoder.lookaheads;
 const boost = inference.audio.boost;
+const cohere = inference.audio.cohere_transcribe;
 
 /// One `--stream` piece: 80 ms, one encoder row.
 const piece_samples = 1280;
@@ -37,7 +41,11 @@ pub const Options = struct {
     segments: bool = false,
     /// Each listed language's reading in JSON.
     alternatives: bool = false,
+    /// Cohere Transcribe's clean transcript: no fillers or repetitions.
+    clean: bool = false,
     lookahead: usize = 3,
+    lookahead_named: bool = false,
+    backend_named: bool = false,
     /// A `prompt_dictionary` key; null is the model's default (`auto`).
     language: ?[]const u8 = null,
     backend: Backend = default_backend,
@@ -68,8 +76,8 @@ pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
             o.file = word;
             continue;
         }
-        if (std.mem.eql(u8, word, "--stream") or std.mem.eql(u8, word, "--segments") or std.mem.eql(u8, word, "--alternatives")) {
-            const flag = if (std.mem.eql(u8, word, "--stream")) &o.stream else if (std.mem.eql(u8, word, "--segments")) &o.segments else &o.alternatives;
+        if (std.mem.eql(u8, word, "--stream") or std.mem.eql(u8, word, "--segments") or std.mem.eql(u8, word, "--alternatives") or std.mem.eql(u8, word, "--clean")) {
+            const flag = if (std.mem.eql(u8, word, "--stream")) &o.stream else if (std.mem.eql(u8, word, "--segments")) &o.segments else if (std.mem.eql(u8, word, "--clean")) &o.clean else &o.alternatives;
             if (flag.*) return error.DuplicateOption;
             flag.* = true;
             continue;
@@ -96,6 +104,7 @@ pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
         if (std.mem.eql(u8, word, "--lookahead")) {
             if (lookahead_set) return error.DuplicateOption;
             lookahead_set = true;
+            o.lookahead_named = true;
             const n = std.fmt.parseInt(usize, value, 10) catch std.math.maxInt(usize);
             if (std.mem.indexOfScalar(usize, &lookaheads, n) == null) {
                 diag.set("--lookahead takes 0, 3, 6, or 13 (rows of 80 ms), not {s}", .{value});
@@ -108,6 +117,7 @@ pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
         } else if (std.mem.eql(u8, word, "--backend")) {
             if (backend_set) return error.DuplicateOption;
             backend_set = true;
+            o.backend_named = true;
             o.backend = std.meta.stringToEnum(Backend, value) orelse {
                 diag.set("--backend takes cpu or metal, not {s}", .{value});
                 return error.InvalidOptionValue;
@@ -209,6 +219,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, o: Options
     if (o.backend == .metal and !inference.metal.enabled) {
         diag.set(config.no_metal_message, .{});
         return error.MetalNotEnabled;
+    }
+    if (audio_catalog.isFile(directory)) return runCohere(gpa, io, directory, o, out, ui, step, diag);
+    if (o.clean) {
+        diag.set("--clean is Cohere Transcribe's transcript mode; Nemotron ASR writes one", .{});
+        return error.InvalidOptionValue;
     }
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -367,6 +382,143 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, o: Options
     } }});
 }
 
+/// What `--format json` writes for Cohere Transcribe; the text report
+/// shows the same values.
+const CohereReport = struct {
+    /// The chunks' texts joined.
+    text: []const u8,
+    /// The prompt's language; null when the model detected it, which it
+    /// does not name.
+    language: ?[]const u8,
+    prompt: []const u8,
+    mode: []const u8,
+    backend: []const u8,
+    model: []const u8,
+    audio_seconds: f64,
+    chunks: []const ChunkReport,
+    timings: Timings,
+};
+
+const ChunkReport = struct {
+    start: f64,
+    end: f64,
+    text: []const u8,
+    tokens: []const u32,
+    /// It stopped at the token limit, not at its end.
+    truncated: bool,
+};
+
+/// Cohere Transcribe on the GGUF at `model_path`: the whole recording
+/// held, split into chunks of at most 35 s, each decoded greedily.
+fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
+    const nemotron_only: ?[]const u8 = if (o.stream) "--stream" else if (o.lookahead_named) "--lookahead" else if (o.phrase_count > 0) "--phrase" else if (o.alternatives) "--alternatives" else null;
+    if (nemotron_only) |flag| {
+        diag.set("{s} is Nemotron ASR's; Cohere Transcribe transcribes whole recordings", .{flag});
+        return error.InvalidOptionValue;
+    }
+    if (o.segments or o.format == .srt or o.format == .vtt) {
+        diag.set("--segments and the srt and vtt formats need word times, which nuclis does not compute for Cohere Transcribe", .{});
+        return error.InvalidOptionValue;
+    }
+    if (o.backend_named and o.backend == .metal) {
+        diag.set("nuclis runs Cohere Transcribe on the CPU only (--backend cpu)", .{});
+        return error.InvalidOptionValue;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = o.file.?;
+
+    var started = std.Io.Clock.awake.now(io);
+    const model = cohere.Model.open(gpa, io, model_path) catch |err| {
+        switch (err) {
+            error.FileNotFound => diag.set("{s}: no such file", .{model_path}),
+            error.NotCohereTranscribe, error.UnsupportedArchitecture => diag.set("{s}: not a GGUF nuclis transcribes with (Cohere Transcribe's cohere_v2)", .{model_path}),
+            else => diag.set("{s}: not a Cohere Transcribe file nuclis can open ({s})", .{ model_path, @errorName(err) }),
+        }
+        return err;
+    };
+    defer model.close(io);
+    const load_ns = timing.lap(io, &started);
+
+    const prompt_name = o.language orelse "auto";
+    var prompt: cohere.Prompt = .{ .style = if (o.clean) .clean else .verbatim };
+    if (!std.mem.eql(u8, prompt_name, "auto")) {
+        prompt.language = model.names.language(prompt_name) orelse {
+            const codes = try std.mem.join(arena, ", ", &model.names.languages);
+            diag.set("--language takes one of {s}, or auto, not {s}", .{ codes, prompt_name });
+            return error.InvalidOptionValue;
+        };
+    }
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(transcript.max_file_bytes)) catch |err| {
+        switch (err) {
+            error.StreamTooLong => diag.set("{s}: larger than {d} MB", .{ path, transcript.max_file_bytes >> 20 }),
+            else => diag.set("{s}: {s}", .{ path, @errorName(err) }),
+        }
+        return err;
+    };
+    var reader = audio.Reader.open(bytes) catch |err| {
+        if (err == error.UnsupportedAudioFormat) diag.set("{s}: not audio nuclis can read ({s}; or a 16 kHz mono WAV)", .{ path, audio.readable });
+        return err;
+    };
+    defer reader.close();
+    var samples: std.ArrayList(f32) = .empty;
+    while (true) {
+        try samples.ensureUnusedCapacity(arena, 16 * audio.sample_rate);
+        const n = reader.read(samples.unusedCapacitySlice()) catch |err| return midway(diag, path, samples.items.len, err);
+        if (n == 0) break;
+        samples.items.len += n;
+    }
+    const decode_ns = timing.lap(io, &started);
+
+    var transcriber: cohere.Transcriber = try .init(gpa, io, model);
+    defer transcriber.deinit();
+    const seconds = @as(f64, @floatFromInt(samples.items.len)) / audio.sample_rate;
+    if (step.live()) step.update("transcribing  {d:.0} s of audio", .{seconds});
+    const result = transcriber.transcribe(arena, samples.items, prompt) catch |err| {
+        step.clear();
+        return err;
+    };
+    step.clear();
+    const transcribe_ns = timing.lap(io, &started);
+
+    const chunks = try arena.alloc(ChunkReport, result.chunks.len);
+    for (result.chunks, chunks) |c, *r| {
+        r.* = .{ .start = @as(f64, @floatFromInt(c.span.start)) / audio.sample_rate, .end = @as(f64, @floatFromInt(c.span.end)) / audio.sample_rate, .text = c.text, .tokens = c.tokens, .truncated = c.truncated };
+        if (c.truncated) std.log.warn("the chunk at {d:.1} s stopped at {d} tokens, before its end", .{ r.start, cohere.max_generated });
+    }
+    const report: CohereReport = .{
+        .text = result.text,
+        .language = if (prompt.language != null) prompt_name else null,
+        .prompt = prompt_name,
+        .mode = @tagName(prompt.style),
+        .backend = "cpu",
+        .model = model_path,
+        .audio_seconds = seconds,
+        .chunks = chunks,
+        .timings = .{
+            .load_ms = timing.ms(load_ns),
+            .decode_audio_ms = timing.ms(decode_ns),
+            .transcribe_ms = timing.ms(transcribe_ns),
+            .real_time_factor = if (seconds > 0) timing.ms(transcribe_ns) / 1000 / seconds else 0,
+        },
+    };
+    if (o.format == .json) {
+        try std.json.Stringify.value(report, .{ .whitespace = .indent_2 }, out);
+        return out.writeByte('\n');
+    }
+    const v = kit.values;
+    try kit.blocks.header(out, ui, std.fs.path.basename(model_path), try std.fmt.allocPrint(arena, "{s} · {s}", .{ report.backend, report.mode }));
+    try out.print("{s}\n\n", .{report.text});
+    try kit.blocks.detail(out, ui, &.{.{ .fields = &.{
+        .{ .key = "Language", .value = report.language orelse "detected (the model does not name it)" },
+        .{ .key = "Audio", .value = try std.fmt.allocPrint(arena, "{f} in {f} · {d:.2}x real time", .{ v.duration(seconds), v.duration(report.timings.transcribe_ms / 1000), report.timings.real_time_factor }), .role = .emphasis },
+        .{ .key = "Chunks", .value = try std.fmt.allocPrint(arena, "{d} (35 s at most each)", .{chunks.len}) },
+        .{ .key = "Load", .value = try std.fmt.allocPrint(arena, "{f}", .{v.duration(report.timings.load_ms / 1000)}) },
+    } }});
+}
+
 /// The file stopped decoding after `samples`.
 fn midway(diag: *config.Diagnostic, path: []const u8, samples: u64, err: anyerror) anyerror {
     if (err == error.UnsupportedAudioFormat) diag.set("{s}: the audio stops decoding after {d:.1} s", .{ path, @as(f64, @floatFromInt(samples)) / audio.sample_rate });
@@ -412,6 +564,32 @@ test "transcribe's options: one file, the lookaheads the checkpoint has, cpu or 
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "a.wav", "--json", "--json" }, &diag));
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "a.wav", "--json", "--format", "vtt" }, &diag));
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "a.wav", "--language" }, &diag));
+    const named = try parseArgs(&.{ "a.wav", "--clean", "--lookahead", "3", "--backend", "cpu" }, &diag);
+    try std.testing.expect(named.clean and named.lookahead_named and named.backend_named);
+    try std.testing.expect(!defaults.clean and !defaults.lookahead_named and !defaults.backend_named);
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "a.wav", "--clean", "--clean" }, &diag));
+}
+
+test "Cohere Transcribe refuses Nemotron's options and the formats that need word times, before opening the file" {
+    var diag: config.Diagnostic = .{};
+    var buffer: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    var step: kit.Step = .{ .io = std.testing.io, .ui = .plain, .offset_s = 0 };
+    const cases = [_]struct { Options, []const u8 }{
+        .{ .{ .file = "a.wav", .stream = true }, "--stream is Nemotron" },
+        .{ .{ .file = "a.wav", .lookahead = 3, .lookahead_named = true }, "--lookahead is Nemotron" },
+        .{ .{ .file = "a.wav", .alternatives = true }, "--alternatives is Nemotron" },
+        .{ .{ .file = "a.wav", .format = .srt }, "word times" },
+        .{ .{ .file = "a.wav", .segments = true }, "word times" },
+        .{ .{ .file = "a.wav", .backend = .metal, .backend_named = true }, "CPU only" },
+    };
+    for (cases) |case| {
+        if (case[0].backend == .metal and !inference.metal.enabled) continue;
+        try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/model.gguf", case[0], &out, .plain, &step, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), case[1]) != null);
+    }
+    try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/dir", .{ .file = "a.wav", .clean = true, .backend = .cpu }, &out, .plain, &step, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--clean is Cohere") != null);
 }
 
 test "--backend metal without Metal is refused before anything is opened" {

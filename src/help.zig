@@ -362,7 +362,7 @@ fn overview(p: *Page, version: []const u8) !void {
     try row(p, "embed", "text, images, audio into vectors, by EmbeddingGemma 2");
     try row(p, "speak", "speech from text, by Qwen3-TTS");
     try row(p, "voice", "saved voices for speak and the server");
-    try row(p, "transcribe", "text from speech, by Nemotron ASR");
+    try row(p, "transcribe", "text from speech, by Nemotron ASR or Cohere Transcribe");
     try row(p, "serve", "the nuclis API over HTTP, models kept open");
     try row(p, "config", "write, show, or set a key of ~/.nuclis/nuclis.json");
     try row(p, "completion", "the shell completion script for fish, bash, or zsh");
@@ -734,7 +734,7 @@ fn embed(p: *Page) !void {
 }
 
 fn transcribe(p: *Page) !void {
-    try title(p, "nuclis transcribe", "speech to text, by Nemotron 3.5 ASR streaming");
+    try title(p, "nuclis transcribe", "speech to text, by Nemotron 3.5 ASR streaming or Cohere Transcribe");
     try heading(p, "Usage:");
     try code(p, "nuclis transcribe <file> [flags]");
 
@@ -747,11 +747,15 @@ fn transcribe(p: *Page) !void {
     try more(p, "fr, es-US, ...); default auto, which detects it.");
     try more(p, "Up to 4 as a list (ar,en-US,auto): each decodes,");
     try more(p, "the words take the one that writes them, and auto,");
-    try more(p, "only last, is used when none of the others does");
+    try more(p, "only last, is used when none of the others does.");
+    try more(p, "Cohere Transcribe takes one code (en, de, ja, ...) or auto");
+    try row(p, "--clean", "Cohere Transcribe: leave out fillers and repetitions");
+    try more(p, "(the default transcript is verbatim)");
     try row(p, "--phrase <words>", "a name or words to expect (Siobhan, Dun");
     try more(p, "Laoghaire); repeat it, at most 64 times");
-    try row(p, "--model <name|dir>", "nemotron-asr-0.6b, a transcription registry");
-    try more(p, "entry, or a checkpoint directory; default");
+    try row(p, "--model <name|dir>", "nemotron-asr-0.6b, cohere-transcribe-2.0-nano, a");
+    try more(p, "transcription registry entry, a checkpoint directory, or");
+    try more(p, "a Cohere Transcribe GGUF; default");
     try more(p, "transcribe.model (nemotron-asr-0.6b)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--format <f>", "text (default); json: the text, language, tokens");
@@ -767,6 +771,7 @@ fn transcribe(p: *Page) !void {
     try example(p, "nuclis transcribe clip.flac --language de-DE --json", "German, with token times");
     try example(p, "nuclis transcribe turn.wav --language ar,en-US,auto", "Arabic or English, else any language");
     try example(p, "nuclis transcribe lecture.m4a --format srt > lecture.srt", "subtitles");
+    try example(p, "nuclis transcribe call.m4a --model cohere-transcribe-2.0-nano --language ja", "Japanese, by Cohere Transcribe");
 
     try heading(p, "Notes:");
     try plain(p, "The model writes punctuated, capitalized text. Under auto it may end a");
@@ -776,7 +781,12 @@ fn transcribe(p: *Page) !void {
     try plain(p, "of its 80 ms row. A long recording is decoded and fed in 2.56 s pieces,");
     try plain(p, "as `nuclis serve` does, so memory does not grow with its length (files");
     try plain(p, "up to 256 MB). Pull the model with `nuclis model pull");
-    try plain(p, "nemotron-asr-0.6b`.");
+    try plain(p, "nemotron-asr-0.6b`. Cohere Transcribe (a preview) runs on the CPU and");
+    try plain(p, "holds the whole recording: one over 35 s is cut at its quietest moments");
+    try plain(p, "into pieces of at most 35 s, each transcribed alone. It writes no times,");
+    try plain(p, "so --stream, --lookahead, --phrase, --alternatives, --segments, and the");
+    try plain(p, "srt and vtt formats are Nemotron ASR's. Under auto it does not name the");
+    try plain(p, "language.");
     try p.end();
 }
 
@@ -987,7 +997,8 @@ fn inspect(p: *Page) !void {
     try plain(p, "or repository) adds the Hub's card and ends with the verdict: supported,");
     try plain(p, "runnable, or not runnable. --layout and --context come from the tensors");
     try plain(p, "alone, without the adapter: the context figures are estimates. Text");
-    try plain(p, "generation runs GGUF; `decide`, `speak`, and `transcribe` run safetensors.");
+    try plain(p, "generation runs GGUF; `decide`, `speak`, and `transcribe` run safetensors");
+    try plain(p, "and their own GGUFs.");
     try p.end();
 }
 
