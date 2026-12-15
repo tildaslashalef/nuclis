@@ -74,6 +74,7 @@ measured.
 | `gemma-4-e4b-qat` | the small, efficient brain: hears audio, runs on the Linux CPU build | 4.2 GB |
 | `medgemma-2-e4b` | Google's medical E4B: clinical text, medical images, and audio; fine-tuned from `google/medgemma-2-E4B-it` | 5.1 GB |
 | `inkling-2-mini` | Thinking Machines' looped mixture of experts: 24 stored blocks run as 48 | 17.6 GB |
+| `qwen4-35b-a3b` | Qwen's hybrid mixture of experts, 3B of 35B active, with an n-gram memory | 36.2 GB |
 
 **Decision**
 

@@ -389,6 +389,24 @@ pub const artifacts = [_]Artifact{
             .{ .role = .draft, .variant = "dspark", .path = "dspark-Inkling-2-Mini-Q8_0.gguf", .size = 503_889_952, .sha256 = "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0", .used_for = "speculative decoding (a DSpark drafter)", .verdict = .{ .speculative = true, .draft_length = 3, .max_depth = 32768, .stop = .{ .chain_min = 0.4 } } },
         },
     },
+    // The hybrid sparse-attention mixture of experts, a two-shard set: the
+    // second shard is the engram table, read by the CPU (docs/models/qwen4.md).
+    .{
+        .name = "qwen4-35b-a3b",
+        .title = "Qwen4 35B-A3B",
+        .kind = .generation,
+        .summary = "Qwen's hybrid mixture of experts, 3B of 35B active, with an n-gram memory",
+        .repo = "unsloth/Qwen4-35B-A3B-GGUF",
+        .revision = "85a51187d937d87d799be9a10fa30732ee31432c",
+        .architecture = "qwen4exp",
+        .quantization = "UD-Q4_K_XL",
+        .defaults = .{ .profile = .qwen4 },
+        .files = &.{
+            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", .size = 24_719_106_144, .sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8" },
+            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", .size = 11_520_258_240, .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 902_822_144, .sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e", .used_for = "image input" },
+        },
+    },
     // Meta's dense agentic model with its DFlash drafter.
     .{
         .name = "muse-glimmer-30b",
@@ -983,7 +1001,7 @@ test "the picks: one default per kind, the extras, and the archived entries" {
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "qwen4-35b-a3b", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }

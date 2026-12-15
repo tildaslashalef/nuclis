@@ -31,7 +31,7 @@ fixtures did not verify. The profiles and their template digests:
 | `muse_glimmer` | [muse_glimmer.zig](../../inference/src/profiles/muse_glimmer.zig) | `<|eot|>`, `<|end_of_text|>` | `<|start|>assistant to=self<|message|>` … `<|eom|>` |
 | `inkling2` | [inkling2.zig](../../inference/src/profiles/inkling2.zig) | `<|content_model_end_sampling|>` | `<|message_model|><|content_thinking|>` … `<|end_message|>` ([inkling2.md § Prompt profile](../models/inkling2.md#prompt-profile)) |
 
-The catalogue's `qwen3.8-27b` uses `qwen38`, Qwen4 35B-A3B `qwen4`, `gemma-4-26b-a4b` and `gemma-4-12b-qat` `gemma4`, `gemma-4-e4b-qat` `gemma4_e`, `muse-glimmer-30b` `muse_glimmer`, and Inkling 2 Mini `inkling2`. Decision models' input contracts (`laya.zig`, `clef.zig`, `decision.zig`) are not in the registry.
+The catalogue's `qwen3.8-27b` uses `qwen38`, `qwen4-35b-a3b` `qwen4`, `gemma-4-26b-a4b` and `gemma-4-12b-qat` `gemma4`, `gemma-4-e4b-qat` `gemma4_e`, `muse-glimmer-30b` `muse_glimmer`, and Inkling 2 Mini `inkling2`. Decision models' input contracts (`laya.zig`, `clef.zig`, `decision.zig`) are not in the registry.
 
 Every module exposes the same surface: `template_sha256`,
 `template_aliases`, `render`, `prefix`, `samplingDefaults`, `efforts`,

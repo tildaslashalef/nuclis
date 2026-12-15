@@ -4298,7 +4298,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expect(std.mem.indexOf(u8, text, "\nRegistry entries without a file\n  NAME  PATH\n  gone  unsloth/Gone-GGUF/gone.gguf\n→ nuclis config sync --prune removes them\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 4 files without a sidecar\n→ nuclis model adopt <path> verifies one and writes it\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 2 model files outside the <owner>/<repo>/ layout, not listed\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "\n→ 10 more in the catalogue: nuclis model ls --available\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n→ 11 more in the catalogue: nuclis model ls --available\n"));
     // No digest without -l; with it, 12 characters of each and the defaults.
     try std.testing.expect(std.mem.indexOf(u8, text, "1bce504dfecd") == null);
     out.clearRetainingCapacity();
@@ -4328,13 +4328,13 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true }, false, &out.writer, .plain);
     const view = out.written();
-    try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 11 entries, pinned and verified by name\n\nNAME   "));
+    try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 12 entries, pinned and verified by name\n\nNAME   "));
     try std.testing.expect(std.mem.indexOf(u8, view, "\nqwen3.8-27b                 chat           default  UD-Q4_K_M   16.56 GB  ✓ installed\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nlaya                        decision       default  F16         842.6 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nclef-flash                  decision       extra    Q4_K_M      ") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "gemma-4-12b-qat") == null);
-    const order = [_][]const u8{ "\nqwen3.8-27b ", "\ngemma-4-e4b-qat ", "\ninkling-2-mini ", "\nqwen3-tts-1.7b-customvoice ", "\nvoicetut-tts ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
+    const order = [_][]const u8{ "\nqwen3.8-27b ", "\ngemma-4-e4b-qat ", "\ninkling-2-mini ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nvoicetut-tts ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
     try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 9 archived entries hidden: nuclis model ls --available --all\n") != null);
     // With --all the archived rows join their kind after its default, marked.
@@ -4850,7 +4850,7 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectEqual(std.enums.values(catalog.ModelKind).len, defaults.len);
     for (defaults) |e| try std.testing.expect(e.artifact.role == .default and e.present == 0);
     const empty = try catalogueSelection(arena, io, models, true);
-    try std.testing.expectEqual(@as(usize, 11), empty.len);
+    try std.testing.expectEqual(@as(usize, 12), empty.len);
     for (empty) |e| {
         try std.testing.expect(e.artifact.support != .archived);
         try std.testing.expectEqual(@as(u64, 0), e.present);
@@ -4874,7 +4874,7 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectEqual(files[0].size, after[0].present);
     var out: std.Io.Writer.Allocating = .init(arena);
     try renderCataloguePlan(arena, &out.writer, after, .plain);
-    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 11 entries, 21 files, 66.64 GB · ");
+    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 12 entries, 24 files, 103.79 GB · ");
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nqwen3.8-27b                 main mmproj dflash2  19.55 GB  ○ partly here\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya                        main                 842.6 MB  – to fetch\n") != null);
 }

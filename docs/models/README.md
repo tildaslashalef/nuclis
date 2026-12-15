@@ -480,7 +480,7 @@ them, and its bounds.
 on: `prefill` and `prefillVision` report progress after every chunk
 (`PrefillUnreported`), since speech and decisions run on those reports. The
 image span's branch has no tiny projector, so a new family checks that one by
-reading.
+reading, or feeds made-up feature rows as Qwen4's `image` row does.
 
 ## Mistakes already made once
 

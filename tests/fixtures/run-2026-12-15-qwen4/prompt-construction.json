@@ -1,0 +1,55 @@
+{
+  "family": "qwen4",
+  "template": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nNUCLIS_BENCH_CONTENT<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "corpus_sha256": "77586bea137e1cb3a75155315ac0ca7eb9046f476ef087ce3a49ffb02b97d846",
+  "prefix_tokens": [
+    248045,
+    8678,
+    198,
+    24342,
+    286,
+    4879,
+    369,
+    716,
+    310,
+    974,
+    13,
+    248046,
+    198,
+    248045,
+    846,
+    198
+  ],
+  "suffix_tokens": [
+    198,
+    71093,
+    271,
+    33963,
+    678,
+    3286,
+    13,
+    248046,
+    198,
+    248045,
+    74455,
+    198,
+    248068,
+    248069
+  ],
+  "method": "prefix + truncated synthetic-code token sequence + suffix",
+  "made_by_nuclis": [
+    {
+      "lengths": [
+        512,
+        4096,
+        16384,
+        32639,
+        65407
+      ],
+      "corpus_functions": 2400,
+      "corpus_sha256": "10b2acb9a11723f1e7727061f5d385f2ad81f07256a3ca0cfded78f428dac527",
+      "revision": "d72c1df8e885d4c9ac0342552b022a980650723c",
+      "date": "2026-12-15"
+    }
+  ]
+}

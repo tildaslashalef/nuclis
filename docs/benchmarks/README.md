@@ -65,6 +65,11 @@ workloads at this commit:
 | `inkling2/code` | inkling2 | bench |
 | `inkling2/acceptance` | inkling2 | acceptance |
 | `inkling2/acceptance64` | inkling2 | acceptance |
+| `qwen4/prose512` | qwen4 | bench |
+| `qwen4/prose4096` | qwen4 | bench |
+| `qwen4/code` | qwen4 | bench |
+| `qwen4/acceptance` | qwen4 | acceptance |
+| `qwen4/acceptance64` | qwen4 | acceptance |
 <!-- /gen -->
 
 The current rates are the README's [Results](../../README.md#results); the
