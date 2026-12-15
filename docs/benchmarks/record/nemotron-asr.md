@@ -1100,3 +1100,41 @@ Open, observed at bring-up rather than decided:
   under `en-US`); 2.5 s of unrelated speech before the word loses the
   word and the controls' "Hello" too. The numbers equal the trace, so
   this is the checkpoint's behaviour, not nuclis's.
+
+## The GGUF (2026-12-15)
+
+`handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf` at `53ce288f`: the
+same model in transcribe.cpp's layout, `general.architecture =
+"parakeet"`, 68 metadata keys and 653 tensors, in Q8_0, F16 and F32. The
+Q8_0 file keeps the two pointwise convolutions of each block in F16 (48
+matrices) and holds the other 227 in Q8_0; norms, biases and the
+convolution kernels are F32 in all three. `parakeet.zig` checks and binds
+it; everything after `Model.open` is the checkpoint's path.
+
+**The F32 file against the safetensors**, value by value:
+
+```sh
+zig build test-nemotron-asr -Doptimize=ReleaseSafe -- \
+  <...-F32.gguf> --against <checkpoint directory>
+```
+
+653 tensors, 637,991,968 values, none differs.
+
+- The checkpoint has 655 tensors because `nn.LSTM` holds two biases a
+  layer. The GGUF holds `pred.lstm.N.bias`, equal bit for bit to their F32
+  sum; `Wx` and `Wh` equal `weight_ih` and `weight_hh`, so the gates are in
+  the same order, `[i | f | g | o]`.
+- `conv.bn` equals the checkpoint's `conv.norm`, a layer norm
+  (`conv_norm_type = layer_norm`).
+- The joint's 13,088 pieces, their special marks, the 39 language tags and
+  the 121 prompts are equal. The blank, 13,087, is named `<blank>` where
+  `tokenizer.json` says `<pad>`, special in both; `tokenizer.json` also
+  lists a `<blank>` at 13,088, past the joint's outputs.
+- Three things the file does not say are taken from the checkpoint: the
+  cap of ten symbols a row, the mel bank's Slaney scale and norm, and the
+  log's `2⁻²⁴` guard. `stt.frontend.dither = 1e-5` is checked and not
+  applied: nuclis adds no dither.
+
+`--transducer` on the F32 file passes the trace on the CPU under the
+checkpoint's bounds: both clips, r = 0 and 3, whole and in 80 ms pieces,
+tokens and texts as traced.

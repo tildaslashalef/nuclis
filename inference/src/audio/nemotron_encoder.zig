@@ -4,8 +4,8 @@
 //! stride-2 convolutions (8× fewer rows, one per 80 ms), 24 conformer blocks
 //! whose attention sees its own chunk of `r + 1` rows and `left` rows
 //! before it, then the prompt block. `bind` validates the safetensors
-//! checkpoint and views its F32 tensors; `Encoder` holds what every stream
-//! shares; `Stream` turns samples or frames into rows chunk by chunk, and
+//! checkpoint and views its F32 tensors (parakeet.zig fills the same
+//! `Weights` from the GGUF); `Encoder` holds what every stream shares; `Stream` turns samples or frames into rows chunk by chunk, and
 //! `finish` ends as a whole-clip pass ends, so a whole clip is one stream
 //! fed at once. Written from transformers' `Nemotron3_5AsrForRNNT`.
 const std = @import("std");
@@ -130,49 +130,53 @@ pub fn parseConfig(gpa: std.mem.Allocator, text: []const u8) ConfigError!Config 
     };
 }
 
+pub const Matrix = cpu.Matrix;
+
 pub const Linear = struct {
-    /// `[outputs][inputs]`, PyTorch's layout.
-    weight: []const f32,
+    /// `outputs` rows of `inputs` columns, in the file's encoding.
+    weight: Matrix,
     bias: ?[]const f32 = null,
 };
+
+/// A 3×3 convolution's `[channels][1][3][3]` taps and its bias.
+pub const Filter = struct { weight: []const f32, bias: []const f32 };
 
 pub const Norm = struct { weight: []const f32, bias: []const f32 };
 
 pub const Block = struct {
     norm_ff1: Norm,
-    ff1_in: []const f32,
-    ff1_out: []const f32,
+    ff1_in: Matrix,
+    ff1_out: Matrix,
     norm_attention: Norm,
-    q: []const f32,
-    k: []const f32,
-    v: []const f32,
-    o: []const f32,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    o: Matrix,
     /// `relative_k_proj`, applied to the positional rows.
-    relative: []const f32,
+    relative: Matrix,
     /// `[heads][head_dim]`: added to the query against keys (u) and
     /// against positions (v).
     bias_u: []const f32,
     bias_v: []const f32,
     norm_conv: Norm,
     /// `[2 · hidden][hidden]`: the GLU's values, then its gates.
-    pointwise1: []const f32,
+    pointwise1: Matrix,
     /// `[hidden][kernel]`.
     depthwise: []const f32,
     conv_norm: Norm,
-    pointwise2: []const f32,
+    pointwise2: Matrix,
     norm_ff2: Norm,
-    ff2_in: []const f32,
-    ff2_out: []const f32,
+    ff2_in: Matrix,
+    ff2_out: Matrix,
     norm_out: Norm,
 };
 
-/// Every tensor the encoder and the prompt block read, as F32 views.
+/// Every tensor the encoder and the prompt block read: matrices in the
+/// file's encoding, the rest as F32 views.
 pub const Weights = struct {
     config: Config,
-    /// `[channels][1][3][3]` and its bias.
-    conv_in: Linear,
-    /// `[channels][1][3][3]` each.
-    depthwise: [2]Linear,
+    conv_in: Filter,
+    depthwise: [2]Filter,
     /// `[channels][channels]` each.
     pointwise: [2]Linear,
     /// `subWidth → hidden`, reading the channel-major flatten.
@@ -214,37 +218,43 @@ pub fn bind(gpa: std.mem.Allocator, checkpoint: *const safetensors.Checkpoint, c
     w.conv_in = .{ .weight = try b.get("encoder.subsampling.conv_in.weight", .{}, &.{ c.channels, 1, taps, taps }), .bias = try b.get("encoder.subsampling.conv_in.bias", .{}, &.{c.channels}) };
     for (0..2) |i| {
         w.depthwise[i] = .{ .weight = try b.get("encoder.subsampling.layers.{d}.depthwise_conv.weight", .{i}, &.{ c.channels, 1, taps, taps }), .bias = try b.get("encoder.subsampling.layers.{d}.depthwise_conv.bias", .{i}, &.{c.channels}) };
-        w.pointwise[i] = .{ .weight = try b.get("encoder.subsampling.layers.{d}.pointwise_conv.weight", .{i}, &.{ c.channels, c.channels, 1, 1 }), .bias = try b.get("encoder.subsampling.layers.{d}.pointwise_conv.bias", .{i}, &.{c.channels}) };
+        w.pointwise[i] = .{ .weight = try b.matrix("encoder.subsampling.layers.{d}.pointwise_conv.weight", .{i}, &.{ c.channels, c.channels, 1, 1 }), .bias = try b.get("encoder.subsampling.layers.{d}.pointwise_conv.bias", .{i}, &.{c.channels}) };
     }
-    w.linear = .{ .weight = try b.get("encoder.subsampling.linear.weight", .{}, &.{ h, c.subWidth() }), .bias = try b.get("encoder.subsampling.linear.bias", .{}, &.{h}) };
+    w.linear = .{ .weight = try b.matrix("encoder.subsampling.linear.weight", .{}, &.{ h, c.subWidth() }), .bias = try b.get("encoder.subsampling.linear.bias", .{}, &.{h}) };
     const blocks = try arena.alloc(Block, c.blocks);
     for (blocks, 0..) |*blk, i| blk.* = .{
         .norm_ff1 = try b.norm("norm_feed_forward1", i, h),
-        .ff1_in = try b.get("encoder.layers.{d}.feed_forward1.linear1.weight", .{i}, &.{ c.ffn, h }),
-        .ff1_out = try b.get("encoder.layers.{d}.feed_forward1.linear2.weight", .{i}, &.{ h, c.ffn }),
+        .ff1_in = try b.matrix("encoder.layers.{d}.feed_forward1.linear1.weight", .{i}, &.{ c.ffn, h }),
+        .ff1_out = try b.matrix("encoder.layers.{d}.feed_forward1.linear2.weight", .{i}, &.{ h, c.ffn }),
         .norm_attention = try b.norm("norm_self_att", i, h),
-        .q = try b.get("encoder.layers.{d}.self_attn.q_proj.weight", .{i}, &.{ h, h }),
-        .k = try b.get("encoder.layers.{d}.self_attn.k_proj.weight", .{i}, &.{ h, h }),
-        .v = try b.get("encoder.layers.{d}.self_attn.v_proj.weight", .{i}, &.{ h, h }),
-        .o = try b.get("encoder.layers.{d}.self_attn.o_proj.weight", .{i}, &.{ h, h }),
-        .relative = try b.get("encoder.layers.{d}.self_attn.relative_k_proj.weight", .{i}, &.{ h, h }),
+        .q = try b.matrix("encoder.layers.{d}.self_attn.q_proj.weight", .{i}, &.{ h, h }),
+        .k = try b.matrix("encoder.layers.{d}.self_attn.k_proj.weight", .{i}, &.{ h, h }),
+        .v = try b.matrix("encoder.layers.{d}.self_attn.v_proj.weight", .{i}, &.{ h, h }),
+        .o = try b.matrix("encoder.layers.{d}.self_attn.o_proj.weight", .{i}, &.{ h, h }),
+        .relative = try b.matrix("encoder.layers.{d}.self_attn.relative_k_proj.weight", .{i}, &.{ h, h }),
         .bias_u = try b.get("encoder.layers.{d}.self_attn.bias_u", .{i}, &.{ c.heads, c.headDim() }),
         .bias_v = try b.get("encoder.layers.{d}.self_attn.bias_v", .{i}, &.{ c.heads, c.headDim() }),
         .norm_conv = try b.norm("norm_conv", i, h),
-        .pointwise1 = try b.get("encoder.layers.{d}.conv.pointwise_conv1.weight", .{i}, &.{ 2 * h, h, 1 }),
+        .pointwise1 = try b.matrix("encoder.layers.{d}.conv.pointwise_conv1.weight", .{i}, &.{ 2 * h, h, 1 }),
         .depthwise = try b.get("encoder.layers.{d}.conv.depthwise_conv.weight", .{i}, &.{ h, 1, c.kernel }),
         .conv_norm = try b.norm("conv.norm", i, h),
-        .pointwise2 = try b.get("encoder.layers.{d}.conv.pointwise_conv2.weight", .{i}, &.{ h, h, 1 }),
+        .pointwise2 = try b.matrix("encoder.layers.{d}.conv.pointwise_conv2.weight", .{i}, &.{ h, h, 1 }),
         .norm_ff2 = try b.norm("norm_feed_forward2", i, h),
-        .ff2_in = try b.get("encoder.layers.{d}.feed_forward2.linear1.weight", .{i}, &.{ c.ffn, h }),
-        .ff2_out = try b.get("encoder.layers.{d}.feed_forward2.linear2.weight", .{i}, &.{ h, c.ffn }),
+        .ff2_in = try b.matrix("encoder.layers.{d}.feed_forward2.linear1.weight", .{i}, &.{ c.ffn, h }),
+        .ff2_out = try b.matrix("encoder.layers.{d}.feed_forward2.linear2.weight", .{i}, &.{ h, c.ffn }),
         .norm_out = try b.norm("norm_out", i, h),
     };
     w.blocks = blocks;
-    w.prompt_in = .{ .weight = try b.get("prompt_projector.linear_1.weight", .{}, &.{ c.prompt_hidden, h + c.prompts }), .bias = try b.get("prompt_projector.linear_1.bias", .{}, &.{c.prompt_hidden}) };
-    w.prompt_out = .{ .weight = try b.get("prompt_projector.linear_2.weight", .{}, &.{ h, c.prompt_hidden }), .bias = try b.get("prompt_projector.linear_2.bias", .{}, &.{h}) };
+    w.prompt_in = .{ .weight = try b.matrix("prompt_projector.linear_1.weight", .{}, &.{ c.prompt_hidden, h + c.prompts }), .bias = try b.get("prompt_projector.linear_1.bias", .{}, &.{c.prompt_hidden}) };
+    w.prompt_out = .{ .weight = try b.matrix("prompt_projector.linear_2.weight", .{}, &.{ h, c.prompt_hidden }), .bias = try b.get("prompt_projector.linear_2.bias", .{}, &.{h}) };
     binding.weights = w;
     return binding;
+}
+
+/// F32 `values` as a matrix, borrowed.
+pub fn matrixOf(values: []const f32, rows: usize, columns: usize) Matrix {
+    std.debug.assert(values.len == rows * columns);
+    return .{ .encoding = 0, .rows = rows, .columns = columns, .bytes = std.mem.sliceAsBytes(values) };
 }
 
 /// Binds tensors of `checkpoint` by name and shape, F32 only: aligned bytes
@@ -269,6 +279,12 @@ pub const Binder = struct {
             error.TensorOutOfBounds => error.TensorOutOfBounds,
         };
         return copy;
+    }
+
+    /// `get` of `shape[0]` rows of `shape[1]` columns (any further
+    /// dimensions are 1).
+    pub fn matrix(self: *Binder, comptime format: []const u8, args: anytype, shape: []const usize) BindError!Matrix {
+        return matrixOf(try self.get(format, args, shape), shape[0], shape[1]);
     }
 
     fn norm(self: *Binder, comptime name: []const u8, block: usize, width: usize) BindError!Norm {
@@ -319,7 +335,7 @@ pub const Encoder = struct {
         defer alloc.free(table);
         positionRows(c, table);
         for (weights.blocks, 0..) |blk, i| {
-            try dense.matmul(io, .{ .rows = c.positions(), .inner = c.hidden, .outputs = c.hidden, .x = table, .w = blk.relative }, relk[i * c.positions() * c.hidden ..][0 .. c.positions() * c.hidden]);
+            try dense.product(io, .{ .rows = c.positions(), .x = table, .w = blk.relative }, relk[i * c.positions() * c.hidden ..][0 .. c.positions() * c.hidden]);
         }
         var bank: ?*mel.Bank = null;
         if (c.mels == mel.filters) {
@@ -354,9 +370,9 @@ pub const Encoder = struct {
         }
         const inner = try scratch.alloc(f32, n * c.prompt_hidden);
         defer scratch.free(inner);
-        try dense.matmul(self.io, .{ .rows = n, .inner = h + c.prompts, .outputs = c.prompt_hidden, .x = joined, .w = w.prompt_in.weight, .bias = w.prompt_in.bias }, inner);
+        try dense.product(self.io, .{ .rows = n, .x = joined, .w = w.prompt_in.weight, .bias = w.prompt_in.bias }, inner);
         for (inner) |*value| value.* = @max(value.*, 0);
-        try dense.matmul(self.io, .{ .rows = n, .inner = c.prompt_hidden, .outputs = h, .x = inner, .w = w.prompt_out.weight, .bias = w.prompt_out.bias }, out);
+        try dense.product(self.io, .{ .rows = n, .x = inner, .w = w.prompt_out.weight, .bias = w.prompt_out.bias }, out);
     }
 
     /// The whole-clip pass over `features` (`frames × mels`): one stream fed
@@ -626,7 +642,7 @@ pub const Stream = struct {
         if (stage > 0) {
             const mixed = try ws.alloc(f32, out.len);
             const p = w.pointwise[stage - 1];
-            try dense.matmul(self.encoder.io, .{ .rows = count * width_out, .inner = ch, .outputs = ch, .x = out, .w = p.weight, .bias = p.bias }, mixed);
+            try dense.product(self.encoder.io, .{ .rows = count * width_out, .x = out, .w = p.weight, .bias = p.bias }, mixed);
             @memcpy(out, mixed);
         }
         for (out) |*v| v.* = @max(v.*, 0);
@@ -643,7 +659,7 @@ pub const Stream = struct {
             flat[t * c.subWidth() + channel * cols + f] = produced[(t * cols + f) * c.channels + channel];
         };
         const rows = try ws.alloc(f32, count * c.hidden);
-        try dense.matmul(self.encoder.io, .{ .rows = count, .inner = c.subWidth(), .outputs = c.hidden, .x = flat, .w = w.linear.weight, .bias = w.linear.bias }, rows);
+        try dense.product(self.encoder.io, .{ .rows = count, .x = flat, .w = w.linear.weight, .bias = w.linear.bias }, rows);
         Observer.see(self.observer, .subsampling, first, rows);
         try self.pending.appendSlice(self.alloc, rows);
     }
@@ -670,9 +686,9 @@ pub const Stream = struct {
             try self.feedForward(blk.norm_ff1, blk.ff1_in, blk.ff1_out, x, t, wide, n);
             // Attention over the cached rows and these.
             try norm(blk.norm_attention, x, t, h);
-            try dense.matmul(io, .{ .rows = n, .inner = h, .outputs = h, .x = t, .w = blk.q }, q);
-            try dense.matmul(io, .{ .rows = n, .inner = h, .outputs = h, .x = t, .w = blk.k }, k);
-            try dense.matmul(io, .{ .rows = n, .inner = h, .outputs = h, .x = t, .w = blk.v }, v);
+            try dense.product(io, .{ .rows = n, .x = t, .w = blk.q }, q);
+            try dense.product(io, .{ .rows = n, .x = t, .w = blk.k }, k);
+            try dense.product(io, .{ .rows = n, .x = t, .w = blk.v }, v);
             const keys = &self.keys[il];
             const values = &self.values[il];
             try keys.appendSlice(self.alloc, k);
@@ -680,13 +696,13 @@ pub const Stream = struct {
             const held = keys.items.len / h;
             const relk = self.encoder.relk[il * c.positions() * h ..][0 .. c.positions() * h];
             attention(c, self.lookahead, blk.bias_u, blk.bias_v, relk, q, keys.items, values.items, first, first + n - held, n, t, scores);
-            try dense.matmul(io, .{ .rows = n, .inner = h, .outputs = h, .x = t, .w = blk.o }, q);
+            try dense.product(io, .{ .rows = n, .x = t, .w = blk.o }, q);
             for (x, q) |*a, b| a.* += b;
             trim(keys, c.left * h);
             trim(values, c.left * h);
             // The convolution module: GLU, causal depthwise over the held rows, norm, SiLU.
             try norm(blk.norm_conv, x, t, h);
-            try dense.matmul(io, .{ .rows = n, .inner = h, .outputs = 2 * h, .x = t, .w = blk.pointwise1 }, wide[0 .. n * 2 * h]);
+            try dense.product(io, .{ .rows = n, .x = t, .w = blk.pointwise1 }, wide[0 .. n * 2 * h]);
             const held_glu = (c.kernel - 1) * h;
             const history = self.history[il * held_glu ..][0..held_glu];
             @memcpy(gated[0..held_glu], history);
@@ -695,7 +711,7 @@ pub const Stream = struct {
             @memcpy(history, gated[n * h ..][0..held_glu]);
             try norm(blk.conv_norm, q, q, h);
             for (q) |*value| value.* = cpu.silu(value.*);
-            try dense.matmul(io, .{ .rows = n, .inner = h, .outputs = h, .x = q, .w = blk.pointwise2 }, t);
+            try dense.product(io, .{ .rows = n, .x = q, .w = blk.pointwise2 }, t);
             for (x, t) |*a, b| a.* += b;
             try self.feedForward(blk.norm_ff2, blk.ff2_in, blk.ff2_out, x, t, wide, n);
             try norm(blk.norm_out, x, x, h);
@@ -708,14 +724,14 @@ pub const Stream = struct {
     }
 
     /// x += ½ · W_out silu(W_in LN(x)).
-    fn feedForward(self: *Stream, n_: Norm, w_in: []const f32, w_out: []const f32, x: []f32, t: []f32, wide: []f32, n: usize) !void {
+    fn feedForward(self: *Stream, n_: Norm, w_in: Matrix, w_out: Matrix, x: []f32, t: []f32, wide: []f32, n: usize) !void {
         const c = self.config();
         const io = self.encoder.io;
         try norm(n_, x, t, c.hidden);
         const up = wide[0 .. n * c.ffn];
-        try dense.matmul(io, .{ .rows = n, .inner = c.hidden, .outputs = c.ffn, .x = t, .w = w_in }, up);
+        try dense.product(io, .{ .rows = n, .x = t, .w = w_in }, up);
         for (up) |*value| value.* = cpu.silu(value.*);
-        try dense.matmul(io, .{ .rows = n, .inner = c.ffn, .outputs = c.hidden, .x = up, .w = w_out }, t);
+        try dense.product(io, .{ .rows = n, .x = up, .w = w_out }, t);
         for (x, t) |*a, b| a.* += 0.5 * b;
     }
 };
@@ -733,7 +749,7 @@ pub const Rows = struct { rows: []const f32, first: usize, count: usize };
 /// causal on both axes (output `(t, f)` reads input rows `2t − 2 … 2t`,
 /// columns `2f − 2 … 2f`). `in_channels` is 1 (the stem, every filter on
 /// the mel image) or `channels` (depthwise).
-pub fn conv2d(filter: Linear, channels: usize, in_channels: usize, input: Rows, next: usize, end: usize, width_in: usize, width_out: usize, out: []f32) void {
+pub fn conv2d(filter: Filter, channels: usize, in_channels: usize, input: Rows, next: usize, end: usize, width_in: usize, width_out: usize, out: []f32) void {
     const in_row = width_in * in_channels;
     for (0..end - next) |i| {
         const t = next + i;
@@ -751,7 +767,7 @@ pub fn conv2d(filter: Linear, channels: usize, in_channels: usize, input: Rows, 
                     acc += @as(f64, filter.weight[(channel * taps + kh) * taps + kw]) * v;
                 }
             }
-            o[f * channels + channel] = @floatCast(acc + filter.bias.?[channel]);
+            o[f * channels + channel] = @floatCast(acc + filter.bias[channel]);
         };
     }
 }
@@ -868,35 +884,35 @@ const Synthetic = struct {
         w.conv_in = .{ .weight = t(storage, &at, random, c.channels * taps * taps, 0.5, 0), .bias = t(storage, &at, random, c.channels, 0.1, 0) };
         for (0..2) |i| {
             w.depthwise[i] = .{ .weight = t(storage, &at, random, c.channels * taps * taps, 0.5, 0), .bias = t(storage, &at, random, c.channels, 0.1, 0) };
-            w.pointwise[i] = .{ .weight = t(storage, &at, random, c.channels * c.channels, 0.5, 0), .bias = t(storage, &at, random, c.channels, 0.1, 0) };
+            w.pointwise[i] = .{ .weight = matrixOf(t(storage, &at, random, c.channels * c.channels, 0.5, 0), c.channels, c.channels), .bias = t(storage, &at, random, c.channels, 0.1, 0) };
         }
-        w.linear = .{ .weight = t(storage, &at, random, h * c.subWidth(), 0.2, 0), .bias = t(storage, &at, random, h, 0.1, 0) };
+        w.linear = .{ .weight = matrixOf(t(storage, &at, random, h * c.subWidth(), 0.2, 0), h, c.subWidth()), .bias = t(storage, &at, random, h, 0.1, 0) };
         const scale = 1 / @sqrt(@as(f32, @floatFromInt(h)));
         for (blocks) |*b| b.* = .{
             .norm_ff1 = .{ .weight = t(storage, &at, random, h, 0.2, 1), .bias = t(storage, &at, random, h, 0.1, 0) },
-            .ff1_in = t(storage, &at, random, c.ffn * h, scale, 0),
-            .ff1_out = t(storage, &at, random, h * c.ffn, scale, 0),
+            .ff1_in = matrixOf(t(storage, &at, random, c.ffn * h, scale, 0), c.ffn, h),
+            .ff1_out = matrixOf(t(storage, &at, random, h * c.ffn, scale, 0), h, c.ffn),
             .norm_attention = .{ .weight = t(storage, &at, random, h, 0.2, 1), .bias = t(storage, &at, random, h, 0.1, 0) },
-            .q = t(storage, &at, random, h * h, scale, 0),
-            .k = t(storage, &at, random, h * h, scale, 0),
-            .v = t(storage, &at, random, h * h, scale, 0),
-            .o = t(storage, &at, random, h * h, scale, 0),
-            .relative = t(storage, &at, random, h * h, scale, 0),
+            .q = matrixOf(t(storage, &at, random, h * h, scale, 0), h, h),
+            .k = matrixOf(t(storage, &at, random, h * h, scale, 0), h, h),
+            .v = matrixOf(t(storage, &at, random, h * h, scale, 0), h, h),
+            .o = matrixOf(t(storage, &at, random, h * h, scale, 0), h, h),
+            .relative = matrixOf(t(storage, &at, random, h * h, scale, 0), h, h),
             .bias_u = t(storage, &at, random, h, 0.2, 0),
             .bias_v = t(storage, &at, random, h, 0.2, 0),
             .norm_conv = .{ .weight = t(storage, &at, random, h, 0.2, 1), .bias = t(storage, &at, random, h, 0.1, 0) },
-            .pointwise1 = t(storage, &at, random, 2 * h * h, scale, 0),
+            .pointwise1 = matrixOf(t(storage, &at, random, 2 * h * h, scale, 0), 2 * h, h),
             .depthwise = t(storage, &at, random, h * c.kernel, 0.5, 0),
             .conv_norm = .{ .weight = t(storage, &at, random, h, 0.2, 1), .bias = t(storage, &at, random, h, 0.1, 0) },
-            .pointwise2 = t(storage, &at, random, h * h, scale, 0),
+            .pointwise2 = matrixOf(t(storage, &at, random, h * h, scale, 0), h, h),
             .norm_ff2 = .{ .weight = t(storage, &at, random, h, 0.2, 1), .bias = t(storage, &at, random, h, 0.1, 0) },
-            .ff2_in = t(storage, &at, random, c.ffn * h, scale, 0),
-            .ff2_out = t(storage, &at, random, h * c.ffn, scale, 0),
+            .ff2_in = matrixOf(t(storage, &at, random, c.ffn * h, scale, 0), c.ffn, h),
+            .ff2_out = matrixOf(t(storage, &at, random, h * c.ffn, scale, 0), h, c.ffn),
             .norm_out = .{ .weight = t(storage, &at, random, h, 0.2, 1), .bias = t(storage, &at, random, h, 0.1, 0) },
         };
         w.blocks = blocks;
-        w.prompt_in = .{ .weight = t(storage, &at, random, c.prompt_hidden * (h + c.prompts), 0.3, 0), .bias = t(storage, &at, random, c.prompt_hidden, 0.1, 0) };
-        w.prompt_out = .{ .weight = t(storage, &at, random, h * c.prompt_hidden, 0.3, 0), .bias = t(storage, &at, random, h, 0.1, 0) };
+        w.prompt_in = .{ .weight = matrixOf(t(storage, &at, random, c.prompt_hidden * (h + c.prompts), 0.3, 0), c.prompt_hidden, h + c.prompts), .bias = t(storage, &at, random, c.prompt_hidden, 0.1, 0) };
+        w.prompt_out = .{ .weight = matrixOf(t(storage, &at, random, h * c.prompt_hidden, 0.3, 0), h, c.prompt_hidden), .bias = t(storage, &at, random, h, 0.1, 0) };
         std.debug.assert(at == total);
         return .{ .storage = storage, .blocks = blocks, .weights = w };
     }

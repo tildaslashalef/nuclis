@@ -4,8 +4,8 @@
 //! attention with per-head RMS norms and NeoX RoPE, a depthwise convolution
 //! with BatchNorm), the final RMSNorm, and the projection to the decoder's
 //! width. One row per 80 ms. Written from the authors' `cohere_asr_v2`
-//! (docs/models/cohere-transcribe.md); every matrix is decoded to F32 per use
-//! and multiplied by `dense.matmul`, the convolutions sum in F64.
+//! (docs/models/cohere-transcribe.md); every matrix goes through
+//! `dense.product`, the convolutions sum in F64.
 //!
 //! The authors run a clip padded by one zeroed frame and mask what lies past
 //! its `⌊L/160⌋` valid frames; the masked positions read as the zeros a
@@ -49,22 +49,18 @@ pub const Observer = struct {
     }
 };
 
-/// Borrows `view` and `binding`; owns one decoded-matrix buffer.
+/// Borrows `view` and `binding`.
 pub const Encoder = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     view: weights.View,
     binding: *const cohere.Binding,
-    /// Room for the largest matrix, the subsampling's 4096 → 768.
-    matrix: []f32,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, view: weights.View, binding: *const cohere.Binding) Error!Encoder {
-        const largest = @max(cohere.subsampled_width * width, cohere.encoder_ff * width, cohere.decoder_width * width);
-        return .{ .alloc = alloc, .io = io, .view = view, .binding = binding, .matrix = try alloc.alloc(f32, largest) };
+        return .{ .alloc = alloc, .io = io, .view = view, .binding = binding };
     }
 
     pub fn deinit(self: *Encoder) void {
-        self.alloc.free(self.matrix);
         self.* = undefined;
     }
 
@@ -222,10 +218,7 @@ pub const Encoder = struct {
     /// y = x · Wᵀ (+ bias) over `rows` rows.
     fn linear(self: *Encoder, tensor: *const Tensor, bias: ?[]const f32, x: []const f32, rows: usize, y: []f32) Error!void {
         const m = try self.view.matrix(tensor);
-        if (m.rows * m.columns > self.matrix.len or m.bytes.len % m.rows != 0) return error.InvalidShape;
-        const row_bytes = m.bytes.len / m.rows;
-        for (0..m.rows) |r| try quant.row(m.encoding, m.bytes[r * row_bytes ..][0..row_bytes], self.matrix[r * m.columns ..][0..m.columns]);
-        try dense.matmul(self.io, .{ .rows = rows, .inner = m.columns, .outputs = m.rows, .x = x[0 .. rows * m.columns], .w = self.matrix[0 .. m.rows * m.columns], .bias = bias }, y[0 .. rows * m.rows]);
+        try dense.product(self.io, .{ .rows = rows, .x = x[0 .. rows * m.columns], .w = m, .bias = bias }, y[0 .. rows * m.rows]);
     }
 
     /// RMSNorm of each `len`-wide piece of `x`, times `weight`. `out` may alias `x`.

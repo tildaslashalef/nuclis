@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const safetensors = @import("../formats/safetensors.zig");
 const cpu = @import("../backends/cpu/root.zig");
+const quant = @import("../quant/decode.zig");
 const mel = @import("mel.zig");
 const boost_mod = @import("boost.zig");
 const encoder = @import("nemotron_encoder.zig");
@@ -71,14 +72,10 @@ pub fn parseConfig(gpa: std.mem.Allocator, text: []const u8) ConfigError!Config 
     };
 }
 
-pub const Linear = struct {
-    /// `[outputs][inputs]`, PyTorch's layout.
-    weight: []const f32,
-    bias: []const f32,
-};
+pub const Linear = encoder.Linear;
 
 /// One `nn.LSTM` layer: `[4 · hidden][hidden]` matrices, gates stacked
-/// `[i | f | g | o]`.
+/// `[i | f | g | o]`. A GGUF holds the two biases summed, as `input`'s.
 pub const Layer = struct {
     input: Linear,
     recurrent: Linear,
@@ -89,7 +86,7 @@ pub const Weights = struct {
     /// `encoder_projector`: encoder width → hidden.
     projector: Linear,
     /// `[vocab][hidden]`; the blank's row is the padding row.
-    embedding: []const f32,
+    embedding: cpu.Matrix,
     layers: []const Layer,
     /// `decoder_projector`: hidden → hidden.
     output: Linear,
@@ -134,16 +131,16 @@ pub fn bind(gpa: std.mem.Allocator, checkpoint: *const safetensors.Checkpoint, c
     var w: Weights = undefined;
     w.config = c;
     w.word_start = &.{};
-    w.projector = .{ .weight = try b.get("encoder_projector.weight", .{}, &.{ h, c.encoder }), .bias = try b.get("encoder_projector.bias", .{}, &.{h}) };
-    w.embedding = try b.get("decoder.embedding.weight", .{}, &.{ c.vocab, h });
+    w.projector = .{ .weight = try b.matrix("encoder_projector.weight", .{}, &.{ h, c.encoder }), .bias = try b.get("encoder_projector.bias", .{}, &.{h}) };
+    w.embedding = try b.matrix("decoder.embedding.weight", .{}, &.{ c.vocab, h });
     const layers = try b.arena.alloc(Layer, c.layers);
     for (layers, 0..) |*l, i| l.* = .{
-        .input = .{ .weight = try b.get("decoder.lstm.weight_ih_l{d}", .{i}, &.{ 4 * h, h }), .bias = try b.get("decoder.lstm.bias_ih_l{d}", .{i}, &.{4 * h}) },
-        .recurrent = .{ .weight = try b.get("decoder.lstm.weight_hh_l{d}", .{i}, &.{ 4 * h, h }), .bias = try b.get("decoder.lstm.bias_hh_l{d}", .{i}, &.{4 * h}) },
+        .input = .{ .weight = try b.matrix("decoder.lstm.weight_ih_l{d}", .{i}, &.{ 4 * h, h }), .bias = try b.get("decoder.lstm.bias_ih_l{d}", .{i}, &.{4 * h}) },
+        .recurrent = .{ .weight = try b.matrix("decoder.lstm.weight_hh_l{d}", .{i}, &.{ 4 * h, h }), .bias = try b.get("decoder.lstm.bias_hh_l{d}", .{i}, &.{4 * h}) },
     };
     w.layers = layers;
-    w.output = .{ .weight = try b.get("decoder.decoder_projector.weight", .{}, &.{ h, h }), .bias = try b.get("decoder.decoder_projector.bias", .{}, &.{h}) };
-    w.head = .{ .weight = try b.get("joint.head.weight", .{}, &.{ c.vocab, h }), .bias = try b.get("joint.head.bias", .{}, &.{c.vocab}) };
+    w.output = .{ .weight = try b.matrix("decoder.decoder_projector.weight", .{}, &.{ h, h }), .bias = try b.get("decoder.decoder_projector.bias", .{}, &.{h}) };
+    w.head = .{ .weight = try b.matrix("joint.head.weight", .{}, &.{ c.vocab, h }), .bias = try b.get("joint.head.bias", .{}, &.{c.vocab}) };
     binding.weights = w;
     return binding;
 }
@@ -183,6 +180,7 @@ pub const Decoder = struct {
     /// chosen output, blanks included, under the plain logits.
     score: f64 = 0,
     // Scratch, one step's worth.
+    embedded: []f32,
     gates: []f32,
     recurrent: []f32,
     joint: []f32,
@@ -192,7 +190,7 @@ pub const Decoder = struct {
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, weights: *const Weights) !Decoder {
         const c = weights.config;
-        const storage = try alloc.alloc(f32, 2 * c.layers * c.hidden + 10 * c.hidden + c.vocab);
+        const storage = try alloc.alloc(f32, 2 * c.layers * c.hidden + 11 * c.hidden + c.vocab);
         errdefer alloc.free(storage);
         var at: usize = 0;
         var self: Decoder = .{
@@ -202,6 +200,7 @@ pub const Decoder = struct {
             .h = take(storage, &at, c.layers * c.hidden),
             .c = take(storage, &at, c.layers * c.hidden),
             .g = take(storage, &at, c.hidden),
+            .embedded = take(storage, &at, c.hidden),
             .gates = take(storage, &at, 4 * c.hidden),
             .recurrent = take(storage, &at, 4 * c.hidden),
             .joint = take(storage, &at, c.hidden),
@@ -239,7 +238,7 @@ pub const Decoder = struct {
         const e = try self.alloc.alloc(f32, n * c.hidden);
         defer self.alloc.free(e);
         const p = self.weights.projector;
-        try dense.matmul(self.io, .{ .rows = n, .inner = c.encoder, .outputs = c.hidden, .x = rows, .w = p.weight, .bias = p.bias }, e);
+        try dense.product(self.io, .{ .rows = n, .x = rows, .w = p.weight, .bias = p.bias }, e);
         for (0..n) |i| try self.decodeRow(e[i * c.hidden ..][0..c.hidden], out);
     }
 
@@ -262,9 +261,8 @@ pub const Decoder = struct {
 
     /// `head · relu(e + g) + b`; the first largest logit's index.
     fn argmaxJoint(self: *Decoder, e: []const f32) !u32 {
-        const c = self.weights.config;
         jointInput(e, self.g, self.joint);
-        try dense.matmul(self.io, .{ .rows = 1, .inner = c.hidden, .outputs = c.vocab, .x = self.joint, .w = self.weights.head.weight, .bias = self.weights.head.bias }, self.logits);
+        try dense.product(self.io, .{ .rows = 1, .x = self.joint, .w = self.weights.head.weight, .bias = self.weights.head.bias }, self.logits);
         const k = self.pick(self.logits);
         if (self.observer) |o| o.record(o.context, .{ .row = self.row, .logits = self.logits, .token = k });
         return k;
@@ -292,16 +290,20 @@ pub const Decoder = struct {
         const c = self.weights.config;
         if (token != c.blank) if (self.boost) |b| self.boosting.advance(b, token);
         const hd = c.hidden;
-        var x: []const f32 = self.weights.embedding[@as(usize, token) * hd ..][0..hd];
+        const e = self.weights.embedding;
+        const stride = e.bytes.len / e.rows;
+        if (token >= e.rows) return error.InvalidShape;
+        try quant.row(e.encoding, e.bytes[@as(usize, token) * stride ..][0..stride], self.embedded);
+        var x: []const f32 = self.embedded;
         for (self.weights.layers, 0..) |layer, l| {
             const h = self.h[l * hd ..][0..hd];
             const cell = self.c[l * hd ..][0..hd];
-            try dense.matmul(self.io, .{ .rows = 1, .inner = hd, .outputs = 4 * hd, .x = x, .w = layer.input.weight, .bias = layer.input.bias }, self.gates);
-            try dense.matmul(self.io, .{ .rows = 1, .inner = hd, .outputs = 4 * hd, .x = h, .w = layer.recurrent.weight, .bias = layer.recurrent.bias }, self.recurrent);
+            try dense.product(self.io, .{ .rows = 1, .x = x, .w = layer.input.weight, .bias = layer.input.bias }, self.gates);
+            try dense.product(self.io, .{ .rows = 1, .x = h, .w = layer.recurrent.weight, .bias = layer.recurrent.bias }, self.recurrent);
             lstmCell(self.gates, self.recurrent, h, cell);
             x = h;
         }
-        try dense.matmul(self.io, .{ .rows = 1, .inner = hd, .outputs = hd, .x = x, .w = self.weights.output.weight, .bias = self.weights.output.bias }, self.g);
+        try dense.product(self.io, .{ .rows = 1, .x = x, .w = self.weights.output.weight, .bias = self.weights.output.bias }, self.g);
     }
 };
 
@@ -357,6 +359,13 @@ pub fn languageTag(piece: []const u8) ?[]const u8 {
 
 // ---- tests: synthetic weights at a small width, no model file ----
 
+const matrixOf = encoder.matrixOf;
+
+/// An F32 matrix's values.
+fn floats(m: cpu.Matrix) []const f32 {
+    return @alignCast(std.mem.bytesAsSlice(f32, m.bytes));
+}
+
 const tiny: Config = .{ .encoder = 6, .hidden = 4, .layers = 2, .vocab = 7, .blank = 6, .max_symbols = 10 };
 
 const Synthetic = struct {
@@ -377,17 +386,17 @@ const Synthetic = struct {
         var w: Weights = undefined;
         w.config = c;
         w.word_start = &.{};
-        w.projector = .{ .weight = take(storage, &at, h * c.encoder), .bias = take(storage, &at, h) };
+        w.projector = .{ .weight = matrixOf(take(storage, &at, h * c.encoder), h, c.encoder), .bias = take(storage, &at, h) };
         const embedding = take(storage, &at, c.vocab * h);
         @memset(embedding[c.blank * h ..][0..h], 0);
-        w.embedding = embedding;
+        w.embedding = matrixOf(embedding, c.vocab, h);
         for (layers) |*l| l.* = .{
-            .input = .{ .weight = take(storage, &at, 4 * h * h), .bias = take(storage, &at, 4 * h) },
-            .recurrent = .{ .weight = take(storage, &at, 4 * h * h), .bias = take(storage, &at, 4 * h) },
+            .input = .{ .weight = matrixOf(take(storage, &at, 4 * h * h), 4 * h, h), .bias = take(storage, &at, 4 * h) },
+            .recurrent = .{ .weight = matrixOf(take(storage, &at, 4 * h * h), 4 * h, h), .bias = take(storage, &at, 4 * h) },
         };
         w.layers = layers;
-        w.output = .{ .weight = take(storage, &at, h * h), .bias = take(storage, &at, h) };
-        w.head = .{ .weight = take(storage, &at, c.vocab * h), .bias = take(storage, &at, c.vocab) };
+        w.output = .{ .weight = matrixOf(take(storage, &at, h * h), h, h), .bias = take(storage, &at, h) };
+        w.head = .{ .weight = matrixOf(take(storage, &at, c.vocab * h), c.vocab, h), .bias = take(storage, &at, c.vocab) };
         std.debug.assert(at == total);
         return .{ .storage = storage, .layers = layers, .weights = w };
     }
@@ -422,7 +431,7 @@ fn force(w: *Weights, storage_head: []f32, bias: []f32, token: u32) void {
     @memset(storage_head, 0);
     @memset(bias, 0);
     bias[token] = 1;
-    w.head = .{ .weight = storage_head, .bias = bias };
+    w.head = .{ .weight = matrixOf(storage_head, w.config.vocab, w.config.hidden), .bias = bias };
 }
 
 test "greedy decoding: the blank moves on, so does a word repeated on its row, ten symbols at most" {
@@ -474,7 +483,7 @@ test "a decoder fed rows in pieces emits what one push of them does; reset start
     var synthetic = try Synthetic.init(gpa, tiny, 11);
     defer synthetic.deinit(gpa);
     // Make the blank likely enough that both branches run.
-    const bias: []f32 = @constCast(synthetic.weights.head.bias);
+    const bias: []f32 = @constCast(synthetic.weights.head.bias.?);
     bias[tiny.blank] += 1.5;
     var prng = std.Random.DefaultPrng.init(12);
     var rows: [40 * tiny.encoder]f32 = undefined;
@@ -517,19 +526,44 @@ test "the start state is the blank through the network from zeros" {
         var a: [4 * hd]f32 = undefined;
         var b: [4 * hd]f32 = undefined;
         for (0..4 * hd) |j| {
-            var s: f32 = l.input.bias[j];
-            for (0..hd) |k| s += l.input.weight[j * hd + k] * x[k];
+            var s: f32 = l.input.bias.?[j];
+            for (0..hd) |k| s += floats(l.input.weight)[j * hd + k] * x[k];
             a[j] = s;
-            b[j] = l.recurrent.bias[j];
+            b[j] = l.recurrent.bias.?[j];
         }
         lstmCell(&a, &b, &h, &c);
         x = h;
     }
     for (0..hd) |j| {
-        var s: f32 = w.output.bias[j];
-        for (0..hd) |k| s += w.output.weight[j * hd + k] * x[k];
+        var s: f32 = w.output.bias.?[j];
+        for (0..hd) |k| s += floats(w.output.weight)[j * hd + k] * x[k];
         try std.testing.expectApproxEqAbs(s, decoder.g[j], 1e-5);
     }
+}
+
+test "one summed bias per LSTM layer gives what the two give" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var synthetic = try Synthetic.init(gpa, tiny, 7);
+    defer synthetic.deinit(gpa);
+    var two = try Decoder.init(gpa, io, &synthetic.weights);
+    defer two.deinit();
+    var sums: [tiny.layers][4 * tiny.hidden]f32 = undefined;
+    var layers: [tiny.layers]Layer = undefined;
+    for (&layers, &sums, synthetic.weights.layers) |*l, *sum, from| {
+        for (sum, from.input.bias.?, from.recurrent.bias.?) |*s, a, b| s.* = a + b;
+        l.* = .{ .input = .{ .weight = from.input.weight, .bias = sum }, .recurrent = .{ .weight = from.recurrent.weight } };
+    }
+    var summed = synthetic.weights;
+    summed.layers = &layers;
+    var one = try Decoder.init(gpa, io, &summed);
+    defer one.deinit();
+    for ([_]u32{ 2, 5, 0 }) |token| {
+        try two.predict(token);
+        try one.predict(token);
+        for (two.g, one.g) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+    }
+    try std.testing.expectError(error.InvalidShape, one.predict(tiny.vocab));
 }
 
 test "language tags: <ll-CC> pieces only" {

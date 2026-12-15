@@ -1,6 +1,7 @@
-//! Nemotron 3.5 ASR assembled from its checkpoint directory: the encoder
-//! (nemotron_encoder.zig), the transducer (nemotron_rnnt.zig), the piece
-//! table (tokenizer/pieces.zig) and the processor's language prompts. A
+//! Nemotron 3.5 ASR assembled from its checkpoint directory or its GGUF
+//! (parakeet.zig): the encoder (nemotron_encoder.zig), the transducer
+//! (nemotron_rnnt.zig), the piece table (tokenizer/pieces.zig) and the
+//! processor's language prompts, the same to everything after `open`. A
 //! `Model` is shared and immutable once open (and its Metal plan built); a
 //! `Transcriber` is one utterance stream: samples in, tokens out as each
 //! chunk of rows completes, the text and the detected language read back at
@@ -8,7 +9,9 @@
 //! `Model.openMetal`). docs/models/nemotron-asr.md.
 const std = @import("std");
 const safetensors = @import("../formats/safetensors.zig");
+const runtime = @import("../runtime/weights.zig");
 const pieces = @import("../tokenizer/pieces.zig");
+const parakeet = @import("parakeet.zig");
 const encoder = @import("nemotron_encoder.zig");
 const rnnt = @import("nemotron_rnnt.zig");
 const rnnt_boost = @import("boost.zig");
@@ -17,19 +20,31 @@ const nemotron_metal = @import("nemotron_metal.zig");
 /// Bytes read from each JSON file of the directory, at most.
 const max_json_bytes = 16 << 20;
 
-pub const Prompt = struct { locale: []const u8, id: usize };
+pub const Prompt = parakeet.Prompt;
+
+/// The open file the weights are views into.
+pub const Source = union(enum) {
+    checkpoint: safetensors.Checkpoint,
+    gguf: runtime.Mapped,
+
+    fn deinit(self: *Source, io: std.Io) void {
+        switch (self.*) {
+            inline else => |*file| file.deinit(io),
+        }
+    }
+};
 
 pub const Model = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    checkpoint: safetensors.Checkpoint,
+    source: Source,
     encoder_binding: encoder.Binding,
     transducer_binding: rnnt.Binding,
     encoder: encoder.Encoder,
     table: pieces.Table,
-    /// `processor_config.json`'s `prompt_dictionary`, sorted by locale.
+    /// The prompt dictionary, sorted by locale.
     prompts: []const Prompt,
-    /// `config.json`'s `default_prompt_id` (`auto`).
+    /// The prompt `auto` names.
     default_prompt: usize,
     /// By token id: the locale of a special language-tag piece, else null.
     tags: []const ?[]const u8,
@@ -39,16 +54,43 @@ pub const Model = struct {
     metal: ?*nemotron_metal.Plan = null,
 
     /// Opens the checkpoint directory (`config.json`, `processor_config.json`,
-    /// `tokenizer.json`, `model.safetensors`), refusing what is not this
-    /// architecture. The result is heap-allocated: the encoder points into it.
-    pub fn open(alloc: std.mem.Allocator, io: std.Io, directory: []const u8) !*Model {
+    /// `tokenizer.json`, `model.safetensors`) or the GGUF file at `path`,
+    /// refusing what is not this model. The result is heap-allocated: the
+    /// encoder points into it.
+    pub fn open(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !*Model {
         const self = try alloc.create(Model);
         errdefer alloc.destroy(self);
         self.alloc = alloc;
         self.io = io;
+        self.metal = null;
         self.arena = .init(alloc);
         errdefer self.arena.deinit();
-        const arena = self.arena.allocator();
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        if (stat.kind == .file) try self.openGguf(path) else try self.openCheckpoint(path);
+        errdefer {
+            self.transducer_binding.deinit();
+            self.encoder_binding.deinit();
+            self.source.deinit(io);
+            self.table.deinit();
+        }
+        // The joint's outputs are the table's ids; the blank is a special one.
+        const vocab = self.transducer_binding.weights.config.vocab;
+        if (self.table.count() < vocab) return error.VocabularyMismatch;
+        const tags = try self.arena.allocator().alloc(?[]const u8, self.table.count());
+        for (tags, 0..) |*t, id| t.* = if (self.table.isSpecial(@intCast(id))) rnnt.languageTag(self.table.piece(@intCast(id)).?) else null;
+        self.tags = tags;
+        const word_start = try self.arena.allocator().alloc(bool, vocab);
+        for (word_start, 0..) |*w, id| w.* = !self.table.isSpecial(@intCast(id)) and std.mem.startsWith(u8, self.table.piece(@intCast(id)) orelse "", self.table.replacement);
+        self.transducer_binding.weights.word_start = word_start;
+        self.encoder = try encoder.Encoder.init(alloc, io, &self.encoder_binding.weights);
+        return self;
+    }
+
+    /// Fills the table, the prompts, the source and the two bindings from a
+    /// checkpoint directory; on an error, none of them is left open.
+    fn openCheckpoint(self: *Model, directory: []const u8) !void {
+        const alloc = self.alloc;
+        const io = self.io;
         var scratch: std.heap.ArenaAllocator = .init(alloc);
         defer scratch.deinit();
         const s = scratch.allocator();
@@ -65,29 +107,38 @@ pub const Model = struct {
         self.default_prompt = defaults.default_prompt_id;
 
         const processor_text = try dir.readFileAlloc(io, try std.fs.path.join(s, &.{ directory, "processor_config.json" }), s, .limited(max_json_bytes));
-        self.prompts = try parsePrompts(arena, processor_text, encoder_config.prompts);
+        self.prompts = try parsePrompts(self.arena.allocator(), processor_text, encoder_config.prompts);
 
         const tokenizer_text = try dir.readFileAlloc(io, try std.fs.path.join(s, &.{ directory, "tokenizer.json" }), s, .limited(max_json_bytes));
         self.table = try pieces.parse(alloc, tokenizer_text, .{});
         errdefer self.table.deinit();
-        // The joint's outputs are the table's ids; the blank is its `<pad>`.
-        if (self.table.count() < transducer_config.vocab) return error.VocabularyMismatch;
-        const tags = try arena.alloc(?[]const u8, self.table.count());
-        for (tags, 0..) |*t, id| t.* = if (self.table.isSpecial(@intCast(id))) rnnt.languageTag(self.table.piece(@intCast(id)).?) else null;
-        self.tags = tags;
 
-        self.checkpoint = try safetensors.Checkpoint.open(alloc, io, try std.fs.path.join(s, &.{ directory, "model.safetensors" }), .{});
-        errdefer self.checkpoint.deinit(io);
-        self.encoder_binding = try encoder.bind(alloc, &self.checkpoint, encoder_config);
+        self.source = .{ .checkpoint = try safetensors.Checkpoint.open(alloc, io, try std.fs.path.join(s, &.{ directory, "model.safetensors" }), .{}) };
+        errdefer self.source.deinit(io);
+        self.encoder_binding = try encoder.bind(alloc, &self.source.checkpoint, encoder_config);
         errdefer self.encoder_binding.deinit();
-        self.transducer_binding = try rnnt.bind(alloc, &self.checkpoint, transducer_config);
-        errdefer self.transducer_binding.deinit();
-        const word_start = try self.transducer_binding.arena.allocator().alloc(bool, transducer_config.vocab);
-        for (word_start, 0..) |*w, id| w.* = !self.table.isSpecial(@intCast(id)) and std.mem.startsWith(u8, self.table.piece(@intCast(id)) orelse "", self.table.replacement);
-        self.transducer_binding.weights.word_start = word_start;
-        self.encoder = try encoder.Encoder.init(alloc, io, &self.encoder_binding.weights);
-        self.metal = null;
-        return self;
+        self.transducer_binding = try rnnt.bind(alloc, &self.source.checkpoint, transducer_config);
+    }
+
+    /// `openCheckpoint` from a GGUF file.
+    fn openGguf(self: *Model, path: []const u8) !void {
+        const alloc = self.alloc;
+        self.source = .{ .gguf = try runtime.Mapped.open(alloc, self.io, path) };
+        errdefer self.source.deinit(self.io);
+        const file = &self.source.gguf;
+        const doc = &file.document;
+        if (!std.mem.eql(u8, doc.string("general.architecture") orelse "", parakeet.architecture)) return error.NotAnAsrModel;
+        const bound = try parakeet.bind(alloc, doc);
+        self.default_prompt = bound.default_prompt;
+        const directory = file.mapping.memory[0..@intCast(doc.directory_bytes)];
+        const prompts = try parakeet.readPrompts(self.arena.allocator(), doc, directory, .{});
+        sortPrompts(prompts);
+        self.prompts = prompts;
+        self.table = try parakeet.readTable(alloc, doc, directory, .{});
+        errdefer self.table.deinit();
+        self.encoder_binding = try parakeet.encoderWeights(alloc, file.view(), &bound);
+        errdefer self.encoder_binding.deinit();
+        self.transducer_binding = try parakeet.transducerWeights(alloc, file.view(), &bound);
     }
 
     /// Builds the Metal plan on a new backend, once: what a `.metal`
@@ -103,7 +154,7 @@ pub const Model = struct {
         self.encoder.deinit();
         self.transducer_binding.deinit();
         self.encoder_binding.deinit();
-        self.checkpoint.deinit(self.io);
+        self.source.deinit(self.io);
         self.table.deinit();
         self.arena.deinit();
         alloc.destroy(self);
@@ -219,6 +270,14 @@ fn expectArchitecture(scratch: std.mem.Allocator, config_text: []const u8) !void
     return error.NotAnAsrModel;
 }
 
+fn sortPrompts(prompts: []Prompt) void {
+    std.mem.sortUnstable(Prompt, prompts, {}, struct {
+        fn less(_: void, a: Prompt, b: Prompt) bool {
+            return std.mem.lessThan(u8, a.locale, b.locale);
+        }
+    }.less);
+}
+
 /// `prompt_dictionary`: locale → prompt id, each id below `limit`. The
 /// locales are copied into `arena`; `text` may be freed after.
 fn parsePrompts(arena: std.mem.Allocator, text: []const u8, limit: usize) ![]const Prompt {
@@ -231,11 +290,7 @@ fn parsePrompts(arena: std.mem.Allocator, text: []const u8, limit: usize) ![]con
         if (v >= limit) return error.InvalidConfig;
         p.* = .{ .locale = k, .id = v };
     }
-    std.mem.sortUnstable(Prompt, out, {}, struct {
-        fn less(_: void, a: Prompt, b: Prompt) bool {
-            return std.mem.lessThan(u8, a.locale, b.locale);
-        }
-    }.less);
+    sortPrompts(out);
     return out;
 }
 

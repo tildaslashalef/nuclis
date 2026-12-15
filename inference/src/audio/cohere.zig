@@ -11,9 +11,13 @@
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
 const gguf = @import("../formats/gguf.zig");
-const registry = @import("../models/registry.zig");
+const binding = @import("gguf_binding.zig");
 const inventory = @import("../models/inventory.zig");
 const Tensor = gguf.Tensor;
+const Taker = binding.Taker;
+const uint = binding.uint;
+const requireArray = binding.requireArray;
+const readStrings = binding.readStrings;
 const Allocator = std.mem.Allocator;
 
 pub const architecture = "cohere_v2";
@@ -66,7 +70,7 @@ pub const eos_token = 3;
 pub const max_tokens = 512;
 pub const prompt_prefix = [_]u32{ 13764, 7, 4, 5 };
 
-pub const Error = registry.BindError;
+pub const Error = binding.Error;
 
 /// The prompt's token ids, from the file.
 pub const Prompt = struct {
@@ -188,30 +192,7 @@ pub const Binding = struct {
     bytes: u64,
 };
 
-/// Matrix encodings the binding accepts: F32, F16, Q8_0, BF16.
-pub fn matrixEncoding(id: u32) bool {
-    return switch (id) {
-        0, 1, 8, 30 => true,
-        else => false,
-    };
-}
-
-/// A metadata fact the forward pass depends on, and the value nuclis runs.
-pub const Fact = struct {
-    key: []const u8,
-    want: Want,
-
-    pub const Want = union(enum) {
-        uint: u64,
-        /// Compared within `tolerance` relative to `value` (absolute when `value` is
-        /// zero): an F32 key holds the value rounded.
-        float: struct { value: f64, tolerance: f64 = 1e-6 },
-        boolean: bool,
-        string: []const u8,
-        ints: []const i64,
-    };
-};
-
+pub const Fact = binding.Fact;
 pub const facts = [_]Fact{
     .{ .key = "stt.frontend.type", .want = .{ .string = "mel" } },
     .{ .key = "stt.frontend.num_mels", .want = .{ .uint = mel_bins } },
@@ -320,7 +301,7 @@ const array_facts = [_]ArrayFact{
 pub fn bind(gpa: Allocator, doc: *const gguf.Document) Error!Binding {
     const arch = doc.string("general.architecture") orelse return error.MissingMetadata;
     if (!std.mem.eql(u8, arch, architecture)) return error.UnsupportedArchitecture;
-    for (facts) |fact| try check(doc, fact);
+    for (facts) |fact| try binding.check(doc, fact);
     for (array_facts) |fact| {
         const array = try requireArray(doc, fact.key, fact.element);
         if (array.count != fact.count) return error.UnsupportedConfiguration;
@@ -329,15 +310,8 @@ pub fn bind(gpa: Allocator, doc: *const gguf.Document) Error!Binding {
     if (no_space.count > languages) return error.UnsupportedConfiguration;
     const prompt = try readPrompt(doc);
 
-    var lookup: std.StringHashMapUnmanaged(*const Tensor) = .empty;
-    defer lookup.deinit(gpa);
-    try lookup.ensureTotalCapacity(gpa, std.math.cast(u32, doc.tensors.len) orelse return error.Overflow);
-    for (doc.tensors) |*t| {
-        const slot = lookup.getOrPutAssumeCapacity(t.name);
-        if (slot.found_existing) return error.DuplicateTensor;
-        slot.value_ptr.* = t;
-    }
-    var take: Taker = .{ .lookup = &lookup };
+    var take: Taker = try .init(gpa, doc);
+    defer take.deinit(gpa);
 
     const subsampling: Subsampling = .{
         .conv0 = try take.fp32("enc.pre_encode.conv.0.weight", &.{ 3, 3, 1, subsampling_channels }),
@@ -366,7 +340,7 @@ pub fn bind(gpa: Allocator, doc: *const gguf.Document) Error!Binding {
     for (&blocks, 0..) |*b, i| {
         take.layer = i;
         b.* = .{
-            .ff1 = try take.feedForward("ff1", "norm_ff1"),
+            .ff1 = try feedForward(&take, "ff1", "norm_ff1"),
             .attn_norm = try take.fp32("enc.blocks.{d}.norm_attn.weight", &.{encoder_width}),
             .q = try take.matrix("enc.blocks.{d}.attn.linear_q.weight", encoder_width, encoder_width),
             .k = try take.matrix("enc.blocks.{d}.attn.linear_k.weight", encoder_width, encoder_width),
@@ -386,7 +360,7 @@ pub fn bind(gpa: Allocator, doc: *const gguf.Document) Error!Binding {
             .bn_var = try take.fp32("enc.blocks.{d}.conv.bn.running_var", &.{encoder_width}),
             .pointwise2 = try take.matrix("enc.blocks.{d}.conv.pointwise2.weight", encoder_width, encoder_width),
             .pointwise2_bias = try take.fp32("enc.blocks.{d}.conv.pointwise2.bias", &.{encoder_width}),
-            .ff2 = try take.feedForward("ff2", "norm_ff2"),
+            .ff2 = try feedForward(&take, "ff2", "norm_ff2"),
         };
     }
     const encoder_norm = try take.fp32("enc.final_norm.weight", &.{encoder_width});
@@ -512,13 +486,6 @@ pub const Names = struct {
     }
 };
 
-fn readStrings(doc: *const gguf.Document, directory: []const u8, limits: gguf.Limits, key: []const u8, out: [][]const u8) (Error || gguf.Error)!void {
-    const array = try requireArray(doc, key, .string);
-    if (array.count != out.len) return error.UnsupportedConfiguration;
-    var reader = try gguf.ArrayReader.init(array, directory, limits);
-    for (out) |*s| s.* = (try reader.nextString()) orelse return error.InvalidMetadata;
-}
-
 fn readPrompt(doc: *const gguf.Document) Error!Prompt {
     var prompt: Prompt = undefined;
     try readIds(doc, "stt.cohere_v2.prompt.language_token_ids", &prompt.language_ids);
@@ -549,114 +516,18 @@ fn readIds(doc: *const gguf.Document, key: []const u8, out: []u32) Error!void {
     }
 }
 
-fn check(doc: *const gguf.Document, fact: Fact) Error!void {
-    switch (fact.want) {
-        .uint => |want| if (try uint(doc, fact.key) != want) return error.UnsupportedConfiguration,
-        .float => |want| {
-            const got = try float(doc, fact.key);
-            // Relative to the value; a zero is compared within the tolerance itself.
-            const bound = if (want.value == 0) want.tolerance else want.tolerance * @abs(want.value);
-            if (!(@abs(got - want.value) <= bound)) return error.UnsupportedConfiguration;
-        },
-        .boolean => |want| switch (doc.get(fact.key) orelse return error.MissingMetadata) {
-            .boolean => |b| if (b != want) return error.UnsupportedConfiguration,
-            else => return error.InvalidMetadata,
-        },
-        .string => |want| switch (doc.get(fact.key) orelse return error.MissingMetadata) {
-            .string => |s| if (!std.mem.eql(u8, s, want)) return error.UnsupportedConfiguration,
-            else => return error.InvalidMetadata,
-        },
-        .ints => |want| {
-            const value = doc.get(fact.key) orelse return error.MissingMetadata;
-            const array = switch (value) {
-                .array => |a| a,
-                else => return error.InvalidMetadata,
-            };
-            const values = array.values orelse return error.InvalidMetadata;
-            if (values.len != want.len or array.count != want.len) return error.UnsupportedConfiguration;
-            for (values, want) |v, w| switch (v) {
-                .signed => |n| if (n != w) return error.UnsupportedConfiguration,
-                .unsigned => |n| if (w < 0 or n != @as(u64, @intCast(w))) return error.UnsupportedConfiguration,
-                else => return error.InvalidMetadata,
-            };
-        },
-    }
-}
-
-fn uint(doc: *const gguf.Document, key: []const u8) Error!u64 {
-    return switch (doc.get(key) orelse return error.MissingMetadata) {
-        .unsigned => |n| n,
-        .signed => |n| std.math.cast(u64, n) orelse error.InvalidMetadata,
-        else => error.InvalidMetadata,
+fn feedForward(take: *Taker, comptime ff: []const u8, comptime norm: []const u8) Error!FeedForward {
+    const prefix = "enc.blocks.{d}.";
+    return .{
+        .norm = try take.fp32(prefix ++ norm ++ ".weight", &.{encoder_width}),
+        .gate = try take.matrix(prefix ++ ff ++ ".gate_proj.weight", encoder_width, encoder_ff),
+        .gate_bias = try take.fp32(prefix ++ ff ++ ".gate_proj.bias", &.{encoder_ff}),
+        .up = try take.matrix(prefix ++ ff ++ ".up_proj.weight", encoder_width, encoder_ff),
+        .up_bias = try take.fp32(prefix ++ ff ++ ".up_proj.bias", &.{encoder_ff}),
+        .down = try take.matrix(prefix ++ ff ++ ".down_proj.weight", encoder_ff, encoder_width),
+        .down_bias = try take.fp32(prefix ++ ff ++ ".down_proj.bias", &.{encoder_width}),
     };
 }
-
-fn float(doc: *const gguf.Document, key: []const u8) Error!f64 {
-    return switch (doc.get(key) orelse return error.MissingMetadata) {
-        .float => |f| f,
-        .unsigned => |n| @floatFromInt(n),
-        .signed => |n| @floatFromInt(n),
-        else => error.InvalidMetadata,
-    };
-}
-
-fn requireArray(doc: *const gguf.Document, key: []const u8, element: gguf.Type) Error!gguf.Array {
-    const array = switch (doc.get(key) orelse return error.MissingMetadata) {
-        .array => |a| a,
-        else => return error.InvalidMetadata,
-    };
-    if (array.element_type != element) return error.InvalidMetadata;
-    return array;
-}
-
-/// Looks tensors up by name, counting what it takes; `{d}` in a name is `layer`.
-const Taker = struct {
-    lookup: *const std.StringHashMapUnmanaged(*const Tensor),
-    layer: usize = 0,
-    count: u32 = 0,
-    bytes: u64 = 0,
-    name_buf: [96]u8 = undefined,
-
-    fn find(self: *Taker, comptime pattern: []const u8, shape: []const u64) Error!*const Tensor {
-        // `{d}` becomes at most two digits: every layer index is below 100.
-        comptime std.debug.assert(pattern.len + 2 <= @typeInfo(@FieldType(Taker, "name_buf")).array.len);
-        const name = if (comptime std.mem.indexOf(u8, pattern, "{d}") != null)
-            std.fmt.bufPrint(&self.name_buf, pattern, .{self.layer}) catch unreachable
-        else
-            pattern;
-        const t = self.lookup.get(name) orelse return error.MissingTensor;
-        if (!std.mem.eql(u64, t.dimensions, shape)) return error.InvalidTensorShape;
-        self.count += 1;
-        self.bytes += t.bytes;
-        return t;
-    }
-
-    fn fp32(self: *Taker, comptime pattern: []const u8, shape: []const u64) Error!*const Tensor {
-        const t = try self.find(pattern, shape);
-        if (t.encoding_id != 0) return error.UnsupportedTensorEncoding;
-        return t;
-    }
-
-    /// A matrix of `out` rows of `in` columns (GGUF order `[in, out]`).
-    fn matrix(self: *Taker, comptime pattern: []const u8, in: u64, out: u64) Error!*const Tensor {
-        const t = try self.find(pattern, &.{ in, out });
-        if (!matrixEncoding(t.encoding_id)) return error.UnsupportedTensorEncoding;
-        return t;
-    }
-
-    fn feedForward(self: *Taker, comptime ff: []const u8, comptime norm: []const u8) Error!FeedForward {
-        const prefix = "enc.blocks.{d}.";
-        return .{
-            .norm = try self.fp32(prefix ++ norm ++ ".weight", &.{encoder_width}),
-            .gate = try self.matrix(prefix ++ ff ++ ".gate_proj.weight", encoder_width, encoder_ff),
-            .gate_bias = try self.fp32(prefix ++ ff ++ ".gate_proj.bias", &.{encoder_ff}),
-            .up = try self.matrix(prefix ++ ff ++ ".up_proj.weight", encoder_width, encoder_ff),
-            .up_bias = try self.fp32(prefix ++ ff ++ ".up_proj.bias", &.{encoder_ff}),
-            .down = try self.matrix(prefix ++ ff ++ ".down_proj.weight", encoder_ff, encoder_width),
-            .down_bias = try self.fp32(prefix ++ ff ++ ".down_proj.bias", &.{encoder_width}),
-        };
-    }
-};
 
 // ---- tests -----------------------------------------------------------------
 

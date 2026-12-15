@@ -32,6 +32,8 @@ pub const nemotron_rnnt = @import("nemotron_rnnt.zig");
 pub const boost = @import("boost.zig");
 /// Nemotron 3.5 ASR opened from its directory: samples to text.
 pub const nemotron_asr = @import("nemotron_asr.zig");
+/// Nemotron 3.5 ASR's GGUF: the checked metadata and the binding.
+pub const parakeet = @import("parakeet.zig");
 /// Nemotron 3.5 ASR's encoder and joint on Metal.
 pub const nemotron_metal = @import("nemotron_metal.zig");
 /// Cohere Transcribe 2.0 Nano's GGUF: the checked metadata and the binding.
@@ -69,6 +71,7 @@ test {
     _ = nemotron_rnnt;
     _ = boost;
     _ = nemotron_asr;
+    _ = parakeet;
     _ = cohere;
     _ = cohere_encoder;
     _ = cohere_decoder;

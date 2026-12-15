@@ -4,7 +4,10 @@
 //! these are for speed: sums accumulate in F32 SIMD lanes (so results match
 //! an F32 reference to rounding, not bit for bit) and the matmul and attention
 //! split their work across `Io` tasks. No allocation; buffers must not overlap.
+//! `product` is the matmul over weights in any encoding quant/decode.zig reads.
 const std = @import("std");
+const quant = @import("../../quant/decode.zig");
+const Matrix = @import("root.zig").Matrix;
 
 pub const Error = error{InvalidShape} || std.Io.Cancelable;
 
@@ -56,27 +59,91 @@ fn matmulColumns(m: Matmul, y: []f32, first: usize, last: usize) void {
         var j = first;
         while (j < last) : (j += 4) {
             if (i + 4 <= m.rows and j + 4 <= last) {
-                tile(4, 4, m, y, i, j);
-            } else for (i..@min(i + 4, m.rows)) |r| for (j..@min(j + 4, last)) |q| tile(1, 1, m, y, r, q);
+                tile(4, 4, m, y, i, j, 0);
+            } else for (i..@min(i + 4, m.rows)) |r| for (j..@min(j + 4, last)) |q| tile(1, 1, m, y, r, q, 0);
         }
     }
 }
 
-/// An R×Q block of outputs at (i, j): R rows of x against Q rows of w.
-inline fn tile(comptime R: usize, comptime Q: usize, m: Matmul, y: []f32, i: usize, j: usize) void {
+/// `matmul` with the weights in their own encoding.
+pub const Product = struct {
+    rows: usize,
+    /// [rows][w.columns]
+    x: []const f32,
+    w: Matrix,
+    /// [w.rows] or null.
+    bias: ?[]const f32 = null,
+};
+
+/// The widest encoded matrix `product` takes: a task decodes four rows on its stack.
+pub const max_decoded_columns = 8192;
+const max_tasks = 64;
+
+/// `matmul` of `x` and `w`'s decoded values, bit for bit, whatever the
+/// encoding: aligned F32 is read in place, any other is decoded four rows
+/// at a time.
+pub fn product(io: std.Io, p: Product, y: []f32) (Error || quant.Error)!void {
+    const w = p.w;
+    if (p.rows == 0 or w.rows == 0 or w.columns == 0 or p.x.len / p.rows != w.columns or p.x.len % p.rows != 0 or
+        y.len / p.rows != w.rows or y.len % p.rows != 0) return error.InvalidShape;
+    if (p.bias) |b| if (b.len != w.rows) return error.InvalidShape;
+    if (w.bytes.len % w.rows != 0) return error.InvalidByteLength;
+    try quant.validateRow(w.encoding, w.bytes.len / w.rows, w.columns);
+    if (w.encoding == 0 and @intFromPtr(w.bytes.ptr) % @alignOf(f32) == 0) {
+        const values = @as([*]const f32, @ptrCast(@alignCast(w.bytes.ptr)))[0 .. w.bytes.len / 4];
+        return matmul(io, .{ .rows = p.rows, .inner = w.columns, .outputs = w.rows, .x = p.x, .w = values, .bias = p.bias }, y);
+    }
+    if (w.columns > max_decoded_columns) return error.InvalidShape;
+    const tiles = @divCeil(w.rows, 4);
+    const tasks = @min(max_tasks, taskCount(tiles));
+    var failures: [max_tasks]?quant.Error = @splat(null);
+    var group: std.Io.Group = .init;
+    for (0..tasks) |t| {
+        const first = @min(w.rows, tiles * t / tasks * 4);
+        const last = @min(w.rows, tiles * (t + 1) / tasks * 4);
+        if (first < last) group.async(io, productColumns, .{ p, y, first, last, &failures[t] });
+    }
+    try group.await(io);
+    for (failures[0..tasks]) |failure| if (failure) |err| return err;
+}
+
+fn productColumns(p: Product, y: []f32, first: usize, last: usize, failure: *?quant.Error) void {
+    const w = p.w;
+    const stride = w.bytes.len / w.rows;
+    var decoded: [4 * max_decoded_columns]f32 = undefined;
+    const m: Matmul = .{ .rows = p.rows, .inner = w.columns, .outputs = w.rows, .x = p.x, .w = &decoded, .bias = p.bias };
+    var j = first;
+    while (j < last) : (j += 4) {
+        const n = @min(4, last - j);
+        for (0..n) |q| quant.row(w.encoding, w.bytes[(j + q) * stride ..][0..stride], decoded[q * w.columns ..][0..w.columns]) catch |err| {
+            failure.* = err;
+            return;
+        };
+        var i: usize = 0;
+        while (i < p.rows) : (i += 4) {
+            if (n == 4 and i + 4 <= p.rows) {
+                tile(4, 4, m, y, i, j, j);
+            } else for (i..@min(i + 4, p.rows)) |r| for (j..j + n) |q| tile(1, 1, m, y, r, q, j);
+        }
+    }
+}
+
+/// An R×Q block of outputs at (i, j): R rows of x against Q rows of w,
+/// whose first row is output `held`'s.
+inline fn tile(comptime R: usize, comptime Q: usize, m: Matmul, y: []f32, i: usize, j: usize, held: usize) void {
     var acc: [R][Q]V = @splat(@splat(@splat(0)));
     var c: usize = 0;
     while (c + lanes <= m.inner) : (c += lanes) {
         var xs: [R]V = undefined;
         inline for (0..R) |r| xs[r] = load(m.x, (i + r) * m.inner + c);
         inline for (0..Q) |q| {
-            const wv = load(m.w, (j + q) * m.inner + c);
+            const wv = load(m.w, (j - held + q) * m.inner + c);
             inline for (0..R) |r| acc[r][q] += xs[r] * wv;
         }
     }
     inline for (0..R) |r| inline for (0..Q) |q| {
         var sum = @reduce(.Add, acc[r][q]);
-        for (c..m.inner) |k| sum += m.x[(i + r) * m.inner + k] * m.w[(j + q) * m.inner + k];
+        for (c..m.inner) |k| sum += m.x[(i + r) * m.inner + k] * m.w[(j - held + q) * m.inner + k];
         if (m.bias) |b| sum += b[j + q];
         y[(i + r) * m.outputs + j + q] = sum;
     };
@@ -219,6 +286,61 @@ test "matmul matches an F64 reference on ragged shapes, with and without bias" {
     }
     var y: [2]f32 = undefined;
     try std.testing.expectError(error.InvalidShape, matmul(io, .{ .rows = 1, .inner = 2, .outputs = 2, .x = &.{ 1, 2 }, .w = &.{ 1, 2, 3 } }, &y));
+}
+
+test "a product in any encoding is the matmul of the decoded weights, bit for bit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const columns = 64;
+    const outputs = 23;
+    var prng = std.Random.DefaultPrng.init(11);
+    // F32, F16, Q8_0 and BF16, 64 columns a row.
+    for ([_]struct { encoding: u32, stride: usize }{ .{ .encoding = 0, .stride = 256 }, .{ .encoding = 1, .stride = 128 }, .{ .encoding = 8, .stride = 68 }, .{ .encoding = 30, .stride = 128 } }) |case| {
+        const storage = try gpa.alloc(u8, outputs * case.stride + 1);
+        defer gpa.free(storage);
+        // One byte off alignment, so F32 takes the decoding path too.
+        const bytes = storage[1..];
+        const decoded = try gpa.alloc(f32, outputs * columns);
+        defer gpa.free(decoded);
+        for (0..outputs) |r| {
+            const row = bytes[r * case.stride ..][0..case.stride];
+            switch (case.encoding) {
+                0 => for (0..columns) |c| std.mem.writeInt(u32, row[c * 4 ..][0..4], @bitCast(prng.random().float(f32) - 0.5), .little),
+                1 => for (0..columns) |c| std.mem.writeInt(u16, row[c * 2 ..][0..2], @bitCast(@as(f16, @floatCast(prng.random().float(f32) - 0.5))), .little),
+                8 => {
+                    prng.random().bytes(row);
+                    for (0..2) |k| std.mem.writeInt(u16, row[k * 34 ..][0..2], @bitCast(@as(f16, 0.0125)), .little);
+                },
+                else => for (0..columns) |c| std.mem.writeInt(u16, row[c * 2 ..][0..2], @intCast(@as(u32, @bitCast(prng.random().float(f32) - 0.5)) >> 16), .little),
+            }
+            try quant.row(case.encoding, row, decoded[r * columns ..][0..columns]);
+        }
+        const w: Matrix = .{ .encoding = case.encoding, .rows = outputs, .columns = columns, .bytes = bytes };
+        for ([_]usize{ 1, 4, 7 }) |rows| {
+            const x = try gpa.alloc(f32, rows * columns);
+            defer gpa.free(x);
+            fill(x, rows);
+            var bias: [outputs]f32 = undefined;
+            fill(&bias, 5);
+            const want = try gpa.alloc(f32, rows * outputs);
+            defer gpa.free(want);
+            const got = try gpa.alloc(f32, rows * outputs);
+            defer gpa.free(got);
+            try matmul(io, .{ .rows = rows, .inner = columns, .outputs = outputs, .x = x, .w = decoded, .bias = &bias }, want);
+            try product(io, .{ .rows = rows, .x = x, .w = w, .bias = &bias }, got);
+            try std.testing.expectEqualSlices(f32, want, got);
+        }
+    }
+    var y: [2]f32 = undefined;
+    const bytes: [8]u8 = @splat(0);
+    const two: Matrix = .{ .encoding = 1, .rows = 2, .columns = 2, .bytes = &bytes };
+    try std.testing.expectError(error.InvalidShape, product(io, .{ .rows = 1, .x = &.{1}, .w = two }, &y));
+    var short = two;
+    short.bytes = bytes[0..6];
+    try std.testing.expectError(error.InvalidByteLength, product(io, .{ .rows = 1, .x = &.{ 1, 2 }, .w = short }, &y));
+    short = two;
+    short.encoding = 999;
+    try std.testing.expectError(error.UnsupportedTensorEncoding, product(io, .{ .rows = 1, .x = &.{ 1, 2 }, .w = short }, &y));
 }
 
 test "layer norm with and without bias, in place" {

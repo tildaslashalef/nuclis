@@ -3266,6 +3266,14 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
         };
         return .{ .status = .runnable, .reason = try arena.print("transcription model (architecture \"{s}\"), run by `nuclis transcribe` on the CPU", .{architecture}) };
     }
+    if (std.mem.eql(u8, architecture, inference.audio.parakeet.architecture)) {
+        var refused: ?[]const u8 = null;
+        _ = inference.audio.parakeet.bindDiagnosed(gpa, doc, &refused) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); its binding rejects the file: {s}{s}{s}", .{ architecture, @errorName(err), if (refused != null) " at " else "", refused orelse "" }) },
+        };
+        return .{ .status = .runnable, .reason = try arena.print("transcription model (architecture \"{s}\", Nemotron 3.5 ASR), run by `nuclis transcribe`", .{architecture}) };
+    }
     const adapter = inference.models.adapterFor(architecture) orelse {
         if (in_catalog and pinned.?.file.role != .main) return .{
             .status = .not_runnable,
@@ -3864,6 +3872,25 @@ test "inspect knows Cohere Transcribe from its header and reports its binding" {
     const rejected = try judge(arena, gpa, &doc, id);
     try std.testing.expectEqual(.not_runnable, rejected.status);
     try std.testing.expect(std.mem.indexOf(u8, rejected.reason, "MissingTensor") != null);
+}
+
+test "inspect knows Nemotron ASR's GGUF from its header and names the key its binding refuses" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var doc = try inference.audio.parakeet.inventoryDocument(gpa);
+    defer doc.deinit();
+    const id: Identity = .{ .name = null, .repo = "someone/other-gguf", .file = "other.gguf", .requested_revision = "main", .revision = "main", .size = doc.file_bytes, .sha256 = "" };
+    const accepted = try judge(arena, gpa, &doc, id);
+    try std.testing.expectEqual(.runnable, accepted.status);
+    try std.testing.expect(std.mem.indexOf(u8, accepted.reason, "run by `nuclis transcribe`") != null);
+    for (@constCast(doc.metadata)) |*entry| if (std.mem.eql(u8, entry.key, "stt.parakeet.head_kind")) {
+        entry.value = .{ .string = "tdt" };
+    };
+    const rejected = try judge(arena, gpa, &doc, id);
+    try std.testing.expectEqual(.not_runnable, rejected.status);
+    try std.testing.expect(std.mem.indexOf(u8, rejected.reason, "UnsupportedConfiguration at stt.parakeet.head_kind") != null);
 }
 
 fn inspectFixture(arena: Allocator, gpa: Allocator, mutation: Mutation, sha256: []const u8, chunk: usize) !InspectReport {

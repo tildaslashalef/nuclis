@@ -12,6 +12,8 @@
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
+const quant = @import("../quant/decode.zig");
+const tensor_encoding = @import("../tensor/encoding.zig");
 const mel = @import("mel.zig");
 const encoder = @import("nemotron_encoder.zig");
 const rnnt = @import("nemotron_rnnt.zig");
@@ -39,6 +41,9 @@ pub const joint_rows = 16;
 /// Prompts one stream decodes at once: its own and `max_prompts − 1`
 /// alternates, each with its prompt block, projector rows and decoder.
 pub const max_prompts = 4;
+
+/// The widest block `Stream.promptBias` decodes.
+const max_block = 256;
 
 const Weight = struct { buffer: Buffer, matrix: cpu.Matrix };
 const Norm = struct { weight: Buffer, bias: Buffer };
@@ -144,17 +149,23 @@ pub const Plan = struct {
         self.taps = null;
         const h = c.hidden;
 
-        self.conv_in = .{ .weight = try self.vector(w.conv_in.weight), .bias = try self.vector(w.conv_in.bias.?) };
+        self.conv_in = .{ .weight = try self.vector(w.conv_in.weight), .bias = try self.vector(w.conv_in.bias) };
         for (0..2) |i| {
-            self.depthwise[i] = .{ .weight = try self.vector(w.depthwise[i].weight), .bias = try self.vector(w.depthwise[i].bias.?) };
-            self.pointwise[i] = try self.matrix(w.pointwise[i].weight, c.channels, c.channels);
+            self.depthwise[i] = .{ .weight = try self.vector(w.depthwise[i].weight), .bias = try self.vector(w.depthwise[i].bias) };
+            self.pointwise[i] = try self.matrix(w.pointwise[i].weight);
             self.pointwise_bias[i] = try self.vector(w.pointwise[i].bias.?);
         }
         const cols = c.columns(3);
         const linear = try self.created(h * c.subWidth());
-        for (0..h) |o| for (0..cols) |f| for (0..c.channels) |ch| {
-            linear.floats()[o * c.subWidth() + f * c.channels + ch] = w.linear.weight[o * c.subWidth() + ch * cols + f];
-        };
+        const row = try alloc.alloc(f32, c.subWidth());
+        defer alloc.free(row);
+        const row_bytes = w.linear.weight.bytes.len / h;
+        for (0..h) |o| {
+            try quant.row(w.linear.weight.encoding, w.linear.weight.bytes[o * row_bytes ..][0..row_bytes], row);
+            for (0..cols) |f| for (0..c.channels) |ch| {
+                linear.floats()[o * c.subWidth() + f * c.channels + ch] = row[ch * cols + f];
+            };
+        }
         self.linear = .{ .buffer = linear, .matrix = .{ .encoding = 0, .rows = h, .columns = c.subWidth(), .bytes = linear.host[0..linear.len] } };
         self.linear_bias = try self.vector(w.linear.bias.?);
 
@@ -162,36 +173,42 @@ pub const Plan = struct {
         errdefer alloc.free(self.blocks);
         for (self.blocks, w.blocks) |*out, blk| out.* = .{
             .norm_ff1 = try self.norm(blk.norm_ff1),
-            .ff1_in = try self.matrix(blk.ff1_in, c.ffn, h),
-            .ff1_out = try self.matrix(blk.ff1_out, h, c.ffn),
+            .ff1_in = try self.matrix(blk.ff1_in),
+            .ff1_out = try self.matrix(blk.ff1_out),
             .norm_attention = try self.norm(blk.norm_attention),
-            .q = try self.matrix(blk.q, h, h),
-            .k = try self.matrix(blk.k, h, h),
-            .v = try self.matrix(blk.v, h, h),
-            .o = try self.matrix(blk.o, h, h),
+            .q = try self.matrix(blk.q),
+            .k = try self.matrix(blk.k),
+            .v = try self.matrix(blk.v),
+            .o = try self.matrix(blk.o),
             .bias_u = try self.vector(blk.bias_u),
             .bias_v = try self.vector(blk.bias_v),
             .norm_conv = try self.norm(blk.norm_conv),
-            .pointwise1 = try self.matrix(blk.pointwise1, 2 * h, h),
+            .pointwise1 = try self.matrix(blk.pointwise1),
             .depthwise = try self.vector(blk.depthwise),
             .conv_norm = try self.norm(blk.conv_norm),
-            .pointwise2 = try self.matrix(blk.pointwise2, h, h),
+            .pointwise2 = try self.matrix(blk.pointwise2),
             .norm_ff2 = try self.norm(blk.norm_ff2),
-            .ff2_in = try self.matrix(blk.ff2_in, c.ffn, h),
-            .ff2_out = try self.matrix(blk.ff2_out, h, c.ffn),
+            .ff2_in = try self.matrix(blk.ff2_in),
+            .ff2_out = try self.matrix(blk.ff2_out),
             .norm_out = try self.norm(blk.norm_out),
         };
         self.relk = try self.created(enc.relk.len);
         @memcpy(self.relk.floats()[0..enc.relk.len], enc.relk);
-        const prompt_in = try self.created(c.prompt_hidden * h);
-        for (0..c.prompt_hidden) |o| @memcpy(prompt_in.floats()[o * h ..][0..h], w.prompt_in.weight[o * (h + c.prompts) ..][0..h]);
-        self.prompt_in = .{ .buffer = prompt_in, .matrix = .{ .encoding = 0, .rows = c.prompt_hidden, .columns = h, .bytes = prompt_in.host[0..prompt_in.len] } };
-        self.prompt_out = try self.matrix(w.prompt_out.weight, h, c.prompt_hidden);
+        const joined = w.prompt_in.weight;
+        const joined_stride = joined.bytes.len / c.prompt_hidden;
+        const layout = tensor_encoding.layout(joined.encoding) orelse return error.UnsupportedConfiguration;
+        // The first `hidden` columns are whole blocks, copied as they are.
+        if (h % layout.elements_per_block != 0 or layout.elements_per_block > max_block) return error.UnsupportedConfiguration;
+        const head_stride = h / layout.elements_per_block * layout.bytes_per_block;
+        const prompt_in = try self.backend.create(c.prompt_hidden * head_stride);
+        for (0..c.prompt_hidden) |o| @memcpy(prompt_in.host[o * head_stride ..][0..head_stride], joined.bytes[o * joined_stride ..][0..head_stride]);
+        self.prompt_in = .{ .buffer = prompt_in, .matrix = .{ .encoding = joined.encoding, .rows = c.prompt_hidden, .columns = h, .bytes = prompt_in.host[0..prompt_in.len] } };
+        self.prompt_out = try self.matrix(w.prompt_out.weight);
         self.prompt_out_bias = try self.vector(w.prompt_out.bias.?);
-        self.projector = try self.matrix(transducer.projector.weight, t.hidden, t.encoder);
-        self.projector_bias = try self.vector(transducer.projector.bias);
-        self.head = try self.matrix(transducer.head.weight, t.vocab, t.hidden);
-        self.head_bias = try self.vector(transducer.head.bias);
+        self.projector = try self.matrix(transducer.projector.weight);
+        self.projector_bias = try self.vector(transducer.projector.bias.?);
+        self.head = try self.matrix(transducer.head.weight);
+        self.head_bias = try self.vector(transducer.head.bias.?);
 
         const rows = Backend.matmulPadded(max_rows);
         self.x = try self.created(rows * h);
@@ -239,10 +256,10 @@ pub const Plan = struct {
     fn norm(self: *Plan, n: encoder.Norm) !Norm {
         return .{ .weight = try self.vector(n.weight), .bias = try self.vector(n.bias) };
     }
-    fn matrix(self: *Plan, values: []const f32, rows: usize, columns: usize) !Weight {
-        if (values.len != rows * columns or rows % 8 != 0 or columns % 64 != 0) return error.UnsupportedConfiguration;
-        const bytes = std.mem.sliceAsBytes(values);
-        return .{ .buffer = try self.backend.wrap(bytes), .matrix = .{ .encoding = 0, .rows = rows, .columns = columns, .bytes = bytes } };
+    fn matrix(self: *Plan, m: cpu.Matrix) !Weight {
+        if (m.rows == 0 or m.rows % 8 != 0 or m.columns % 64 != 0 or m.bytes.len % m.rows != 0) return error.UnsupportedConfiguration;
+        try quant.validateRow(m.encoding, m.bytes.len / m.rows, m.columns);
+        return .{ .buffer = try self.backend.wrap(m.bytes), .matrix = m };
     }
 
     /// `output = W · input` over `n` rows, then silu when `silu`: a chunk's
@@ -404,13 +421,23 @@ pub const Stream = struct {
     pub fn setPrompt(self: *Stream, prompt: usize) !void {
         if (prompt >= self.plan.config().prompts) return error.UnsupportedPrompt;
         self.prompt = prompt;
-        self.promptBias(prompt, self.prompt_bias);
+        try self.promptBias(prompt, self.prompt_bias);
     }
 
-    fn promptBias(self: *const Stream, prompt: usize, out: []f32) void {
+    fn promptBias(self: *const Stream, prompt: usize, out: []f32) quant.Error!void {
         const c = self.plan.config();
         const w = self.plan.encoder.weights.prompt_in;
-        for (out, 0..) |*v, o| v.* = w.bias.?[o] + w.weight[o * (c.hidden + c.prompts) + c.hidden + prompt];
+        // `Plan.create` checked the encoding and that blocks end at `hidden`.
+        const layout = tensor_encoding.layout(w.weight.encoding).?;
+        const block = layout.elements_per_block;
+        const stride = w.weight.bytes.len / w.weight.rows;
+        const column = c.hidden + prompt;
+        var values: [max_block]f32 = undefined;
+        for (out, 0..) |*v, o| {
+            const bytes = w.weight.bytes[o * stride + column / block * layout.bytes_per_block ..][0..layout.bytes_per_block];
+            try quant.row(w.weight.encoding, bytes, values[0..block]);
+            v.* = w.bias.?[o] + values[column % block];
+        }
     }
 
     /// The alternate prompts from the next chunk on, replacing any before;
@@ -424,7 +451,7 @@ pub const Stream = struct {
         for (prompts) |p| {
             const bias = try self.alloc.alloc(f32, c.prompt_hidden);
             errdefer self.alloc.free(bias);
-            self.promptBias(p, bias);
+            try self.promptBias(p, bias);
             var decoder = try rnnt.Decoder.init(self.alloc, self.plan.io, self.plan.transducer);
             errdefer decoder.deinit();
             decoder.row = self.decoder.row;

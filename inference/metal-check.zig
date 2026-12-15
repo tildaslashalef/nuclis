@@ -573,7 +573,7 @@ fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
         const end = 6;
         const in_row = case.width_in * case.in_channels;
         const rows = try Fill.values(arena, random, (count - first) * in_row, 2);
-        const filter: ne.Linear = .{ .weight = try Fill.values(arena, random, channels * 9, 1), .bias = try Fill.values(arena, random, channels, 0.5) };
+        const filter: ne.Filter = .{ .weight = try Fill.values(arena, random, channels * 9, 1), .bias = try Fill.values(arena, random, channels, 0.5) };
         const want = try arena.alloc(f32, (end - next) * width_out * channels);
         ne.conv2d(filter, channels, case.in_channels, .{ .rows = rows, .first = first, .count = count }, next, end, case.width_in, width_out, want);
         if (case.relu) for (want) |*x| {
@@ -581,7 +581,7 @@ fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
         };
         const out = try b.create(want.len * 4);
         try b.begin();
-        try b.asrConv2d(try upload(b, rows), try upload(b, filter.weight), try upload(b, filter.bias.?), out, .{ .rows = end - next, .next = next, .first = first, .count = count, .width_in = case.width_in, .width_out = width_out, .channels = channels, .in_channels = case.in_channels, .relu = case.relu });
+        try b.asrConv2d(try upload(b, rows), try upload(b, filter.weight), try upload(b, filter.bias), out, .{ .rows = end - next, .next = next, .first = first, .count = count, .width_in = case.width_in, .width_out = width_out, .channels = channels, .in_channels = case.in_channels, .relu = case.relu });
         try b.commit();
         for (out.floats()[0..want.len], want) |got, w| try expectClose("asr_conv2d", got, w, 1e-5 * @max(1, @abs(w)));
     }

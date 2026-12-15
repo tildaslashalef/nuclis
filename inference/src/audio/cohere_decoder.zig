@@ -9,7 +9,7 @@
 //! `start` computes a chunk's cross-attention keys and values once; `feed`
 //! takes one token at the next position, so the prompt is fed token by
 //! token. Projections of one row are `cpu.matvec` (F64 sums), of the encoder
-//! rows a decoded matrix through `dense.matmul`; attention is the F64
+//! rows `dense.product`; attention is the F64
 //! reference `cpu.attention.apply`.
 const std = @import("std");
 const gguf = @import("../formats/gguf.zig");
@@ -46,8 +46,6 @@ pub const Decoder = struct {
     /// `[layer][max_tokens][kv_width]`: the self-attention's rotated keys, and values.
     self_k: []f32,
     self_v: []f32,
-    /// One decoded `width × width` matrix, for the cross projections.
-    matrix: []f32,
     matvec: []f32,
     scores: []f64,
     x: []f32,
@@ -75,7 +73,6 @@ pub const Decoder = struct {
             .cross_v = try a.alloc(f32, layers * max_rows * width),
             .self_k = try a.alloc(f32, layers * cohere.max_tokens * kv_width),
             .self_v = try a.alloc(f32, layers * cohere.max_tokens * kv_width),
-            .matrix = try a.alloc(f32, width * width),
             .matvec = try a.alloc(f32, cpu.matvecScratch(cohere.decoder_ff)),
             .scores = try a.alloc(f64, @max(max_rows, cohere.max_tokens)),
             .x = try a.alloc(f32, width),
@@ -195,9 +192,7 @@ pub const Decoder = struct {
     fn project(self: *Decoder, tensor: *const Tensor, x: []const f32, rows: usize, y: []f32) Error!void {
         const m = try self.view.matrix(tensor);
         if (m.rows != width or m.columns != width or m.bytes.len % m.rows != 0) return error.InvalidShape;
-        const row_bytes = m.bytes.len / m.rows;
-        for (0..m.rows) |r| try quant.row(m.encoding, m.bytes[r * row_bytes ..][0..row_bytes], self.matrix[r * width ..][0..width]);
-        try cpu.dense.matmul(self.io, .{ .rows = rows, .inner = width, .outputs = width, .x = x, .w = self.matrix }, y);
+        try cpu.dense.product(self.io, .{ .rows = rows, .x = x, .w = m }, y);
     }
 
     /// RMSNorm of each `len`-wide piece of `x`, times `weight`. `out` may alias `x`.
