@@ -7,6 +7,7 @@ const Backend = root.Backend;
 const Buffer = root.Buffer;
 const perElement = Backend.perElement;
 const Matrix = @import("../../cpu/root.zig").Matrix;
+const quant = @import("../../../quant/decode.zig");
 
 pub const AsrConvParams = extern struct { rows: u32, next: u32, first: u32, count: u32, width_in: u32, width_out: u32, channels: u32, in_channels: u32, activation: u32, pad: u32 };
 /// What `asrConv2d` computes: outputs `next … next + rows − 1` from input
@@ -97,6 +98,14 @@ pub fn asrJoint(self: *Backend, e: Buffer, g: Buffer, output: Buffer, width: usi
     if (width == 0 or rows == 0 or e.len < rows * width * 4 or g.len < width * 4 or output.len < rows * width * 4) return error.InvalidShape;
     try self.dispatch(.asr_joint, &.{ e, g, output }, AsrRowsParams{ .width = @intCast(width), .rows = @intCast(rows) }, perElement(width * rows), 256, .{});
 }
+pub const AsrFlattenParams = extern struct { rows: u32, columns: u32, channels: u32 };
+/// `rows` rows of `[column][channel]` values as `[channel][column]` ones,
+/// the order the subsampling's linear reads.
+pub fn asrFlatten(self: *Backend, x: Buffer, output: Buffer, rows: usize, columns: usize, channels: usize) !void {
+    const count = rows * columns * channels;
+    if (count == 0 or x.len < count * 4 or output.len < count * 4 or Buffer.overlaps(output, count * 4, x, count * 4)) return error.InvalidShape;
+    try self.dispatch(.asr_flatten, &.{ x, output }, AsrFlattenParams{ .rows = @intCast(rows), .columns = @intCast(columns), .channels = @intCast(channels) }, perElement(count), 256, .{});
+}
 pub const AsrScaleParams = extern struct { count: u32, factor: f32 };
 /// `x[i] += factor · y[i]`; the factor must be finite.
 pub fn asrAddScaled(self: *Backend, x: Buffer, y: Buffer, count: usize, factor: f32) !void {
@@ -118,14 +127,25 @@ pub const AsrEpilogue = union(enum) {
 pub const AsrProduct = struct { weights: Buffer, output: Buffer };
 /// The largest batch `asrMatmulRows` takes.
 pub const asr_matmul_rows_max = 8;
+/// Whether `asrMatmulRows` has a kernel for the encoding: F32, F16, Q8_0.
+pub fn asrMatmulRowsTakes(encoding: u32) bool {
+    return encoding == 0 or encoding == 1 or encoding == 8;
+}
 /// `out_i[t][r] = Σ_c w_i[r][c] · x[t][c]` for `tokens` ≤ 8 rows over one to
-/// three F32 matrices of `shape` (a chunk's q, k and v at once), each weight
-/// row read once, with `epilogue` applied (`.glu` takes one matrix). Runs
+/// three matrices of `shape` and its encoding (a chunk's q, k and v at
+/// once; `asrMatmulRowsTakes`), each weight row read once, with `epilogue` applied (`.glu` takes one matrix). Runs
 /// the instantiation for the next power of two of `tokens`: the rows past
 /// `tokens` (up to 8 of `input` and each output) are scratch, as `matmul`'s
-/// padding is. Requires rows % 4 == 0 and columns % 4 == 0.
+/// padding is. Requires rows % 4 == 0 and
+/// columns % 4 == 0 (whole blocks for Q8_0).
 pub fn asrMatmulRows(self: *Backend, shape: Matrix, products: []const AsrProduct, input: Buffer, in_stride: usize, out_stride: usize, tokens: usize, epilogue: AsrEpilogue) !void {
-    if (shape.encoding != 0 or shape.rows == 0 or shape.rows % 4 != 0 or shape.columns == 0 or shape.columns % 4 != 0) return error.InvalidShape;
+    if (!asrMatmulRowsTakes(shape.encoding) or shape.rows == 0 or shape.rows % 4 != 0 or shape.columns == 0 or shape.columns % 4 != 0 or shape.bytes.len % shape.rows != 0) return error.InvalidShape;
+    try quant.validateRow(shape.encoding, shape.bytes.len / shape.rows, shape.columns);
+    const alignment: usize = switch (shape.encoding) {
+        0 => 16,
+        1 => 8,
+        else => 2,
+    };
     if (products.len == 0 or products.len > 3 or (epilogue == .glu and products.len != 1)) return error.InvalidShape;
     if (tokens == 0 or tokens > asr_matmul_rows_max or in_stride < shape.columns or in_stride % 4 != 0) return error.InvalidShape;
     const width = if (epilogue == .glu) shape.rows / 2 else shape.rows;
@@ -135,18 +155,18 @@ pub fn asrMatmulRows(self: *Backend, shape: Matrix, products: []const AsrProduct
     var buffers: [7]Buffer = undefined;
     for (0..3) |i| {
         const product = products[@min(i, products.len - 1)];
-        if (product.weights.len < shape.rows * shape.columns * 4 or product.weights.offset % 16 != 0) return error.InvalidShape;
+        if (product.weights.len < shape.bytes.len or product.weights.offset % alignment != 0) return error.InvalidShape;
         if (product.output.len < ((padded - 1) * out_stride + width) * 4 or product.output.offset % 4 != 0) return error.InvalidShape;
         buffers[i] = product.weights;
         buffers[4 + i] = product.output;
     }
     buffers[3] = input;
-    const kernel: root.Kernel = switch (padded) {
-        1 => .asr_matmul_rows_t1,
-        2 => .asr_matmul_rows_t2,
-        4 => .asr_matmul_rows_t4,
-        else => .asr_matmul_rows_t8,
+    const kernels: [4]root.Kernel = switch (shape.encoding) {
+        0 => .{ .asr_matmul_rows_t1, .asr_matmul_rows_t2, .asr_matmul_rows_t4, .asr_matmul_rows_t8 },
+        1 => .{ .asr_matmul_rows_f16_t1, .asr_matmul_rows_f16_t2, .asr_matmul_rows_f16_t4, .asr_matmul_rows_f16_t8 },
+        else => .{ .asr_matmul_rows_q8_0_t1, .asr_matmul_rows_q8_0_t2, .asr_matmul_rows_q8_0_t4, .asr_matmul_rows_q8_0_t8 },
     };
+    const kernel = kernels[std.math.log2_int(usize, padded)];
     const p: AsrRowsMatmulParams = .{
         .columns = @intCast(shape.columns),
         .rows = @intCast(shape.rows),
@@ -166,6 +186,6 @@ pub fn asrMatmulRows(self: *Backend, shape: Matrix, products: []const AsrProduct
     };
     // Four weight rows a SIMD group, four SIMD groups a threadgroup.
     const groups = @divCeil(shape.rows * products.len / 4, 4);
-    const profiled: @import("../profile.zig").Shape = .{ .encoding = 0, .rows = @intCast(shape.rows * products.len), .columns = @intCast(shape.columns), .bytes = shape.rows * shape.columns * 4 * products.len };
+    const profiled: @import("../profile.zig").Shape = .{ .encoding = shape.encoding, .rows = @intCast(shape.rows * products.len), .columns = @intCast(shape.columns), .bytes = shape.bytes.len * products.len };
     try self.dispatch(kernel, &buffers, p, @intCast(groups), 128, profiled);
 }

@@ -139,19 +139,58 @@ kernel void nu_asr_add_scaled(device float * x [[buffer(0)]], device const float
     if (id < p.count) x[id] = fma(p.factor, y[id], x[id]);
 }
 
-// out[t][r] = Σ_c w[r][c] · x[t][c] over F32 weights for TOK ≤ 8 rows of x
-// (a chunk's), each weight row read once, for up to three matrices of one
-// shape at once (`matrices`; w_i writes out_i). Four SIMD groups a
-// threadgroup, four weight rows each (each x load serves four rows), a
-// lane walking float4 columns 32 apart. The epilogue stores (0), stores
-// silu (1), adds `factor ·` the product (2), or pairs row r with row
-// r + rows/2 as a GLU, `a · σ(b)`, into row r (3): then a SIMD group's rows
-// are r, r + 1 and their two partners.
+// The subsampling's flatten: `rows` rows of `[column][channel]` become
+// `[channel][column]`, the order `nemotron_encoder.Weights.linear` reads.
+struct AsrFlattenParams { uint rows; uint columns; uint channels; };
+kernel void nu_asr_flatten(device const float * x [[buffer(0)]], device float * out [[buffer(1)]],
+                           constant AsrFlattenParams & p [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    const uint width = p.columns * p.channels;
+    if (id >= p.rows * width) return;
+    const uint t = id / width, c = (id % width) / p.columns, f = id % p.columns;
+    out[id] = x[ulong(t) * width + f * p.channels + c];
+}
+
+// out[t][r] = Σ_c w[r][c] · x[t][c] for TOK ≤ 8 rows of x (a chunk's), each
+// weight row read once, for up to three matrices of one shape and encoding
+// at once (`matrices`; w_i writes out_i). Four SIMD groups a threadgroup,
+// four weight rows each, so one load of x serves four rows. The epilogue
+// stores (0), stores silu (1), adds `factor ·` the product (2), or pairs
+// row r with row r + rows/2 as a GLU, `a · σ(b)`, into row r (3): then a
+// SIMD group's rows are r, r + 1 and their two partners.
 struct AsrRowsMatmulParams { uint columns; uint rows; uint in_stride; uint out_stride; uint epilogue; float factor; uint matrices; };
-template <uint TOK>
-kernel void nu_asr_matmul_rows(device const float4 * w0 [[buffer(0)]],
-                               device const float4 * w1 [[buffer(1)]],
-                               device const float4 * w2 [[buffer(2)]],
+struct AsrRowsSlot { bool live; uint matrix; uint base; uint row[4]; };
+// What SIMD group `g` of the dispatch computes.
+inline AsrRowsSlot nu_asr_rows_slot(constant AsrRowsMatmulParams & p, uint g) {
+    AsrRowsSlot s;
+    s.matrix = 0;
+    if (p.epilogue == 3) {
+        const uint half_rows = p.rows / 2;
+        s.base = 2 * g;
+        s.live = s.base < half_rows;
+        s.row[0] = s.base; s.row[1] = s.base + 1; s.row[2] = s.base + half_rows; s.row[3] = s.base + 1 + half_rows;
+    } else {
+        s.live = 4 * g < p.rows * p.matrices;
+        s.matrix = 4 * g / p.rows;
+        s.base = 4 * g - s.matrix * p.rows;
+        for (uint k = 0; k < 4; ++k) s.row[k] = s.base + k;
+    }
+    return s;
+}
+// One token's four products `s` into its output row `o`, at the slot's base.
+inline void nu_asr_rows_store(constant AsrRowsMatmulParams & p, device float * o, float4 s) {
+    switch (p.epilogue) {
+        case 0: for (uint k = 0; k < 4; ++k) o[k] = s[k]; break;
+        case 1: for (uint k = 0; k < 4; ++k) o[k] = nu_silu(s[k]); break;
+        case 2: for (uint k = 0; k < 4; ++k) o[k] = fma(p.factor, s[k], o[k]); break;
+        default: o[0] = s[0] * nu_sigmoid(s[2]); o[1] = s[1] * nu_sigmoid(s[3]); break;
+    }
+}
+// W is the weights' four-vector, float4 (F32) or half4 (F16); a lane walks
+// quads of columns 32 apart.
+template <typename W, uint TOK>
+kernel void nu_asr_matmul_rows(device const W * w0 [[buffer(0)]],
+                               device const W * w1 [[buffer(1)]],
+                               device const W * w2 [[buffer(2)]],
                                device const float * input [[buffer(3)]],
                                device float * out0 [[buffer(4)]],
                                device float * out1 [[buffer(5)]],
@@ -160,51 +199,93 @@ kernel void nu_asr_matmul_rows(device const float4 * w0 [[buffer(0)]],
                                uint group [[threadgroup_position_in_grid]],
                                uint sg [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
-    const uint g = group * 4 + sg;
-    uint m = 0, base, row[4];
-    if (p.epilogue == 3) {
-        const uint half_rows = p.rows / 2;
-        base = 2 * g;
-        if (base >= half_rows) return;
-        row[0] = base; row[1] = base + 1; row[2] = base + half_rows; row[3] = base + 1 + half_rows;
-    } else {
-        if (4 * g >= p.rows * p.matrices) return;
-        m = 4 * g / p.rows;
-        base = 4 * g - m * p.rows;
-        for (uint k = 0; k < 4; ++k) row[k] = base + k;
-    }
-    device const float4 * w = m == 0 ? w0 : (m == 1 ? w1 : w2);
-    device float * out = m == 0 ? out0 : (m == 1 ? out1 : out2);
+    const AsrRowsSlot slot = nu_asr_rows_slot(p, group * 4 + sg);
+    if (!slot.live) return;
+    device const W * w = slot.matrix == 0 ? w0 : (slot.matrix == 1 ? w1 : w2);
+    device float * out = slot.matrix == 0 ? out0 : (slot.matrix == 1 ? out1 : out2);
     const uint quads = p.columns / 4;
-    device const float4 * wr[4];
-    for (uint k = 0; k < 4; ++k) wr[k] = w + ulong(row[k]) * quads;
+    device const W * wr[4];
+    for (uint k = 0; k < 4; ++k) wr[k] = w + ulong(slot.row[k]) * quads;
     float acc[TOK][4];
     for (uint t = 0; t < TOK; ++t)
         for (uint k = 0; k < 4; ++k) acc[t][k] = 0.0f;
     for (uint i = lane; i < quads; i += 32) {
         float4 wv[4];
-        for (uint k = 0; k < 4; ++k) wv[k] = wr[k][i];
+        for (uint k = 0; k < 4; ++k) wv[k] = float4(wr[k][i]);
         for (uint t = 0; t < TOK; ++t) {
             const float4 x = ((device const float4 *)(input + ulong(t) * p.in_stride))[i];
             for (uint k = 0; k < 4; ++k) acc[t][k] = fma(wv[k].x, x.x, fma(wv[k].y, x.y, fma(wv[k].z, x.z, fma(wv[k].w, x.w, acc[t][k]))));
         }
     }
     for (uint t = 0; t < TOK; ++t) {
-        float s[4];
+        float4 s;
         for (uint k = 0; k < 4; ++k) s[k] = simd_sum(acc[t][k]);
-        if (lane != 0) continue;
-        device float * o = out + ulong(t) * p.out_stride + base;
-        switch (p.epilogue) {
-            case 0: for (uint k = 0; k < 4; ++k) o[k] = s[k]; break;
-            case 1: for (uint k = 0; k < 4; ++k) o[k] = nu_silu(s[k]); break;
-            case 2: for (uint k = 0; k < 4; ++k) o[k] = fma(p.factor, s[k], o[k]); break;
-            default: o[0] = s[0] * nu_sigmoid(s[2]); o[1] = s[1] * nu_sigmoid(s[3]); break;
-        }
+        if (lane == 0) nu_asr_rows_store(p, out + ulong(t) * p.out_stride + slot.base, s);
     }
 }
-#define NU_ASR_MATMUL_ROWS(TOK) \
-    template [[host_name("nu_asr_matmul_rows_t" #TOK)]] kernel void nu_asr_matmul_rows<TOK>(device const float4 *, device const float4 *, device const float4 *, device const float *, device float *, device float *, device float *, constant AsrRowsMatmulParams &, uint, uint, uint);
-NU_ASR_MATMUL_ROWS(1)
-NU_ASR_MATMUL_ROWS(2)
-NU_ASR_MATMUL_ROWS(4)
-NU_ASR_MATMUL_ROWS(8)
+#define NU_ASR_MATMUL_ROWS(NAME, W, TOK) \
+    template [[host_name("nu_asr_matmul_rows_" #NAME "t" #TOK)]] kernel void nu_asr_matmul_rows<W, TOK>(device const W *, device const W *, device const W *, device const float *, device float *, device float *, device float *, constant AsrRowsMatmulParams &, uint, uint, uint);
+NU_ASR_MATMUL_ROWS(, float4, 1)
+NU_ASR_MATMUL_ROWS(, float4, 2)
+NU_ASR_MATMUL_ROWS(, float4, 4)
+NU_ASR_MATMUL_ROWS(, float4, 8)
+NU_ASR_MATMUL_ROWS(f16_, half4, 1)
+NU_ASR_MATMUL_ROWS(f16_, half4, 2)
+NU_ASR_MATMUL_ROWS(f16_, half4, 4)
+NU_ASR_MATMUL_ROWS(f16_, half4, 8)
+
+// The same over Q8_0 rows (a half scale and 32 signed bytes a block): a lane
+// walks eighths of columns 32 apart, as `nu_cohere_rows_q8_0_t` does.
+template <uint TOK>
+kernel void nu_asr_matmul_rows_q8_0(device const uchar * w0 [[buffer(0)]],
+                                    device const uchar * w1 [[buffer(1)]],
+                                    device const uchar * w2 [[buffer(2)]],
+                                    device const float * input [[buffer(3)]],
+                                    device float * out0 [[buffer(4)]],
+                                    device float * out1 [[buffer(5)]],
+                                    device float * out2 [[buffer(6)]],
+                                    constant AsrRowsMatmulParams & p [[buffer(7)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    const AsrRowsSlot slot = nu_asr_rows_slot(p, group * 4 + sg);
+    if (!slot.live) return;
+    device const uchar * w = slot.matrix == 0 ? w0 : (slot.matrix == 1 ? w1 : w2);
+    device float * out = slot.matrix == 0 ? out0 : (slot.matrix == 1 ? out1 : out2);
+    const ulong stride = p.columns / 32u * 34u;
+    float4 acc[TOK];
+#pragma unroll
+    for (uint t = 0; t < TOK; ++t) acc[t] = 0.0f;
+    const uint units = p.columns / 8u;
+#pragma clang loop unroll(disable)
+    for (uint u = lane; u < units; u += 32u) {
+        float4 a[4], b[4];
+        float4 d;
+#pragma unroll
+        for (uint k = 0; k < 4; ++k) {
+            device const uchar * block = w + slot.row[k] * stride + (u >> 2) * 34u;
+            d[k] = float(as_type<half>(*(device const ushort *)block));
+            const packed_ushort4 l = *(device const packed_ushort4 *)(block + 2u + 8u * (u & 3u));
+            a[k] = nu_signed_bytes(nu_word(l, 0));
+            b[k] = nu_signed_bytes(nu_word(l, 1));
+        }
+#pragma unroll
+        for (uint t = 0; t < TOK; ++t) {
+            device const float4 * x = (device const float4 *)(input + ulong(t) * p.in_stride + u * 8u);
+            const float4 x0 = x[0], x1 = x[1];
+#pragma unroll
+            for (uint k = 0; k < 4; ++k) acc[t][k] = fma(d[k], nu_dot(a[k], x0, nu_dot(b[k], x1, 0.0f)), acc[t][k]);
+        }
+    }
+#pragma unroll
+    for (uint t = 0; t < TOK; ++t) {
+        const float4 s = simd_sum(acc[t]);
+        if (lane == 0) nu_asr_rows_store(p, out + ulong(t) * p.out_stride + slot.base, s);
+    }
+}
+#define NU_ASR_MATMUL_ROWS_Q8_0(TOK) \
+    template [[host_name("nu_asr_matmul_rows_q8_0_t" #TOK)]] kernel void nu_asr_matmul_rows_q8_0<TOK>(device const uchar *, device const uchar *, device const uchar *, device const float *, device float *, device float *, device float *, constant AsrRowsMatmulParams &, uint, uint, uint);
+NU_ASR_MATMUL_ROWS_Q8_0(1)
+NU_ASR_MATMUL_ROWS_Q8_0(2)
+NU_ASR_MATMUL_ROWS_Q8_0(4)
+NU_ASR_MATMUL_ROWS_Q8_0(8)

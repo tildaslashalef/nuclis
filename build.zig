@@ -126,7 +126,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-omnivoice", "Check OmniVoice / VoiceTut-TTS binding, tokenizer, codec, backbone trace (CPU/Metal), or speak (-- MODEL.gguf vocab|codec|codec-metal|trace|trace-metal|speak)").dependOn(&omnivoice_check.step);
     const nemotron_asr_check = b.addRunArtifact(inference.artifact("nemotron-asr-check"));
     nemotron_asr_check.addPassthruArgs();
-    b.step("test-nemotron-asr", "Check Nemotron ASR against the pinned trace, or time it (-- MODEL_DIR [FIXTURES] [--transducer] [--metal] [--bench] [--clip ID])").dependOn(&nemotron_asr_check.step);
+    b.step("test-nemotron-asr", "Check Nemotron ASR against the pinned trace, or time it (-- MODEL_DIR|MODEL.gguf [FIXTURES] [--transducer] [--metal] [--bench] [--clip ID] [--against OTHER])").dependOn(&nemotron_asr_check.step);
     const cohere_transcribe_check = b.addRunArtifact(inference.artifact("cohere-transcribe-check"));
     cohere_transcribe_check.addPassthruArgs();
     b.step("test-cohere-transcribe", "Check Cohere Transcribe's front end and encoder against the pinned trace, or time them (-- MODEL.gguf [FIXTURES] [--bench])").dependOn(&cohere_transcribe_check.step);

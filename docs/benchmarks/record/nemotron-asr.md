@@ -1138,3 +1138,41 @@ zig build test-nemotron-asr -Doptimize=ReleaseSafe -- \
 `--transducer` on the F32 file passes the trace on the CPU under the
 checkpoint's bounds: both clips, r = 0 and 3, whole and in 80 ms pieces,
 tokens and texts as traced.
+
+### The encodings on the CPU
+
+The matrices are read in the file's own encoding: `dense.product`
+multiplies F32 in place and decodes every other encoding four rows at a
+time, so the F32 file and the safetensors keep the arithmetic they had;
+the embedding's row is decoded when a token is looked up.
+
+```sh
+python3 scripts/gate/wer.py --model <file> --backend cpu --lookahead 3
+```
+
+over the corpus's 70 clips (1,373 words, 605.5 s), ReleaseSafe, Apple M4
+Pro, word error rate in percent:
+
+| Source | en-US | de-DE | fr-FR | es-US | ru-RU | ar | all | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| safetensors, F32 | 3.86 | 14.58 | 15.46 | 5.26 | 8.42 | 10.49 | 6.63 | 91 |
+| GGUF F32 | 3.86 | 14.58 | 15.46 | 5.26 | 8.42 | 10.49 | 6.63 | 91 |
+| GGUF F16 | 3.86 | 14.58 | 15.46 | 5.26 | 7.37 | 10.49 | 6.55 | 90 |
+| GGUF Q8_0 | 3.74 | 14.58 | 15.46 | 5.26 | 8.42 | 10.49 | 6.55 | 90 |
+
+Against the safetensors' transcripts the F32 file differs on no clip, F16
+on one (Russian), Q8_0 on two (English).
+
+**Decision: Q8_0 ships.** The rule set before the run was at most 0.3
+points over the safetensors; it costs none (one error fewer, which on 1,373
+words says only that the two are alike).
+
+**Against the trace**, `--transducer`: every text of the F16 and Q8_0
+files is the trace's (two clips, r = 0 and 3, whole and streamed). F16
+also gives its token ids. Q8_0 gives them in two of the four clip and
+lookahead pairs; in the other two the same text is split into other pieces
+from a near tie on (step 69 of 92, step 33 of 88). So for a requantized
+file the check holds the text to the trace's, and the tokens and rows to
+the CPU's on the same file. Its numbers are held to 5 × 10⁻² (Q8_0's worst
+2.0 × 10⁻², F16's 1.0 × 10⁻³ relative RMS) and its logits to 2 × 10⁻¹ and
+10⁻¹ (worst 8.4 × 10⁻² and 4.1 × 10⁻²). The F32 bounds are unchanged.

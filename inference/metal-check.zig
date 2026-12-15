@@ -656,26 +656,39 @@ fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
         const expected = if (r < 56) cache[p * stride + (r + 4) * 64 + c] else cache[at];
         if (device.cache.floats()[at] != expected) return error.MetalMismatch;
     };
-    // The few-rows F32 product: three matrices at once, each epilogue, 1–8
-    // rows (3 and 5 run the next power of two over scratch rows), against F64.
+    // The subsampling's flatten: [column][channel] rows as [channel][column].
+    {
+        const flat = try Fill.values(arena, random, 3 * 17 * 64, 1);
+        const out_flat = try b.create(flat.len * 4);
+        try b.begin();
+        try b.asrFlatten(try upload(b, flat), out_flat, 3, 17, 64);
+        try b.commit();
+        for (0..3) |r| for (0..17) |f| for (0..64) |c| if (out_flat.floats()[(r * 64 + c) * 17 + f] != flat[(r * 17 + f) * 64 + c]) return error.MetalMismatch;
+    }
+    // The few-rows product in F32, F16 and Q8_0: three matrices at once, each
+    // epilogue, 1–8 rows (3 and 5 run the next power of two over scratch
+    // rows), against F64 over the decoded weights.
     var product_worst: check_stats.Worst = .{};
     {
         const rows = 48;
         const columns = 256;
         const x_stride = 260;
-        for ([_]usize{ 1, 3, 5, 8 }) |tokens| for ([_]Backend.AsrEpilogue{ .store, .silu, .{ .accumulate = 0.5 }, .glu }) |epilogue| {
+        for ([_]u32{ 0, 1, 8 }) |encoding| for ([_]usize{ 1, 3, 5, 8 }) |tokens| for ([_]Backend.AsrEpilogue{ .store, .silu, .{ .accumulate = 0.5 }, .glu }) |epilogue| {
             const matrices: usize = if (epilogue == .glu) 1 else 3;
             const activations = try Fill.values(arena, random, 8 * x_stride, 1);
             const width: usize = if (epilogue == .glu) rows / 2 else rows;
             var products: [3]Backend.AsrProduct = undefined;
             var weights: [3][]f32 = undefined;
             var before: [3][]f32 = undefined;
+            var shape: inference.cpu.Matrix = undefined;
             for (0..matrices) |m| {
                 weights[m] = try Fill.values(arena, random, rows * columns, 1);
+                const bytes = try encodedRows(arena, encoding, weights[m], rows, columns);
+                shape = .{ .encoding = encoding, .rows = rows, .columns = columns, .bytes = bytes };
+                for (0..rows) |r| try inference.quant.row(encoding, bytes[r * bytes.len / rows ..][0 .. bytes.len / rows], weights[m][r * columns ..][0..columns]);
                 before[m] = try Fill.values(arena, random, 8 * width, 1);
-                products[m] = .{ .weights = try upload(b, weights[m]), .output = try upload(b, before[m]) };
+                products[m] = .{ .weights = try uploadBytes(b, bytes), .output = try upload(b, before[m]) };
             }
-            const shape: inference.cpu.Matrix = .{ .encoding = 0, .rows = rows, .columns = columns, .bytes = std.mem.sliceAsBytes(weights[0]) };
             try b.begin();
             try b.asrMatmulRows(shape, products[0..matrices], try upload(b, activations), x_stride, width, tokens, epilogue);
             try b.commit();
@@ -703,7 +716,25 @@ fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
         std.debug.print("asr_matmul_rows: worst relative difference {e}\n", .{product_worst.shown()});
         return error.MetalMismatch;
     }
-    std.debug.print("Nemotron ASR kernels vs the CPU reference: subsampling convolutions, GLU, depthwise convolution within 1e-5; attention worst relative {e:.2} (bound 2e-5); the few-rows product (three matrices, every epilogue, 1-8 rows) vs F64 {e:.2} (bound 1e-5); joint input, half step, bias and ReLU, row shifts exact\n", .{ worst.shown(), product_worst.shown() });
+    std.debug.print("Nemotron ASR kernels vs the CPU reference: subsampling convolutions, GLU, depthwise convolution within 1e-5; attention worst relative {e:.2} (bound 2e-5); the few-rows product (F32, F16, Q8_0; three matrices, every epilogue, 1-8 rows) vs F64 {e:.2} (bound 1e-5); joint input, half step, bias and ReLU, row shifts, flatten exact\n", .{ worst.shown(), product_worst.shown() });
+}
+
+/// `values` as rows of F32, F16 or Q8_0 bytes.
+fn encodedRows(arena: std.mem.Allocator, encoding: u32, values: []const f32, rows: usize, columns: usize) ![]const u8 {
+    switch (encoding) {
+        0 => return std.mem.sliceAsBytes(values),
+        1 => {
+            const halves = try arena.alloc(f16, values.len);
+            for (halves, values) |*h, v| h.* = @floatCast(v);
+            return std.mem.sliceAsBytes(halves);
+        },
+        8 => {
+            const out = try arena.alloc(u8, rows * columns / 32 * 34);
+            for (0..rows) |r| try inference.quant_encode.q8_0Row(values[r * columns ..][0..columns], out[r * (columns / 32 * 34) ..][0 .. columns / 32 * 34]);
+            return out;
+        },
+        else => return error.UnknownEncoding,
+    }
 }
 
 fn openBackend(alloc: std.mem.Allocator) !Backend {

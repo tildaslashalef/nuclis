@@ -10,7 +10,9 @@
 //! the pinned features as one pass and from the samples in 80 ms pieces.
 //! `--metal` runs that check on the Metal plan, adding the encoder's stages;
 //! `--bench` times the clips instead (with `--metal`, on the device).
-//! Needs the pulled checkpoint model_path; FIXTURES defaults to
+//! `--against OTHER` compares two files of the model instead, tensor by
+//! tensor, with their pieces, prompts and tags.
+//! MODEL is a checkpoint directory or a GGUF; FIXTURES defaults to
 //! `tests/fixtures/nemotron-asr`, read at run time. Results:
 //! docs/benchmarks/record/nemotron-asr.md § Front end and encoder against the trace,
 //! § Transducer against the trace, and word error rate, § On Metal.
@@ -31,6 +33,14 @@ const Bound = struct { max: f64, rms: f64 };
 const features_bound: Bound = .{ .max = 1e-4, .rms = 5e-6 };
 const encoder_bound: Bound = .{ .max = 1e-5, .rms = 2e-5 };
 const samples_bound: Bound = .{ .max = 1e-5, .rms = 2e-5 };
+
+/// A file whose matrices are requantized (Q8_0, F16) against the F32 trace,
+/// every number: about 2.5 times the worst of the Q8_0 file's first run
+/// (2026-12-15), 2.0e-2 at the prompt block's rows.
+const requantized_bound: Bound = .{ .max = 5e-2, .rms = 5e-2 };
+/// The same of the logits: 8.4e-2 and 4.1e-2 in that run, at rows of a
+/// confident blank, whose logits all sink by hundreds and shift together.
+const requantized_logit_bound: Bound = .{ .max = 2e-1, .rms = 1e-1 };
 
 const Array = struct { name: []const u8, file: []const u8, shape: []const usize, dtype: []const u8, sha256: []const u8, rows: ?[]const usize = null };
 const Transcript = struct { ids: []const u32, rows: []const u32, steps: usize, text: []const u8 };
@@ -80,6 +90,9 @@ const Check = struct {
     io: std.Io,
     fixtures: []const u8,
     failed: bool = false,
+    /// The file's matrices are Q8_0 or F16: `requantized_bound` holds the
+    /// numbers, and the tokens are held to the CPU's on the same file.
+    requantized: bool = false,
 
     fn read(self: *Check, array: Array) ![]const f32 {
         return self.readAs(f32, "f32", array);
@@ -99,7 +112,11 @@ const Check = struct {
         return values;
     }
 
-    fn report(self: *Check, label: []const u8, stats: Stats, bound: Bound) void {
+    fn report(self: *Check, label: []const u8, stats: Stats, traced: Bound) void {
+        self.hold(label, stats, if (self.requantized) requantized_bound else traced);
+    }
+
+    fn hold(self: *Check, label: []const u8, stats: Stats, bound: Bound) void {
         const bad = check_stats.exceeds(stats.scaled(), bound.max) or check_stats.exceeds(stats.rms(), bound.rms);
         if (bad) self.failed = true;
         std.debug.print("  {s:<26} max |Δ| {e:.2} of max |ref| {e:.2} ({e:.2}, bound {e:.0})  rel RMS {e:.2} (bound {e:.0}){s}\n", .{ label, stats.diff.shown(), stats.reference.shown(), stats.scaled(), bound.max, stats.rms(), bound.rms, if (bad) "  OVER" else "" });
@@ -195,7 +212,7 @@ pub fn main(init: std.process.Init) !void {
             try clips.append(arena, args[i]);
         } else try positional.append(arena, a);
     }
-    if (positional.items.len < 1 or positional.items.len > 2) return error.ExpectedModelDirectory;
+    if (positional.items.len < 1 or positional.items.len > 2) return error.ExpectedModelPath;
     const model_path = positional.items[0];
     const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/nemotron-asr";
     if (against) |other| return compareModels(gpa, io, model_path, other);
@@ -211,6 +228,7 @@ pub fn main(init: std.process.Init) !void {
     const index_text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, "index.json" }), arena, .limited(1 << 20));
     const index = try std.json.parseFromSliceLeaky(Index, arena, index_text, .{ .ignore_unknown_fields = true });
     var check: Check = .{ .gpa = gpa, .arena = arena, .io = io, .fixtures = fixtures };
+    check.requantized = encoder.weights.linear.weight.encoding != 0;
     const h = config.hidden;
     if (index.clips.len == 0) return error.NoClips;
 
@@ -498,6 +516,8 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
     const weights = &model.transducer_binding.weights;
     const c = weights.config;
     var check: Check = .{ .gpa = gpa, .arena = arena, .io = io, .fixtures = fixtures };
+    check.requantized = weights.projector.weight.encoding != 0;
+    if (check.requantized) std.debug.print("requantized matrices: loose bounds, the trace's texts, the CPU's tokens\n", .{});
     const stage_bound = if (engine == .metal) metal_encoder_bound else encoder_bound;
 
     var tags: usize = 0;
@@ -536,6 +556,17 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             defer tokens.deinit(gpa);
             var rows: std.ArrayList(f32) = .empty;
             defer rows.deinit(gpa);
+            // Requantized weights may split a text into other pieces than the
+            // trace's; every path over the file must still give one answer.
+            var own: std.ArrayList(rnnt.Token) = .empty;
+            if (check.requantized) {
+                var cpu = try asr.Transcriber.init(gpa, model, r, clip.prompt_id, .cpu);
+                defer cpu.deinit();
+                _ = try cpu.push(pcm.samples);
+                _ = try cpu.finish();
+                try own.appendSlice(arena, cpu.tokens.items);
+            }
+            const reference: ?[]const rnnt.Token = if (check.requantized) own.items else null;
             var start = std.Io.Clock.awake.now(io);
             switch (engine) {
                 .cpu => {
@@ -565,7 +596,7 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             }
             const whole = try std.fmt.bufPrint(&name, "r{d}/whole", .{r});
             try compareProjector(&check, weights, clip, whole, rows.items, h);
-            try compareSteps(&check, clip, whole, &steps, tokens.items, model, transcripts.map.get(whole) orelse return error.MissingFixture);
+            try compareSteps(&check, clip, whole, &steps, tokens.items, model, transcripts.map.get(whole) orelse return error.MissingFixture, reference);
 
             // The samples in 80 ms pieces through a transcriber.
             var heard = Recorder.init(arena, h, clip.rows);
@@ -585,7 +616,7 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             const all = heard.stages.get("prompt") orelse return error.StageNotTraced;
             try compareProjector(&check, weights, clip, streamed, all, h);
             const want = transcripts.map.get(streamed) orelse return error.MissingFixture;
-            try compareSteps(&check, clip, streamed, &live, transcriber.tokens.items, model, want);
+            try compareSteps(&check, clip, streamed, &live, transcriber.tokens.items, model, want, reference);
             var text: std.Io.Writer.Allocating = .init(arena);
             try transcriber.writeText(&text.writer);
             if (!std.mem.eql(u8, text.written(), want.text)) {
@@ -598,11 +629,8 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             at = 0;
             while (at < pcm.samples.len) : (at += 1000) _ = try transcriber.push(pcm.samples[at..@min(pcm.samples.len, at + 1000)]);
             _ = try transcriber.finish();
-            var same = transcriber.tokens.items.len == want.ids.len;
-            if (same) for (transcriber.tokens.items, want.ids, want.rows) |t, id, row| {
-                if (t.id != id or t.row != row) same = false;
-            };
-            std.debug.print("  {s}: after a reset, 1000-sample pieces: {d} tokens{s}\n", .{ streamed, transcriber.tokens.items.len, if (same) " as traced" else " DIFFER" });
+            const same = if (reference) |tokens_| sameTokens(transcriber.tokens.items, tokens_) else asTraced(transcriber.tokens.items, want);
+            std.debug.print("  {s}: after a reset, 1000-sample pieces: {d} tokens{s}\n", .{ streamed, transcriber.tokens.items.len, if (!same) " DIFFER" else if (reference != null) " as the CPU's" else " as traced" });
             if (!same) check.failed = true;
         }
     }
@@ -776,14 +804,16 @@ fn compareProjector(check: *Check, weights: *const rnnt.Weights, clip: Clip, run
 
 /// Step for step against the trace: the row, the argmax (exactly), the
 /// logits at the trace's top five ids, the margins; then the tokens and text.
-fn compareSteps(check: *Check, clip: Clip, run: []const u8, steps: *const Steps, tokens: []const rnnt.Token, model: *const asr.Model, want: Transcript) !void {
+/// With `reference` (requantized weights) the logits are compared up to the
+/// first other step, the tokens against it, and only the text against the trace.
+fn compareSteps(check: *Check, clip: Clip, run: []const u8, steps: *const Steps, tokens: []const rnnt.Token, model: *const asr.Model, want: Transcript, reference: ?[]const rnnt.Token) !void {
     var name: [64]u8 = undefined;
     const step_rows = try check.readAs(i32, "i32", try find(clip, try std.fmt.bufPrint(&name, "{s}/step_rows", .{run})));
     const top_ids = try check.readAs(i32, "i32", try find(clip, try std.fmt.bufPrint(&name, "{s}/top_ids", .{run})));
     const top_logits = try check.read(try find(clip, try std.fmt.bufPrint(&name, "{s}/top_logits", .{run})));
     if (step_rows.len == 0) return error.UnsupportedFixture;
     const top = top_ids.len / step_rows.len;
-    if (steps.rows.items.len != step_rows.len or step_rows.len != want.steps) {
+    if (step_rows.len != want.steps or (reference == null and steps.rows.items.len != step_rows.len)) {
         std.debug.print("  {s}: {d} steps, the trace {d}  OVER\n", .{ run, steps.rows.items.len, step_rows.len });
         check.failed = true;
         return;
@@ -793,9 +823,13 @@ fn compareSteps(check: *Check, clip: Clip, run: []const u8, steps: *const Steps,
     var ours_smallest: check_stats.Least = .{};
     var theirs_smallest: check_stats.Least = .{};
     var margin_gap: check_stats.Worst = .{};
-    for (0..step_rows.len) |s| {
+    var compared: usize = 0;
+    for (0..@min(step_rows.len, steps.rows.items.len)) |s| {
         const logits = steps.logits.items[s];
         if (steps.rows.items[s] != step_rows[s] or steps.tokens.items[s] != top_ids[s * top]) mismatched += 1;
+        // Past another token the prediction network's history differs.
+        if (reference != null and mismatched > 0) break;
+        compared += 1;
         for (0..top) |k| stats.add(&.{logits[@intCast(top_ids[s * top + k])]}, &.{top_logits[s * top + k]});
         // Our runner-up over the whole row, against theirs.
         const best = rnnt.argmax(logits);
@@ -811,22 +845,45 @@ fn compareSteps(check: *Check, clip: Clip, run: []const u8, steps: *const Steps,
         margin_gap.observe(ours - theirs);
     }
     var label: [64]u8 = undefined;
-    check.report(try std.fmt.bufPrint(&label, "{s} top-{d} logits", .{ run, top }), stats, logit_bound);
+    check.hold(try std.fmt.bufPrint(&label, "{s} top-{d} logits", .{ run, top }), stats, if (check.requantized) requantized_logit_bound else logit_bound);
+    if (reference) |tokens_| {
+        const same = sameTokens(tokens, tokens_);
+        const traced = asTraced(tokens, want);
+        const text = try textOf(check.arena, tokens, model);
+        const text_same = std.mem.eql(u8, text, want.text);
+        std.debug.print("  {s}: {d} of the trace's {d} steps before another token; {d} tokens{s}{s}, text \"{s}\"{s}\n", .{ run, compared, step_rows.len, tokens.len, if (same) " as the CPU's" else " DIFFER from the CPU's", if (traced) " and as traced" else ", split otherwise than traced", text, if (text_same) "" else "  DIFFERS" });
+        if (!same or !text_same) check.failed = true;
+        return;
+    }
     // Margins agree with the trace's, and the smallest exceeds their
     // disagreement: no argmax matched by luck.
     const sane = margin_gap.within(margin_bound) and !ours_smallest.non_finite and ours_smallest.value > margin_gap.value;
     std.debug.print("  {s}: {d} steps, {d} differ; smallest margin {d:.4} (trace {d:.4}), margins within {e:.2} (bound {e:.0}){s}\n", .{ run, step_rows.len, mismatched, ours_smallest.shown(), theirs_smallest.shown(), margin_gap.shown(), margin_bound, if (mismatched > 0 or !sane) "  OVER" else "" });
     if (mismatched > 0 or !sane) check.failed = true;
 
-    var same = tokens.len == want.ids.len;
-    if (same) for (tokens, want.ids, want.rows) |t, id, row| {
-        if (t.id != id or t.row != row) same = false;
-    };
-    const ids = try check.arena.alloc(u32, tokens.len);
-    for (tokens, ids) |t, *id| id.* = t.id;
-    var text: std.Io.Writer.Allocating = .init(check.arena);
-    try model.table.decode(ids, &text.writer);
-    const text_same = std.mem.eql(u8, text.written(), want.text);
-    std.debug.print("  {s}: {d} tokens{s}, text \"{s}\"{s}\n", .{ run, tokens.len, if (same) " as traced" else " DIFFER", text.written(), if (text_same) "" else "  DIFFERS" });
+    const same = asTraced(tokens, want);
+    const text = try textOf(check.arena, tokens, model);
+    const text_same = std.mem.eql(u8, text, want.text);
+    std.debug.print("  {s}: {d} tokens{s}, text \"{s}\"{s}\n", .{ run, tokens.len, if (same) " as traced" else " DIFFER", text, if (text_same) "" else "  DIFFERS" });
     if (!same or !text_same) check.failed = true;
+}
+
+fn asTraced(tokens: []const rnnt.Token, want: Transcript) bool {
+    if (tokens.len != want.ids.len) return false;
+    for (tokens, want.ids, want.rows) |t, id, row| if (t.id != id or t.row != row) return false;
+    return true;
+}
+
+fn sameTokens(tokens: []const rnnt.Token, want: []const rnnt.Token) bool {
+    if (tokens.len != want.len) return false;
+    for (tokens, want) |t, w| if (t.id != w.id or t.row != w.row) return false;
+    return true;
+}
+
+fn textOf(arena: std.mem.Allocator, tokens: []const rnnt.Token, model: *const asr.Model) ![]const u8 {
+    const ids = try arena.alloc(u32, tokens.len);
+    for (tokens, ids) |t, *id| id.* = t.id;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try model.table.decode(ids, &text.writer);
+    return text.written();
 }

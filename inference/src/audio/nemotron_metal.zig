@@ -5,8 +5,9 @@
 //! `Stream` is one utterance: the front end on the host, its caches on the
 //! device, and the CPU `Stream`'s and `Decoder`'s semantics (push, finish,
 //! reset; rows leave in whole chunks and are decoded as they arrive).
-//! Matrices are the checkpoint mapping's F32 bytes wrapped in place, read by
-//! the generic F32 tile. The plan owns its `Backend`, so every device buffer
+//! Matrices are the model file's bytes wrapped in place, in their own
+//! encoding: a chunk's few rows go through `asrMatmulRows`, a batch's
+//! through the tile. The plan owns its `Backend`, so every device buffer
 //! goes with `destroy`; the checkpoint and the CPU encoder must outlive it.
 //! One stream records at a time. docs/benchmarks/record/nemotron-asr.md § On Metal.
 const std = @import("std");
@@ -41,6 +42,8 @@ pub const joint_rows = 16;
 /// Prompts one stream decodes at once: its own and `max_prompts − 1`
 /// alternates, each with its prompt block, projector rows and decoder.
 pub const max_prompts = 4;
+
+const permuted_copy = false;
 
 /// The widest block `Stream.promptBias` decodes.
 const max_block = 256;
@@ -156,17 +159,19 @@ pub const Plan = struct {
             self.pointwise_bias[i] = try self.vector(w.pointwise[i].bias.?);
         }
         const cols = c.columns(3);
-        const linear = try self.created(h * c.subWidth());
-        const row = try alloc.alloc(f32, c.subWidth());
-        defer alloc.free(row);
-        const row_bytes = w.linear.weight.bytes.len / h;
-        for (0..h) |o| {
-            try quant.row(w.linear.weight.encoding, w.linear.weight.bytes[o * row_bytes ..][0..row_bytes], row);
-            for (0..cols) |f| for (0..c.channels) |ch| {
-                linear.floats()[o * c.subWidth() + f * c.channels + ch] = row[ch * cols + f];
-            };
+        if (!permuted_copy) self.linear = try self.matrix(w.linear.weight) else {
+            const linear = try self.created(h * c.subWidth());
+            const row = try alloc.alloc(f32, c.subWidth());
+            defer alloc.free(row);
+            const row_bytes = w.linear.weight.bytes.len / h;
+            for (0..h) |o| {
+                try quant.row(w.linear.weight.encoding, w.linear.weight.bytes[o * row_bytes ..][0..row_bytes], row);
+                for (0..cols) |f| for (0..c.channels) |ch| {
+                    linear.floats()[o * c.subWidth() + f * c.channels + ch] = row[ch * cols + f];
+                };
+            }
+            self.linear = .{ .buffer = linear, .matrix = .{ .encoding = 0, .rows = h, .columns = c.subWidth(), .bytes = linear.host[0..linear.len] } };
         }
-        self.linear = .{ .buffer = linear, .matrix = .{ .encoding = 0, .rows = h, .columns = c.subWidth(), .bytes = linear.host[0..linear.len] } };
         self.linear_bias = try self.vector(w.linear.bias.?);
 
         self.blocks = try alloc.alloc(Block, c.blocks);
@@ -219,7 +224,7 @@ pub const Plan = struct {
         self.inner = try self.created(rows * c.prompt_hidden);
         self.prompt_bias = try self.created(max_prompts * c.prompt_hidden);
         self.enc = try self.created(rows * h);
-        self.dw = try self.created((out_rows[1] * c.columns(2) + Backend.matmul_tile) * c.channels);
+        self.dw = try self.created(@max((out_rows[1] * c.columns(2) + Backend.matmul_tile) * c.channels, Backend.matmulPadded(out_rows[2]) * c.subWidth()));
         self.sub = try self.created(@max((out_rows[2] * cols + Backend.matmul_tile) * c.channels, Backend.matmulPadded(out_rows[2]) * c.subWidth()));
         self.e = try self.created(max_prompts * rows * t.hidden);
         self.g = try self.created(t.hidden);
@@ -262,12 +267,18 @@ pub const Plan = struct {
         return .{ .buffer = try self.backend.wrap(m.bytes), .matrix = m };
     }
 
+    /// Whether `n` rows through `w` take the rows kernel: a chunk's, in an
+    /// encoding it has; every other batch takes the tile.
+    fn fewRows(w: Weight, n: usize) bool {
+        return n <= Backend.asr_matmul_rows_max and Backend.asrMatmulRowsTakes(w.matrix.encoding);
+    }
+
     /// `output = W · input` over `n` rows, then silu when `silu`: a chunk's
     /// few rows through the rows kernel (each weight row read once), a
     /// batch's through the tile.
     fn product(self: *Plan, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, n: usize, silu: bool) !void {
         const b = &self.backend;
-        if (n <= Backend.asr_matmul_rows_max) return b.asrMatmulRows(w.matrix, &.{.{ .weights = w.buffer, .output = output }}, input, in_stride, out_stride, n, if (silu) .silu else .store);
+        if (fewRows(w, n)) return b.asrMatmulRows(w.matrix, &.{.{ .weights = w.buffer, .output = output }}, input, in_stride, out_stride, n, if (silu) .silu else .store);
         try b.matmulTile(w.buffer, w.matrix, input, in_stride, output, out_stride, n);
         if (silu) try b.silu(output, n * out_stride);
     }
@@ -277,7 +288,7 @@ pub const Plan = struct {
     fn residual(self: *Plan, w: Weight, input: Buffer, in_stride: usize, n: usize, factor: f32) !void {
         const b = &self.backend;
         const h = self.config().hidden;
-        if (n <= Backend.asr_matmul_rows_max) return b.asrMatmulRows(w.matrix, &.{.{ .weights = w.buffer, .output = self.x }}, input, in_stride, h, n, .{ .accumulate = factor });
+        if (fewRows(w, n)) return b.asrMatmulRows(w.matrix, &.{.{ .weights = w.buffer, .output = self.x }}, input, in_stride, h, n, .{ .accumulate = factor });
         try b.matmulTile(w.buffer, w.matrix, input, in_stride, self.t, h, n);
         if (factor == 1) try b.add(self.x, self.t, n * h) else try b.asrAddScaled(self.x, self.t, n * h, factor);
     }
@@ -592,7 +603,12 @@ pub const Stream = struct {
             } else {
                 const at = self.pending_rows * h * 4;
                 const out = self.pending.slice(at, self.pending.len - at);
-                try plan.product(plan.linear, plan.sub, c.subWidth(), out, h, rows, false);
+                if (permuted_copy) {
+                    try plan.product(plan.linear, plan.sub, c.subWidth(), out, h, rows, false);
+                } else {
+                    try b.asrFlatten(plan.sub, plan.dw, rows, c.columns(3), c.channels);
+                    try plan.product(plan.linear, plan.dw, c.subWidth(), out, h, rows, false);
+                }
                 try b.addBiasRows(out, plan.linear_bias, h, rows, h);
                 if (taps) |tap| try b.copy(tap, out, rows * h);
                 sub_first = self.row + self.pending_rows;
@@ -659,7 +675,7 @@ pub const Stream = struct {
             const held = self.held * h * 4;
             const new_keys = keys.slice(held, plane - held);
             const new_values = values.slice(held, plane - held);
-            if (n <= Backend.asr_matmul_rows_max) {
+            if (Plan.fewRows(blk.q, n) and blk.k.matrix.encoding == blk.q.matrix.encoding and blk.v.matrix.encoding == blk.q.matrix.encoding) {
                 try b.asrMatmulRows(blk.q.matrix, &.{ .{ .weights = blk.q.buffer, .output = plan.q }, .{ .weights = blk.k.buffer, .output = new_keys }, .{ .weights = blk.v.buffer, .output = new_values } }, plan.t, h, h, n, .store);
             } else {
                 try plan.product(blk.q, plan.t, h, plan.q, h, n, false);
@@ -681,7 +697,7 @@ pub const Stream = struct {
             try b.layerNorm(plan.x, blk.norm_conv.weight, blk.norm_conv.bias, plan.t, spec);
             const gated = self.history.slice(il * history, history);
             const new_gated = gated.slice((c.kernel - 1) * h * 4, history - (c.kernel - 1) * h * 4);
-            if (n <= Backend.asr_matmul_rows_max) {
+            if (Plan.fewRows(blk.pointwise1, n)) {
                 try b.asrMatmulRows(blk.pointwise1.matrix, &.{.{ .weights = blk.pointwise1.buffer, .output = new_gated }}, plan.t, h, h, n, .glu);
             } else {
                 try plan.product(blk.pointwise1, plan.t, h, plan.wide, 2 * h, n, false);
