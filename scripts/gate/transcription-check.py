@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """`POST /v1/audio/transcriptions` against `nuclis transcribe`, and long
-recordings through it. Two gates (gates.json) and the measurements of
-docs/benchmarks/record/api.md § File transcription:
+recordings through it. The gates (gates.json) of both transcription models
+and the measurements of docs/benchmarks/record/api.md § File transcription:
 
     transcription-check.py route --model DIR   # the corpus: route text == CLI text, per clip
     transcription-check.py long --model DIR    # synthetic 5- and 30-minute recordings
@@ -11,7 +11,7 @@ Each run starts a fresh `nuclis serve` (`--nuclis`, default the fresh
 ./zig-out/bin/nuclis) under a temporary NUCLIS_HOME whose registry names
 the checkpoint directory `transcription-check` (with `--chat`, the user's
 own home and catalogue names instead), so the user's configuration is not
-read. The corpus is `make speech-corpus` (`.reference/speech/`).
+read; `--backend` is the server's and the command's. The corpus is `make speech-corpus` (`.reference/speech/`).
 
 `route`: every clip goes through the route (`response_format=json`,
 `language` its locale) and through `nuclis transcribe --json --language`
@@ -35,6 +35,26 @@ RSS of the longest recording exceeds the shortest's by at most the bytes
 its larger upload adds plus `--rss-margin-mb`. Then once with
 `stream=true`: the time to the first segment event. With `--chat`, a
 chat stream runs during the transcription and alone, for its rate.
+
+A `--model` that is a GGUF is Cohere Transcribe. `route` then requires
+the model's listing to name exactly the 14 languages in `CODES`, and
+takes the `CLIPS` clips of the corpus in them, each under its code. Before
+them, a German and a Japanese recording of several chunks: `srt` and `vtt`
+must be the command's bytes, and the segments and words of `verbose_json`
+and of the stream's events those of its `--json --segments`; the German
+one's text with `transcript_style=clean` that of `--clean`.
+`long` sends the pinned Japanese clip, repeated past one 35 s chunk,
+under `ja` and `auto`, then the same recordings as above under `--code`
+(default `en`), all with `stream=true`. Each time the deltas joined, the
+`done` event and `nuclis transcribe` on the same file must give one text,
+in one delta per chunk of the command's that has text, the first within
+the first half of the wait for `done` (0.8 of it for the Japanese clip's
+three chunks). On Metal the server's request log must show that it
+transcribed several chunks together. The word error rate against the
+corpus's references is at most `--max-wer`, and the peak RSS as above.
+
+Both modes fail when the server says the model runs on another backend
+than `--backend`, or the command reports another.
 
 Standard library only; `afconvert` (macOS) decodes LibriSpeech's FLAC.
 """
@@ -70,6 +90,13 @@ ROW = 0.08
 ENTRY = "transcription-check"
 Json = dict[str, Any]
 
+# Cohere Transcribe's languages, and the corpus clips in them.
+CODES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
+CLIPS = 65
+# Its longest chunk, in seconds.
+CHUNK_S = 35.0
+JAPANESE = ROOT / "tests/fixtures/cohere-transcribe/fleurs-ja/clip.wav"
+
 
 # A server that does not start fails the same way as everything else here.
 Failure = serve.Failed
@@ -79,7 +106,7 @@ class Server(serve.Server):
     """A fresh `nuclis serve` with the transcription model open: alone under
     a temporary root that registers it, or beside `chat` under the user's."""
 
-    def __init__(self, nuclis: str, model: str, chat: str | None = None) -> None:
+    def __init__(self, nuclis: str, model: str, chat: str | None = None, backend: str = "metal") -> None:
         env = dict(os.environ)
         self.home: tempfile.TemporaryDirectory[str] | None = None
         if chat is None:
@@ -92,7 +119,7 @@ class Server(serve.Server):
         else:
             args = ["--model", model, "--model", chat]
             self.model = model
-        super().__init__(nuclis, args, env=env)
+        super().__init__(nuclis, [*args, "--backend", backend], env=env)
 
     def close(self) -> None:
         self.stop()
@@ -104,7 +131,7 @@ def multipart(fields: list[tuple[str, str]], audio: bytes, filename: str) -> tup
     return serve.multipart(fields, "file", filename, "application/octet-stream", audio)
 
 
-def transcribe_http(port: int, fields: list[tuple[str, str]], audio: bytes, filename: str) -> Json:
+def post(port: int, fields: list[tuple[str, str]], audio: bytes, filename: str) -> bytes:
     body, content_type = multipart(fields, audio, filename)
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3600)
     connection.request("POST", "/v1/audio/transcriptions", body, {"content-type": content_type})
@@ -113,7 +140,11 @@ def transcribe_http(port: int, fields: list[tuple[str, str]], audio: bytes, file
     connection.close()
     if response.status != 200:
         raise Failure(f"HTTP {response.status}: {data[:400]!r}")
-    return cast(Json, json.loads(data))
+    return data
+
+
+def transcribe_http(port: int, fields: list[tuple[str, str]], audio: bytes, filename: str) -> Json:
+    return cast(Json, json.loads(post(port, fields, audio, filename)))
 
 
 @dataclass
@@ -121,7 +152,9 @@ class Streamed:
     first_segment_s: float | None = None
     segments: list[Json] = field(default_factory=list)
     deltas: list[str] = field(default_factory=list)
+    first_delta_s: float | None = None
     done: Json | None = None
+    done_s: float = 0.0
     progress: int = 0
 
 
@@ -147,9 +180,12 @@ def transcribe_stream(port: int, fields: list[tuple[str, str]], audio: bytes, fi
                 out.first_segment_s = time.monotonic() - started
             out.segments.append(event)
         elif kind == "transcript.text.delta":
+            if out.first_delta_s is None:
+                out.first_delta_s = time.monotonic() - started
             out.deltas.append(cast(str, event["delta"]))
         elif kind == "transcript.text.done":
             out.done = event
+            out.done_s = time.monotonic() - started
         else:
             raise Failure(f"unexpected event {line[:200]}")
     connection.close()
@@ -185,7 +221,19 @@ def cli(
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         raise Failure(f"{' '.join(command)}: exit {done.returncode}\n{done.stderr}")
-    return cast(Json, json.loads(done.stdout))
+    report = cast(Json, json.loads(done.stdout))
+    if report["backend"] != backend:
+        raise Failure(f"nuclis transcribe ran on {report['backend']}, not {backend}")
+    return report
+
+
+def cli_output(args: argparse.Namespace, path: pathlib.Path, language: str, *flags: str) -> bytes:
+    command = [args.nuclis, "transcribe", str(path), "--backend", args.backend]
+    command += ["--model", args.model, "--language", language, *flags]
+    done = subprocess.run(command, capture_output=True, check=False)
+    if done.returncode != 0:
+        raise Failure(f"{' '.join(command)}: exit {done.returncode}\n{done.stderr.decode(errors='replace')}")
+    return done.stdout
 
 
 def corpus(speech: pathlib.Path) -> list[Json]:
@@ -196,13 +244,92 @@ def corpus(speech: pathlib.Path) -> list[Json]:
     return clips
 
 
+def is_cohere(model: str) -> bool:
+    return model.endswith(".gguf")
+
+
+def get_json(port: int, path: str) -> Json:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    connection.request("GET", path)
+    response = connection.getresponse()
+    data = response.read()
+    connection.close()
+    if response.status != 200:
+        raise Failure(f"GET {path}: HTTP {response.status}")
+    return cast(Json, json.loads(data))
+
+
+def served_model(server: Server, backend: str) -> Json:
+    """The model's listing, once the server says it runs on `backend`."""
+    details = cast(Json, get_json(server.port, f"/v1/models/{server.model}")["nuclis"])
+    if details["backend"] != backend:
+        raise Failure(f"the server runs the model on {details['backend']}, not {backend}")
+    return details
+
+
+def with_codes(clips: list[Json], codes: list[str]) -> list[Json]:
+    """The clips of the languages in `codes`, their locales as codes."""
+    kept = [{**c, "language": c["language"].split("-")[0]} for c in clips]
+    return [c for c in kept if c["language"] in codes]
+
+
+def check_times(verbose: Json, streamed: Streamed, segments: list[Json]) -> str | None:
+    """Why the route's segments and words are not the command's `segments`."""
+    words = [w for s in segments for w in s["words"]]
+    if not words:
+        return "the command timed no word"
+    if verbose["words"] != words:
+        return "verbose_json: the words differ"
+    if verbose["segments"] != [{k: v for k, v in s.items() if k != "words"} for s in segments]:
+        return "verbose_json: the segments differ"
+    if [{k: v for k, v in s.items() if k != "type"} for s in streamed.segments] != segments:
+        return "stream: the segment events differ"
+    if streamed.done is None or not "".join(streamed.deltas) == streamed.done["text"] == verbose["text"]:
+        return "stream: the texts differ"
+    return None
+
+
+def formats(args: argparse.Namespace, server: Server) -> None:
+    """The answers with times, byte for byte the command's, on recordings of
+    several chunks: one with spaces between words, one without."""
+    german, _ = build([c for c in corpus(args.speech) if c["language"] == "de-DE"], args.speech, 0.8)
+    for path, language in ((german, "de"), (japanese_recording(), "ja")):
+        audio = path.read_bytes()
+        fields = [("model", server.model), ("language", language)]
+        for subtitles in ("srt", "vtt"):
+            served = post(server.port, [*fields, ("response_format", subtitles)], audio, path.name)
+            if served != cli_output(args, path, language, "--format", subtitles):
+                raise Failure(f"{path.name}: the route's {subtitles} differs from nuclis transcribe's")
+        both = [*fields, ("timestamp_granularities[]", "segment"), ("timestamp_granularities[]", "word")]
+        verbose = transcribe_http(server.port, [*both, ("response_format", "verbose_json")], audio, path.name)
+        streamed = transcribe_stream(server.port, both, audio, path.name)
+        segments = json.loads(cli_output(args, path, language, "--json", "--segments"))["segments"]
+        problem = check_times(verbose, streamed, segments)
+        if problem:
+            raise Failure(f"{path.name}: {problem}")
+        print(f"{path.name}: srt, vtt, verbose_json and stream equal, {len(segments)} segments")
+    fields = [("model", server.model), ("language", "de"), ("transcript_style", "clean")]
+    clean = transcribe_http(server.port, fields, german.read_bytes(), german.name)
+    if clean["text"] != json.loads(cli_output(args, german, "de", "--json", "--clean"))["text"]:
+        raise Failure(f"{german.name}: the clean text differs from nuclis transcribe --clean's")
+    print(f"{german.name}: the clean text equal")
+
+
 def route(args: argparse.Namespace) -> int:
     clips = corpus(args.speech)
-    server = Server(args.nuclis, args.model)
+    server = Server(args.nuclis, args.model, backend=args.backend)
     started = time.monotonic()
     different = 0
     audio_s = 0.0
     try:
+        listed = served_model(server, args.backend)
+        if is_cohere(args.model):
+            if listed["languages"] != CODES:
+                raise Failure(f"the server lists {listed['languages']}, not {CODES}")
+            clips = with_codes(clips, CODES)
+            if len(clips) != CLIPS:
+                raise Failure(f"{len(clips)} clips of the corpus are in its languages, not {CLIPS}")
+            formats(args, server)
         for clip in clips:
             path = args.speech / clip["file"]
             served = transcribe_http(
@@ -412,7 +539,155 @@ def chat_rate(port: int, model: str, stop: threading.Event | None, out: list[flo
         out.append((len(times) - 1) / (times[-1] - times[0]))
 
 
+class PeakRss:
+    """The server's largest RSS while the block runs, sampled every 50 ms."""
+
+    def __init__(self, server: Server) -> None:
+        self.server = server
+        self.idle = self.peak = server.rss()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.sample)
+
+    def sample(self) -> None:
+        while not self.stop.wait(0.05):
+            self.peak = max(self.peak, self.server.rss())
+
+    def __enter__(self) -> PeakRss:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop.set()
+        self.thread.join()
+
+
+def check_stream(streamed: Streamed, alone: Json, first: float = 0.5) -> str | None:
+    """Why the events are not the command's transcript, sent as it was made:
+    the first delta within `first` of the wait for `done`."""
+    if streamed.done is None:
+        return "the stream ended without its done event"
+    text = cast(str, streamed.done["text"])
+    if "".join(streamed.deltas) != text:
+        return "the deltas joined differ from the done event's text"
+    if text != alone["text"]:
+        return "the route's text differs from nuclis transcribe's"
+    expected = sum(1 for c in cast(list[Json], alone["chunks"]) if c["text"])
+    if len(streamed.deltas) != expected:
+        return f"{len(streamed.deltas)} deltas for {expected} chunks with text"
+    if expected * CHUNK_S < cast(float, alone["audio_seconds"]):
+        return f"{expected} chunks with text cannot cover {alone['audio_seconds']:.1f} s"
+    if streamed.first_delta_s is None or streamed.first_delta_s > first * streamed.done_s:
+        return f"the first delta came at {streamed.first_delta_s} s, done at {streamed.done_s:.1f} s"
+    return None
+
+
+def largest_group(server: Server) -> int:
+    """The most chunks the server transcribed together for its last
+    transcription, from its request log, written once the response ended."""
+    assert server.home is not None
+    for _ in range(50):
+        for log in sorted(pathlib.Path(server.home.name, "logs").glob("serve-*.jsonl"), reverse=True):
+            found = logged_group(log.read_text())
+            if found is not None:
+                return found
+        time.sleep(0.1)
+    raise Failure("the request log has no transcription that ended")
+
+
+def logged_group(log: str) -> int | None:
+    for line in reversed(log.splitlines()):
+        entry = cast(Json, json.loads(line))
+        if entry["event"] == "request.end" and "largest_group" in entry:
+            return cast(int, entry["largest_group"])
+    return None
+
+
+def japanese_recording() -> pathlib.Path:
+    """The pinned clip eight times, 2 s apart: 96 s."""
+    clip = pcm16(read_wav(JAPANESE.read_bytes()))
+    path = CACHE / "long-japanese.wav"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(wav16((clip + bytes(2 * 2 * RATE)) * 8))
+    return path
+
+
+def japanese(args: argparse.Namespace) -> None:
+    """Chunks that join without a space, the language named and detected."""
+    path = japanese_recording()
+    server = Server(args.nuclis, args.model, backend=args.backend)
+    try:
+        served_model(server, args.backend)
+        for language in ("ja", "auto"):
+            fields = [("model", server.model), ("language", language)]
+            streamed = transcribe_stream(server.port, fields, path.read_bytes(), path.name)
+            alone = cli(args.nuclis, args.model, path, language, args.backend)
+            # Three chunks, two of them together: the first is a large share.
+            problem = check_stream(streamed, alone, first=0.8)
+            if problem is None and " " in cast(str, alone["text"]):
+                problem = "a space in the text"
+            if problem:
+                raise Failure(f"Japanese under {language}: {problem}")
+            print(
+                f"Japanese under {language}: {len(streamed.deltas)} deltas, {alone['audio_seconds']:.1f} s of audio;"
+                f" first delta at {streamed.first_delta_s:.1f} of {streamed.done_s:.1f} s; text equal to the command's",
+                flush=True,
+            )
+    finally:
+        server.close()
+
+
+def long_cohere(args: argparse.Namespace) -> int:
+    clips = [c for c in corpus(args.speech) if c["language"].split("-")[0] == args.code]
+    if not clips:
+        raise Failure(f"no clip of the corpus is in {args.code}")
+    japanese(args)
+    failed = False
+    sizes: list[tuple[int, int]] = []
+    for m in sorted(float(m) for m in str(args.minutes).split(",")):
+        path, placed = build(clips, args.speech, m)
+        audio = path.read_bytes()
+        server = Server(args.nuclis, args.model, backend=args.backend)
+        try:
+            served_model(server, args.backend)
+            with PeakRss(server) as rss:
+                started = time.monotonic()
+                fields = [("model", server.model), ("language", args.code)]
+                streamed = transcribe_stream(server.port, fields, audio, path.name)
+                wall = time.monotonic() - started
+            group = largest_group(server)
+        finally:
+            server.close()
+        # The CPU transcribes one chunk at a time.
+        if args.backend == "metal" and group < 2:
+            raise Failure(f"{m:g} min: the server never transcribed two chunks together")
+        sizes.append((len(audio), rss.peak))
+        alone = cli(args.nuclis, args.model, path, args.code, args.backend)
+        problem = check_stream(streamed, alone)
+        if problem:
+            raise Failure(f"{m:g} min: {problem}")
+        text = cast(str, alone["text"])
+        reference = [w for p in placed for w in wer.normalize(p.clip.get("normalized") or p.clip.get("text", ""))]
+        errors = wer.edits(reference, wer.normalize(text))
+        rate = errors / len(reference)
+        seconds = cast(float, alone["audio_seconds"])
+        failed |= rate > args.max_wer
+        print(
+            f"{m:g} min: {len(placed)} clips, {len(streamed.deltas)} deltas, the first at {streamed.first_delta_s:.1f} s, at most {group} chunks together,"
+            f" {seconds:.1f} s of audio in {wall:.1f} s ({seconds / wall:.1f}x); text equal to the command's; WER {errors}/{len(reference)} = {rate:.2%}"
+            f" (at most {args.max_wer:.2%}); peak RSS {rss.peak >> 20} MiB (idle {rss.idle >> 20},"
+            f" upload {len(audio) / (1 << 20):.1f} MiB)",
+            flush=True,
+        )
+    grown, allowed = sizes[-1][1] - sizes[0][1], sizes[-1][0] - sizes[0][0] + (args.rss_margin_mb << 20)
+    if len(sizes) > 1:
+        print(f"peak RSS growth {grown / (1 << 20):.1f} MiB (at most {allowed / (1 << 20):.1f})")
+        failed |= grown > allowed
+    return 1 if failed else 0
+
+
 def long(args: argparse.Namespace) -> int:
+    if is_cohere(args.model):
+        return long_cohere(args)
     languages = str(args.languages).split(",")
     clips = [c for c in corpus(args.speech) if "all" in languages or c["language"] in languages]
     minutes = sorted(float(m) for m in str(args.minutes).split(","))
@@ -422,8 +697,9 @@ def long(args: argparse.Namespace) -> int:
     for m in minutes:
         path, placed = build(clips, args.speech, m)
         audio = path.read_bytes()
-        server = Server(args.nuclis, args.model, args.chat)
+        server = Server(args.nuclis, args.model, args.chat, args.backend)
         try:
+            served_model(server, args.backend)
             idle = server.rss()
             peak = [idle]
             running = threading.Event()
@@ -572,6 +848,47 @@ class Tests(unittest.TestCase):
         self.assertEqual(read_wav(wav16(pcm)), pcm)
         self.assertEqual(pcm16([0.0, 0.5, -1.0, 2.0]), struct.pack("<4h", 0, 16384, -32768, 32767))
 
+    def test_codes(self) -> None:
+        clips = [{"id": "a", "language": "de-DE"}, {"id": "b", "language": "ru-RU"}]
+        self.assertEqual(with_codes(clips, ["de", "en"]), [{"id": "a", "language": "de"}])
+
+    def test_stream(self) -> None:
+        alone = {"text": "One. Two.", "audio_seconds": 60.0, "chunks": [{"text": "One."}, {"text": "Two."}]}
+
+        def made(**changed: Any) -> Streamed:
+            fields = {"deltas": ["One.", " Two."], "first_delta_s": 2.0, "done": {"text": "One. Two."}, "done_s": 5.0}
+            return Streamed(**{**fields, **changed})
+
+        self.assertIsNone(check_stream(made(), alone))
+        self.assertIn("without its done", check_stream(made(done=None), alone) or "")
+        self.assertIn("joined", check_stream(made(deltas=["One.", "Two."]), alone) or "")
+        self.assertIn("transcribe's", check_stream(made(deltas=["One."], done={"text": "One."}), alone) or "")
+        self.assertIn("1 deltas for 2", check_stream(made(deltas=["One. Two."]), alone) or "")
+        self.assertIn("cannot cover", check_stream(made(), {**alone, "audio_seconds": 71.0}) or "")
+        self.assertIn("first delta", check_stream(made(first_delta_s=3.9), alone) or "")
+        self.assertIsNone(check_stream(made(first_delta_s=3.9), alone, first=0.8))
+        self.assertIn("first delta", check_stream(made(first_delta_s=4.9), alone, first=0.8) or "")
+
+    def test_group(self) -> None:
+        ended = '{"event":"request.end","path":"/v1/audio/transcriptions","chunks":9,"largest_group":%d}\n'
+        self.assertEqual(logged_group(ended % 1 + ended % 8 + '{"event":"request.start"}\n'), 8)
+        self.assertIsNone(logged_group('{"event":"request.end","status":200}\n'))
+
+    def test_times(self) -> None:
+        word = {"word": "One.", "start": 0.1, "end": 0.4}
+        bare = {"id": 0, "start": 0.1, "end": 0.4, "text": "One.", "language": "en"}
+        segments: list[Json] = [{**bare, "words": [word]}]
+        verbose: Json = {"text": "One.", "segments": [bare], "words": [word]}
+        event = {"type": "transcript.text.segment", **segments[0]}
+        streamed = Streamed(segments=[event], deltas=["One."], done={"text": "One."})
+        self.assertIsNone(check_times(verbose, streamed, segments))
+        self.assertIn("no word", check_times(verbose, streamed, [{**bare, "words": []}]) or "")
+        self.assertIn("words differ", check_times({**verbose, "words": []}, streamed, segments) or "")
+        self.assertIn("segments differ", check_times({**verbose, "segments": []}, streamed, segments) or "")
+        self.assertIn("events differ", check_times(verbose, Streamed(done={"text": "One."}), segments) or "")
+        wrong = Streamed(segments=[event], deltas=["One."], done={"text": "Two."})
+        self.assertIn("texts differ", check_times(verbose, wrong, segments) or "")
+
     def test_placement(self) -> None:
         placed = [Placed({"id": "a"}, 0.0, 2.0), Placed({"id": "b"}, 4.0, 6.0)]
         alone = {"a": ["one", "two"], "b": ["three"]}
@@ -601,6 +918,8 @@ def main() -> int:
     parser.add_argument("--minutes", default="5,30", help="long: the recordings' durations")
     parser.add_argument("--languages", default="en-US", help="long: the clips' locales, comma-separated, or all")
     parser.add_argument("--max-drift", type=float, default=0.03, help="long: edits against the clips alone, over words")
+    parser.add_argument("--code", default="en", help="long, Cohere Transcribe: the clips' language code")
+    parser.add_argument("--max-wer", type=float, default=0.05, help="long, Cohere Transcribe: errors over words")
     parser.add_argument("--rss-margin-mb", type=int, default=64, help="long: peak RSS growth allowed beyond the upload")
     parser.add_argument("--chat", help="long: a language model to stream a chat beside it (the user's home)")
     args = parser.parse_args()

@@ -22,6 +22,7 @@ const errors = @import("../errors.zig");
 const gpu = @import("../gpu.zig");
 const router_mod = @import("../router.zig");
 const Service = @import("service.zig").Service;
+const file = @import("file.zig");
 
 const asr = inference.audio.nemotron_asr;
 const boost = inference.audio.boost;
@@ -141,8 +142,9 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
     }
     var problem: Problem = .{};
     const query = parseQuery(request, &problem) catch return refuse(arena, .bad_request, "invalid_request", problem.param, "{s}", .{problem.message});
-    const open = service.slot.openName(io, arena) catch null;
-    const name = query.model orelse open orelse service.default_model;
+    const name = query.model orelse openStreaming(service, arena, io) orelse service.default_model;
+    if (service.recognizer(arena, name)) |r| if (!r.streams())
+        return refuse(arena, .bad_request, "unsupported_feature", "model", "{s} transcribes whole recordings, not a stream: send the recording to POST {s}, or name a model that streams", .{ name, file.path });
     var diag: config.Diagnostic = .{};
     const located = audio_catalog.locate(arena, io, service.root, service.registry, name, .transcription, false, &diag) catch |err| return switch (err) {
         error.WrongKind => refuse(arena, .bad_request, "not_a_transcription_model", "model", "{s} is a {s} model; this route transcribes with a transcription model ({s})", .{ name, catalog.kindName(catalog.kindOf(service.registry, name)), service.default_model }),
@@ -168,6 +170,13 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
         .fields = request.fields,
     };
     return .{ .status = .switching_protocols, .body = "", .upgrade = .{ .context = session, .run = Session.run, .note = Session.writtenNote } };
+}
+
+/// The open model's name, when it streams.
+fn openStreaming(service: *Service, arena: std.mem.Allocator, io: std.Io) ?[]const u8 {
+    const name = (service.slot.openName(io, arena) catch null) orelse return null;
+    const recognizer = service.recognizer(arena, name) orelse return null;
+    return if (recognizer.streams()) name else null;
 }
 
 fn refuse(arena: std.mem.Allocator, status: std.http.Status, code: []const u8, param: ?[]const u8, comptime format: []const u8, args: anytype) http.Response {
@@ -677,7 +686,8 @@ const Session = struct {
         if (self.transcriber == null) {
             // Opening may close the language model a generation runs on:
             // it waits for the generation, not between its steps.
-            if (item.short and !self.service.slot.isOpen(io, self.directory)) {
+            // A slot another model holds opens nothing: that is refused now.
+            if (item.short and self.service.slot.held == 0 and !self.service.slot.isOpen(io, self.directory)) {
                 item.short = false;
                 return .again;
             }
@@ -742,7 +752,11 @@ const Session = struct {
         // Another transcription model in use cannot be replaced under it.
         if (slot.held > 0 and !slot.isOpen(io, self.directory)) return error.ModelBusy;
         const acquired = try slot.acquire(io, self.directory, self.name, self.bytes);
-        const model = acquired.model;
+        // The handshake refuses every other engine.
+        const model = switch (acquired.model.engine) {
+            .nemotron_asr => |m| m,
+            .cohere_transcribe => return error.ModelDoesNotStream,
+        };
         var prompts: [asr.max_languages]usize = .{model.default_prompt} ++ @as([asr.max_languages - 1]usize, @splat(0));
         const languages = if (self.language) |l| try model.languages(l, &prompts) else 1;
         self.transcriber = try asr.Transcriber.init(self.gpa, model, self.lookahead, prompts[0], if (model.metal != null) .metal else .cpu);
@@ -1150,6 +1164,10 @@ test "live: refusals before the upgrade are HTTP errors" {
     try expectRefusal(handle(&f.service, arena, io, .{ .method = .GET, .path = path, .query = "model=whisper", .body = "", .websocket = ws }), .not_found, "model_not_found");
     const accepted = handle(&f.service, arena, io, .{ .method = .GET, .path = path, .query = "", .body = "", .websocket = ws });
     try std.testing.expect(accepted.upgrade != null);
+    // A whole-recording model, named or the default, pulled or not.
+    try expectRefusal(handle(&f.service, arena, io, .{ .method = .GET, .path = path, .query = "model=cohere-transcribe-2.0-nano", .body = "", .websocket = ws }), .bad_request, "unsupported_feature");
+    f.service.default_model = "cohere-transcribe-2.0-nano";
+    try expectRefusal(handle(&f.service, arena, io, .{ .method = .GET, .path = path, .query = "", .body = "", .websocket = ws }), .bad_request, "unsupported_feature");
 }
 
 /// Reads one server frame from `fd`: its opcode and payload in `buffer`.
@@ -1236,4 +1254,23 @@ test "live: a session answers pings and bad messages, reports a model that fails
     session.await(io);
     try std.testing.expectEqual(@as(u32, 0), f.service.live.sessions.load(.monotonic));
     try std.testing.expect(std.mem.indexOf(u8, Session.writtenNote(upgrade.context), "closed 1011: model_failed") != null);
+}
+
+test "live: a slot another model holds is refused at once, not after the generation" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ws: websocket.Handshake = .{ .connection_upgrade = true, .key = "dGhlIHNhbXBsZSBub25jZQ==", .version = "13" };
+    const response = handle(&f.service, arena_state.allocator(), io, .{ .method = .GET, .path = path, .query = "", .body = "", .websocket = ws });
+    const session: *Session = @ptrCast(@alignCast(response.upgrade.?.context));
+    defer session.free();
+    f.service.slot.held = 1;
+    defer f.service.slot.held = 0;
+    _ = Session.step(&session.item, io);
+    try std.testing.expect(session.item.short and session.broken);
+    try std.testing.expectEqual(Code.try_again, session.ended.?.server.code);
+    try std.testing.expectEqualStrings("busy", session.ended.?.server.reason);
 }

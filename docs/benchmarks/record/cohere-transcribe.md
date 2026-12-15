@@ -793,3 +793,64 @@ bytes before and after, the timings apart.
 - **A subtitle cue lasts at least 10 ms.** A last word cut at the chunk's end
   can be empty, and WebVTT refuses a cue that ends where it starts; its cue
   starts one frame earlier. The JSON keeps the word's own times.
+
+## The server's file route (2026-12-15)
+
+`POST /v1/audio/transcriptions` on the Q8_0 file, `nuclis serve --backend
+cpu`, ReleaseSafe, M4 Pro 48 GB, on commit `e45e6e2` with the route's
+change, which then ran one chunk a step and gave no times. Other jobs shared
+the machine at a load average of 5–17, so the times are upper bounds and not
+the model's speed.
+
+`transcription-check.py route --backend cpu`: 65 of 65 corpus clips
+(550.7 s of audio, every language but Russian) give the text of `nuclis
+transcribe`, byte for byte. `transcription-check.py long --backend cpu`, the
+LibriSpeech clips with pauses, streamed under `en`:
+
+| | 5 minutes | 30 minutes |
+| --- | ---: | ---: |
+| audio | 305.0 s | 1,802.3 s |
+| wall time | 41.3 s | 261.4 s |
+| deltas, one per chunk with text | 10 | 57 |
+| first delta | 4.8 s | 4.8 s |
+| deltas joined = `done` = `nuclis transcribe` | yes | yes |
+| errors over words | 17 / 640, 2.66 % | 75 / 3,631, 2.07 % |
+| upload | 9.3 MiB | 55.0 MiB |
+| server's peak RSS | 712 MiB | 759 MiB |
+
+The peak grows by 46.2 MiB for 45.7 MiB more upload, so nothing else keeps
+the recording: a second copy would add as much again, and the gate allows
+16 MiB. The peak includes the mapped weights (503 MiB). A chunk took 4.6 s
+on average in the longer one. The pinned Japanese clip repeated to 96.2 s
+gives 3 deltas under `ja` and under `auto`, the first at 4.2 s of 11.2 and
+11.6 s, the text equal to the command's.
+
+Ctrl-C eight seconds into the 30-minute file, to the server's exit (10 s of
+it the drain): Cohere Transcribe 14.3 s, 13.0 s streamed; Nemotron ASR
+10.7 s, 10.4 s streamed. A 25-hour
+recording of silence, 19.6 MB of FLAC, is refused from its header in 9 ms.
+
+**Decisions.**
+
+- **A step takes the chunks that are ready**, one to eight (`Recording.ready`),
+  not always eight: the first text comes after one chunk, and the worker
+  waits for at most one chunk of the file to decode.
+- **Beside a chat generation** Metal runs one chunk between two of its steps,
+  within the quarter of the time Nemotron's pieces have. **While anything
+  else is queued** the same holds for both models' files: streamed speech
+  queues itself after each chunk of 320 ms of audio, and behind a group of
+  eight each time it would fall behind playback. On the CPU, where a
+  chunk takes seconds, a file waits for the generation to end.
+- **The device buffers of a whole group, with what the word times keep for
+  each of its streams, are made when the server opens the model**, not as
+  files need them: the memory budget counts a model once.
+- **A stream's segments come at its end**, one function for the command and
+  the route: under `auto` the whole text decides how chunks join. They are
+  made only when `timestamp_granularities` asks.
+- **The field is `transcript_style`**, the GGUF's own name
+  (`stt.cohere_v2.prompt.transcript_styles`), with its values `verbatim` and
+  `clean`.
+- **A streamed response's request-log fields no longer need the stdout
+  line**: under `--quiet` every streaming route (chat, speech,
+  transcription) lost them. The gates read `largest_group` there.
+- **24 hours at most**, since the upload's size does not bound its length.

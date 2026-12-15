@@ -74,7 +74,8 @@ apart, so each service is a directory and one registration:
   `runShort` between its steps, so short ones (decision batches, speech
   chunks, transcription pieces) run there instead of after it; one that
   asks `betweenSteps` takes no more there than it needs (speech stays a
-  second ahead of playback, a file transcription a quarter of the time).
+  second ahead of playback, a file transcription a quarter of the time,
+  also while other items are queued).
   Each model has its own Metal queue and buffers. `memory.zig` is the one budget every open model counts
   against: before a model opens, the least recently used others close,
   of any kind; a model in use is pinned for the request, and one named by

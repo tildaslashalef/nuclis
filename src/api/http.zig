@@ -130,7 +130,8 @@ pub const Stream = struct {
     context: *anyopaque,
     write: *const fn (context: *anyopaque, io: std.Io, body: *Body) bool,
     /// The log's note once `write` returned, when it says more than the
-    /// response's own.
+    /// response's own. Called once, also when nothing prints it: a route
+    /// fills its request log fields here.
     note: ?*const fn (context: *anyopaque) []const u8 = null,
 };
 
@@ -439,13 +440,15 @@ const Exchange = struct {
             _ = stream.write(stream.context, self.io, &body);
             break :blk false;
         };
+        // Asked whether or not there is a log: it also fills the request log's fields.
+        const note = if (stream.note) |note| note(stream.context) else response.note;
         if (self.log) |l| l.request(self.io, .{
             .method = self.method,
             .path = self.path,
             .status = response.status,
             .duration_ns = @intCast(@max(0, self.started.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds())), // checked: non-negative, and an exchange lasts less than 584 years
             .bytes_out = bytes,
-            .note = if (stream.note) |note| note(stream.context) else response.note,
+            .note = note,
         });
         self.finish(response.status, response.failure, bytes);
         return sent and keep_alive;
@@ -472,12 +475,15 @@ fn writeUpgrade(out: *std.Io.Writer, accept: []const u8, headers: []const std.ht
 
 const Echo = struct {
     calls: usize = 0,
+    fields: request_log.Fields = .{},
+
     fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: Request) Response {
         _ = io;
         const self: *Echo = @ptrCast(@alignCast(context));
         self.calls += 1;
+        self.fields = request.fields;
         if (std.mem.eql(u8, request.path, "/stream"))
-            return .{ .body = "", .content_type = "text/event-stream", .stream = .{ .context = self, .write = writeStream } };
+            return .{ .body = "", .content_type = "text/event-stream", .stream = .{ .context = self, .write = writeStream, .note = streamNote } };
         if (std.mem.eql(u8, request.path, "/broken"))
             return .{ .body = "", .content_type = "text/event-stream", .stream = .{ .context = self, .write = writeBroken } };
         if (std.mem.eql(u8, request.path, "/ws")) {
@@ -503,6 +509,12 @@ const Echo = struct {
         _ = io;
         for ([_][]const u8{ "data: a\n\n", "data: bc\n\n", "data: def\n\n" }) |piece| body.send(piece) catch return false;
         return true;
+    }
+
+    fn streamNote(context: *anyopaque) []const u8 {
+        const self: *Echo = @ptrCast(@alignCast(context));
+        self.fields.int("pieces", 3);
+        return "three pieces";
     }
 
     /// Answers the first message with its text, then closes.
@@ -702,6 +714,28 @@ test "with a book every request but health's gets an id, the client's echoed whe
     const refused = try roundTripBook("BREW / HTTP/1.1\r\n\r\n", &echo, &book);
     defer std.testing.allocator.free(refused);
     try expectContains(refused, &.{ "400", "x-request-id: " });
+}
+
+test "a stream's fields reach the request log without a log on stdout" {
+    var echo: Echo = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "logs");
+    var book: request_log.Book = .{};
+    try book.open(std.testing.allocator, io, root);
+    defer book.deinit(std.testing.allocator);
+    const output = try roundTripBook("POST /stream HTTP/1.1\r\ncontent-length: 0\r\n\r\n", &echo, &book);
+    defer std.testing.allocator.free(output);
+    var logs = try tmp.dir.openDir(io, "logs", .{ .iterate = true });
+    defer logs.close(io);
+    var it = logs.iterate();
+    const entry = (try it.next(io)).?;
+    const written = try logs.readFileAlloc(io, entry.name, std.testing.allocator, .limited(1 << 16));
+    defer std.testing.allocator.free(written);
+    try expectContains(written, &.{ "\"event\":\"request.end\"", "\"pieces\":3" });
 }
 
 test "a path of control bytes is logged as one JSON string, and the server lives" {

@@ -123,8 +123,10 @@ transcription, so a later kind is the one refused; a limit that fits
 them all is at least the sum of their `memory_bytes`.
 
 Ctrl-C stops the server gracefully: it accepts no new connections,
-waits up to 10 s for decisions already queued or running, closes the
-connections (idle keep-alive ones included), and exits 0, so a Debug
+waits up to 10 s for decisions already queued or running, stops a file
+transcription after the piece it is running (`503 shutting_down`, or the
+stream cut), closes the connections (idle keep-alive ones included), and
+exits 0, so a Debug
 build ends with the allocator's leak check. A second Ctrl-C ends the
 process at once. The server reads no files on a client's behalf and
 writes nothing but its log. At start it prints a header, a line for each
@@ -276,8 +278,9 @@ is overloaded (retry with backoff, as both families of SDKs do by default).
 | 404 | `model_not_found` | embeddings: `model` names no pulled embedding model |
 | 400 | `model_too_large` | embeddings: the model alone needs more than the memory budget |
 | 400 | `invalid_request` | file transcriptions: not `multipart/form-data`, no `file` part or two, a malformed form, a field out of range (`param` names it), a `language` the model does not know |
-| 400 | `unsupported_feature` | file transcriptions: a `response_format` other than the five, `prompt`, `include[]`, `stream` with `srt` or `vtt` |
-| 400 | `invalid_audio` | file transcriptions: the file is not audio nuclis reads, or stops decoding midway (the message gives where) |
+| 400 | `unsupported_feature` | file transcriptions: a `response_format` other than the five, `prompt`, `include[]`, `stream` with `srt` or `vtt`, a field the named model does not take; live transcription: a model that does not stream |
+| 400 | `audio_too_long` | file transcriptions: over 24 hours, with Cohere Transcribe |
+| 400 | `invalid_audio` | file transcriptions: the file is not audio nuclis reads, stops decoding midway (the message gives where), or holds samples too large to transcribe |
 | 400 | `not_a_transcription_model` | file transcriptions: `model` names a model of another kind |
 | 404 | `model_not_found` | file transcriptions: `model` names no pulled transcription model |
 | 400 | `model_too_large` | file transcriptions: the model needs more than the budget leaves beside the pinned models |
@@ -384,7 +387,7 @@ What each route adds to its `request.end`:
 | `POST /v1/embeddings` | `model`, `inputs`, `input_tokens`, `passes`, `batch_requests`, `open_ms` |
 | `POST /v1/audio/speech` | `model`, `voice` (none for VoiceDesign), `voice_kind` (`speakers`, `clone`, `design`), `voice_ready_ms` (a saved voice read back, or encoded on its first use with the model), `format`, `stream_format`, `frames`, `seed`, `audio_s`, `first_audio_ms`, `open_ms`, `finish_reason` (`eos`, `length`, `cancelled`); for Drama 3 also `sentences`, `redraws` (silent starts drawn again, each with the next seed), `silence_stops` (sentences its silence stop ended), `prefill_ms`, `prefix_restored` and `prefix_prefilled` (the takes whose voice prefix was kept or prefilled), `context_id` (the response's `x-speech-context`) and `context` (`hit`, `missing`, `expired`, `other_voice`, when the request named one) |
 | `POST`, `GET`, `DELETE /v1/audio/voices` | `voice`; a list's `voices` (its count); a create's `clip_s` and `transcript` (whether one came) |
-| `POST /v1/audio/transcriptions` | `model`, `stream`, `audio_s`, `real_time` (audio seconds per second), `segments`, `first_segment_ms`, `open_ms`, `finish_reason` (`done`, `cancelled`) |
+| `POST /v1/audio/transcriptions` | `model`, `stream`, `audio_s`, `real_time` (audio seconds per second), `segments` (with Cohere Transcribe `chunks`, `largest_group`, the most chunks transcribed together, and `truncated_chunks` when any stopped at the token limit), `first_segment_ms`, `open_ms`, `finish_reason` (`done`, `cancelled`) |
 | `GET /v1/audio/transcriptions/stream` | `model`, `lookahead`, `audio_s`, `finals`, `closed_by` (`client`, `server`, `gone`), `close_code`, and the server's `close_reason` |
 | `GET /v1/models` | `models` (the count); a retrieve's `model` |
 

@@ -176,7 +176,9 @@ fn complete(arena: std.mem.Allocator, entry: *Entry, pins: []const []const u8) !
     while (it.next()) |kv| try details.put(arena, kv.key_ptr.*, kv.value_ptr.*);
     const kind = if (given.get("kind")) |k| k.string else "";
     var routes: std.json.Array = .init(arena);
-    for (endpoints(kind)) |r| try routes.append(.{ .string = r });
+    // A transcription model that says it does not stream has one route of the two.
+    const whole = if (given.get("streaming")) |v| v == .bool and !v.bool else false;
+    for (endpoints(kind)) |r| if (!whole or !std.mem.endsWith(u8, r, "/stream")) try routes.append(.{ .string = r });
     try details.put(arena, "endpoints", .{ .array = routes });
     var pinned = false;
     for (pins) |p| pinned = pinned or std.mem.eql(u8, p, entry.id);

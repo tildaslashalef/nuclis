@@ -502,6 +502,18 @@ pub const Recording = struct {
         self.* = undefined;
     }
 
+    /// How many chunks `next` can take without waiting for the source: at
+    /// least one when it would compute them itself or fail, null past the
+    /// last.
+    pub fn ready(self: *Recording) ?usize {
+        const front = &self.front;
+        front.mutex.lockUncancelable(front.io);
+        defer front.mutex.unlock(front.io);
+        if (front.queued > 0) return front.queued;
+        if (front.closed) return if (front.failure == null) null else 1;
+        return if (front.task == null) 1 else 0;
+    }
+
     /// Decodes the next chunks, as many as `out` holds (at most
     /// `max_group`; one on the CPU) and the source still has, and returns
     /// how many; 0 past the last. Appends to each `tokens`, and gives the
@@ -1001,6 +1013,35 @@ test "the front end: canceling the decoder while the source waits ends both" {
     var decoder = try io.concurrent(Waiting.decode, .{ &waiting, gpa, bank });
     waiting.entered.waitUncancelable(io);
     try std.testing.expectError(error.Canceled, decoder.cancel(io));
+}
+
+test "a recording says what is ready: nothing yet, some, a failure, the end" {
+    const gpa = std.testing.allocator;
+    const bank = try gpa.create(mel.Bank);
+    defer gpa.destroy(bank);
+    bank.init(.cohere);
+    const buffer = try gpa.alloc(f32, 8000);
+    defer gpa.free(buffer);
+    for ([_]bool{ false, true }) |fails| {
+        var tones: Tones = .{ .buffer = buffer, .count = 2, .fails = fails };
+        var recording: Recording = .{ .transcriber = undefined, .prompt = .{}, .front = testFront(gpa, bank, tones.source()) };
+        const front = &recording.front;
+        defer front.finish();
+        // Without a task `next` computes the chunk itself.
+        try std.testing.expectEqual(@as(?usize, 1), recording.ready());
+        front.task = .{ .any_future = null, .result = {} };
+        try std.testing.expectEqual(@as(?usize, 0), recording.ready());
+        for (0..2) |i| {
+            try std.testing.expect(front.fill(&front.slots[i]));
+            try std.testing.expectEqual(@as(?usize, i + 1), recording.ready());
+        }
+        try std.testing.expect(!front.fill(&front.slots[2]));
+        for (0..2) |i| {
+            try std.testing.expectEqual(@as(?usize, 2 - i), recording.ready());
+            front.drop();
+        }
+        try std.testing.expectEqual(@as(?usize, if (fails) 1 else null), recording.ready());
+    }
 }
 
 test "a file's chunks as it decodes are `split`'s" {

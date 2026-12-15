@@ -23,7 +23,7 @@ pub const Kind = enum {
 };
 
 pub const Located = struct {
-    /// The checkpoint directory, or a speech GGUF's path (`isFile`).
+    /// The checkpoint directory, or a one-file model's GGUF (`isFile`).
     directory: []const u8,
     /// The catalogue's entry when the name is one.
     entry: ?*const catalog.Artifact = null,
@@ -37,19 +37,8 @@ pub const Error = error{ WrongKind, ModelNotFound, ModelFileNotFound, MissingHom
 /// The directory `name` names for a model of `kind`, without touching the
 /// disk. A model of another kind is `WrongKind`; with `paths` false (the
 /// server), a name the registry and the catalogue do not know is
-/// `ModelNotFound` instead of a directory, and so is a transcription GGUF.
+/// `ModelNotFound` instead of a directory.
 pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Models, name: []const u8, kind: Kind, paths: bool, diag: *config.Diagnostic) Error!Located {
-    const located = try resolveAny(arena, root, registry, name, kind, paths, diag);
-    // The server's transcription routes open Nemotron ASR checkpoints;
-    // Cohere Transcribe, one GGUF, runs in `nuclis transcribe`.
-    if (!paths and kind == .transcription and isFile(located.directory)) {
-        diag.set("{s} runs in `nuclis transcribe`, not on the server's transcription routes", .{name});
-        return error.ModelNotFound;
-    }
-    return located;
-}
-
-fn resolveAny(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Models, name: []const u8, kind: Kind, paths: bool, diag: *config.Diagnostic) Error!Located {
     if (registry.find(name)) |entry| {
         const entry_kind = entry.kind orelse .generation;
         if (entry_kind != kind.model()) {
@@ -82,9 +71,25 @@ fn resolveAny(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Mode
     return .{ .directory = try catalog.underModels(arena, root, name, diag) };
 }
 
-/// Whether a located speech model is one GGUF rather than a directory.
+/// Whether a located model is one GGUF rather than a directory.
 pub fn isFile(directory: []const u8) bool {
     return std.mem.endsWith(u8, directory, ".gguf");
+}
+
+/// The engine a located transcription model runs on. Opening checks that
+/// the files are that engine's.
+pub const Recognizer = enum {
+    nemotron_asr,
+    cohere_transcribe,
+
+    /// Whether it transcribes audio as it arrives, not only whole recordings.
+    pub fn streams(self: Recognizer) bool {
+        return self == .nemotron_asr;
+    }
+};
+
+pub fn recognizer(directory: []const u8) Recognizer {
+    return if (isFile(directory)) .cohere_transcribe else .nemotron_asr;
 }
 
 /// Whether a parsed GGUF header declares Cohere Transcribe
@@ -255,10 +260,15 @@ pub fn describeSpeech(arena: std.mem.Allocator, io: std.Io, directory: []const u
     return .{ .mode = modeOf(&parsed), .speakers = speakers, .dialects = dialects, .languages = languages, .instructions = parsed.takesInstruction(), .quantization = "mixed" };
 }
 
-/// The `language` values a transcription checkpoint takes: its
+/// The `language` values a transcription model takes: a checkpoint's
 /// `processor_config.json`'s `prompt_dictionary` keys, as the model reads
-/// them (`auto`, `de-DE`, `fr`, …). Null when the file is missing or unread.
+/// them (`auto`, `de-DE`, `fr`, …), or Cohere Transcribe's codes (`ar`,
+/// `de`, …) from its GGUF. Null when the file is missing or unread.
 pub fn transcriptionLanguages(arena: std.mem.Allocator, io: std.Io, directory: []const u8) !?[]const []const u8 {
+    if (recognizer(directory) == .cohere_transcribe) return cohereLanguages(arena, io, directory) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     const path = try std.fs.path.join(arena, &.{ directory, "processor_config.json" });
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -276,6 +286,17 @@ pub fn transcriptionLanguages(arena: std.mem.Allocator, io: std.Io, directory: [
     return sorted;
 }
 
+fn cohereLanguages(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const []const u8 {
+    var mapped = try inference.weights.Mapped.open(arena, io, path);
+    defer mapped.deinit(io);
+    if (!isCohereTranscribe(&mapped.document)) return null;
+    const directory = mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)]; // checked: the parser read the directory from this file
+    const names = try inference.audio.cohere.Names.read(&mapped.document, directory, .{});
+    const codes = try arena.alloc([]const u8, names.languages.len);
+    for (codes, names.languages) |*code, name| code.* = try arena.dupe(u8, name);
+    return codes;
+}
+
 test "names resolve by kind; another kind's name is refused by name; the server takes no path" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -285,11 +306,13 @@ test "names resolve by kind; another kind's name is refused by name; the server 
     try std.testing.expectEqualStrings("/r/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", voice.directory);
     try std.testing.expect(voice.entry.?.traits.instructions);
     const ears = try resolve(arena, "/r", .{}, "nemotron-asr-0.6b", .transcription, false, &diag);
-    // A transcription GGUF is the command's, not the server's.
     const gguf_path = "/r/models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf";
     try std.testing.expectEqualStrings(gguf_path, (try resolve(arena, "/r", .{}, "cohere-transcribe-2.0-nano", .transcription, true, &diag)).directory);
-    try std.testing.expectError(error.ModelNotFound, resolve(arena, "/r", .{}, "cohere-transcribe-2.0-nano", .transcription, false, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "nuclis transcribe") != null);
+    const whole = try resolve(arena, "/r", .{}, "cohere-transcribe-2.0-nano", .transcription, false, &diag);
+    try std.testing.expectEqualStrings(gguf_path, whole.directory);
+    try std.testing.expect(recognizer(whole.directory) == .cohere_transcribe and !recognizer(whole.directory).streams());
+    try std.testing.expect(recognizer(ears.directory) == .nemotron_asr and recognizer(ears.directory).streams());
+    try std.testing.expectEqual(null, try transcriptionLanguages(arena, std.testing.io, "/r/nowhere.gguf"));
     try std.testing.expectEqualStrings("/r/models/nvidia/nemotron-3.5-asr-streaming-0.6b", ears.directory);
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "nemotron-asr-0.6b", .speech, true, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "transcription model") != null);

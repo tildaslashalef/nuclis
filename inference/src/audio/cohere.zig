@@ -490,6 +490,8 @@ pub const Names = struct {
         try readStrings(doc, directory, limits, "stt.cohere_v2.no_space_languages", names.no_space[0..names.no_space_count]);
         for (names.languages, 0..) |a, i| {
             if (a.len == 0 or a.len > 8) return error.UnsupportedConfiguration;
+            // Printed as they are, in JSON and to a terminal.
+            for (a) |c| if (!std.ascii.isAlphabetic(c)) return error.UnsupportedConfiguration;
             for (names.languages[i + 1 ..]) |b| if (std.mem.eql(u8, a, b)) return error.UnsupportedConfiguration;
         }
         for (names.no_space[0..names.no_space_count]) |code| {
@@ -849,6 +851,10 @@ test "the language and style names come from the directory image" {
     var doubled = langs;
     doubled[1] = "ar";
     try std.testing.expectError(error.UnsupportedConfiguration, namesFrom(&doubled, &.{ "verbatim", "clean" }, &no_space));
+    for ([_][]const u8{ "", "e\x1b", "e\"", "\xff\xfe", "en-US", "abcdefghi" }) |bad| {
+        doubled[1] = bad;
+        try std.testing.expectError(error.UnsupportedConfiguration, namesFrom(&doubled, &.{ "verbatim", "clean" }, &no_space));
+    }
     try std.testing.expectError(error.UnsupportedConfiguration, namesFrom(langs[0..13], &.{ "verbatim", "clean" }, &no_space));
 }
 

@@ -1,13 +1,14 @@
 //! `nuclis transcribe`: speech to text with Nemotron 3.5 ASR
 //! (`inference.audio.nemotron_asr`), or with Cohere Transcribe when the
-//! model is its GGUF (`runCohere`: the whole recording at once). For
-//! Nemotron the file is decoded in pieces and fed
-//! to one stream as the server's file route feeds it (`audio/transcript.zig`,
-//! so both give the same text), or in 80 ms pieces (`--stream`, printing each
-//! partial transcript as it changes). `--format` writes the transcript, the
-//! JSON report (tokens with their times, the timings), or subtitles from the
-//! segments; `--segments` adds the segments to the first two. On Metal by
-//! default when built with it, else the CPU reference.
+//! model is its GGUF (`runCohere`: the file read as it goes and cut into
+//! chunks, on Metal up to eight transcribed together). For Nemotron the file
+//! is decoded in pieces and fed to one stream as the server's file route
+//! feeds it (`audio/transcript.zig`, so both give the same text), or in 80 ms
+//! pieces (`--stream`, printing each partial transcript as it changes).
+//! `--format` writes the transcript, the JSON report (tokens with their
+//! times, the timings), or subtitles from the segments; `--segments` adds the
+//! segments to the first two. On Metal by default when built with it, else the
+//! CPU reference.
 //! docs/models/nemotron-asr.md.
 const std = @import("std");
 const inference = @import("inference");

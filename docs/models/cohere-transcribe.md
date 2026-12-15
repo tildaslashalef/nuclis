@@ -131,6 +131,8 @@ chunks as above. It runs on Metal where the build has it, or with
 | `cohere-transcribe-times-batch` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-batch` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-egyptian-roundtrip-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-file-route` | `verify` | cohere_transcribe_q8_0 | [api-transcription.md § cohere-transcribe](../guide/api-transcription.md#cohere-transcribe) |
+| `cohere-transcribe-long` | `verify` | cohere_transcribe_q8_0 | [api-transcription.md § cohere-transcribe](../guide/api-transcription.md#cohere-transcribe) |
 <!-- /gen -->
 
 Greedy decoding on the CPU against the authors' `generate` on the same
@@ -200,8 +202,8 @@ transcription model and reports the binding's verdict.
 
 ## Known limits
 
-- **No streaming**, and not on the server's transcription routes, which
-  refuse it by name.
+- **No streaming**: the server's live route refuses it, its
+  [file route](../guide/api-transcription.md#cohere-transcribe) does not.
 - **Rare compatibility characters have rough labels.** The processor labels
   a word's NFKC; nuclis writes out only those named under
   [Word times](#word-times). Others (circled digits, "㎡", "ϖ", a lone "¨") are

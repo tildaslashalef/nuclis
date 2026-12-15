@@ -5,6 +5,16 @@ The transcription routes of [the nuclis API](api.md), which covers
 running the server, its memory budget, its limits, and its errors: a
 WebSocket for a live microphone, and OpenAI's call for a whole file.
 
+| Model | Live | Files |
+| --- | --- | --- |
+| Nemotron 3.5 ASR (`nemotron-asr-0.6b`, the default) | yes | every format, word times, 40 locales, phrases |
+| Cohere Transcribe 2.0 Nano (`cohere-transcribe-2.0-nano`) | no: `400 unsupported_feature` | every format, word times, 14 languages, [its own fields](#cohere-transcribe) |
+
+The server keeps one of them open. A request that names the other closes
+it, unless a live session or a file is using it: then the answer is `busy`.
+`GET /v1/models` says per model whether it streams (`streaming`,
+`endpoints`) and which fields it takes (`options`).
+
 ## Live transcription
 
 ### `GET /v1/audio/transcriptions/stream`
@@ -27,7 +37,7 @@ The session is set by the query:
 
 | Parameter | In nuclis |
 | --- | --- |
-| `model` | a registry entry of kind `transcription` or `nemotron-asr-0.6b`; never a path. Absent: the open one, else `transcribe.model` |
+| `model` | a registry entry of kind `transcription` or `nemotron-asr-0.6b`; never a path. Absent: the open one if it streams, else `transcribe.model` |
 | `language` | a locale of the model's prompt dictionary (`en-US`, `de-DE`, `fr`, `es-419`, …) or `auto` (the default: the model tags the language it heard), or a comma-separated list of up to four, `auto` only last ([several languages](#several-languages)) |
 | `lookahead` | `0`, `3` (the default), `6`, or `13` rows of 80 ms the encoder waits for: a chunk, and so a possible partial, every 80, 320, 560, or 1,120 ms of audio |
 | `alternatives` | `true` or `false` (default): include each listed language's reading (`alternatives`) on every `final` event |
@@ -38,8 +48,9 @@ a request that is not a WebSocket handshake, `426 unsupported_version`
 (with `sec-websocket-version: 13`) to another version, `400
 bad_handshake` (no `connection: upgrade`, a key that is not 16 bytes in
 base64, not a `GET`), `400 invalid_request` (a malformed parameter,
-`param` names it), `400 not_a_transcription_model`, `404
-model_not_found`, `529 busy` (16 live transcriptions run already).
+`param` names it), `400 not_a_transcription_model`, `400
+unsupported_feature` with `param` `model` (Cohere Transcribe, which does
+not stream), `404 model_not_found`, `529 busy` (16 live transcriptions run already).
 
 **The client sends** binary messages of 16 kHz mono 16-bit
 little-endian samples, of any size (a sample may straddle two messages),
@@ -146,9 +157,11 @@ own voice, is the client's.
 OpenAI's transcription call for a whole recording, built for long ones (a
 lecture, a meeting, an hour or more): the transcript as text, JSON with
 segments and words, or subtitles, at once or streamed as segments are
-final. The model is Nemotron 3.5 ASR, the one `nuclis transcribe` runs,
-and the route's text is the command's, byte for byte (the gate
-`nemotron-asr-file-route`).
+final. The model is Nemotron 3.5 ASR or Cohere Transcribe, and the route's
+text is `nuclis transcribe`'s, byte for byte (the gates
+`nemotron-asr-file-route` and `cohere-transcribe-file-route`). What
+follows is Nemotron's; [Cohere Transcribe](#cohere-transcribe) says where
+the other differs.
 
 ```sh
 curl -s localhost:9000/v1/audio/transcriptions \
@@ -173,7 +186,7 @@ one is a file (`phrases` may be 8 KiB).
 | Field | In nuclis |
 | --- | --- |
 | `file` | the recording: WAV, AIFF, MP3, M4A/AAC, FLAC, ALAC, or CAF (AudioToolbox, macOS), resampled to 16 kHz and mixed to mono; a 16 kHz mono WAV, 16-bit or float, is read directly on any platform |
-| `model` | a registry entry of kind `transcription` or `nemotron-asr-0.6b`; never a path. Absent: the open one, else `transcribe.model`. OpenAI's names (`whisper-1`, `gpt-4o-transcribe`) are `404 model_not_found` |
+| `model` | a registry entry of kind `transcription`, `nemotron-asr-0.6b`, or `cohere-transcribe-2.0-nano`; never a path. Absent: the open one when it takes the request's other fields, else `transcribe.model`. OpenAI's names (`whisper-1`, `gpt-4o-transcribe`) are `404 model_not_found` |
 | `language` | `auto` (the default), or a locale or two-letter code the model knows (`en-US`, `de-DE`, `fr`, …; 121 keys), or a comma-separated list of up to four, `auto` only last ([several languages](#several-languages)); an unknown one is `400 invalid_request` |
 | `response_format` | `json` (the default), `text`, `verbose_json`, `srt`, `vtt` |
 | `timestamp_granularities[]` | `segment`, `word`, or both (repeat the field); with `verbose_json` or `stream`. Absent: segments |
@@ -184,8 +197,79 @@ one is a file (`phrases` may be 8 KiB).
 
 Refused with `400 unsupported_feature`: a `prompt` (the model takes no
 text; `phrases` and `language` are its hints) and `include[]` (the decoder is
-greedy and keeps no log probabilities). Other fields OpenAI defines are
+greedy and keeps no log probabilities), and `transcript_style`, which is
+Cohere Transcribe's. Other fields OpenAI defines are
 ignored (`temperature`: decoding is greedy).
+
+### Cohere Transcribe
+
+```sh
+curl -s localhost:9000/v1/audio/transcriptions -F file=@talk.m4a \
+  -F model=cohere-transcribe-2.0-nano -F language=ar -F transcript_style=clean
+```
+
+[Cohere Transcribe 2.0 Nano](../models/cohere-transcribe.md) reads a
+recording in chunks of at most 35 s, each transcribed alone, on Metal
+several together.
+
+| Field | With Cohere Transcribe |
+| --- | --- |
+| `language` | `auto` (the default) or one code: `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`; a locale, a list, or another code is `400 invalid_request` |
+| `transcript_style` | nuclis's: `verbatim` (the default) keeps fillers and repetitions, `clean` drops them; as `nuclis transcribe --clean` |
+| `response_format` | all five; `verbose_json`, `srt` and `vtt` time the words, `json` and `text` spend nothing on them |
+| `timestamp_granularities[]` | as above with `verbose_json`; with `stream`, absent means no times |
+| `stream` | `true`: server-sent events |
+| `lookahead`, `phrases`, `alternatives` | `400 unsupported_feature`: Nemotron's |
+
+With `stream=true` each chunk that has text is one
+`transcript.text.delta`, and `transcript.text.done` has the whole text.
+With `timestamp_granularities[]` every `transcript.text.segment` comes
+together, just before `done`: how chunks join, and so where a segment ends,
+is known only then. Chunks join with a space, in
+Chinese and Japanese without one. Under `auto` the script of the text so
+far decides for a delta and that of the whole text for `done`, so in a
+recording that changes between those scripts and others the deltas may
+differ from `done` by such spaces: keep `done`.
+
+Times are a forced alignment to 10 ms ([word
+times](../models/cohere-transcribe.md#word-times)); the segments, words and
+subtitles are `nuclis transcribe`'s. A chunk whose words cannot be aligned
+is one segment over its span, its text kept and absent from `words`.
+`language` is the request's, null under `auto`: the model does not name
+what it heard.
+
+**Length and memory.** A recording may last 24 hours (past it `400
+audio_too_long`). Memory is the upload, one chunk of samples (2.2 MB), the
+features of up to eight, and the text, with its words when they are timed.
+On Metal the open model also holds device buffers for eight chunks and the
+word times, all made when it opens: `GET /v1/health` gives its memory.
+
+**Scheduling.** A group of chunks is one item on the worker, and whatever
+waits runs between two groups. A group is the chunks already decoded from
+the file, at most eight: the first is usually one chunk, so the first text
+comes early.
+
+- **On Metal, alone**: a request that comes during a group waits for it:
+  1.1 s measured for eight full chunks of speech, and for one chunk of the
+  file to decode when none was ready (about 0.3 s for a 44.1 kHz MP3).
+- **On Metal, beside a chat generation, speech, or any other request in the
+  queue**: one chunk at a time, 0.2 s measured for a full one, and at most a
+  quarter of the time, as for Nemotron's pieces. Neither waits for the file
+  to decode. Several files do not slow each other: they run in turn.
+- **The worst case** is longer: chunks that all run to the limit of 506
+  tokens. From the measured time a token that is about 0.5 s for one chunk
+  and 2 s for eight, computed and not measured.
+- **On the CPU** a chunk takes seconds
+  ([record](../benchmarks/record/cohere-transcribe.md#the-servers-file-route-2026-12-15)),
+  so a file waits for a running generation to end, and a request that comes
+  during a chunk waits for the chunk.
+
+The times are those of [the engine
+alone](../benchmarks/record/cohere-transcribe.md#word-times-2026-12-15). A
+client that closes the connection, and Ctrl-C, stop the transcription before
+the next group.
+A file that waits for a generation still counts as waiting: at
+`serve.timeout` it is `529 timeout`, and it leaves with its client.
 
 ### Phrases to expect
 
@@ -291,10 +375,10 @@ The upload is decoded in pieces (`inference/src/audio/audio.zig`
 `Reader`, AudioToolbox read 4,096 frames at a time) and fed to one
 stream 2.56 s (32 rows) at a time, each piece a short GPU item: it runs
 between a chat generation's steps and speech's chunks, never waiting for
-a generation to end. Beside a generation a file takes at most a quarter
-of the GPU's time (a piece runs only once three times its length has
-passed since the last), since it has no deadline and the generation
-waits for each piece; alone it runs back to back. Memory is the upload, the transcriber's state (on
+a generation to end. Beside a generation, speech, or another request in
+the queue a file takes at most a quarter of the GPU's time (a piece runs
+only once three times its length has passed since the last), since it has
+no deadline and they wait for each piece; alone it runs back to back. Memory is the upload, the transcriber's state (on
 Metal 72 MB of device buffers, the front end's pending samples), and the
 segments, never the decoded samples: peak RSS rose 46 MiB from a
 5-minute to a 30-minute recording whose upload is 45.7 MiB larger

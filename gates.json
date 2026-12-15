@@ -2896,6 +2896,56 @@
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
+   "name": "cohere-transcribe-file-route",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_q8_0",
+   "data": [
+    "speech-corpus"
+   ],
+   "command": [
+    "python3",
+    "scripts/gate/transcription-check.py",
+    "route",
+    "--nuclis",
+    "{nuclis}",
+    "--model",
+    "{model}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "a fresh nuclis serve (the catalogue's Q8_0 file named by a temporary registry) transcribes every clip of the speech corpus (make speech-corpus) in the model's 14 languages (the listing must name exactly those, and the corpus hold 65 such clips) through POST /v1/audio/transcriptions (response_format json, language the clip's code), and nuclis transcribe --json on the same backend the same file: the two texts must be equal byte for byte, clip by clip. Before them, on a German and a Japanese recording of several chunks, srt and vtt must be the command's bytes and the segments and words of verbose_json and of the stream's events its --json --segments'; the German one with transcript_style=clean must give the text of --clean (first run 2026-12-15, on the CPU: 65 of 65 equal, 550.7 s of audio)",
+   "evidence": "docs/guide/api-transcription.md#cohere-transcribe"
+  },
+  {
+   "name": "cohere-transcribe-long",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_q8_0",
+   "data": [
+    "speech-corpus"
+   ],
+   "command": [
+    "python3",
+    "scripts/gate/transcription-check.py",
+    "long",
+    "--nuclis",
+    "{nuclis}",
+    "--model",
+    "{model}",
+    "--max-wer",
+    "0.05",
+    "--rss-margin-mb",
+    "16"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the pinned Japanese clip repeated to 96 s (languages ja and auto, joined without spaces), then 5- and 30-minute recordings built under .zig-cache/transcription/ from the 40 LibriSpeech clips of the speech corpus in a seeded order, each followed by 1.5-3 s of silence (language en), through the route on fresh servers with stream=true: the deltas joined, the done event and nuclis transcribe on the same file must be one text, on the same backend, with one delta per chunk that has text, the first before 0.8 of the wait for done on the Japanese clip and in its first half on the others; on Metal the server's request log must show several chunks transcribed together; the word error rate against the references at most 5 %, and the 30-minute peak RSS above the 5-minute one by at most the larger upload plus 16 MiB, a third of what a second copy of the upload would add (first run 2026-12-15, on the CPU: texts equal; 17 errors in 640 words, 2.66 %, and 75 in 3,631, 2.07 %; peak RSS +46.2 MiB for +45.7 MiB of upload, 712 and 759 MiB)",
+   "evidence": "docs/guide/api-transcription.md#cohere-transcribe"
+  },
+  {
    "name": "nemotron-asr-encoder-cpu",
    "family": "nemotron-asr",
    "tier": "verify-cpu",

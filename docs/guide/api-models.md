@@ -158,12 +158,14 @@ A speech or transcription model's:
 | `default` | `speech.model` or `transcribe.model` |
 | `voices` | speech: what a request's `voice` takes: on CustomVoice the speakers, in the checkpoint's order (`spk_id`; for a model not pulled, the catalogue's; for a registered one, empty before the pull); on a Base the saved voices' names; on VoiceDesign none |
 | `speakers` | speech: the same as objects, `{"id": "eric", "dialect": "sichuan_dialect"}`: a dialect speaker speaks its dialect for `auto` and `chinese` (`dialect` null before the pull) |
-| `languages` | speech: the `language` values besides `auto`, the codec's (`english`, …, and the dialects `beijing_dialect`, `sichuan_dialect` on Qwen's); transcription: the locales of its `prompt_dictionary` (121 on Nemotron, `auto` among them). Empty before the pull |
+| `languages` | speech: the `language` values besides `auto`, the codec's (`english`, …, and the dialects `beijing_dialect`, `sichuan_dialect` on Qwen's); transcription: the locales of its `prompt_dictionary` (121 on Nemotron, `auto` among them), or Cohere Transcribe's 14 codes. Empty before the pull |
+| `streaming` | transcription: whether it serves the live route; when false, `endpoints` has the file route alone |
+| `backend` | transcription: where this model runs, `cpu` or `metal` |
 | `instructions` | speech: whether it performs a request's `instructions` (the 1.7B CustomVoice, and VoiceDesign, whose instructions describe the voice); null before the pull |
 | `cloning` | speech: on a Base `{"modes": ["audio", "audio_and_transcript"], "voices_route": "/v1/audio/voices"}` (a voice from a clip alone, or a clip and its words), else null; null for a registered model not pulled |
 | `design` | speech: whether `instructions` describe the voice (VoiceDesign); null for a registered model not pulled |
 | `sample_rate` | 24,000 for speech output, 16,000 for transcription input |
 | `formats` | speech: the `response_format` values, `["pcm", "wav"]` |
-| `limits` | speech: `max_input_bytes` (16 KiB). Transcription: `max_phrases` and `max_phrase_bytes` (64, 48), `max_file_bytes` (`serve.transcription_bytes`) |
-| `options` | speech: `voice` (its values the `voices`; default `speech.voice` when it is one of them, else null; absent on VoiceDesign), `language` (default `auto`), `instructions` (the 1.7B), `response_format` (`wav`), `stream_format` (`audio`), `seed` (0). Transcription, the file route's: `language` (`auto`), `response_format` (`json`), `timestamp_granularities` (`["segment"]`), `stream`, `lookahead` (`0`, `3`, `6`, `13`; default 3), `phrases` |
+| `limits` | speech: `max_input_bytes` (16 KiB). Transcription: `max_phrases` and `max_phrase_bytes` (64, 48), `max_file_bytes` (`serve.transcription_bytes`); Cohere Transcribe has `max_audio_seconds` (86,400) in place of the first two |
+| `options` | speech: `voice` (its values the `voices`; default `speech.voice` when it is one of them, else null; absent on VoiceDesign), `language` (default `auto`), `instructions` (the 1.7B), `response_format` (`wav`), `stream_format` (`audio`), `seed` (0). Transcription, the file route's: `language` (`auto`), `response_format` (`json`), `timestamp_granularities` (`["segment"]`), `stream`, `lookahead` (`0`, `3`, `6`, `13`; default 3), `phrases`; Cohere Transcribe's are `language`, `response_format`, `timestamp_granularities`, `stream`, `transcript_style` (`verbatim`) |
 
