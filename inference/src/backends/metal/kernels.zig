@@ -64,7 +64,7 @@ const kernel_files = [_][]const u8{
     "kernels/matmul.metal",       "kernels/rowwise.metal",         "kernels/recurrent.metal",
     "kernels/attention.metal",    "kernels/recurrent_chunk.metal", "kernels/sampling.metal",
     "kernels/encoders.metal",     "kernels/audio.metal",           "kernels/asr.metal",
-    "kernels/tts.metal",          "kernels/depth.metal",
+    "kernels/tts.metal",          "kernels/depth.metal",           "kernels/cohere.metal",
 };
 /// Benchmark-only kernels (the split-K matvecs, the fragment layout pin):
 /// joined after `kernel_files` and given the `bench_tags` only in the module
@@ -453,6 +453,16 @@ const shipped = enum(u32) {
     relative_bias,
     matmul_experts_q8_0,
     mul_rows,
+    matmul_q8_0_f32,
+    cohere_bias_silu,
+    cohere_flatten,
+    cohere_gate_up,
+    cohere_residual,
+    cohere_conv,
+    cohere_heads,
+    cohere_attend_self,
+    cohere_attend_cross,
+    cohere_embed,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

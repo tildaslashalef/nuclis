@@ -1,7 +1,8 @@
 //! What a change selects. A changed input reached by exactly the families in
 //! S selects S's gates of the tier; when S is empty or past `family_cutoff`
 //! the change is shared, and selects the canaries (another tier has none, so
-//! there it selects the whole tier). Checks and `requires` rules stay path
+//! there it selects the whole tier) and the gates of the families that name
+//! the file in their seeds. Checks and `requires` rules stay path
 //! globs. `byCost` is the run order.
 const std = @import("std");
 const glob = @import("glob.zig");
@@ -17,6 +18,8 @@ pub const unknown_seconds = 60.0;
 pub const Hit = struct {
     file: []const u8,
     families: u64,
+    /// Those whose seeds name the file itself.
+    named: u64 = 0,
 };
 
 pub const Selection = struct {
@@ -44,13 +47,12 @@ pub fn impact(arena: Allocator, m: *const Manifest, hits: []const Hit, tier: []c
     var reasons: std.ArrayList(Selection.Reason) = .empty;
     var shared: ?Hit = null;
     for (hits) |hit| {
-        if (isShared(m, hit.families)) {
-            if (shared == null) shared = hit;
-            continue;
-        }
+        const is_shared = isShared(m, hit.families);
+        if (is_shared and shared == null) shared = hit;
+        const selected = if (is_shared) hit.named else hit.families;
         for (m.families, 0..) |family, i| {
             const bit = @as(u64, 1) << @intCast(i);
-            if (hit.families & bit == 0 or families & bit != 0) continue;
+            if (selected & bit == 0 or families & bit != 0) continue;
             families |= bit;
             try reasons.append(arena, .{ .family = family.name, .file = hit.file });
         }
@@ -231,6 +233,18 @@ test "an empty or wide reach selects the canaries" {
         try testing.expectEqualStrings("a-trace ", try names(a, selection.gates));
         try testing.expectEqualStrings("s.zig", selection.shared.?.file);
     }
+}
+
+test "a shared file a family names selects that family beside the canaries" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const m = try sample(a);
+    const hits = [_]Hit{.{ .file = "b.metal", .families = 0b11, .named = 0b10 }};
+    const selection = try impact(a, &m, &hits, "verify");
+    try testing.expectEqualStrings("a-trace b-metal ", try names(a, selection.gates));
+    try testing.expectEqualStrings("b", selection.reasons[0].family);
+    try testing.expectEqualStrings("b.metal", selection.shared.?.file);
 }
 
 test "another tier has no canaries: a shared change selects all of it" {

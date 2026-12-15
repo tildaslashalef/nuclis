@@ -77,6 +77,220 @@ fn checkAudioKernels(alloc: std.mem.Allocator, b: *Backend) !void {
     std.debug.print("audio attention (40 rows across four chunks) and the GLU depthwise convolution vs the CPU reference: attention worst relative {e:.2} (bound 2e-5)\n", .{worst.shown()});
 }
 
+/// Cohere Transcribe's kernels on its geometry against the CPU reference's
+/// functions, or where those are inline in a forward, the same sums in F64.
+fn checkCohereKernels(alloc: std.mem.Allocator, b: *Backend) !void {
+    const cpu = inference.cpu;
+    const cohere = inference.audio.cohere;
+    var prng = std.Random.DefaultPrng.init(0xc0e2);
+    const random = prng.random();
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fill = struct {
+        fn values(a: std.mem.Allocator, r: std.Random, n: usize, scale: f32) ![]f32 {
+            const out = try a.alloc(f32, n);
+            for (out) |*x| x.* = r.floatNorm(f32) * scale;
+            return out;
+        }
+    }.values;
+
+    // The subsampling's convolutions, padded by one on every side: the stem
+    // with its SiLU, then the depthwise one over a window of held rows.
+    const channels = cohere.subsampling_channels;
+    for ([_]struct { in_channels: usize, width_in: usize, silu: bool, first: usize, count: usize, next: usize, end: usize }{
+        .{ .in_channels = 1, .width_in = 128, .silu = true, .first = 0, .count = 7, .next = 0, .end = 4 },
+        .{ .in_channels = channels, .width_in = 64, .silu = false, .first = 3, .count = 9, .next = 2, .end = 5 },
+    }) |case| {
+        const width_out = case.width_in / 2;
+        const row = case.width_in * case.in_channels;
+        const rows = try fill(arena, random, (case.count - case.first) * row, 2);
+        const weight = try fill(arena, random, channels * 9, 1);
+        const bias = try fill(arena, random, channels, 0.5);
+        const out = try b.create((case.end - case.next) * width_out * channels * 4);
+        try b.begin();
+        try b.asrConv2d(try upload(b, rows), try upload(b, weight), try upload(b, bias), out, .{ .rows = case.end - case.next, .next = case.next, .first = case.first, .count = case.count, .width_in = case.width_in, .width_out = width_out, .channels = channels, .in_channels = case.in_channels, .relu = false, .silu = case.silu, .pad = 1 });
+        try b.commit();
+        for (case.next..case.end) |t| for (0..width_out) |f| for (0..channels) |c| {
+            var sum: f64 = bias[c];
+            for (0..3) |kh| for (0..3) |kw| {
+                const y = (2 * t + kh) -% 1;
+                const x = (2 * f + kw) -% 1;
+                if (y >= case.count or x >= case.width_in) continue;
+                sum += @as(f64, weight[c * 9 + kh * 3 + kw]) * rows[(y - case.first) * row + x * case.in_channels + if (case.in_channels == 1) 0 else c];
+            };
+            const want = if (case.silu) cpu.silu(@floatCast(sum)) else @as(f32, @floatCast(sum));
+            try expectClose("asr_conv2d, pad 1", out.floats()[((t - case.next) * width_out + f) * channels + c], want, 1e-5 * @max(1, @abs(want)));
+        };
+    }
+
+    // The activations between the products.
+    const width = cohere.encoder_width;
+    const ff = cohere.encoder_ff;
+    const n = 37;
+    const x = try fill(arena, random, n * ff, 3);
+    const y = try fill(arena, random, n * ff, 2);
+    const bias_x = try fill(arena, random, ff, 1);
+    const bias_y = try fill(arena, random, ff, 1);
+    // The rows of the longest chunk, and the projections they come from.
+    const most = inference.audio.cohere_transcribe.max_rows;
+    const long = try fill(arena, random, most * 2 * width, 2);
+    const bins = cohere.subsampled_bins;
+    const map = try fill(arena, random, most * bins * channels, 3);
+    const device = .{ .silu = try upload(b, x), .gate = try upload(b, x), .sum = try upload(b, x), .y = try upload(b, y), .long = try upload(b, long), .bias_x = try upload(b, bias_x), .bias_y = try upload(b, bias_y), .flat = try b.create(map.len * 4) };
+    try b.begin();
+    try b.cohereBiasSilu(device.silu, device.bias_x, channels, n * ff / channels);
+    try b.cohereGateUp(device.gate, device.y, device.bias_x, device.bias_y, ff, n);
+    try b.cohereResidual(device.sum, device.y, device.bias_y, width, n, 0.5);
+    try b.cohereFlatten(try upload(b, map), device.bias_x, device.flat, most, bins, channels);
+    try b.commit();
+    for (x, y, 0..) |a, c, i| {
+        const silu = cpu.silu(a + bias_x[i % channels]);
+        try expectClose("cohere_bias_silu", device.silu.floats()[i], silu, 1e-6 * @max(1, @abs(silu)));
+        const gate = cpu.silu(a + bias_x[i % ff]) * (c + bias_y[i % ff]);
+        try expectClose("cohere_gate_up", device.gate.floats()[i], gate, 2e-6 * @max(1, @abs(gate)));
+        const sum = if (i < n * width) a + 0.5 * (c + bias_y[i % width]) else a;
+        try expectClose("cohere_residual", device.sum.floats()[i], sum, 1e-6 * @max(1, @abs(sum)));
+    }
+    for (0..most) |t| for (0..bins) |f| for (0..channels) |c| {
+        const want = cpu.silu(map[(t * bins + f) * channels + c] + bias_x[c]);
+        try expectClose("cohere_flatten", device.flat.floats()[t * bins * channels + c * bins + f], want, 1e-6 * @max(1, @abs(want)));
+    };
+
+    // The convolution module: fewer rows than taps, more, and a full chunk's.
+    const taps = cohere.conv_kernel;
+    const depthwise: inference.audio.cohere_encoder.DepthwiseNorm = .{ .weight = try fill(arena, random, taps * width, 0.3), .bias = try fill(arena, random, width, 0.3), .bn_weight = try fill(arena, random, width, 1), .bn_bias = try fill(arena, random, width, 1), .bn_mean = try fill(arena, random, width, 1), .bn_var = blk: {
+        const v = try fill(arena, random, width, 1);
+        for (v) |*a| a.* = @abs(a.*) + 0.2;
+        break :blk v;
+    } };
+    const weight = try b.create(taps * width * 4);
+    const bias = try b.create(width * 4);
+    try inference.audio.cohere_metal.foldNorm(depthwise, weight.floats(), bias.floats());
+    for ([_]usize{ 1, 4, n, most }) |rows| {
+        const wide = long[0 .. rows * 2 * width];
+        const gated = try arena.alloc(f32, rows * width);
+        for (gated, 0..) |*g, i| {
+            const at = i / width * 2 * width + i % width;
+            g.* = (wide[at] + bias_x[i % width]) * cpu.sigmoid(wide[at + width] + bias_x[width + i % width]);
+        }
+        const want = try arena.alloc(f32, rows * width);
+        try inference.audio.cohere_encoder.depthwiseNorm(gated, rows, depthwise, want);
+        const out = try b.create(want.len * 4);
+        try b.begin();
+        try b.cohereConv(device.long, device.bias_x, weight, bias, out, width, rows, taps);
+        try b.commit();
+        for (out.floats(), want) |got, w| try expectClose("cohere_conv", got, cpu.silu(w), 2e-5 * @max(1, @abs(w)));
+    }
+
+    // The encoder's query and key heads over a full chunk's positions.
+    {
+        const heads = cohere.encoder_heads;
+        const dim = cohere.encoder_head_dim;
+        const table = try b.create(most * dim * 4);
+        try Backend.ropeTable(table, most, dim, cohere.rope_theta, null);
+        const weights: [2][]f32 = .{ try fill(arena, random, dim, 1), try fill(arena, random, dim, 1) };
+        const inputs: [2][]f32 = .{ long[0 .. most * width], long[most * width ..] };
+        const q = try upload(b, inputs[0]);
+        const k = try upload(b, inputs[1]);
+        try b.begin();
+        try b.cohereHeads(q, k, try upload(b, weights[0]), try upload(b, weights[1]), table, most, heads, dim, width, cohere.rms_norm_eps);
+        try b.commit();
+        var want: [dim]f32 = undefined;
+        for (inputs, weights, [_]Buffer{ q, k }) |values, w, got| for (0..most * heads) |h| {
+            try normedHead(values[h * dim ..][0..dim], w, h / heads, &want);
+            for (got.floats()[h * dim ..][0..dim], want) |g, e| try expectClose("cohere_heads", g, e, 5e-6 * @max(1, @abs(e)));
+        };
+    }
+
+    // A decoder step's attention: the first token, a block of four part
+    // full, one past a whole round of parts, and a chunk's rows.
+    const dim = cohere.decoder_head_dim;
+    const heads = cohere.decoder_heads;
+    const scale: f32 = @floatCast(1 / @sqrt(@as(f64, dim)));
+    for ([_]bool{ true, false }) |own| for ([_]usize{ 1, 6, 65, most }) |visible| {
+        const kv_heads: usize = if (own) cohere.decoder_kv_heads else heads;
+        const raw = try fill(arena, random, (heads + kv_heads) * dim, 1);
+        const norms = try fill(arena, random, 2 * dim, 1.5);
+        const keys = try fill(arena, random, visible * kv_heads * dim, 1);
+        const values = try fill(arena, random, visible * kv_heads * dim, 1);
+        const table = try b.create(visible * dim * 4);
+        try Backend.ropeTable(table, visible, dim, cohere.rope_theta, null);
+        const device_keys = try upload(b, keys);
+        const out = try b.create(heads * dim * 4);
+        try b.begin();
+        try b.cohereAttend(try upload(b, raw), try upload(b, norms), device_keys, try upload(b, values), out, .{ .heads = heads, .kv_heads = kv_heads, .visible = visible, .scale = scale, .eps = cohere.rms_norm_eps, .turns = if (own) table else null });
+        try b.commit();
+        const position: ?usize = if (own) visible - 1 else null;
+        const queries = try arena.alloc(f32, heads * dim);
+        for (0..heads) |h| try normedHead(raw[h * dim ..][0..dim], norms[0..dim], position, queries[h * dim ..][0..dim]);
+        if (own) for (0..kv_heads) |h| try normedHead(raw[(heads + h) * dim ..][0..dim], norms[dim..], position, keys[((visible - 1) * kv_heads + h) * dim ..][0..dim]);
+        const want = try arena.alloc(f32, heads * dim);
+        try cpu.attention.apply(.{ .query_heads = heads, .kv_heads = kv_heads, .key_width = dim, .value_width = dim, .tokens = visible, .visible_tokens = visible, .scale = scale, .queries = queries, .keys = keys, .values = values }, want, try arena.alloc(f64, visible));
+        for (device_keys.floats(), keys) |got, w| try expectClose("cohere_attend's keys", got, w, 5e-6 * @max(1, @abs(w)));
+        for (out.floats(), want) |got, w| try expectClose(if (own) "cohere_attend_self" else "cohere_attend_cross", got, w, 1e-5 * @max(1, @abs(w)));
+    };
+
+    // An embedding row chosen by a slot, and Q8_0's F32 tile against F64 and,
+    // bit for bit, the generic tile.
+    for ([_]u32{ 8, 30 }) |id| {
+        const layout = inference.encoding.layout(id) orelse return error.UnknownEncoding;
+        const rows = 64;
+        const columns = 1024;
+        const row_bytes = columns / layout.elements_per_block * layout.bytes_per_block;
+        const bytes = try arena.alloc(u8, rows * row_bytes);
+        const floats = try arena.alloc(f32, rows * columns);
+        if (id == 30) {
+            for (0..rows * columns) |i| std.mem.writeInt(u16, bytes[2 * i ..][0..2], @truncate(@as(u32, @bitCast(random.floatNorm(f32))) >> 16), .little);
+        } else {
+            random.bytes(bytes);
+            tameScales(bytes, id);
+        }
+        for (0..rows) |r| try inference.quant.row(id, bytes[r * row_bytes ..][0..row_bytes], floats[r * columns ..][0..columns]);
+        const matrix: cpu.Matrix = .{ .rows = rows, .columns = columns, .encoding = id, .bytes = bytes };
+        const weights = try uploadBytes(b, bytes);
+        const ids = try uploadBytes(b, std.mem.sliceAsBytes(&[_]u32{ 0, 5, rows - 1, rows + 7 }));
+        const row = try b.create(4 * columns * 4);
+        const tokens = 33;
+        const input = try b.create(Backend.matmulPadded(tokens) * columns * 4);
+        @memcpy(input.floats()[0 .. tokens * columns], x[0 .. tokens * columns]);
+        const out = try b.create(Backend.matmulPadded(tokens) * rows * 4);
+        const generic = try b.create(Backend.matmulPadded(tokens) * rows * 4);
+        try b.begin();
+        for (0..4) |slot| try b.cohereEmbed(weights, matrix, ids, slot, row.slice(slot * columns * 4, columns * 4));
+        try b.matmulKernel(.matmul, weights, matrix, input, columns, generic, rows, tokens);
+        if (id == 8) try b.matmulKernel(.matmul_q8_0_f32, weights, matrix, input, columns, out, rows, tokens);
+        try b.commit();
+        for ([_]usize{ 0, 5, rows - 1, rows - 1 }, 0..) |r, slot| if (!std.mem.eql(f32, row.floats()[slot * columns ..][0..columns], floats[r * columns ..][0..columns])) {
+            std.debug.print("cohere_embed: encoding {d}, slot {d}\n", .{ id, slot });
+            return error.MetalMismatch;
+        };
+        if (id != 8) continue;
+        for (0..tokens) |t| for (0..rows) |r| {
+            var sum: f64 = 0;
+            var size: f64 = 0;
+            for (x[t * columns ..][0..columns], floats[r * columns ..][0..columns]) |a, w| {
+                sum += @as(f64, a) * w;
+                size += @abs(@as(f64, a) * w);
+            }
+            const got = out.floats()[t * rows + r];
+            try expectClose("matmul_q8_0_f32", got, @floatCast(sum), @floatCast(1e-6 * size));
+            if (got != generic.floats()[t * rows + r]) {
+                std.debug.print("matmul_q8_0_f32: row {d}, output {d}: {d}, the generic tile {d}\n", .{ t, r, got, generic.floats()[t * rows + r] });
+                return error.MetalMismatch;
+            }
+        };
+    }
+    std.debug.print("Cohere Transcribe kernels vs the CPU reference: padded convolutions, activations, residual, and over up to 438 rows the flattening, the GLU convolution with BatchNorm folded in, the normed and rotated heads and one token's attention; embedding rows by slot and the Q8_0 F32 tile (against the generic one) bit for bit\n", .{});
+}
+
+/// A head's RMS norm times `weight` and, with a position, its rotation.
+fn normedHead(x: []const f32, weight: []const f32, position: ?usize, out: []f32) !void {
+    try inference.cpu.rmsNorm(x, out, inference.audio.cohere.rms_norm_eps);
+    for (out, weight) |*a, w| a.* *= w;
+    if (position) |p| try inference.cpu.rope.apply(out, out, .{ .dimensions = out.len, .base = inference.audio.cohere.rope_theta, .position = @intCast(p) });
+}
+
 /// Nemotron ASR's kernels against the CPU reference's functions
 /// (`audio.nemotron_encoder`, `nemotron_rnnt`), on random rows: the stem and
 /// a depthwise subsampling convolution over a window that starts past row 0
@@ -804,6 +1018,45 @@ fn matmulBench(alloc: std.mem.Allocator, tokens: usize) !void {
     }
     b.generic_only = false;
     std.debug.print("* tok/s if the whole 54 GFLOP/token model ran at this rate: a ceiling, not a prediction.\n", .{});
+}
+
+/// `--matmul-bench TOKENS cohere`: Cohere Transcribe's encoder products on
+/// the generic F32 tile, the encoding's F32 tile, and Q8_0's half tile.
+fn cohereMatmulBench(alloc: std.mem.Allocator, tokens: usize) !void {
+    var backend = try openBackend(alloc);
+    defer backend.deinit();
+    const b = &backend;
+    const shapes = [_][2]usize{ .{ 2304, 768 }, .{ 768, 2304 }, .{ 768, 768 }, .{ 1536, 768 }, .{ 768, 4096 }, .{ 1024, 1024 }, .{ 256, 256 } };
+    const weights = try b.create(768 * 4096 * 4);
+    var prng = std.Random.DefaultPrng.init(0xc0e);
+    const input = try b.create(Backend.matmulPadded(tokens) * 4096 * 4);
+    for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
+    const output = try b.create(Backend.matmulPadded(tokens) * 2304 * 4);
+    const repeats = 64;
+    for ([_]struct { id: u32, kernels: []const inference.metal.Kernel }{
+        .{ .id = 8, .kernels = &.{ .matmul, .matmul_q8_0_f32, .matmul_q8_0 } },
+        .{ .id = 30, .kernels = &.{ .matmul, .tts_matmul_bf16 } },
+        .{ .id = 0, .kernels = &.{.matmul} },
+    }) |case| for (shapes) |shape| {
+        const layout = inference.encoding.layout(case.id) orelse return error.UnknownEncoding;
+        const region = weights.host[0 .. shape[0] * (shape[1] / layout.elements_per_block) * layout.bytes_per_block];
+        prng.random().bytes(region);
+        tameScales(region, case.id);
+        const matrix: inference.cpu.Matrix = .{ .rows = shape[0], .columns = shape[1], .encoding = case.id, .bytes = region };
+        std.debug.print("encoding {d:>2} {d:>4}x{d:<4} {d} rows:", .{ case.id, shape[0], shape[1], tokens });
+        for (case.kernels) |kernel| {
+            var best = std.math.inf(f64);
+            for (0..6) |_| {
+                const before = b.gpuSeconds();
+                try b.begin();
+                for (0..repeats) |_| try b.matmulKernel(kernel, weights, matrix, input, shape[1], output, shape[0], tokens);
+                try b.commit();
+                best = @min(best, (b.gpuSeconds() - before) / repeats);
+            }
+            std.debug.print("  {s} {d:.3} ms, {d:.2} TFLOP/s", .{ @tagName(kernel), best * 1e3, 2 * @as(f64, @floatFromInt(shape[0] * shape[1] * tokens)) / best / 1e12 });
+        }
+        std.debug.print("\n", .{});
+    };
 }
 
 /// `--matvec-rows-bench [max_rows] [head]`: the multi-row matvec against the
@@ -4492,6 +4745,7 @@ pub fn main(init: std.process.Init) !void {
     inject_nan = if (init.environ_map.get("NUCLIS_CHECK_INJECT_NAN")) |v| std.mem.eql(u8, v, "1") else false;
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--matvec-bench")) return matvecBench(alloc, if (args.len > 2) args[2] else null, if (args.len > 3) args[3] else null);
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--matvec-split")) return matvecSplitBench(alloc, if (args.len > 2) args[2] else null);
+    if (args.len >= 4 and std.mem.eql(u8, args[1], "--matmul-bench") and std.mem.eql(u8, args[3], "cohere")) return cohereMatmulBench(alloc, try std.fmt.parseInt(usize, args[2], 10));
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--matmul-bench")) return matmulBench(alloc, if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 256);
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--matvec-rows-bench")) {
         const max_rows = if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 8;
@@ -5465,6 +5719,7 @@ pub fn main(init: std.process.Init) !void {
     try checkVisionNorms(alloc, b);
     try checkAudioKernels(alloc, b);
     try checkAsrKernels(alloc, b);
+    try checkCohereKernels(alloc, b);
     try @import("tts-metal-check.zig").check(alloc, b);
 
     // 8c. Chunkwise DeltaNet: a 70-token layer chunk (sub-chunks of

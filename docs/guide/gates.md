@@ -111,8 +111,9 @@ else by its bytes. The root `build.zig` is left out on purpose. It walks
 `@import` and `@embedFile` forward from each of the manifest's `families`
 seeds, stopping at `aggregators`. A changed file reached by one or a few
 families selects those families' gates; a file no family reaches alone, or
-more than `family_cutoff` reach, selects the `canaries`, 17 cheap gates
-that cover the shared plans within their 60 s budget. Other tiers are not run unless
+more than `family_cutoff` reach, selects the `canaries`, 18 cheap gates
+that cover the shared plans (budget 60 s), and the gates of a family whose
+seeds name the file itself, such as a kernel file written for it. Other tiers are not run unless
 asked: `make verify-changed BASE=<rev> ARGS='--tier verify-long'`.
 
 **Remembered passes.** A pass is keyed by the gate's definition, the

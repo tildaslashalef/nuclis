@@ -178,8 +178,8 @@ transcription ([api.md](docs/guide/api.md)).
 pipeline on the BF16 file ([embeddinggemma.md](docs/models/embeddinggemma.md)).
 
 **Speech.** `nuclis speak` (Qwen3-TTS, VoiceTut-TTS) and `nuclis transcribe`
-(Nemotron ASR; Cohere Transcribe, in preview, on the CPU for 14 languages
-Arabic among them) are a voice and ears beside the language model in `nuclis serve`
+(Nemotron ASR; Cohere Transcribe, in preview, for 14 languages, Arabic
+among them) are a voice and ears beside the language model in `nuclis serve`
 ([api-speech.md](docs/guide/api-speech.md), [qwen3-tts.md](docs/models/qwen3-tts.md), [omnivoice.md](docs/models/omnivoice.md), [nemotron-asr.md](docs/models/nemotron-asr.md), [cohere-transcribe.md](docs/models/cohere-transcribe.md)).
 
 ## Design rules

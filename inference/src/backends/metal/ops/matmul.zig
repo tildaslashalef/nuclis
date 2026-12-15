@@ -38,7 +38,7 @@ pub fn matmulPadded(tokens: usize) usize {
 pub const MatmulGeometry = struct { rows: usize, tokens: usize, half: bool };
 pub fn matmulGeometry(kernel: Kernel) MatmulGeometry {
     return switch (kernel) {
-        .matmul => .{ .rows = 32, .tokens = 32, .half = false },
+        .matmul, .matmul_q8_0_f32, .tts_matmul_bf16 => .{ .rows = 32, .tokens = 32, .half = false },
         .matmul_q3_k, .matmul_q4_k, .matmul_q5_k, .matmul_q6_k, .matmul_iq3_s, .matmul_iq4_xs, .matmul_q4_0, .matmul_q5_0, .matmul_q5_1, .matmul_q8_0, .matmul_pq2_0, .matmul_ptq1_0 => .{ .rows = 64, .tokens = 64, .half = true },
         .matmul_q2_k, .matmul_iq2_xxs, .matmul_iq2_xs, .matmul_iq3_xxs, .matmul_iq1_s, .matmul_iq2_s, .matmul_iq1_m => .{ .rows = 64, .tokens = 64, .half = true },
         .matmul_q3_k_8, .matmul_q4_k_8, .matmul_q5_k_8, .matmul_q6_k_8, .matmul_iq3_s_8, .matmul_iq4_xs_8, .matmul_q4_0_8, .matmul_q5_0_8, .matmul_q5_1_8, .matmul_q8_0_8, .matmul_pq2_0_8, .matmul_ptq1_0_8 => .{ .rows = 16, .tokens = 8, .half = true },

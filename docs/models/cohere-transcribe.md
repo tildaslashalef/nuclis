@@ -8,7 +8,7 @@ Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish,
 Portuguese, Spanish, Vietnamese), with language detection, a verbatim or a
 clean transcript, and word times. It is nuclis's second transcription
 model, beside [Nemotron 3.5 ASR](nemotron-asr.md); unlike Nemotron it does
-not stream, and it runs on the CPU. The file is transcribe.cpp's GGUF,
+not stream. It runs on Metal and on the CPU. The file is transcribe.cpp's GGUF,
 `handy-computer/cohere-transcribe-2.0-nano-gguf`, in Q8_0. The format as
 read from the file and the authors' definition:
 [record, 2026-12-15](../benchmarks/record/cohere-transcribe.md).
@@ -76,8 +76,9 @@ nuclis transcribe talk.wav --model cohere-transcribe-2.0-nano --clean --json
 
 `--language` takes one of the 14 codes or `auto` (the default), `--clean`
 asks for the clean style, and a recording of any length is cut into 35 s
-chunks as above. It runs on the CPU; `--backend metal`, `--stream`,
-`--lookahead`, `--phrase`, `--segments` and subtitles are refused by name.
+chunks as above. It runs on Metal where the build has it, or with
+`--backend cpu` on the CPU reference; `--stream`, `--lookahead`,
+`--phrase`, `--segments` and subtitles are refused by name.
 
 ## Verified
 
@@ -90,6 +91,9 @@ chunks as above. It runs on the CPU; `--backend metal`, `--stream`,
 | `cohere-transcribe-trace-q8_0-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-arabic-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-trace-metal` | `verify` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-trace-q8_0-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-wer-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-egyptian-roundtrip-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 <!-- /gen -->
 
@@ -132,7 +136,10 @@ four errors English words written in Arabic letters ("ميتينج" for
 (`cohere-transcribe-egyptian-roundtrip-metal`). Speed: 3.1 µs a frame of
 front end, the encoder 0.48 s for 5 s of audio and 0.80 s for 10 s, the
 decoder 12.6–13.9 ms a token; a clip takes 0.12–0.15 of its length,
-model load excluded.
+model load excluded. On Metal the same 65 clips give the same 3.60 %, and
+the 11.70 s clip takes 74 ms, a 35 s chunk 263 ms (encoder 103, decoder
+146, 0.57 ms a token) and a 30-minute recording 14.3 s
+([record](../benchmarks/record/cohere-transcribe.md#on-metal-2026-12-15)).
 
 The binding, on the Q8_0 file's inventory
 (`inference/src/audio/fixtures/cohere-transcribe-q8_0.json`): a bind, one
@@ -143,9 +150,9 @@ transcription model and reports the binding's verdict.
 
 ## Known limits
 
-- **The CPU only.** Metal, word times (the two timestamp heads are bound
-  and not run), streaming, and the server's transcription routes, which
-  refuse it by name.
+- **No word times** (the two timestamp heads are bound and not run), no
+  streaming, and not on the server's transcription routes, which refuse it
+  by name.
 - **Q8_0 is not the authors' text word for word**: on long recordings two
   of six first chunks differ from the BF16 file's ("Cochamotal" for
   "Cochamu-Tal", a missing 。), the requantization's.

@@ -328,18 +328,22 @@ speech-corpus: ## Fetch the speech corpus (LibriSpeech test-clean, FLEURS) into 
 
 XCODE_DEV ?= /Applications/Xcode.app/Contents/Developer
 TRACE_OUT ?= .zig-cache/trace/bench.trace
-trace: metal ## Metal System Trace of one `bench` run under xctrace (needs Xcode.app; output under .zig-cache/trace)
+# RUN="BINARY ARGS" launches that command instead of `bench`; under `capture`
+# it must take `--capture PATH`, as a family check's --bench does.
+RUN ?=
+trace: metal ## Metal System Trace of one `bench` run, or of RUN="BINARY ARGS", under xctrace (needs Xcode.app; output under .zig-cache/trace)
 	mkdir -p $(dir $(TRACE_OUT)) && rm -rf "$(TRACE_OUT)"
 	DEVELOPER_DIR=$(XCODE_DEV) xcrun xctrace record --template 'Metal System Trace' --instrument 'Metal GPU Counters' \
-	  --output "$(TRACE_OUT)" --no-prompt --launch -- $(BIN) bench --backend metal --model "$(MODEL)" \
-	  --prompt "$(PROMPT)" --max-tokens 64 --ctx-size 2048 --repeat 1 --warmup 1 $(ARGS)
+	  --output "$(TRACE_OUT)" --no-prompt --launch -- \
+	  $(if $(RUN),$(RUN),$(BIN) bench --backend metal --model "$(MODEL)" \
+	  --prompt "$(PROMPT)" --max-tokens 64 --ctx-size 2048 --repeat 1 --warmup 1 $(ARGS))
 	DEVELOPER_DIR=$(XCODE_DEV) xcrun xctrace export --input "$(TRACE_OUT)" --toc | grep -o '<table schema="metal-gpu[^"]*"' | sort -u
 
 CAPTURE_OUT ?= .zig-cache/trace/decode.gputrace
-capture: metal ## One decode step captured into a .gputrace for Xcode's Metal debugger (counters, limiters, occupancy; output under .zig-cache/trace)
+capture: metal ## One decode step, or one command buffer of RUN="BINARY ARGS", captured into a .gputrace for Xcode's Metal debugger (counters, limiters, occupancy; output under .zig-cache/trace)
 	mkdir -p $(dir $(CAPTURE_OUT)) && rm -rf "$(CAPTURE_OUT)"
-	MTL_CAPTURE_ENABLED=1 $(BIN) bench --backend metal --model "$(MODEL)" --prompt "$(PROMPT)" --max-tokens 8 \
-	  --ctx-size 2048 --repeat 1 --warmup 0 --capture "$(CAPTURE_OUT)" $(ARGS)
+	MTL_CAPTURE_ENABLED=1 $(if $(RUN),$(RUN) --capture "$(CAPTURE_OUT)",$(BIN) bench --backend metal --model "$(MODEL)" --prompt "$(PROMPT)" --max-tokens 8 \
+	  --ctx-size 2048 --repeat 1 --warmup 0 --capture "$(CAPTURE_OUT)" $(ARGS))
 	@echo "open $(CAPTURE_OUT)   # Xcode: Metal debugger, Performance / Counters"
 
 # ---- huggingface package (a path dependency of the root build) -----------------

@@ -383,7 +383,7 @@ pub const Session = struct {
             if (before != null and after != null and std.mem.eql(u8, &before.?, &after.?)) continue;
             if (before == null and after == null) continue;
             try effective.append(s.arena, path);
-            try hits.append(s.arena, .{ .file = path, .families = s.tree.familiesOf(s.m, path) });
+            try hits.append(s.arena, .{ .file = path, .families = s.tree.familiesOf(s.m, path), .named = tree_module.seedFamilies(s.m, path) });
         }
         return .{ .files = files, .effective = effective.items, .hits = hits.items };
     }

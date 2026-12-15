@@ -87,7 +87,8 @@ pub const Tree = struct {
     }
 };
 
-fn seedFamilies(m: *const Manifest, path: []const u8) u64 {
+/// The families whose seeds name `path` itself, whoever else reaches it.
+pub fn seedFamilies(m: *const Manifest, path: []const u8) u64 {
     var mask: u64 = 0;
     if (glob.matchesAny(m.aggregators, path)) return 0;
     for (m.families, 0..) |family, i| {

@@ -39,6 +39,8 @@ pub const cohere = @import("cohere.zig");
 pub const cohere_encoder = @import("cohere_encoder.zig");
 pub const cohere_decoder = @import("cohere_decoder.zig");
 pub const cohere_transcribe = @import("cohere_transcribe.zig");
+/// Cohere Transcribe's encoder and decoder on Metal.
+pub const cohere_metal = @import("cohere_metal.zig");
 
 test {
     _ = audio;
@@ -65,4 +67,5 @@ test {
     _ = cohere_encoder;
     _ = cohere_decoder;
     _ = cohere_transcribe;
+    _ = cohere_metal;
 }

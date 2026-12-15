@@ -1,6 +1,6 @@
 //! `nuclis transcribe`: speech to text with Nemotron 3.5 ASR
 //! (`inference.audio.nemotron_asr`), or with Cohere Transcribe when the
-//! model is its GGUF (`runCohere`: the whole recording, on the CPU). For
+//! model is its GGUF (`runCohere`: the whole recording at once). For
 //! Nemotron the file is decoded in pieces and fed
 //! to one stream as the server's file route feeds it (`audio/transcript.zig`,
 //! so both give the same text), or in 80 ms pieces (`--stream`, printing each
@@ -45,7 +45,6 @@ pub const Options = struct {
     clean: bool = false,
     lookahead: usize = 3,
     lookahead_named: bool = false,
-    backend_named: bool = false,
     /// A `prompt_dictionary` key; null is the model's default (`auto`).
     language: ?[]const u8 = null,
     backend: Backend = default_backend,
@@ -117,7 +116,6 @@ pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
         } else if (std.mem.eql(u8, word, "--backend")) {
             if (backend_set) return error.DuplicateOption;
             backend_set = true;
-            o.backend_named = true;
             o.backend = std.meta.stringToEnum(Backend, value) orelse {
                 diag.set("--backend takes cpu or metal, not {s}", .{value});
                 return error.InvalidOptionValue;
@@ -420,10 +418,6 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         diag.set("--segments and the srt and vtt formats need word times, which nuclis does not compute for Cohere Transcribe", .{});
         return error.InvalidOptionValue;
     }
-    if (o.backend_named and o.backend == .metal) {
-        diag.set("nuclis runs Cohere Transcribe on the CPU only (--backend cpu)", .{});
-        return error.InvalidOptionValue;
-    }
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -439,6 +433,10 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         return err;
     };
     defer model.close(io);
+    if (o.backend == .metal) model.openMetal() catch |err| {
+        diag.set("{s}: the Metal plan failed ({s}); run with --backend cpu", .{ model_path, @errorName(err) });
+        return err;
+    };
     const load_ns = timing.lap(io, &started);
 
     const prompt_name = o.language orelse "auto";
@@ -472,7 +470,10 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
     }
     const decode_ns = timing.lap(io, &started);
 
-    var transcriber: cohere.Transcriber = try .init(gpa, io, model);
+    var transcriber: cohere.Transcriber = try .init(gpa, io, model, switch (o.backend) {
+        .cpu => .cpu,
+        .metal => .metal,
+    });
     defer transcriber.deinit();
     const seconds = @as(f64, @floatFromInt(samples.items.len)) / audio.sample_rate;
     if (step.live()) step.update("transcribing  {d:.0} s of audio", .{seconds});
@@ -493,7 +494,7 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         .language = if (prompt.language != null) prompt_name else null,
         .prompt = prompt_name,
         .mode = @tagName(prompt.style),
-        .backend = "cpu",
+        .backend = @tagName(o.backend),
         .model = model_path,
         .audio_seconds = seconds,
         .chunks = chunks,
@@ -565,8 +566,8 @@ test "transcribe's options: one file, the lookaheads the checkpoint has, cpu or 
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "a.wav", "--json", "--format", "vtt" }, &diag));
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "a.wav", "--language" }, &diag));
     const named = try parseArgs(&.{ "a.wav", "--clean", "--lookahead", "3", "--backend", "cpu" }, &diag);
-    try std.testing.expect(named.clean and named.lookahead_named and named.backend_named);
-    try std.testing.expect(!defaults.clean and !defaults.lookahead_named and !defaults.backend_named);
+    try std.testing.expect(named.clean and named.lookahead_named);
+    try std.testing.expect(!defaults.clean and !defaults.lookahead_named);
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "a.wav", "--clean", "--clean" }, &diag));
 }
 
@@ -581,10 +582,8 @@ test "Cohere Transcribe refuses Nemotron's options and the formats that need wor
         .{ .{ .file = "a.wav", .alternatives = true }, "--alternatives is Nemotron" },
         .{ .{ .file = "a.wav", .format = .srt }, "word times" },
         .{ .{ .file = "a.wav", .segments = true }, "word times" },
-        .{ .{ .file = "a.wav", .backend = .metal, .backend_named = true }, "CPU only" },
     };
     for (cases) |case| {
-        if (case[0].backend == .metal and !inference.metal.enabled) continue;
         try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/model.gguf", case[0], &out, .plain, &step, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), case[1]) != null);
     }

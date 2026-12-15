@@ -5,11 +5,13 @@
 // convolution, and the joint's input. Each mirrors a CPU function named in
 // its comment.
 
-// `nemotron_encoder.conv2d`: output (t, f, c) of a 3×3 stride-2 convolution
-// causal on both axes, input rows `2t − 2 … 2t` (row y at `y − first`, rows
-// outside [0, count) zero) and columns `2f − 2 … 2f`; `in_channels` is 1 (the
-// stem) or `channels` (depthwise). Bias added; ReLU when `relu`.
-struct AsrConvParams { uint rows; uint next; uint first; uint count; uint width_in; uint width_out; uint channels; uint in_channels; uint relu; };
+// Output (t, f, c) of a 3×3 stride-2 convolution padded by `pad` before both
+// axes: 2 for `nemotron_encoder.conv2d`, causal, 1 for
+// `cohere_encoder.subsample`, centred. It reads input rows `2t − pad …
+// 2t − pad + 2` (row y at `y − first`, rows outside [0, count) zero) and the
+// like columns; `in_channels` is 1 (the stem) or `channels` (depthwise). Bias
+// added; then nothing (`activation` 0), ReLU (1) or SiLU (2).
+struct AsrConvParams { uint rows; uint next; uint first; uint count; uint width_in; uint width_out; uint channels; uint in_channels; uint activation; uint pad; };
 kernel void nu_asr_conv2d(device const float * input [[buffer(0)]],
                           device const float * weight [[buffer(1)]],
                           device const float * bias [[buffer(2)]],
@@ -23,18 +25,18 @@ kernel void nu_asr_conv2d(device const float * input [[buffer(0)]],
     const uint in_row = p.width_in * p.in_channels;
     float acc = 0.0f;
     for (uint kh = 0; kh < 3; ++kh) {
-        const int y = int(2 * t + kh) - 2;
+        const int y = int(2 * t + kh) - int(p.pad);
         if (y < 0 || uint(y) >= p.count) continue;
         device const float * row = input + ulong(uint(y) - p.first) * in_row;
         for (uint kw = 0; kw < 3; ++kw) {
-            const int x = int(2 * f + kw) - 2;
+            const int x = int(2 * f + kw) - int(p.pad);
             if (x < 0 || uint(x) >= p.width_in) continue;
             const float v = p.in_channels == 1 ? row[x] : row[uint(x) * p.channels + c];
             acc = fma(weight[(c * 3 + kh) * 3 + kw], v, acc);
         }
     }
     const float o = acc + bias[c];
-    out[id] = p.relu != 0 ? max(o, 0.0f) : o;
+    out[id] = p.activation == 1 ? max(o, 0.0f) : p.activation == 2 ? nu_silu(o) : o;
 }
 
 // x[row][i] = max(x[row][i] + bias[i], 0) over `rows` rows of `width`.

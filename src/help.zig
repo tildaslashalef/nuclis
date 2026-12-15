@@ -781,7 +781,7 @@ fn transcribe(p: *Page) !void {
     try plain(p, "of its 80 ms row. A long recording is decoded and fed in 2.56 s pieces,");
     try plain(p, "as `nuclis serve` does, so memory does not grow with its length (files");
     try plain(p, "up to 256 MB). Pull the model with `nuclis model pull");
-    try plain(p, "nemotron-asr-0.6b`. Cohere Transcribe (a preview) runs on the CPU and");
+    try plain(p, "nemotron-asr-0.6b`. Cohere Transcribe (a preview)");
     try plain(p, "holds the whole recording: one over 35 s is cut at its quietest moments");
     try plain(p, "into pieces of at most 35 s, each transcribed alone. It writes no times,");
     try plain(p, "so --stream, --lookahead, --phrase, --alternatives, --segments, and the");

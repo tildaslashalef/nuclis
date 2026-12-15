@@ -98,8 +98,13 @@ as a cross-check, never copied.
   computes each layer's cross-attention keys and values from the encoder's
   rows once, `feed` runs one token at the next position and gives its
   logits; at most 512 positions).
+- `cohere_metal.zig`: `Plan`, both on Metal: `encode` runs a chunk's
+  encoder, projector and cross-attention keys and values in one command
+  buffer, `generate` several decoder steps a command buffer, each reading
+  the id the step before chose on the device; one chunk at a time
+  ([cohere-transcribe.md § On Metal](../benchmarks/record/cohere-transcribe.md#on-metal-2026-12-15)).
 - `cohere_transcribe.zig`: the model opened from its GGUF (`Model`: the
-  binding, the names, and the piece table that `pieces.fromList` builds from
+  binding, the Metal plan once `openMetal` built it, the names, and the piece table that `pieces.fromList` builds from
   the token types, byte runs written as UTF-8 or one U+FFFD a byte),
   `split` (35 s chunks cut at the
   quietest 100 ms of each one's last 5 s), and `Transcriber`, greedy

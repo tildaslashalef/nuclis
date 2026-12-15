@@ -401,3 +401,74 @@ Gates: `cohere-transcribe-arabic-wer-cpu` (the ten clips, bound 9 %) and
   transcription GGUF there by name rather than open it as Nemotron.
 - **A clip shorter than two frames** (320 samples) gives an empty text, not
   an error.
+
+## On Metal (2026-12-15)
+
+`cohere_metal.zig`'s `Plan` runs a chunk's encoder, projector and
+cross-attention keys and values in one command buffer (27 dispatches a
+block), then the greedy decoder 8 steps a command buffer: each step writes
+its argmax to a device slot and the next gathers its embedding row from it;
+steps past `<|endoftext|>` are discarded. Every product takes an F32-operand
+tile or matvec over the file's own encoding. The BatchNorm is folded into
+the depthwise weights in F64 when the model opens.
+
+**Against the CPU and the trace** (`--metal`; the largest difference over
+the largest reference value, the relative RMS in parentheses):
+
+| | BF16 | Q8_0 | Bound |
+| --- | ---: | ---: | ---: |
+| pinned stages against the trace | 4.4e-6 (3.7e-6) | 1.6e-2 (1.6e-2) | 2e-5; 5e-2 |
+| logits against the trace | 5.5e-7 | 4.1e-3 (2.4e-3) | 5e-6; 2e-2 |
+| three clips, every row against the CPU | 2.6e-5 (1.4e-5) | 4.2e-5 (2.8e-5) | 2e-4 (1.5e-4) |
+| a full 35 s chunk, every row against the CPU | 2.6e-5 (1.8e-5) | 3.1e-5 (1.7e-5) | 2e-4 (1.5e-4) |
+| the full chunk's logits against the CPU | 6.9e-7 (4.1e-7) | 5.2e-7 (4.0e-7) | 2e-4 (1.5e-4) |
+
+A 5 s clip decoded again after the full chunk gives the same bits at all 27
+stages and 21 steps.
+
+**Tokens, Metal against the CPU.** Equal on every step of the trace clips
+(both files), of the 65 corpus clips the model has a language for (2,428
+steps, both files) and of a 30- and a 10-minute recording of Egyptian Arabic
+(75 chunks, 16,139 steps, Q8_0). The smallest margin between the two largest
+logits there is 1.3e-5, about the backends' difference: equality is
+measured, not guaranteed. Word error rate on Metal, Q8_0, the 65 clips: 46
+errors in 1,278 words, 3.60 %, the CPU's.
+
+**The half tile** (`nu_matmul_q8_0`, half operands above 32 rows) saves
+7–15 ms on 35 s and changes tokens in 4 of those 75 chunks, so it is not
+used. The generic F32 tile runs Q8_0 at 3.52 TFLOP/s at 768 × 2,304;
+`nu_matmul_q8_0_f32`, the same arithmetic instantiated for Q8_0 and equal to
+it bit for bit, at 3.70, and takes the encoder from 111.9 to about 106 ms.
+
+**First look at the speed** (`cohere-transcribe-check <Q8_0> --metal --bench
+--clip F`, ReleaseFast, M4 Pro 48 GB, best of 5, load average 4.2–4.6, K = 8;
+three repeats within 0.6 ms):
+
+| | 11.70 s clip | 34.98 s chunk | Target |
+| --- | ---: | ---: | ---: |
+| whole | 73.8–73.9 ms | 263.0–263.6 ms | 100; 260 ms |
+| front end (CPU) | 3.7 ms | 11.1–11.3 ms | |
+| encoder | 38.7 ms | 103.0–103.1 ms | 110 ms at 35 s |
+| cross-attention keys and values | 1.0 ms | 2.3 ms | |
+| decoder | 30.6–30.7 ms | 146.0–146.5 ms | |
+| a token | 0.55 ms | 0.57 ms | 0.85 ms |
+| decoder's share | 41 % | 55.6–55.7 % | |
+
+The 35 s chunk misses its target by 3 ms. K = 4 and 16 are within noise of
+8. The BF16 file takes 0.88 ms a token. Profiled, the large encoder products
+run at 3.7 TFLOP/s (target 3.3) and the encoder's attention at about 2.2
+(target 2.9: scores 1.85, values 3.35), 6.4 ms of the encoder in all. The
+30-minute recording takes 14.3 s, 53 % of it the decoder (load average
+6.5–18).
+
+No Metal System Trace was taken: `xctrace` recorded nothing with Developer
+Mode off.
+
+**Decisions.**
+- **Batched decoding is worth building**: the decoder is over half of a full
+  chunk and bound by latency, not by the device's throughput.
+- **One fused kernel for the decoder's one-token attention** (norms, rotation,
+  cache write, scores and values): 0.529 ms of GPU time a step against 0.653
+  with the separate ones.
+- **A chunk at a time**: the plan's scratch holds one, so two transcribers of
+  one model never run at once.

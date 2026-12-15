@@ -1,12 +1,13 @@
-//! Cohere Transcribe 2.0 Nano (`cohere_v2`), samples to text on the CPU
-//! reference: the front end (`mel.zig`, per-clip normalized), the encoder
-//! (cohere_encoder.zig), and greedy decoding (cohere_decoder.zig) from the
+//! Cohere Transcribe 2.0 Nano (`cohere_v2`), samples to text: the front end
+//! (`mel.zig`, per-clip normalized), the encoder, and greedy decoding, on the
+//! CPU reference (cohere_encoder.zig, cohere_decoder.zig) or on Metal
+//! (cohere_metal.zig, once `Model.openMetal`), from the
 //! prompt `[13764, 7, 4, 5, style, language]` to `<|endoftext|>` or 512
 //! tokens. A recording over 35 s is split as the authors' extractor splits
 //! it (`split`), each chunk transcribed alone and the texts joined.
 //! docs/models/cohere-transcribe.md.
 //!
-//! `Model` owns the mapped file; the binding, the names and the piece table
+//! `Model` owns the mapped file and the Metal plan; the binding, the names and the piece table
 //! borrow it, so it lives behind a pointer and outlives every `Transcriber`.
 const std = @import("std");
 const gguf = @import("../formats/gguf.zig");
@@ -16,6 +17,7 @@ const mel = @import("mel.zig");
 const cohere = @import("cohere.zig");
 const encoder_mod = @import("cohere_encoder.zig");
 const decoder_mod = @import("cohere_decoder.zig");
+const cohere_metal = @import("cohere_metal.zig");
 
 pub const sample_rate = cohere.sample_rate;
 /// The longest chunk: 35 s.
@@ -43,16 +45,21 @@ pub const OpenError = error{NotCohereTranscribe} || cohere.Error || gguf.Error |
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     mapped: weights.Mapped,
     binding: cohere.Binding,
     names: cohere.Names,
     table: pieces.Table,
+    /// The device weights and scratch, once `openMetal` built them.
+    metal: ?*cohere_metal.Plan = null,
 
     /// Maps the GGUF at `path`, checks its facts, and binds it.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Model {
         const self = try gpa.create(Model);
         errdefer gpa.destroy(self);
         self.gpa = gpa;
+        self.io = io;
+        self.metal = null;
         self.mapped = try weights.Mapped.open(gpa, io, path);
         errdefer self.mapped.deinit(io);
         const doc = &self.mapped.document;
@@ -65,7 +72,21 @@ pub const Model = struct {
         return self;
     }
 
+    /// Builds the Metal plan on a new backend, once: what a `.metal`
+    /// `Transcriber` runs on.
+    pub fn openMetal(self: *Model) cohere_metal.Error!void {
+        if (self.metal != null) return;
+        self.metal = try cohere_metal.Plan.create(self.gpa, self.io, self.view(), &self.binding, max_rows);
+    }
+
+    /// Device memory the Metal plan created (its folded weights, caches and
+    /// scratch), beside the mapping it reads in place.
+    pub fn deviceBytes(self: *const Model) u64 {
+        return if (self.metal) |plan| plan.backend.created_bytes else 0;
+    }
+
     pub fn close(self: *Model, io: std.Io) void {
+        if (self.metal) |plan| plan.destroy();
         self.table.deinit();
         self.mapped.deinit(io);
         self.gpa.destroy(self);
@@ -197,32 +218,56 @@ pub const Transcript = struct {
     chunks: []const Chunk,
 };
 
-pub const Error = encoder_mod.Error || decoder_mod.Error || error{ClipTooShort} || std.Io.Writer.Error;
+pub const Error = encoder_mod.Error || decoder_mod.Error || cohere_metal.Error || error{ ClipTooShort, MetalNotOpen } || std.Io.Writer.Error;
 
-/// Borrows `model`; owns the front end's bank, the encoder and the decoder.
-pub const Transcriber = struct {
-    gpa: std.mem.Allocator,
-    model: *const Model,
-    bank: *mel.Bank,
+pub const Backend = enum { cpu, metal };
+
+/// The CPU reference's encoder and decoder, and one step's logits.
+pub const Reference = struct {
     encoder: encoder_mod.Encoder,
     decoder: decoder_mod.Decoder,
     logits: []f32,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, model: *const Model) Error!Transcriber {
-        const bank = try gpa.create(mel.Bank);
-        errdefer gpa.destroy(bank);
-        bank.init(.cohere);
+    fn init(gpa: std.mem.Allocator, io: std.Io, model: *const Model) Error!Reference {
         var encoder: encoder_mod.Encoder = try .init(gpa, io, model.view(), &model.binding);
         errdefer encoder.deinit();
         var decoder: decoder_mod.Decoder = try .init(gpa, io, model.view(), &model.binding, max_rows);
         errdefer decoder.deinit();
-        return .{ .gpa = gpa, .model = model, .bank = bank, .encoder = encoder, .decoder = decoder, .logits = try gpa.alloc(f32, cohere.vocab_size) };
+        return .{ .encoder = encoder, .decoder = decoder, .logits = try gpa.alloc(f32, cohere.vocab_size) };
+    }
+
+    fn deinit(self: *Reference, gpa: std.mem.Allocator) void {
+        gpa.free(self.logits);
+        self.decoder.deinit();
+        self.encoder.deinit();
+    }
+};
+
+/// Borrows `model`; owns the front end's bank and, on the CPU, the encoder
+/// and the decoder. On Metal it runs on the model's plan, which holds one
+/// chunk at a time: transcribers of one model must not run at once.
+pub const Transcriber = struct {
+    gpa: std.mem.Allocator,
+    model: *const Model,
+    bank: *mel.Bank,
+    run: union(Backend) { cpu: Reference, metal: *cohere_metal.Plan },
+
+    /// `.metal` needs `model.openMetal()` first.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, model: *const Model, backend: Backend) Error!Transcriber {
+        const bank = try gpa.create(mel.Bank);
+        errdefer gpa.destroy(bank);
+        bank.init(.cohere);
+        return .{ .gpa = gpa, .model = model, .bank = bank, .run = switch (backend) {
+            .cpu => .{ .cpu = try .init(gpa, io, model) },
+            .metal => .{ .metal = model.metal orelse return error.MetalNotOpen },
+        } };
     }
 
     pub fn deinit(self: *Transcriber) void {
-        self.gpa.free(self.logits);
-        self.decoder.deinit();
-        self.encoder.deinit();
+        switch (self.run) {
+            .cpu => |*r| r.deinit(self.gpa),
+            .metal => {},
+        }
         self.gpa.destroy(self.bank);
         self.* = undefined;
     }
@@ -233,20 +278,27 @@ pub const Transcriber = struct {
     pub fn decodeFeatures(self: *Transcriber, features: []const f32, frames: usize, prompt: Prompt, tokens: *std.ArrayList(u32), observer: ?StepObserver) Error!bool {
         const rows = encoder_mod.rowsFor(frames);
         if (rows > max_rows) return error.InvalidShape;
+        const ids = self.model.promptIds(prompt);
+        const r = switch (self.run) {
+            .cpu => |*r| r,
+            .metal => |plan| {
+                try plan.encode(features, frames, null);
+                return plan.generate(self.gpa, ids, max_generated, tokens, observer);
+            },
+        };
         const encoded = try self.gpa.alloc(f32, rows * cohere.decoder_width);
         defer self.gpa.free(encoded);
-        try self.encoder.encode(features, frames, encoded, null);
-        try self.decoder.start(encoded, rows);
-        const ids = self.model.promptIds(prompt);
-        for (ids, 0..) |id, i| try self.decoder.feed(id, if (i + 1 == ids.len) self.logits else null);
+        try r.encoder.encode(features, frames, encoded, null);
+        try r.decoder.start(encoded, rows);
+        for (ids, 0..) |id, i| try r.decoder.feed(id, if (i + 1 == ids.len) r.logits else null);
         var step: usize = 0;
         while (true) : (step += 1) {
-            if (observer) |o| o.step(o.context, step, self.logits);
-            const next = decoder_mod.argmax(self.logits);
+            if (observer) |o| o.step(o.context, step, r.logits);
+            const next = decoder_mod.argmax(r.logits);
             if (next == cohere.eos_token) return false;
             try tokens.append(self.gpa, next);
             if (step + 1 == max_generated) return true;
-            try self.decoder.feed(next, self.logits);
+            try r.decoder.feed(next, r.logits);
         }
     }
 

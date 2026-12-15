@@ -816,6 +816,9 @@ template [[host_name("nu_matmul_q4_0")]] kernel void nu_matmul_t<2, 64, 64, half
 template [[host_name("nu_matmul_q5_0")]] kernel void nu_matmul_t<6, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_1")]] kernel void nu_matmul_t<7, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q8_0")]] kernel void nu_matmul_t<8, 64, 64, half, half, true>(NU_MATMUL_ARGS);
+// The generic tile's F32 arithmetic with Q8_0's vector decode, for a caller
+// that cannot take half operands (`matmulKernel`).
+template [[host_name("nu_matmul_q8_0_f32")]] kernel void nu_matmul_t<8, 32, 32, float, float, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q3_k_32")]] kernel void nu_matmul_t<11, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_k_32")]] kernel void nu_matmul_t<12, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_k_32")]] kernel void nu_matmul_t<13, 32, 32, half, float, false>(NU_MATMUL_ARGS);

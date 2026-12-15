@@ -281,7 +281,7 @@ tokens, with no session ([models/embeddinggemma.md](models/embeddinggemma.md)).
 ### 5.11 The speech path
 
 `qwen3_tts_runtime`, `drama3_speech`, and `omnivoice_speech` speak and
-`nemotron_asr` (CPU or Metal) and `cohere_transcribe` (CPU) hear, validated by data (§ 3): WER/CER against
+`nemotron_asr` (CPU or Metal) and `cohere_transcribe` (CPU or Metal) hear, validated by data (§ 3): WER/CER against
 human transcripts and a round trip through the recognizer ([qwen3-tts.md](models/qwen3-tts.md), [drama3.md](models/drama3.md), [omnivoice.md](models/omnivoice.md), [nemotron-asr.md](models/nemotron-asr.md), [cohere-transcribe.md](models/cohere-transcribe.md)).
 A voice **must** decode causally, its samples independent of chunking and
 of other work for the same text, voice, and seed; an instruction a model

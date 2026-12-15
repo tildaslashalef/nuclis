@@ -355,6 +355,10 @@
   "cohere-transcribe": [
    "inference/cohere-transcribe-check.zig",
    "inference/src/audio/cohere*.zig",
+   "inference/src/backends/metal/kernels/cohere.metal",
+   "inference/src/backends/metal/ops/cohere.zig",
+   "inference/src/backends/metal/kernels/asr.metal",
+   "inference/src/backends/metal/ops/asr.zig",
    "tests/fixtures/cohere-transcribe/**",
    "inference/src/tokenizer/pieces.zig",
    "scripts/gate/wer.py",
@@ -2687,6 +2691,71 @@
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
+   "name": "cohere-transcribe-trace-metal",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_bf16",
+   "command": [
+    "{zig-metal}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--metal"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the encoder and the greedy decoder on Metal against the trace pinned from transformers 5.27.1, three clips (en, de, ja): the encoder's pinned stages within the CPU gate's 2e-5 (first run 2026-12-15: 4.4e-6 max, 3.7e-6 RMS), every row of every stage within 2e-4 of the CPU reference's (2.6e-5), every step's token the trace's under the clip's language and under <|unklang|>, from the pinned features and from the samples, and the logits at the trace's five largest within 5e-6 of the largest (5.5e-7); then the clips repeated to a full 35 s chunk (438 rows): every row of every stage (2.6e-5) and every step's logits (6.9e-7) within 2e-4 of the CPU's, its 55 tokens the CPU's, and the first clip on the same plan bit for bit as before it",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-trace-q8_0-metal",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_q8_0",
+   "command": [
+    "{zig-metal}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--metal"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the same on the catalogue's Q8_0 file, whose products take a tile of their own: the pinned stages within the requantized 5e-2 (first run 2026-12-15: 1.6e-2), every token and text the trace's with the logits within 2e-2 (4.1e-3), every row of every stage within 2e-4 of the CPU's on the same file (4.2e-5), and the full chunk's stages (3.1e-5), logits (5.2e-7) and 55 tokens the CPU's, the first clip bit for bit as before it",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-wer-metal",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_q8_0",
+   "data": [
+    "speech-corpus"
+   ],
+   "command": [
+    "python3",
+    "scripts/gate/wer.py",
+    "--nuclis",
+    "{nuclis}",
+    "--model",
+    "{model}",
+    "--codes",
+    "--backend",
+    "metal",
+    "--clips",
+    "librispeech-61-70968-0000,librispeech-121-121726-0000,librispeech-237-126133-0001,librispeech-260-123286-0000,librispeech-672-122797-0000,librispeech-908-157963-0005,librispeech-1089-134686-0000,librispeech-1188-133604-0000,librispeech-1221-135766-0002,librispeech-1284-1180-0000,librispeech-1320-122612-0001,librispeech-1580-141083-0000,librispeech-1995-1826-0000,librispeech-2094-142345-0001,librispeech-2300-131720-0000,librispeech-2830-3979-0000,librispeech-2961-960-0001,librispeech-3570-5694-0001,librispeech-3575-170457-0000,librispeech-3729-6852-0000,librispeech-4077-13751-0000,librispeech-4446-2271-0001,librispeech-4507-16021-0001,librispeech-4970-29093-0001,librispeech-4992-23283-0000,librispeech-5105-28233-0000,librispeech-5142-33396-0001,librispeech-5639-40744-0002,librispeech-5683-32865-0004,librispeech-6829-68769-0000,librispeech-6930-75918-0002,librispeech-7021-79730-0001,librispeech-7127-75946-0003,librispeech-7176-88083-0000,librispeech-7729-102255-0002,librispeech-8224-274381-0007,librispeech-8230-279154-0000,librispeech-8455-210777-0000,librispeech-8463-287645-0000,librispeech-8555-284447-0000,fleurs-de_de-1660,fleurs-de_de-1661,fleurs-de_de-1662,fleurs-de_de-1663,fleurs-de_de-1664,fleurs-fr_fr-1660,fleurs-fr_fr-1661,fleurs-fr_fr-1662,fleurs-fr_fr-1663,fleurs-fr_fr-1664,fleurs-es_419-1660,fleurs-es_419-1661,fleurs-es_419-1662,fleurs-es_419-1664,fleurs-es_419-1666,fleurs-ar_eg-1661,fleurs-ar_eg-1662,fleurs-ar_eg-1664,fleurs-ar_eg-1666,fleurs-ar_eg-1667,fleurs-ar_eg-1669,fleurs-ar_eg-1672,fleurs-ar_eg-1674,fleurs-ar_eg-1675,fleurs-ar_eg-1676",
+    "--max-wer",
+    "0.045"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "nuclis transcribe --backend metal on the catalogue's Q8_0 file (verbatim, each clip under its language code) over the speech corpus (make speech-corpus) without its Russian clips, a language the model does not speak: 40 LibriSpeech test-clean and 25 FLEURS clips in German, French, Spanish (5 each) and Egyptian Arabic (10); the word error rate over all must stay at most 4.5 % (first run 2026-12-15: 46 errors in 1278 words, 3.60 %, every clip's tokens the CPU's; the bound allows eleven more)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
    "name": "cohere-transcribe-egyptian-roundtrip-metal",
    "family": "cohere-transcribe",
    "tier": "verify",
@@ -2713,7 +2782,7 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "Egyptian Arabic dialect: the 8 pinned sentences (6 Egyptian, 2 Arabic-English code-switching) spoken by nuclis speak --model voicetut-tts --backend metal --seed 0, recognized by nuclis transcribe with the catalogue's Cohere Transcribe Q8_0 (the CPU, language ar): the word error rate must stay at most 15 % (first run 2026-12-15: 4 errors in 49 words, 8.16 %, CER 9.69 %, three of them English words written in Arabic script; Nemotron ASR on the same audio 34.69 %, CER 14.98 %; the bound allows three more)",
+   "note": "Egyptian Arabic dialect: the 8 pinned sentences (6 Egyptian, 2 Arabic-English code-switching) spoken by nuclis speak --model voicetut-tts --backend metal --seed 0, recognized by nuclis transcribe with the catalogue's Cohere Transcribe Q8_0 (on Metal, language ar; first run on the CPU): the word error rate must stay at most 15 % (first run 2026-12-15: 4 errors in 49 words, 8.16 %, CER 9.69 %, three of them English words written in Arabic script; Nemotron ASR on the same audio 34.69 %, CER 14.98 %; the bound allows three more)",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {

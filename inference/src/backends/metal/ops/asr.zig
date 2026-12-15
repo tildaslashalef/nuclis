@@ -8,23 +8,25 @@ const Buffer = root.Buffer;
 const perElement = Backend.perElement;
 const Matrix = @import("../../cpu/root.zig").Matrix;
 
-pub const AsrConvParams = extern struct { rows: u32, next: u32, first: u32, count: u32, width_in: u32, width_out: u32, channels: u32, in_channels: u32, relu: u32 };
+pub const AsrConvParams = extern struct { rows: u32, next: u32, first: u32, count: u32, width_in: u32, width_out: u32, channels: u32, in_channels: u32, activation: u32, pad: u32 };
 /// What `asrConv2d` computes: outputs `next … next + rows − 1` from input
-/// rows `first … count − 1` (`width_in · in_channels` floats each).
-pub const AsrConv = struct { rows: usize, next: usize, first: usize, count: usize, width_in: usize, width_out: usize, channels: usize, in_channels: usize, relu: bool };
-/// A subsampling convolution (`nemotron_encoder.conv2d`): 3×3, stride 2,
-/// causal on both axes, bias added, ReLU when `s.relu`; `weight` is
-/// `[channels][3][3]`, `output` `rows × width_out × channels`.
+/// rows `first … count − 1` (`width_in · in_channels` floats each), `pad`
+/// (1 or 2) zeros before both axes.
+pub const AsrConv = struct { rows: usize, next: usize, first: usize, count: usize, width_in: usize, width_out: usize, channels: usize, in_channels: usize, relu: bool, silu: bool = false, pad: usize = 2 };
+/// A subsampling convolution: 3×3, stride 2, causal on both axes at pad 2
+/// (`nemotron_encoder.conv2d`) and centred at pad 1
+/// (`cohere_encoder.subsample`), bias added, then ReLU when `s.relu`
+/// or SiLU when `s.silu`; `weight` is `[channels][3][3]`, `output` `rows × width_out × channels`.
 pub fn asrConv2d(self: *Backend, input: Buffer, weight: Buffer, bias: Buffer, output: Buffer, s: AsrConv) !void {
-    if (s.rows == 0 or s.channels == 0 or s.width_in == 0 or s.width_out == 0 or (s.in_channels != 1 and s.in_channels != s.channels)) return error.InvalidShape;
-    // The last output reads input rows up to 2·(next + rows − 1), those below `count`.
-    const last = @min(2 * (s.next + s.rows - 1) + 1, s.count);
+    if (s.rows == 0 or s.channels == 0 or s.width_in == 0 or s.width_out == 0 or (s.in_channels != 1 and s.in_channels != s.channels) or (s.pad != 1 and s.pad != 2) or (s.relu and s.silu)) return error.InvalidShape;
+    // The last output reads input rows up to 2·(next + rows − 1) + 2 − pad, those below `count`.
+    const last = @min(2 * (s.next + s.rows - 1) + 3 - s.pad, s.count);
     if (last > s.first and input.len < (last - s.first) * s.width_in * s.in_channels * 4) return error.InvalidShape;
-    // The first output reads row 2·next − 2 on, which the buffer must still hold.
-    const low = (2 * s.next) -| 2;
+    // The first output reads row 2·next − pad on, which the buffer must still hold.
+    const low = (2 * s.next) -| s.pad;
     if (low < s.count and low < s.first) return error.InvalidShape;
     if (weight.len < s.channels * 9 * 4 or bias.len < s.channels * 4 or output.len < s.rows * s.width_out * s.channels * 4) return error.InvalidShape;
-    const p: AsrConvParams = .{ .rows = @intCast(s.rows), .next = @intCast(s.next), .first = @intCast(s.first), .count = @intCast(s.count), .width_in = @intCast(s.width_in), .width_out = @intCast(s.width_out), .channels = @intCast(s.channels), .in_channels = @intCast(s.in_channels), .relu = @intFromBool(s.relu) };
+    const p: AsrConvParams = .{ .rows = @intCast(s.rows), .next = @intCast(s.next), .first = @intCast(s.first), .count = @intCast(s.count), .width_in = @intCast(s.width_in), .width_out = @intCast(s.width_out), .channels = @intCast(s.channels), .in_channels = @intCast(s.in_channels), .activation = if (s.relu) 1 else if (s.silu) 2 else 0, .pad = @intCast(s.pad) };
     try self.dispatch(.asr_conv2d, &.{ input, weight, bias, output }, p, perElement(s.rows * s.width_out * s.channels), 256, .{});
 }
 pub const AsrRowsParams = extern struct { width: u32, rows: u32 };
