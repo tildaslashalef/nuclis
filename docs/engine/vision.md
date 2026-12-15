@@ -106,7 +106,8 @@ The file is `unsloth/Qwen3.8-27B-GGUF/mmproj-BF16.gguf` (931 MB; 224 F32 +
 110 BF16 tensors), `clip.projector_type = qwen3vl_merger`.
 
 **Shapes.** 27 pre-LayerNorm blocks, hidden 1152, FFN 4304, 16 heads of 72,
-patch 16, spatial merge 2, projection width 5120, image size 768, LayerNorm
+patch 16, spatial merge 2, projection width 5120 (`output_widths`; Qwen4's
+is 2048, [qwen4.md § Vision](../models/qwen4.md#vision)), image size 768, LayerNorm
 eps 1e-6, mean/std 0.5. Output tokens `= (w/16/2) × (h/16/2)`, after the
 smart size and the Pillow bicubic letterbox.
 

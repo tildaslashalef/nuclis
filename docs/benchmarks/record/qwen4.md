@@ -167,3 +167,22 @@ past the 512-block budget; the pinned 35B-A3B set.
   the selections and routes were not compared. The two chunked paths
   are held to each other at 5e-3 / 2e-4, and to the steps at the family's
   chunk bounds with the greedy token held.
+
+## Image input on the CPU reference (2026-12-15)
+
+M4 Pro, 48 GB; the CPU reference (`ReleaseFast`) of the commit that adds
+this section; the pinned 35B-A3B set and its `mmproj-BF16.gguf`.
+
+- **The projector file** against Qwen3.8's, from their directories: the
+  same 334 tensors, and one configuration value apart,
+  `clip.vision.projection_dim` 2,048 for 5,120.
+- **The fixture.** `--vision-pin` on the synthetic 96 × 64 image: 12 rows
+  (4 × 3) in 7.0 s and eight greedy tokens, `fixtures/qwen4v-synthetic/`.
+  `--vision-check` then repeats both exactly, and seven steps after the
+  image equal one prefill of the same tokens bit for bit.
+- **A real image.** `site/og.png` (1,200 × 630) at `--image-max-tokens 160`,
+  "What is in this image? Two sentences.", greedy, thinking off: "This
+  image is an advertisement for "nuclis," a local inference engine designed
+  for Apple Silicon, written in Zig and Metal. The tagline reads "Right
+  first. Then fast." with the website engine.nuclis.dev displayed at the
+  bottom right." Every word it quotes is on the card.

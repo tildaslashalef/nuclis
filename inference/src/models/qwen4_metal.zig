@@ -78,7 +78,11 @@ pub const Plan = struct {
     constants: []LayerConstants,
     output_hc: Hyper,
     engram: struct { norm_key: Buffer, norm_query: Buffer, norm_conv: Buffer, conv: Buffer },
+    /// (cos, sin) pairs by cache row, `[row][pair]`: a row's own position,
+    /// or its three-axis one in a session with image spans (`syncRope`).
     rope_table: Buffer,
+    /// Rows of `rope_table` from here on were never written for a span.
+    rope_text_from: usize,
     readout: chat_plan.Readout(model.vocabulary, 1),
     chunk: usize,
     padded: usize,
@@ -198,6 +202,7 @@ pub const Plan = struct {
         for (0..residual) |ch| try view.row(e.conv, ch, taps[ch * cpu.engram.conv_taps ..][0..cpu.engram.conv_taps]);
         self.rope_table = try created.create(rows * (model.rope_dimensions / 2) * 8);
         try metal.Backend.ropeTable(self.rope_table, rows, model.rope_dimensions, model.rope_base, null);
+        self.rope_text_from = 0;
         self.readout = try .init(&created, false);
         self.chunk = @min(chunk, rows);
         self.padded = metal.Backend.matmulPadded(self.chunk);
@@ -350,16 +355,38 @@ pub const Plan = struct {
         if (penalties) |p| try self.readout.syncPenalties(p);
         try self.state.begin();
         errdefer self.state.fail();
-        try self.run(&.{token}, logits, greedy, topk, penalties, observer);
+        try self.run(&.{token}, .{}, logits, greedy, topk, penalties, observer);
         try self.state.commit();
     }
+
+    /// The projector's rows for the image spans of a prompt, `first` the
+    /// prompt row a chunk starts at.
+    const Images = struct {
+        spans: []const model.VisionSpan = &.{},
+        features: []const f32 = &.{},
+        first: usize = 0,
+
+        fn row(self: Images, t: usize) ?[]const f32 {
+            return model.featureRow(self.spans, self.features, self.first + t);
+        }
+    };
 
     /// Consumes a prompt in chunks of at most `chunk` rows, one command
     /// buffer each, admitted whole before the first write. `logits`,
     /// `greedy`, and `topk` read the last row's head when given. Progress
     /// is reported after every chunk.
     pub fn prefill(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, hidden_rows: ?[]f32, observer: ?Observer) !void {
-        if (tokens.len == 0 or hidden_rows != null) return error.InvalidShape;
+        if (hidden_rows != null) return error.InvalidShape;
+        return self.prefillVision(tokens, &.{}, &.{}, logits, greedy, topk, penalties, observer);
+    }
+
+    /// `prefill` of a prompt with image spans: each span is registered in
+    /// the session so its rows carry three-axis rotary positions, and its
+    /// rows take the projector's feature rows (`features`, `Σ span.count ×
+    /// hidden`) in place of token embeddings. A chunk may hold text and
+    /// image rows together: only the embedding differs.
+    pub fn prefillVision(self: *Plan, tokens: []const u32, spans: []const model.VisionSpan, features: []const f32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
+        if (tokens.len == 0 or features.len != try model.spanFloats(tokens.len, spans)) return error.InvalidShape;
         if (observer) |o| if (o.layer != null) return error.InvalidShape;
         for (tokens) |t| if (t >= model.vocabulary) return error.InvalidTokenId;
         if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
@@ -367,13 +394,14 @@ pub const Plan = struct {
         if (self.state.status != .ready) return error.SessionNotReady;
         if (tokens.len > self.state.capacity - self.state.position) return error.ContextFull;
         if (penalties) |p| try self.readout.syncPenalties(p);
+        try model.addSpans(&self.state, spans);
         var offset: usize = 0;
         while (offset < tokens.len) {
             const count = @min(self.chunk, tokens.len - offset);
             const last = offset + count == tokens.len;
             try self.state.beginChunk(count);
             errdefer self.state.fail();
-            try self.run(tokens[offset..][0..count], if (last) logits else null, if (last) greedy else null, if (last) topk else null, if (last) penalties else null, observer);
+            try self.run(tokens[offset..][0..count], .{ .spans = spans, .features = features, .first = offset }, if (last) logits else null, if (last) greedy else null, if (last) topk else null, if (last) penalties else null, observer);
             try self.state.commitChunk(count);
             offset += count;
             if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .prefill, .position = offset, .target = tokens.len });
@@ -383,14 +411,15 @@ pub const Plan = struct {
     /// Records the admitted rows `tokens` (at the session's position) into
     /// one command buffer, the head on the last row when a readback is
     /// asked for, and runs it.
-    fn run(self: *Plan, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
-        if (self.state.span_count != 0) return error.InvalidShape;
+    fn run(self: *Plan, tokens: []const u32, images: Images, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
         const count = tokens.len;
         try self.engramRows(tokens);
+        self.syncRope(self.state.position, count);
+        for (0..count) |t| if (images.row(t)) |row| @memcpy(self.x.floats()[t * hidden ..][0..hidden], row);
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
-        try self.recordLayers(tokens, observer);
+        try self.recordLayers(tokens, images, observer);
         if (logits != null or greedy != null or topk != null) {
             try self.hyperRead(self.output_hc, rowOf(self.streams_rows, count - 1, residual), 1, null, self.head);
             try self.mm(self.binding.output, self.head, hidden, self.readout.logits, model.vocabulary, 1);
@@ -417,14 +446,41 @@ pub const Plan = struct {
         runtime.storeHistory(slot.matrix, history);
     }
 
+    /// Writes the rotary rows a forward over `count` rows at `position`
+    /// reads, from the first row of the block `position` is in (a block's
+    /// key turns at its first row), when the session has image spans or an
+    /// earlier one left its positions there. Where the axes agree the values
+    /// are `ropeTable`'s; inside a span pair i turns with axis i mod 3, as
+    /// `cpu.rope.applyMultiAxis`. No command buffer may be in flight.
+    fn syncRope(self: *Plan, position: usize, count: usize) void {
+        const first = position / ratio * ratio;
+        const spans = self.state.span_count != 0;
+        if (!spans and first >= self.rope_text_from) return;
+        const pairs = model.rope_dimensions / 2;
+        const out = self.rope_table.floats();
+        for (first..position + count) |row| {
+            const triple = self.state.ropeTriple(row);
+            for (0..pairs) |i| {
+                const axis = i % 3;
+                const text = triple[0] == triple[1] and triple[1] == triple[2];
+                const at: f64 = if (text or i < 3 * model.rope_sections[axis]) @floatFromInt(triple[axis]) else 0;
+                const theta = at * std.math.pow(f64, model.rope_base, -@as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(pairs)));
+                out[(row * pairs + i) * 2] = @floatCast(@cos(theta));
+                out[(row * pairs + i) * 2 + 1] = @floatCast(@sin(theta));
+            }
+        }
+        if (spans) self.rope_text_from = @max(self.rope_text_from, position + count);
+    }
+
     /// Records the embedding and every layer over the admitted rows, leaving
-    /// the four-stream residual rows in `streams_rows`.
-    fn recordLayers(self: *Plan, tokens: []const u32, observer: ?Observer) !void {
+    /// the four-stream residual rows in `streams_rows`. Image rows are
+    /// already in `x`.
+    fn recordLayers(self: *Plan, tokens: []const u32, images: Images, observer: ?Observer) !void {
         const b = self.backend;
         const count = tokens.len;
         const position = self.state.position;
         const embedding = try self.weight(self.binding.token_embedding);
-        for (tokens, 0..) |token, t| try b.embed(embedding.buffer, embedding.matrix, token, rowOf(self.x, t, hidden));
+        for (tokens, 0..) |token, t| if (images.row(t) == null) try b.embed(embedding.buffer, embedding.matrix, token, rowOf(self.x, t, hidden));
         try b.hyperExpand(self.streams_rows, self.x, streams, hidden, count, residual, hidden);
         for (self.binding.layersOf(), self.constants, 0..) |layer, c, il| {
             if (il == model.engram_layer) try self.engramBlock(count);

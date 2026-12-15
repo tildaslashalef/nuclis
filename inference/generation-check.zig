@@ -314,7 +314,12 @@ pub fn main(init: std.process.Init) !void {
         else if (speculative_check)
             try speculativeLoop(alloc, init.io, model_path, use_metal, draft_model orelse return error.ExpectedDraftModel, prompt_profile)
         else if (draft_trace != null) return error.DraftStatsUnsupported else try run(inkling2_spec, alloc, init.io, &mapped, use_metal),
-        .qwen4exp => if (vision_check != null or audio_check != null or draft_trace != null or flash_trace != null or draft_stats or speculative_check)
+        .qwen4exp => if (vision_check) |projector|
+            if (vision_image) |image|
+                try visionCompare(alloc, init.io, projector, image, vision_oracle, use_metal, null)
+            else
+                try visionCheck(alloc, init.io, model_path, projector, use_metal)
+        else if (audio_check != null or draft_trace != null or flash_trace != null or draft_stats or speculative_check)
             return error.UnsupportedFamily
         else if (long_history) |tokens_path|
             if (use_metal) return longHistory(qwen4_spec, alloc, init.io, &mapped, tokens_path) else return error.LongHistoryNeedsMetal
@@ -2450,7 +2455,13 @@ fn visionFixture(projector: *const inference.vision.Projector) error{Unsupported
     return switch (projector.family) {
         // The reference's own CPU and Metal projectors differ by 0.36 max
         // abs / 4.6e-3 relative RMS on this fixture (vision.md).
-        .qwen3vl => .{ .features = @embedFile("src/vision/fixtures/qwen3vl-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen3vl-synthetic/greedy.txt"), .max_abs = 0.5, .rel_rms = 1e-2 },
+        // nuclis's own CPU rows and greedy tokens (`--vision-pin`) at Qwen4's
+        // width; decode after the image against one prefill is the family's
+        // chunk-against-step spread (`qwen4_spec.bounds`).
+        .qwen3vl => |b| if (b.output_width == 2048)
+            .{ .features = @embedFile("src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-3, .rel_rms = 1e-4 }
+        else
+            .{ .features = @embedFile("src/vision/fixtures/qwen3vl-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen3vl-synthetic/greedy.txt"), .max_abs = 0.5, .rel_rms = 1e-2 },
         // `--image-min-tokens 4`: 3×2 tokens. The reference's own spread is
         // 0.058 / 1.2e-3 (12B) and 0.092 / 1.3e-2 (26B-A4B).
         .gemma4 => |b| switch (b.kind) {

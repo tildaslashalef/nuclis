@@ -375,6 +375,75 @@ test "Qwen4's two-shard set runs on the CPU, past the sparse selection budget" {
     }
 }
 
+/// A prompt with one image span for Qwen4's tiny model: text, 12 rows of
+/// made-up features on a 4 × 3 grid that start inside a block, then text.
+/// The span crosses the selection budget (4 blocks of 4 rows), and block
+/// keys turn at first rows before, inside, and after it.
+const ImagePrompt = struct {
+    const family = inference.models.qwen4;
+    const spans = [_]inference.vision.Span{.{ .start = 6, .count = 12, .width_tokens = 4, .height_tokens = 3 }};
+    tokens: [32]u32,
+    features: []f32,
+
+    fn init(gpa: Allocator) !ImagePrompt {
+        var self: ImagePrompt = .{ .tokens = undefined, .features = try gpa.alloc(f32, spans[0].count * family.hidden) };
+        for (&self.tokens, 0..) |*t, i| t.* = if (i >= spans[0].start and i < spans[0].start + spans[0].count) family.image_token else @intCast((i * 97 + 3) % family.vocabulary);
+        var prng = std.Random.DefaultPrng.init(0x1a6e);
+        for (self.features) |*x| x.* = prng.random().floatNorm(f32) * 0.05;
+        return self;
+    }
+    fn deinit(self: ImagePrompt, gpa: Allocator) void {
+        gpa.free(self.features);
+    }
+};
+
+test "Qwen4's image rows on the CPU: positions, the engram's ids, and refusals" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const family = inference.models.qwen4;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(prefix);
+    const bytes = try tiny.generate(gpa, tiny.find("qwen4").?, tiny.find("qwen4").?.encodings[0], default_seed);
+    defer gpa.free(bytes);
+    const path = try writeFile(gpa, io, tmp.dir, prefix, "qwen4.gguf", bytes);
+    defer gpa.free(path);
+    var engine = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
+    defer engine.deinit();
+    const image: ImagePrompt = try .init(gpa);
+    defer image.deinit(gpa);
+    const model = &engine.model;
+    const logits = try gpa.alloc(f32, family.vocabulary);
+    defer gpa.free(logits);
+    const text = try gpa.alloc(f32, family.vocabulary);
+    defer gpa.free(text);
+    // Enough rows to leave the span, not the whole prompt: this build is
+    // unoptimized.
+    const rows = image.tokens[0..20];
+
+    // Refused before any row runs, with no span left behind.
+    try std.testing.expectError(error.InvalidShape, model.prefillVision(rows, &ImagePrompt.spans, image.features[1..], logits, null, null, null, null));
+    try std.testing.expectError(error.InvalidShape, model.prefillVision(rows[0..10], &ImagePrompt.spans, image.features, logits, null, null, null, null));
+    try std.testing.expectEqual(@as(usize, 0), model.session().span_count);
+
+    try model.prefillVision(rows, &ImagePrompt.spans, image.features, logits, null, null, null, null);
+    try expectFinite(logits);
+    const state = model.session();
+    try std.testing.expectEqual(rows.len, state.position);
+    // The span's 12 rows advance the text position by its longer side, 4.
+    try std.testing.expectEqual([3]usize{ 6, 7, 8 }, state.ropeTriple(6 + 4 + 2));
+    try std.testing.expectEqual([3]usize{ 10, 10, 10 }, state.ropeTriple(18));
+    // The engram hashes the placeholder ids; the last row's are text.
+    const prior: [2]u32 = @bitCast(state.layers[inference.models.qwen4_runtime.engram_slot].recurrent.matrix[0..2].*);
+    try std.testing.expectEqual([2]u32{ rows[19] + 1, rows[18] + 1 }, prior);
+
+    // The same ids as text, from the same session reset, are another prompt.
+    model.reset();
+    try model.prefillVision(rows, &.{}, &.{}, text, null, null, null, null);
+    try std.testing.expect(!same(logits, text));
+}
+
 /// A generated file's vocabulary and encoder, the path `Engine.open` takes.
 const Tokenizer = struct {
     vocabulary: inference.vocabulary.Vocabulary,
@@ -665,6 +734,52 @@ fn metalRun(gpa: Allocator, io: std.Io, path: []const u8, reference: Reference, 
     return run;
 }
 
+/// Qwen4's image rows on Metal against the CPU reference: the prompt of
+/// `ImagePrompt` stepped out on the CPU, then on Metal as one chunk, in
+/// chunks that split the span, and with its last rows stepped; then a text
+/// prompt in the same session after a reset, whose rotary rows the span
+/// had overwritten.
+fn imageRun(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
+    const family = inference.models.qwen4;
+    const image: ImagePrompt = try .init(gpa);
+    defer image.deinit(gpa);
+    const vocabulary = family.vocabulary;
+    const rows = try gpa.alloc(f32, 3 * vocabulary);
+    defer gpa.free(rows);
+    const want_image, const want_text, const got = .{ rows[0..vocabulary], rows[vocabulary..][0..vocabulary], rows[2 * vocabulary ..] };
+    {
+        var cpu = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
+        defer cpu.deinit();
+        try cpu.model.prefillVision(&image.tokens, &ImagePrompt.spans, image.features, want_image, null, null, null, null);
+        cpu.model.reset();
+        for (image.tokens, 0..) |token, i| try cpu.model.step(token, if (i + 1 == image.tokens.len) want_text else null, null, null, null, null);
+    }
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+    var diagnostic: [8192]u8 = @splat(0);
+    var backend = try inference.metal.Backend.init(gpa, &diagnostic);
+    defer backend.deinit();
+    backend.generic_only = true;
+    var worst: Deviation = .{};
+    for ([_]usize{ capacity, 10 }) |chunk| {
+        var plan = try inference.models.qwen4_metal.Plan.init(gpa, &backend, mapped.view(), binding, capacity, chunk, .f32, false, false);
+        defer plan.deinit();
+        try plan.prefillVision(&image.tokens, &ImagePrompt.spans, image.features, got, null, null, null, null);
+        worst = worst.merge(.of(got, want_image));
+        plan.reset();
+        const stepped = 5;
+        const cut = image.tokens.len - stepped;
+        try plan.prefillVision(image.tokens[0..cut], &ImagePrompt.spans, image.features, null, null, null, null, null);
+        for (image.tokens[cut..]) |token| try plan.step(token, got, null, null, null, null);
+        worst = worst.merge(.of(got, want_image));
+        plan.reset();
+        try plan.prefill(&image.tokens, got, null, null, null, null, null);
+        worst = worst.merge(.of(got, want_text));
+    }
+    return worst;
+}
+
 /// A run of 64 bytes in the middle of `blk.0.ffn_up.weight` changed (of
 /// `blk.0.attn_q.weight` in a family without one), a block or so of one
 /// early matrix: what a decoder wrong in a corner would do. The stepped
@@ -726,6 +841,13 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 const fine = worst.within(bound);
                 passed = passed and fine;
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, @tagName(kv), worst.max_abs, worst.rel_rms, "", if (fine) "ok" else "OUT OF BOUNDS" });
+            }
+            if (std.mem.eql(u8, variant.name, "qwen4")) {
+                const image = try imageRun(gpa, io, path);
+                // Generic tiles, so the steps' bound holds the chunks too.
+                const fine = image.within(bounds.step);
+                passed = passed and fine;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "image", image.max_abs, image.rel_rms, "", if (fine) "ok" else "OUT OF BOUNDS" });
             }
             try corruptBlock(gpa, bytes);
             const mutated = try writeFile(gpa, io, dir, prefix, "mutated.gguf", bytes);

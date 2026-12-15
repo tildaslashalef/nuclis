@@ -93,6 +93,17 @@ Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-se
 
 **Numbers** ([first look](../benchmarks/record/qwen4.md#metal-plan-first-look-2026-12-14), F16 cache): prefill 547 tok/s at 512 tokens and 583 at 1,920; decode 48.1 and 47.5 tok/s; 26.15 GB resident, the engram's 11.52 GB shard not among it.
 
+## Vision
+
+The projector (`mmproj-BF16.gguf`, 334 tensors) is Qwen3.8's network at width 2,048 ([vision.md § The Qwen3-VL projector](../engine/vision.md#the-qwen3-vl-projector)); no other configuration value differs. On the text side (`prefillVision` in both executors) an image row differs from a text row in two things:
+
+- **Its embedding** is the projector's feature row, copied to the four streams as a token's is. The engram still hashes the row's placeholder id, `ple.image_token_id` (248056), as text.
+- **Its rotary position** is the three-axis one of the span, sections `[11, 11, 10]`. Queries, keys, index queries, and block keys all turn with it; a block's key turns at its first row's position, whether that row is text or image.
+
+Attention stays causal by slot, through the same selection as text. On Metal a chunk may therefore hold text and image rows together: the host writes the feature rows into the embedding buffer, and `syncRope` writes the rotary table's rows for the forward's positions, so every kernel reads them by cache row as before. A session without spans never rewrites the table.
+
+`qwen4-vision-cpu` and `qwen4-vision-metal` hold a synthetic image's rows, the greedy tokens after it, and decode after it against one prefill, against nuclis's own CPU rows and tokens (`fixtures/qwen4v-synthetic/`, written by `--vision-pin`). The tiny model runs a span across the selection budget on both backends (`make test-tiny`).
+
 ## Files and encodings
 
 912 tensors across two shards (36,228,357,632 B tensor payload; 36,239,364,384 B on disk):
@@ -141,6 +152,8 @@ Hybrid session (`truncate` and `rewindTo` refuse; [spec § 5.4](../spec.md#54-se
 | `qwen4-trace-f16` | `verify` | qwen4 | [qwen4.md § metal](qwen4.md#metal) |
 | `qwen4-long-history-metal` | `verify` | qwen4 | [qwen4.md § metal](qwen4.md#metal) |
 | `qwen4-generation-metal` | `verify` | qwen4 | [qwen4.md § metal](qwen4.md#metal) |
+| `qwen4-vision-metal` | `verify` | qwen4 | [qwen4.md § vision](qwen4.md#vision) |
+| `qwen4-vision-cpu` | `verify-cpu` | qwen4 | [qwen4.md § vision](qwen4.md#vision) |
 <!-- /gen -->
 
 ## Sources

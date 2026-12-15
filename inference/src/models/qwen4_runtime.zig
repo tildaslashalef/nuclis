@@ -253,14 +253,33 @@ pub const Runtime = struct {
         return .{ .norm = norm_weight, .down = try self.matrix(hc.down), .up = try self.matrix(hc.up), .streams = model.streams, .rank = model.hc_rank };
     }
 
+    /// Prefills a prompt with image spans, token by token: each span is
+    /// registered in the session so its rows carry three-axis rotary
+    /// positions, and its rows take the projector's feature rows
+    /// (`features`, `Σ span.count × hidden`) in place of token embeddings.
+    /// The engram hashes the placeholder ids as it does text. `logits`,
+    /// when given, receives the last row's.
+    pub fn prefillVision(self: *Runtime, tokens: []const u32, spans: []const model.VisionSpan, features: []const f32, logits: ?[]f32, observer: ?Observer) !void {
+        if (tokens.len == 0 or features.len != try model.spanFloats(tokens.len, spans)) return error.InvalidShape;
+        if (tokens.len > self.state.capacity - self.state.position) return error.ContextFull;
+        try model.addSpans(&self.state, spans);
+        for (tokens, 0..) |token, i|
+            try self.stepRow(token, model.featureRow(spans, features, i), if (i + 1 == tokens.len) logits else null, observer);
+    }
+
     /// One token. `logits`, when given, must hold the vocabulary. A
     /// successful step commits one row.
     pub fn step(self: *Runtime, token: u32, logits: ?[]f32, observer: ?Observer) !void {
+        return self.stepRow(token, null, logits, observer);
+    }
+
+    /// `step`, with the row's embedding replaced by `features` when given.
+    fn stepRow(self: *Runtime, token: u32, features: ?[]const f32, logits: ?[]f32, observer: ?Observer) !void {
         if (token >= model.vocabulary) return error.InvalidTokenId;
         if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
         try self.state.begin();
         errdefer self.state.fail();
-        try self.view.row(self.binding.token_embedding, token, self.input);
+        if (features) |row| @memcpy(self.input, row) else try self.view.row(self.binding.token_embedding, token, self.input);
         for (0..model.streams) |c| @memcpy(self.streams[c * model.hidden ..][0..model.hidden], self.input);
         const position = self.state.position;
         for (self.binding.layersOf(), self.constants, 0..) |layer, constants, il| {

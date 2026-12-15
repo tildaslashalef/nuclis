@@ -11,7 +11,9 @@ const alloc_check = @import("../alloc_check.zig");
 const gguf = @import("../formats/gguf.zig");
 const models = @import("root.zig");
 const cpu = @import("../backends/cpu/root.zig");
+const session = @import("../runtime/session.zig");
 const Tensor = gguf.Tensor;
+pub const VisionSpan = @import("../vision/root.zig").Span;
 const tiny_models = @import("build_options").tiny_models;
 
 pub const architecture = "qwen4exp";
@@ -452,6 +454,54 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
 /// a merged Document with no weights.
 pub fn inventoryDocument(gpa: std.mem.Allocator) !gguf.Document {
     return @import("inventory.zig").document(gpa, @embedFile("fixtures/qwen4.json"));
+}
+
+/// The feature floats a prompt of `tokens` rows with `spans` takes: the
+/// model width for every image row.
+pub fn spanFloats(tokens: usize, spans: []const VisionSpan) error{InvalidShape}!usize {
+    try models.checkSpans(tokens, spans);
+    var rows: usize = 0;
+    for (spans) |sp| {
+        if (sp.width_tokens == 0 or sp.width_tokens * sp.height_tokens != sp.count) return error.InvalidShape;
+        rows += sp.count;
+    }
+    return rows * hidden;
+}
+
+/// The feature row of prompt row `row`, or null for a text row. `features`
+/// holds the spans' rows in order (`spanFloats` of them).
+pub fn featureRow(spans: []const VisionSpan, features: []const f32, row: usize) ?[]const f32 {
+    var first: usize = 0;
+    for (spans) |sp| {
+        if (row < sp.start) return null;
+        if (row < sp.start + sp.count) return features[(first + row - sp.start) * hidden ..][0..hidden];
+        first += sp.count;
+    }
+    return null;
+}
+
+/// Registers a prompt's image spans at the session's position, before any
+/// of its rows; on an error the session holds the spans it held.
+pub fn addSpans(state: *session.Session, spans: []const VisionSpan) !void {
+    if (state.status != .ready) return error.SessionNotReady;
+    const held = state.span_count;
+    errdefer state.span_count = held;
+    for (spans) |sp| try state.addSpan(.{ .row = state.position + sp.start, .count = sp.count, .advance = @max(sp.width_tokens, sp.height_tokens), .columns = sp.width_tokens });
+}
+
+test "image rows take the projector's rows in order, and a bad span is refused" {
+    const spans = [_]VisionSpan{ .{ .start = 1, .count = 4, .width_tokens = 2, .height_tokens = 2 }, .{ .start = 6, .count = 2, .width_tokens = 2, .height_tokens = 1 } };
+    try std.testing.expectEqual(6 * hidden, try spanFloats(9, &spans));
+    const features = try std.testing.allocator.alloc(f32, 6 * hidden);
+    defer std.testing.allocator.free(features);
+    for (features, 0..) |*x, i| x.* = @floatFromInt(i / hidden);
+    const expected = [_]?f32{ null, 0, 1, 2, 3, null, 4, 5, null };
+    for (expected, 0..) |want, row| {
+        const got = featureRow(&spans, features, row);
+        if (want) |w| try std.testing.expectEqual(w, got.?[0]) else try std.testing.expect(got == null);
+    }
+    try std.testing.expectError(error.InvalidShape, spanFloats(7, &spans));
+    try std.testing.expectError(error.InvalidShape, spanFloats(9, &.{.{ .start = 1, .count = 4, .width_tokens = 3, .height_tokens = 2 }}));
 }
 
 test "the pinned set binds: 912 tensors over two shards, 40 layers and the MTP block" {

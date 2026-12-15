@@ -376,7 +376,9 @@
    "inference/src/profiles/qwen4.zig",
    "inference/src/profiles/fixtures/qwen4-*.json",
    "inference/src/models/fixtures/qwen4*.json",
+   "inference/src/vision/fixtures/qwen4*/**",
    "inference/src/vision/fixtures/qwen4-mmproj.json",
+   "inference/src/vision/qwen3vl*.zig",
    "tests/fixtures/qwen4-*/**",
    "inference/src/models/qwen4*.zig",
    "inference/src/backends/cpu/hyper.zig",
@@ -3891,6 +3893,43 @@
     "kind": "exit"
    },
    "evidence": "docs/models/qwen4.md#metal"
+  },
+  {
+   "name": "qwen4-vision-metal",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--vision-check",
+    "{mmproj}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/qwen4.md#vision"
+  },
+  {
+   "name": "qwen4-vision-cpu",
+   "family": "qwen4",
+   "tier": "verify-cpu",
+   "model": "qwen4",
+   "command": [
+    "{zig-cpu}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--vision-check",
+    "{mmproj}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/qwen4.md#vision"
   }
  ]
 }

@@ -26,9 +26,9 @@ pub const blocks = 27;
 pub const patch = 16;
 pub const merge = 2;
 /// The feature widths accepted: the embedding widths of the backbones this
-/// projector feeds (Qwen3.8-27B 5,120, clef-flash's Qwen3.5-9B 4,096), read
-/// from `clip.vision.projection_dim`.
-pub const output_widths = [_]usize{ 5120, 4096 };
+/// projector feeds (Qwen3.8-27B 5,120, clef-flash's Qwen3.5-9B 4,096, Qwen4
+/// 35B-A3B 2,048), read from `clip.vision.projection_dim`.
+pub const output_widths = [_]usize{ 5120, 4096, 2048 };
 /// The learned position table is a `position_side²` grid, bilinearly
 /// resized (corners aligned) to the image's patch grid.
 pub const position_side = 48;
@@ -546,6 +546,14 @@ test "bind accepts the pinned projector inventory and reports its tensors" {
     try std.testing.expectEqual(@as(u32, 334), binding.tensors);
     try std.testing.expectEqual([3]f32{ 0.5, 0.5, 0.5 }, binding.mean);
     try std.testing.expectEqual(@as(u64, 4608), binding.merger_0.weight.dimensions[0]);
+}
+
+test "bind accepts Qwen4's projector, the same network at width 2,048" {
+    var doc = try inventory.document(std.testing.allocator, @embedFile("fixtures/qwen4-mmproj.json"));
+    defer doc.storage.deinit();
+    const binding = try bind(std.testing.allocator, &doc);
+    try std.testing.expectEqual(@as(usize, 2048), binding.output_width);
+    try std.testing.expectEqual(doc.tensors.len, binding.tensors);
 }
 
 test "bind accepts Bonsai 2's Q8_0 re-encoding and refuses a Q8_0 down matrix" {
