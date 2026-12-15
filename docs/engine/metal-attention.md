@@ -3,7 +3,7 @@
 
 How the [Metal backend](metal-backend.md) stores attention rows and the
 kernels that read them: the decode split pass, its verify form, the prefill
-chunk kernel, and the cache-free segments kernel. Thread geometry is in
+chunk kernel, index-selected attention, and the cache-free segments kernel. Thread geometry is in
 [metal-kernels.md § Kernel geometry](metal-kernels.md#kernel-geometry), the
 checks in [metal-evidence.md](metal-evidence.md), and how each was built and
 measured in [the record](../benchmarks/record/metal-backend.md).
@@ -184,6 +184,45 @@ half-MMA tiles (`acc[4][4]`, direct `simdgroup_store` on unbiased tiles, fused
 length-16 `r · B[d]` bias on biased tiles), and `nu_chunk_stats*` uses a
 1-pass `float4` reduction on strips `>= 256` keys
 ([record](../benchmarks/record/metal-backend.md#prefill-expert-tiles-chunk-attention-and-rowwise-kernels-2026-11-28)).
+
+## Index-selected attention
+
+Qwen4's sparse layers attend, per query row, over chosen 4-row blocks of the
+cache ([qwen4.md § Forward pass](../models/qwen4.md#forward-pass)); the
+contract is `cpu.sparse`. Four kernels in `kernels/sparse.metal`
+(`ops/sparse.zig`) make the choice, and two modes of the kernels above
+attend with it:
+
+- `nu_sparse_block_keys` finishes block keys: one SIMD group per block
+  pools its rows' raw keys in row order, normalizes, and rotates at the
+  block's first row; the result goes to the session's value slots of the
+  block's rows.
+- `nu_sparse_scores` scores every complete block for every row: 32
+  query-head rows by 32 blocks per threadgroup on F32 matrix tiles, ReLU
+  per head, the heads summed, scaled. Rows run in groups that fit the
+  plan's scratch, as the materialized strips do.
+- `nu_sparse_select` chooses exactly: a threadgroup per row radix-selects
+  the budget's largest scores (four 8-bit passes over order-preserving
+  keys, `-0` as `+0`, NaN lowest), takes equal scores at the threshold from
+  the lowest block up, and writes the ascending list; a row whose complete
+  blocks fit the budget gets every block. Equal inputs give equal lists,
+  the CPU's on the same scores; the scores themselves are the GPU's F32
+  sums, not the CPU's F64 ones.
+- `nu_sparse_mask` turns lists into one bit per block per row for the
+  materialized body: the listed blocks and the trailing partial one, or
+  every causal block on a dense row.
+
+The **indexed** decode and verify instantiations (`INDEXED`, F32 and F16
+caches; the heads kernel at width 256, the general one otherwise) read each
+row's list where the bias table sits and walk only the listed blocks' rows
+and the row's trailing partial block, so a row costs its selection, not the
+depth. The **masked** score instantiations (`nu_chunk_scores_masked`,
+`_h_masked`) keep the materialized body and drop a key whose block bit is
+clear; the body still walks every causal key, so its cost is the depth's.
+Neither mode combines with a window, sinks, or a bias; Q8_0 caches are
+refused. `sparse-metal-check.zig` (`make test-metal`) holds the block keys
+and scores to the CPU in relative RMS, the selection to `cpu.sparse.select`
+exactly, and both attention modes to the CPU reference over the same lists.
 
 ## Score bias and sinks
 

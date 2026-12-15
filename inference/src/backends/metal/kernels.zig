@@ -65,7 +65,7 @@ const kernel_files = [_][]const u8{
     "kernels/attention.metal",    "kernels/recurrent_chunk.metal", "kernels/sampling.metal",
     "kernels/encoders.metal",     "kernels/audio.metal",           "kernels/asr.metal",
     "kernels/tts.metal",          "kernels/depth.metal",           "kernels/cohere.metal",
-    "kernels/cohere_heads.metal", "kernels/hyper.metal",
+    "kernels/cohere_heads.metal", "kernels/hyper.metal",           "kernels/sparse.metal",
 };
 /// Benchmark-only kernels (the split-K matvecs, the fragment layout pin):
 /// joined after `kernel_files` and given the `bench_tags` only in the module
@@ -504,6 +504,16 @@ const shipped = enum(u32) {
     hyper_expand,
     engram_gate,
     engram_conv,
+    attention_decode_indexed,
+    attention_decode_h_indexed,
+    attention_heads_f32_256_indexed,
+    attention_heads_f16_256_indexed,
+    chunk_scores_masked,
+    chunk_scores_h_masked,
+    sparse_block_keys,
+    sparse_scores,
+    sparse_select,
+    sparse_mask,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

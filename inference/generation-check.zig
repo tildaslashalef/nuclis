@@ -55,6 +55,9 @@ const Spec = struct {
     /// The plan verifies without a bound drafter (a verify head sized by
     /// `Plan.init`'s `draft`): its rows are checked against steps.
     verify_rows: bool = false,
+    /// Index-selected attention's budget in rows: rows past it are checked
+    /// stepped against chunked (`checkSparseChunks`).
+    sparse_budget: ?usize = null,
 };
 const qwen35_spec: Spec = .{ .Family = inference.models.qwen35.family, .vocabulary = inference.models.qwen35_metal.vocabulary, .tokens = .{ 9419, 11 }, .bounds = .{ .chunk_max_abs = 2e-2, .chunk_rel_rms = 1e-3, .half_max_abs = 2e-2, .half_rel_rms = 1e-3, .q8 = .{ .max_abs = 6e-2, .rel_rms = 3e-3 } }, .draft = .{ .tokens = .{ 9419, 11 }, .greedy = .{ 9419, 271 } } };
 // Gemma's F16 tolerance is the model's own sensitivity to rounding keys
@@ -103,6 +106,7 @@ const qwen4_spec: Spec = .{
     .tokens = .{ 9419, 11 },
     .bounds = .{ .chunk_max_abs = 2.5, .chunk_rel_rms = 2.5e-1, .half_max_abs = 2, .half_rel_rms = 2.5e-1, .q8 = null, .q8_offered = false },
     .routed = true,
+    .sparse_budget = inference.models.qwen4.top_k,
 };
 /// The bounds of the bound configuration: the expert ones when the family
 /// declares them and the file is an expert configuration.
@@ -145,6 +149,7 @@ pub fn main(init: std.process.Init) !void {
     var audio_clips: std.ArrayList([]const u8) = .empty;
     defer audio_clips.deinit(alloc);
     var verify_depth: ?[]const u8 = null;
+    var long_history: ?[]const u8 = null;
     var depth_capacity: usize = 32768;
     var prefill_identity: ?[]const u8 = null;
     var logits_out: ?[]const u8 = null;
@@ -198,6 +203,10 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i >= args.len) return error.ExpectedImagePath;
             vision_image = args[i];
+        } else if (std.mem.eql(u8, arg, "--long-history")) {
+            i += 1;
+            if (i >= args.len) return error.ExpectedTokenArray;
+            long_history = args[i];
         } else if (std.mem.eql(u8, arg, "--verify-depth")) {
             i += 1;
             if (i >= args.len) return error.ExpectedTokenArray;
@@ -307,6 +316,8 @@ pub fn main(init: std.process.Init) !void {
         else if (draft_trace != null) return error.DraftStatsUnsupported else try run(inkling2_spec, alloc, init.io, &mapped, use_metal),
         .qwen4exp => if (vision_check != null or audio_check != null or draft_trace != null or flash_trace != null or draft_stats or speculative_check)
             return error.UnsupportedFamily
+        else if (long_history) |tokens_path|
+            if (use_metal) return longHistory(qwen4_spec, alloc, init.io, &mapped, tokens_path) else return error.LongHistoryNeedsMetal
         else
             try run(qwen4_spec, alloc, init.io, &mapped, use_metal),
     }
@@ -1085,6 +1096,55 @@ fn speculativeCheck(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, m
     if (use_metal) try speculativeLoop(alloc, io, model_path, use_metal, draft_model, prompt_profile);
     if (backend) |*b| try penaltyCheck(spec, alloc, b, view, binding);
     if (backend) |*b| try verifyTopKCheck(spec, alloc, b, view, binding);
+}
+
+/// The last rows of a long prompt from one history: the Metal plan prefills
+/// all but the last three tokens in its own chunks (F32 cache), its session
+/// is restored into the CPU reference, and both step the last three. The
+/// logits of each step are held to the trace gates' bounds. A fixture trace
+/// cannot be held to them this deep: Metal's and the CPU's histories part
+/// within the prompt, most likely at a router near-tie their rounding
+/// decides (record/qwen4.md § Long context on Metal (2026-12-15)).
+fn longHistory(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.Mapped, tokens_path: []const u8) !void {
+    const Family = spec.Family;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, tokens_path, alloc, .limited(16 << 20));
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice([]const u32, alloc, bytes, .{});
+    defer parsed.deinit();
+    const tokens = parsed.value;
+    const tail = 3;
+    if (tokens.len <= tail or tokens.len > inference.max_capacity) return error.InvalidTokenArray;
+    const cut = tokens.len - tail;
+    const capacity = tokens.len + 8;
+    const binding = try Family.bind(alloc, &mapped.document);
+    var diagnostic: [8192]u8 = @splat(0);
+    var backend = inference.metal.Backend.init(alloc, &diagnostic) catch |err| {
+        std.debug.print("{s}\n", .{std.mem.sliceTo(&diagnostic, 0)});
+        return err;
+    };
+    defer backend.deinit();
+    var plan = try Family.Plan.init(alloc, &backend, mapped.view(), binding, capacity, Family.Plan.preferredChunk(binding, 256), .f32, false, false);
+    defer plan.deinit();
+    const started = std.Io.Clock.awake.now(io);
+    try plan.prefill(tokens[0..cut], null, null, null, null, null, null);
+    const took = started.durationTo(std.Io.Clock.awake.now(io));
+    var snapshot = try plan.state.snapshot(alloc);
+    defer snapshot.deinit();
+    var reference = try Family.Runtime.init(alloc, io, mapped.view(), binding, capacity, false, false);
+    defer reference.deinit();
+    try reference.state.restore(&snapshot);
+    const expected = try alloc.alloc(f32, spec.vocabulary);
+    defer alloc.free(expected);
+    const actual = try alloc.alloc(f32, spec.vocabulary);
+    defer alloc.free(actual);
+    std.debug.print("Long history: {d} tokens prefilled on Metal in {d} ms, restored into the CPU reference\n", .{ cut, took.toMilliseconds() });
+    for (tokens[cut..], cut..) |t, at| {
+        try plan.step(t, actual, null, null, null, null);
+        try reference.step(t, expected, null);
+        const d = Difference.of(expected, actual);
+        std.debug.print("  position {d}: Metal against the CPU from the same history: max abs {e:.3}, relative RMS {e:.3}, argmax {d}/{d} (bounds 2e-3 / 1e-4)\n", .{ at, d.max_abs, d.rel_rms, d.arg_expected, d.arg_actual });
+        if (d.max_abs > 2e-3 or d.rel_rms > 1e-4 or d.arg_expected != d.arg_actual) return error.LongHistoryMismatch;
+    }
 }
 
 /// Prefills a token array on Metal in the plan's own chunks, F16 cache,
@@ -2204,6 +2264,66 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
     // A per-layer observer is a per-token contract: prefill refuses it.
     var context: u8 = 0;
     if (stepped.prefill(tokens[0..1], null, null, null, null, null, .{ .context = &context, .layer = cancel })) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
+    if (spec.sparse_budget) |rows| try checkSparseChunks(spec, alloc, b, view, binding, rows, expected, actual);
+}
+
+/// Rows across index-selected attention's budget, on the generic F32 tiles:
+/// one prefix, prefilled once and restored into every plan, then 64 rows
+/// from 18 below the budget's last dense row, as chunks of 32 (the
+/// materialized body under block masks) and of 16 (the indexed verify
+/// pass), and stepped (the decode pass). The two chunked paths read the same
+/// selections and are held to each other tightly at the rows both end a
+/// chunk on; the steps round the index queries and routers in matvecs, which
+/// may decide a near-tie the other way, so they are held to the family's chunk
+/// tolerance (record/qwen4.md § Long context on Metal (2026-12-15)).
+fn checkSparseChunks(comptime spec: Spec, alloc: std.mem.Allocator, b: *inference.metal.Backend, view: inference.weights.View, binding: spec.Family.Binding, budget_rows: usize, expected: []f32, actual: []f32) !void {
+    const Plan = spec.Family.Plan;
+    const bounds = boundsOf(spec, binding);
+    const prefix_len = budget_rows - 18;
+    const tail_len = 64;
+    const tokens = try alloc.alloc(u32, prefix_len + tail_len);
+    defer alloc.free(tokens);
+    var seed: u32 = 777;
+    for (tokens) |*t| {
+        seed = seed *% 1664525 +% 1013904223;
+        t.* = seed % 150000;
+    }
+    const capacity = tokens.len + 8;
+    b.generic_only = true;
+    defer b.generic_only = false;
+    const prefix = tokens[0..prefix_len];
+    const tail = tokens[prefix_len..];
+    const v = spec.vocabulary;
+    const stepped_rows = try alloc.alloc(f32, tail_len * v);
+    defer alloc.free(stepped_rows);
+    const masked_rows = try alloc.alloc(f32, tail_len / 32 * v);
+    defer alloc.free(masked_rows);
+    var stepped = try Plan.init(alloc, b, view, binding, capacity, 256, .f32, false, false);
+    defer stepped.deinit();
+    try stepped.prefill(prefix, null, null, null, null, null, null);
+    var history = try stepped.state.snapshot(alloc);
+    defer history.deinit();
+    for (tail, 0..) |t, i| try stepped.step(t, stepped_rows[i * v ..][0..v], null, null, null, null);
+    for ([_]usize{ 32, 16 }) |chunk| {
+        var chunked = try Plan.init(alloc, b, view, binding, capacity, chunk, .f32, false, false);
+        defer chunked.deinit();
+        try chunked.state.restore(&history);
+        var at: usize = 0;
+        while (at < tail_len) : (at += chunk) {
+            try chunked.prefill(tail[at..][0..chunk], actual, null, null, null, null, null);
+            const end = at + chunk;
+            @memcpy(expected, stepped_rows[(end - 1) * v ..][0..v]);
+            const label = if (chunk > 16) "sparse rows, F32 tiles, masked chunk" else "sparse rows, F32 tiles, indexed chunk";
+            try compareChunked(label, chunk, prefix_len + end, expected, actual, bounds.chunk_max_abs, bounds.chunk_rel_rms, true);
+            if (chunk == 32) {
+                @memcpy(masked_rows[(end / 32 - 1) * v ..][0..v], actual);
+            } else if (end % 32 == 0) {
+                const d = Difference.of(masked_rows[(end / 32 - 1) * v ..][0..v], actual);
+                std.debug.print("Indexed chunks against masked chunks at row {d}: max abs {e:.3}, relative RMS {e:.3} (bounds 5e-3 / 2e-4)\n", .{ prefix_len + end, d.max_abs, d.rel_rms });
+                if (d.max_abs > 5e-3 or d.rel_rms > 2e-4 or d.arg_expected != d.arg_actual) return error.SparsePathMismatch;
+            }
+        }
+    }
 }
 
 /// The 70 tokens through a Q8_0 cache, stepped and chunked, against the F32

@@ -5,10 +5,11 @@
 //! projections take the decode matvec. The residual is four streams per
 //! row (`Backend.hyperNorm` and its siblings). The engram's table (shard 2)
 //! is never wrapped: its rows are hashed and decoded on the CPU into a
-//! shared buffer before the command buffer runs. Attention is dense, so
-//! the session holds at most `top_k` rows and a longer context is refused
-//! (`ContextFull`); every row's raw index key is still stored, so the
-//! session's layout is the CPU runtime's. docs/models/qwen4.md § Metal.
+//! shared buffer before the command buffer runs. Sparse attention stores
+//! each row's raw index key and each completed block's key in the session,
+//! whose layout is the CPU runtime's; once a row's complete blocks exceed
+//! the budget it scores and selects them on the GPU and attends over the
+//! chosen rows. docs/models/qwen4.md § Metal.
 //!
 //! Ownership: the plan borrows the mapped weights and the `Backend`; it owns
 //! the session and the buffers it creates, which the backend releases.
@@ -56,9 +57,16 @@ const LayerConstants = struct {
     shared_router: Buffer,
     mixer: union(enum) {
         delta_net: struct { conv: Buffer, a: Buffer, dt_bias: Buffer, norm: Buffer },
-        sparse_attention: struct { query_norm: Buffer, key_norm: Buffer },
+        sparse_attention: struct { query_norm: Buffer, key_norm: Buffer, index_query_norm: Buffer, index_key_norm: Buffer },
     },
 };
+/// Blocks a row selects past the budget, and the indexer's widths.
+const budget = model.top_k / model.compress_ratio;
+const ratio = model.compress_ratio;
+const index_query_width = model.indexer_heads * index_width;
+/// The most bytes of block scores one dispatch group writes: a chunk's rows
+/// are scored and selected in groups that fit.
+const score_scratch_bytes: usize = 64 << 20;
 
 pub const Plan = struct {
     alloc: std.mem.Allocator,
@@ -94,15 +102,25 @@ pub const Plan = struct {
     q: Buffer, // query
     k: Buffer, // kv
     v: Buffer, // kv
-    /// A half copy of `q` for the F16 chunk attention.
-    q_half: Buffer,
     strips: Buffer,
     partials: Buffer,
     index_rows: Buffer, // index width
+    /// The indexer's queries, `[row][heads · width]`; with the buffers below
+    /// a 4-byte stand-in when the capacity never passes the budget.
+    index_query: Buffer,
+    /// Block scores for `score_rows` rows, `[row][max_blocks]`.
+    block_scores: Buffer,
+    /// Each chunk row's chosen blocks, `[row][budget]` u32.
+    lists: Buffer,
+    /// Each chunk row's block mask, `[row][mask_words]` u32.
+    mask: Buffer,
+    score_rows: usize,
+    max_blocks: usize,
+    mask_words: usize,
     router_logits: Buffer, // experts
     indices: Buffer, // k (u32)
     route_weights: Buffer, // k
-    lists: Buffer,
+    expert_lists: Buffer,
     expert_gate: Buffer, // k · ff
     expert_up: Buffer, // k · ff
     expert_out: Buffer, // k · hidden
@@ -119,8 +137,7 @@ pub const Plan = struct {
     engram_conv_in: Buffer, // residual
     head: Buffer, // hidden
 
-    /// `capacity` is capped at `top_k`: the dense attention admits no
-    /// longer context. `chunk` bounds a prefill command buffer's rows. `kv`
+    /// `chunk` bounds a prefill command buffer's rows. `kv`
     /// is the attention caches' precision, F32 or F16; the index keys and
     /// the recurrent state stay F32. A Q8_0 cache is refused: rounding the
     /// keys and values to it moves this model's logits by half their RMS
@@ -130,7 +147,7 @@ pub const Plan = struct {
         if (draft) return error.NoDraftBlock;
         if (kv == .q8_0) return error.UnsupportedConfiguration;
         if (chunk == 0 or chunk > 4096) return error.InvalidShape;
-        const rows: usize = @min(capacity, model.top_k);
+        const rows = capacity;
         var layouts = runtime.layouts();
         for (layouts[0..model.layers]) |*layout| switch (layout.*) {
             .attention => |*a| a.precision = kv,
@@ -160,7 +177,12 @@ pub const Plan = struct {
             .shared_router = try self.constant(&created, layer.experts.shared_router),
             .mixer = switch (layer.mixer) {
                 .delta_net => |d| .{ .delta_net = .{ .conv = try self.constant(&created, d.conv), .a = try self.constant(&created, d.a), .dt_bias = try self.constant(&created, d.dt_bias), .norm = try self.constant(&created, d.norm) } },
-                .sparse_attention => |s| .{ .sparse_attention = .{ .query_norm = try self.constant(&created, s.query_norm), .key_norm = try self.constant(&created, s.key_norm) } },
+                .sparse_attention => |s| .{ .sparse_attention = .{
+                    .query_norm = try self.constant(&created, s.query_norm),
+                    .key_norm = try self.constant(&created, s.key_norm),
+                    .index_query_norm = try self.constant(&created, s.indexer.query_norm),
+                    .index_key_norm = try self.constant(&created, s.indexer.key_norm),
+                } },
             },
         };
         self.output_hc = try self.hyper(&created, binding.output_hc);
@@ -195,10 +217,18 @@ pub const Plan = struct {
             .{ "engram_conv_in", residual },    .{ "head", hidden },
         };
         inline for (widths) |entry| @field(self, entry[0]) = try created.create(n * entry[1] * 4);
-        self.q_half = try created.create(n * model.query_width * 2);
         self.strips = try created.create(metal.Backend.attentionStripScratch(model.heads, self.chunk, rows));
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hs) * 4);
-        self.lists = try created.create(metal.Backend.expertListsLayout(n * k_used, model.experts).words * 4);
+        self.expert_lists = try created.create(metal.Backend.expertListsLayout(n * k_used, model.experts).words * 4);
+        // Selection buffers exist only when a row can pass the budget.
+        self.max_blocks = rows / ratio;
+        const sparse = rows > runtime.max_selected_rows;
+        self.score_rows = if (sparse) @max(1, @min(self.chunk, score_scratch_bytes / (self.max_blocks * 4))) else 1;
+        self.mask_words = metal.Backend.sparseMaskWords(rows, ratio);
+        self.index_query = try created.create(if (sparse) n * index_query_width * 4 else 4);
+        self.block_scores = try created.create(if (sparse) self.score_rows * self.max_blocks * 4 else 4);
+        self.lists = try created.create(if (sparse) self.chunk * budget * 4 else 4);
+        self.mask = try created.create(if (sparse) self.chunk * self.mask_words * 4 else 4);
         self.state = state;
         return self;
     }
@@ -470,10 +500,12 @@ pub const Plan = struct {
         try self.mm(d.output, self.mixed_out, inner, self.output, hidden, count);
     }
 
-    /// Sparse attention layer `il` over the rows at `position`, dense: every
-    /// row attends to every causal row, which is the selection while the
-    /// complete blocks fit the budget (the session's cap). Stores the rows'
-    /// K, V, and raw index keys.
+    /// Sparse attention layer `il` over the rows at `position`: stores the
+    /// rows' K, V, and raw index keys, and the key of every block they
+    /// complete; rows whose complete blocks fit the budget attend densely,
+    /// and once the last row's pass it every row attends over its selection
+    /// (`sparseIndex`): through the verify pass up to 16 rows, else the
+    /// materialized body under each row's block mask.
     fn attention(self: *Plan, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize) !void {
         const b = self.backend;
         const k = c.mixer.sparse_attention;
@@ -497,36 +529,64 @@ pub const Plan = struct {
         const cache = self.state.layers[il].attention;
         const precision = cache.keys.precision;
         try b.storeRows(&.{ .{ .dst = self.stateSlice(cache.keys.range(position, count)), .src = self.k, .count = count * kw }, .{ .dst = self.stateSlice(cache.values.range(position, count)), .src = self.v, .count = count * kw } }, precision);
-        // The raw index keys unit selection reads later; dense attention
-        // reads none of them.
-        const index = self.state.layers[runtime.indexSlot(il)].attention.keys;
+        const index = self.state.layers[runtime.indexSlot(il)].attention;
         try self.mm(s.indexer.key, self.input, hidden, self.index_rows, index_width, count);
-        try b.copy(self.stateSlice(index.range(position, count)), self.index_rows, count * index_width);
+        try b.copy(self.stateSlice(index.keys.range(position, count)), self.index_rows, count * index_width);
         const total = position + count;
+        // Every completed block's key, dense rows or not: a later row's
+        // selection reads them (`runtime.block_key_share`).
+        const before = position / ratio;
+        const after = total / ratio;
+        if (after > before) try b.sparseBlockKeys(self.stateSlice(index.keys.range(0, after * ratio)), k.index_key_norm, self.rope_table, self.stateSlice(index.values.range(0, after * ratio)), index_width, ratio, before, after - before, index_width, index_width, model.rope_dimensions, model.rms_epsilon);
+        const sparse = after > budget;
+        if (sparse) try self.sparseIndex(s, k, il, position, count);
         const keys = self.stateSlice(cache.keys.range(0, total));
         const values = self.stateSlice(cache.values.range(0, total));
         const scale = 1.0 / @sqrt(@as(f32, hs));
-        if (count == 1) {
+        const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hs, .value_width = hs, .position = position, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = precision };
+        if (count == 1 and !sparse) {
             try b.attentionDecode(keys, values, self.q, self.partials, self.mixed_out, .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hs, .value_width = hs, .visible = total, .scale = scale, .precision = precision });
+        } else if (count <= metal.Backend.verify_max_rows) {
+            var verify = shape;
+            if (sparse) verify.index = .{ .blocks = self.lists, .block = ratio, .budget = budget };
+            try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, verify);
         } else {
-            const few = count <= metal.Backend.verify_max_rows;
-            const materialized = count > metal.Backend.materialized_min_rows;
-            var queries = self.q;
-            if (!few and !materialized and precision == .f16) {
-                // The tiled F16 body multiplies half operands: a half copy
-                // of the queries, padded rows included.
-                try b.packHalf(&.{.{ .dst = self.q_half, .src = self.q, .count = metal.Backend.attentionChunkRows(count) * qw }});
-                queries = self.q_half;
+            var chunk = shape;
+            if (sparse) {
+                try b.sparseMask(self.lists, self.mask, position, count, ratio, budget, budget, self.mask_words);
+                chunk.mask = .{ .words = self.mask, .stride = self.mask_words, .block = ratio };
             }
-            const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hs, .value_width = hs, .position = position, .count = count, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = precision };
-            if (few) {
-                try b.attentionVerify(keys, values, queries, self.partials, self.mixed_out, shape);
-            } else if (materialized) {
-                try b.attentionChunkMaterialized(keys, values, queries, self.mixed_out, self.strips, shape);
-            } else try b.attentionChunk(keys, values, queries, self.mixed_out, shape);
+            try b.attentionChunkMaterialized(keys, values, self.q, self.mixed_out, self.strips, chunk);
         }
         try b.sigmoidGate(self.mixed_out, self.qg, count * heads, hs, 2 * hs, hs);
         try self.mm(s.output, self.mixed_out, qw, self.output, hidden, count);
+    }
+
+    /// The indexer over the rows at `position`: index queries normalized and
+    /// rotated at each row's position, scored against the stored block keys,
+    /// and each row's selection into `lists`, in groups of `score_rows`.
+    fn sparseIndex(self: *Plan, s: model.Attention, k: anytype, il: usize, position: usize, count: usize) !void {
+        const b = self.backend;
+        const heads = model.indexer_heads;
+        const norm: metal.Backend.Norm = .{ .rows = count * heads, .width = index_width, .in_stride = index_width, .out_stride = index_width, .eps = model.rms_epsilon };
+        try self.mm(s.indexer.query, self.input, hidden, self.index_query, index_query_width, count);
+        if (count == 1) {
+            try b.rmsNormRope(self.index_query, k.index_query_norm, self.rope_table, self.index_query, norm, model.rope_dimensions, position, .split_half);
+        } else {
+            try b.rmsNorm(self.index_query, k.index_query_norm, self.index_query, norm);
+            try b.ropeRows(self.index_query, self.rope_table, heads, index_width, model.rope_dimensions, position, count, index_query_width, .split_half);
+        }
+        const index = self.state.layers[runtime.indexSlot(il)].attention;
+        const scale = 1.0 / @sqrt(@as(f32, index_width));
+        var first: usize = 0;
+        while (first < count) : (first += self.score_rows) {
+            const rows = @min(self.score_rows, count - first);
+            const at = position + first;
+            const blocks = (at + rows) / ratio;
+            const block_keys = self.stateSlice(index.values.range(0, blocks * ratio));
+            try b.sparseScores(self.index_query.slice(first * index_query_width * 4, rows * index_query_width * 4), block_keys, self.block_scores, heads, index_width, rows, blocks, index_query_width, index_width, self.max_blocks, scale);
+            try b.sparseSelect(self.block_scores, self.lists.slice(first * budget * 4, rows * budget * 4), at, rows, ratio, budget, self.max_blocks, budget);
+        }
     }
 
     /// The routed experts (top `experts_used`, renormalized softmax) and the
@@ -547,11 +607,11 @@ pub const Plan = struct {
             try b.siluMul(self.expert_gate, self.expert_up, n * ff);
             try b.matvecExperts(down.buffer, down.tensor, self.indices, n, self.expert_gate, ff, self.expert_out, hidden);
         } else {
-            try b.expertLists(self.indices, count, k_used, model.experts, self.lists);
-            try b.matmulExperts(gate.buffer, gate.tensor, self.lists, count, k_used, self.input, hidden, k_used, self.expert_gate, ff);
-            try b.matmulExperts(up.buffer, up.tensor, self.lists, count, k_used, self.input, hidden, k_used, self.expert_up, ff);
+            try b.expertLists(self.indices, count, k_used, model.experts, self.expert_lists);
+            try b.matmulExperts(gate.buffer, gate.tensor, self.expert_lists, count, k_used, self.input, hidden, k_used, self.expert_gate, ff);
+            try b.matmulExperts(up.buffer, up.tensor, self.expert_lists, count, k_used, self.input, hidden, k_used, self.expert_up, ff);
             try b.siluMul(self.expert_gate, self.expert_up, n * ff);
-            try b.matmulExperts(down.buffer, down.tensor, self.lists, count, k_used, self.expert_gate, ff, 1, self.expert_out, hidden);
+            try b.matmulExperts(down.buffer, down.tensor, self.expert_lists, count, k_used, self.expert_gate, ff, 1, self.expert_out, hidden);
         }
         try b.combineExperts(self.expert_out, self.route_weights, self.indices, null, self.output, .{ .columns = hidden, .slots = k_used, .rows = count, .experts = model.experts, .in_stride = hidden, .out_stride = hidden });
         try self.mm(e.shared_gate, self.input, hidden, self.shared_gate, ff, count);

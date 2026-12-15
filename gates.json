@@ -3856,6 +3856,26 @@
    "evidence": "docs/models/qwen4.md#metal"
   },
   {
+   "name": "qwen4-long-history-metal",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "command": [
+    "{zig-metal}",
+    "test-generation",
+    "--",
+    "{model}",
+    "--metal",
+    "--long-history",
+    "tests/fixtures/qwen4-long/prompt-tokens.json"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "Metal prefills 2,645 of the 2,648 tokens (F32 cache, past the sparse budget), its session is restored into the CPU reference, and both step the last three: logits within 2e-3 / 1e-4",
+   "evidence": "docs/models/qwen4.md#metal"
+  },
+  {
    "name": "qwen4-generation-metal",
    "family": "qwen4",
    "tier": "verify",

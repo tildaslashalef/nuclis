@@ -4,10 +4,11 @@
 //! session; `truncate` and `rewindTo` refuse, as for every recurrent family.
 //!
 //! The residual is four streams of the model width (`cpu.hyper`). Sparse
-//! attention keeps one raw index key per token; once a query has more
-//! complete 4-token blocks than the budget, it pools, scores, and selects
-//! them (`cpu.sparse`) and attends over the chosen rows and the trailing
-//! partial block, otherwise over every causal row, which is the same set.
+//! attention keeps one raw index key per token and, once a 4-token block
+//! completes, the block's pooled key; once a query has more complete blocks
+//! than the budget, it scores and selects them (`cpu.sparse`) and attends
+//! over the chosen rows and the trailing partial block, otherwise over
+//! every causal row, which is the same set.
 //! The engram's table rows are gathered on the CPU from shard 2
 //! (`cpu.engram`). The forward is
 //! docs/models/qwen4.md § Forward pass.
@@ -37,9 +38,19 @@ const attention_scale = 1.0 / @sqrt(@as(f32, model.head_size));
 /// Engram conv history: `history_rows` rows of every residual channel.
 pub const engram_history = cpu.engram.history_rows * model.residual;
 
+/// Floats of a block key each of its rows holds in its index region's
+/// value slot: block b's key is the value slots of rows `b · ratio ..`,
+/// written by the forward that writes the block's last row and read only
+/// by rows past it, so rewinds and snapshots carry it as plain rows.
+pub const block_key_share = model.indexer_head_size / model.compress_ratio;
+comptime {
+    std.debug.assert(model.indexer_head_size % model.compress_ratio == 0);
+}
+
 /// The session layouts: one per text layer (DeltaNet state or an F32 KV
 /// cache), the engram's conv history with its two prior token ids in the
-/// matrix slot, then each attention layer's raw index keys (keys only).
+/// matrix slot, then each attention layer's raw index keys with its block
+/// keys in the value slots (`block_key_share`); no region is windowed.
 pub fn layouts() [model.layers + 1 + attention_layers]session.Layout {
     var out: [model.layers + 1 + attention_layers]session.Layout = undefined;
     for (out[0..model.layers], 0..) |*layout, il| layout.* = if (model.isAttention(il))
@@ -47,7 +58,7 @@ pub fn layouts() [model.layers + 1 + attention_layers]session.Layout {
     else
         .{ .recurrent = .{ .history = (model.ssm_conv - 1) * model.qkv_width, .matrix = model.ssm_value_heads * model.ssm_state * model.ssm_state } };
     out[engram_slot] = .{ .recurrent = .{ .history = engram_history, .matrix = 2 } };
-    for (out[engram_slot + 1 ..]) |*layout| layout.* = .{ .attention = .{ .key_row = model.indexer_head_size, .value_row = 0 } };
+    for (out[engram_slot + 1 ..]) |*layout| layout.* = .{ .attention = .{ .key_row = model.indexer_head_size, .value_row = block_key_share } };
     return out;
 }
 
@@ -126,10 +137,9 @@ pub const Runtime = struct {
     accumulator: []f64,
     attention_scratch: []f64,
     /// The last sparse attention's index queries (`indexer_heads` rows),
-    /// block keys and scores (its complete blocks), and chosen blocks
-    /// (`selected` of them, ascending); module checks read them.
+    /// scores (its complete blocks), and chosen blocks (`selected` of them,
+    /// ascending); module checks read them.
     index_query: []f32,
-    block_keys: []f32,
     block_scores: []f32,
     block_order: []u32,
     blocks: []u32,
@@ -177,7 +187,6 @@ pub const Runtime = struct {
         r.attention_scratch = try a.alloc(f64, @min(capacity, max_selected_rows));
         const max_blocks = capacity / model.compress_ratio;
         r.index_query = try a.alloc(f32, model.indexer_heads * model.indexer_head_size);
-        r.block_keys = try a.alloc(f32, max_blocks * model.indexer_head_size);
         r.block_scores = try a.alloc(f32, max_blocks);
         r.block_order = try a.alloc(u32, max_blocks);
         r.blocks = try a.alloc(u32, model.top_k / model.compress_ratio);
@@ -344,9 +353,10 @@ pub const Runtime = struct {
     }
 
     /// Layer `il`'s sparse attention at row `position` over `self.input`,
-    /// into `self.output`: stores the row's K, V, and raw index key, then
-    /// attends over every causal row while the complete blocks fit the
-    /// budget, else over the selected blocks and the trailing partial one.
+    /// into `self.output`: stores the row's K, V, and raw index key, and its
+    /// block's key when the row completes it, then attends over every causal
+    /// row while the complete blocks fit the budget, else over the selected
+    /// blocks and the trailing partial one.
     pub fn sparseAttention(self: *Runtime, il: usize, position: usize) !void {
         const s = self.binding.layersOf()[il].mixer.sparse_attention;
         const c = self.constants[il].mixer.sparse_attention;
@@ -369,9 +379,13 @@ pub const Runtime = struct {
         try roundRow(self.cache_rounding, self.v);
         @memcpy(cache.keys.floats(position, 1), self.k);
         @memcpy(cache.values.floats(position, 1), self.v);
-        const index = self.state.layers[indexSlot(il)].attention.keys;
-        try self.mm(s.indexer.key, self.input, index.floats(position, 1));
+        const index = self.state.layers[indexSlot(il)].attention;
+        try self.mm(s.indexer.key, self.input, index.keys.floats(position, 1));
         const complete = (position + 1) / model.compress_ratio;
+        if ((position + 1) % model.compress_ratio == 0) {
+            const first = position + 1 - model.compress_ratio;
+            try self.blockKey(il, complete - 1, self.state.ropeTriple(first), index.values.floats(first, model.compress_ratio));
+        }
         var rows = position + 1;
         var keys = cache.keys.floats(0, rows);
         var values = cache.values.floats(0, rows);
@@ -406,13 +420,12 @@ pub const Runtime = struct {
         }
     }
 
-    /// Scores the `complete` blocks before row `position` with the
-    /// indexer's query and keeps the budget's best in `self.blocks`.
+    /// Scores the `complete` blocks before row `position`, their stored
+    /// keys, with the indexer's query and keeps the budget's best in
+    /// `self.blocks`.
     fn selectBlocks(self: *Runtime, il: usize, position: usize, complete: usize) !void {
-        const width = model.indexer_head_size;
         try self.indexQuery(il, self.state.ropeTriple(position));
-        const block_keys = self.block_keys[0 .. complete * width];
-        for (0..complete) |b| try self.blockKey(il, b, self.state.ropeTriple(b * model.compress_ratio), block_keys[b * width ..][0..width]);
+        const block_keys = self.state.layers[indexSlot(il)].attention.values.floats(0, complete * model.compress_ratio);
         const block_scores = self.block_scores[0..complete];
         try cpu.sparse.scores(self.index_query, model.indexer_heads, block_keys, block_scores);
         self.selected = try cpu.sparse.select(block_scores, self.blocks.len, self.blocks, self.block_order[0..complete]);
@@ -510,6 +523,6 @@ test "the session layout: DeltaNet state, KV every fourth layer, the engram last
     try std.testing.expectEqual(@as(usize, 51), all.len);
     for (0..model.layers) |il| if (model.isAttention(il)) {
         const index = all[indexSlot(il)].attention;
-        try std.testing.expect(index.key_row == 128 and index.value_row == 0);
+        try std.testing.expect(index.key_row == 128 and index.value_row == 32 and index.window == null);
     };
 }

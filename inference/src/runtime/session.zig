@@ -539,7 +539,10 @@ pub const Session = struct {
     /// at and past `position`, which it never advanced, so an attention-only
     /// session is ready as it stood; a recurrent layer may hold part of the
     /// update, so a recurrent session stays failed until `restoreRecurrent`,
-    /// `restore`, or `reset`.
+    /// `restore`, or `reset`. A model that keeps a block's summary in its
+    /// rows (Qwen4's index keys) writes it into the block's earlier rows when
+    /// the block completes; those slots are unread until then, so a row
+    /// below the position that changed this way changed nothing observed.
     pub fn abandon(self: *Session) void {
         if (self.status == .ready) return;
         self.status = if (self.hasRecurrent()) .failed else .ready;
@@ -619,7 +622,8 @@ pub const Session = struct {
     }
     /// Returns to a `saveRecurrent` copy: the recurrent layers are copied
     /// back and every attention layer keeps its rows before the copy's
-    /// position, which never changed since. A session an abandoned forward
+    /// position, which never changed since (a block summary aside, as in
+    /// `abandon`). A session an abandoned forward
     /// left failed is ready again: that forward wrote rows past the copy
     /// alone (`recurrent_low`) and the recurrent layers are rewritten whole.
     /// Refused, with the session
@@ -719,8 +723,9 @@ pub const Session = struct {
         self.position = position;
     }
     /// Moves an attention-only session back to any earlier position: rows
-    /// `[0, position)` do not depend on later ones, so the state is exactly
-    /// the one after `position` tokens. Clears the checkpoint, which may lie
+    /// `[0, position)` do not depend on later ones, so the state is the one
+    /// after `position` tokens (a block summary in an incomplete block's rows
+    /// aside, which nothing reads until the block completes; see `abandon`). Clears the checkpoint, which may lie
     /// past it. `RecurrentStateNotRewindable` with a recurrent layer.
     pub fn rewindTo(self: *Session, position: usize) !void {
         if (self.status != .ready) return error.SessionNotReady;

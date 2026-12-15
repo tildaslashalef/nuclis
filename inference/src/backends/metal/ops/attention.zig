@@ -23,6 +23,16 @@ pub const Bias = struct { table: Buffer, extent: usize };
 /// (`[row][query head][16]` F32, rows `rel_stride` floats apart) dotted with
 /// `weights` (`[extent][16]` F32): avoids materializing `[row][head][extent]`.
 pub const RelativeBias = struct { relative: Buffer, weights: Buffer, extent: usize, rel_stride: usize };
+/// Index-selected rows for `attentionVerify`: `blocks` holds each query
+/// row's `[budget]` chosen blocks of `block` cache rows, ascending
+/// (`sparseSelect`). Row r, whose key is cache row n − 1 = `position + r`,
+/// reads every row below n while its n / block complete blocks fit the
+/// budget, else its listed blocks' rows and then the partial block's.
+pub const BlockIndex = struct { blocks: Buffer, block: usize, budget: usize };
+/// The materialized body's per-row block mask: `words` holds `[chunk
+/// row][stride]` u32 bit sets over blocks of `block` cache rows
+/// (`sparseMask`); a key of a block whose bit is clear is hidden.
+pub const BlockMask = struct { words: Buffer, stride: usize, block: usize };
 /// Optional fused per-head L2 clip (+ log position scale) on queries and/or
 /// relative vectors inside `attentionDecode` / `attentionVerify` when `rel_bias`
 /// is active. `qr_clip` packs `[query_clip (heads*key_width); relative_clip (heads*16)]`.
@@ -71,6 +81,8 @@ pub const AttentionDecodeParams = extern struct {
     position: u32 = 0,
     log_floor: u32 = 1,
     log_alpha: f32 = 0,
+    index_block: u32 = 0,
+    index_budget: u32 = 0,
 };
 /// Most splits of the visible range one `attentionDecode` uses, and the
 /// rows each split holds before another split is added; must match the
@@ -113,7 +125,8 @@ const DecodePlan = struct { kernel: Kernel, groups_per_split: usize, rows_per_tg
 /// heads fit one threadgroup; the general kernel otherwise. `rows > 1`
 /// folds up to 8 verify rows into each threadgroup so one KV cache pass
 /// serves all rows. `rel_bias` requires `hd = 128` (`nu_attention_heads_*_rel`).
-fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, rows: usize, biased: bool, rel_bias: bool) !DecodePlan {
+fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, rows: usize, biased: bool, rel_bias: bool, indexed: bool) error{InvalidShape}!DecodePlan {
+    if (indexed) return indexedPlan(precision, query_heads, kv_heads, key_width, value_width, rows);
     const general: DecodePlan = .{ .kernel = decodeKernel(precision, key_width, value_width, biased), .groups_per_split = attentionDecodeHeadGroups(query_heads, kv_heads, key_width, value_width), .rows_per_tg = 1, .threads = 128 };
     if (key_width != value_width) {
         if (rel_bias) return error.InvalidShape;
@@ -166,6 +179,19 @@ fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_wid
     while (lanes > 1 and (rg_slots * lanes * 32 > max_threads or rg_slots * choice.group * key_width > choice.stage_acc or rg_slots * choice.group > choice.stage_ml)) lanes /= 2;
     return .{ .kernel = choice.kernel, .groups_per_split = 1, .rows_per_tg = rows_per_tg, .threads = @intCast(rg_slots * lanes * 32) };
 }
+/// The `INDEXED` instantiations: the head-split one at width 256 (Qwen4),
+/// the general one for widths up to 256 otherwise; F32 or F16 caches.
+fn indexedPlan(precision: Precision, query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, rows: usize) error{InvalidShape}!DecodePlan {
+    if (precision == .q8_0 or key_width > 256 or value_width > 256) return error.InvalidShape;
+    if (key_width == 256 and value_width == 256) {
+        var plan = try decodePlan(precision, query_heads, kv_heads, key_width, value_width, rows, false, false, false);
+        if (plan.kernel == .attention_heads_f32_256 or plan.kernel == .attention_heads_f16_256) {
+            plan.kernel = if (precision == .f16) .attention_heads_f16_256_indexed else .attention_heads_f32_256_indexed;
+            return plan;
+        }
+    }
+    return .{ .kernel = if (precision == .f16) .attention_decode_h_indexed else .attention_decode_indexed, .groups_per_split = attentionDecodeHeadGroups(query_heads, kv_heads, key_width, value_width), .rows_per_tg = 1, .threads = 128 };
+}
 /// Flash-decoding attention: two dispatches (split pass, merge)
 /// and no score buffer; `partials` needs `attentionDecodePartials`
 /// floats. The shape contract of `attention`, plus widths of at most
@@ -178,7 +204,7 @@ pub fn attentionDecode(self: *Backend, keys: Buffer, values: Buffer, queries: Bu
     if (s.bias != null and s.rel_bias != null) return error.InvalidShape;
     if (s.clip != null and s.rel_bias == null) return error.InvalidShape;
     if (s.gate != null and s.sinks == null) return error.InvalidShape;
-    const plan = try decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, 1, s.bias != null, s.rel_bias != null);
+    const plan = try decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, 1, s.bias != null, s.rel_bias != null, false);
     const splits = chooseSplits(s.visible, s.kv_heads, plan.rows_per_tg);
     try checkCache(s.precision, keys, values, s.visible * s.kv_heads, s.key_width, s.value_width);
     try checkModes(s.bias, s.sinks, 1, s.query_heads);
@@ -271,15 +297,21 @@ pub fn attentionVerifyPartials(rows: usize, query_heads: usize, value_width: usi
 /// `verify_max_rows` rows, through the row-folded flash-decoding split pass
 /// so one KV cache pass serves up to 8 verify rows together. Queries are F32
 /// whatever the cache's `precision`, which may be `q8_0`; `partials` needs
-/// `attentionVerifyPartials` floats.
+/// `attentionVerifyPartials` floats. With an `index` (F32 or F16, no other
+/// mode, no window) each row reads its own selected rows instead.
 pub fn attentionVerify(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, partials: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.count > verify_max_rows or s.span.end != 0 or s.key_width > 512) return error.InvalidShape;
+    if (s.count > verify_max_rows or s.span.end != 0 or s.key_width > 512 or s.mask != null) return error.InvalidShape;
     if (s.clip != null and s.rel_bias == null) return error.InvalidShape;
     if (s.gate != null and s.sinks == null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, 4);
     try checkRelAndClip(s.rel_bias, s.clip, s.gate, s.count, s.query_heads, s.key_width, s.value_width, s.out_stride);
-    const visible = s.position + s.count;
-    const plan = try decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, s.count, s.bias != null, s.rel_bias != null);
+    if (s.index) |x| {
+        if (s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.window != 0) return error.InvalidShape;
+        if (x.block == 0 or x.budget == 0 or x.blocks.offset % 4 != 0 or x.blocks.len < s.count * x.budget * 4) return error.InvalidShape;
+    }
+    // Indexed, the splits cover the longest row's selected rows.
+    const visible = if (s.index) |x| indexedVisible(s.position, s.count, x) else s.position + s.count;
+    const plan = try decodePlan(s.precision, s.query_heads, s.kv_heads, s.key_width, s.value_width, s.count, s.bias != null, s.rel_bias != null, s.index != null);
     const splits = chooseSplits(visible, s.kv_heads, plan.rows_per_tg);
     if (partials.len < s.count * s.query_heads * splits * (2 + s.value_width) * 4) return error.InvalidShape;
     const row_groups = @divCeil(s.count, plan.rows_per_tg);
@@ -300,8 +332,25 @@ pub fn attentionVerify(self: *Backend, keys: Buffer, values: Buffer, queries: Bu
         .rel_stride = if (s.rel_bias) |r| @intCast(r.rel_stride) else 0,
     };
     fillClipParams(&p, s.clip);
+    if (s.index) |x| {
+        p.position = @intCast(s.position);
+        p.index_block = @intCast(x.block);
+        p.index_budget = @intCast(x.budget);
+    }
     const bytes: u64 = @intCast(row_groups * visible * s.precision.bytes(s.kv_heads * (s.key_width + s.value_width)));
-    try splitAndMerge(self, plan, keys, values, queries, partials, output, p, s.bias, s.rel_bias, s.clip, s.sinks, s.gate, @intCast(s.kv_heads * plan.groups_per_split * splits * row_groups), @intCast(s.query_heads * s.count), bytes);
+    // The block lists bind where a bias table would.
+    const bias: ?Bias = if (s.index) |x| .{ .table = x.blocks, .extent = 0 } else s.bias;
+    try splitAndMerge(self, plan, keys, values, queries, partials, output, p, bias, s.rel_bias, s.clip, s.sinks, s.gate, @intCast(s.kv_heads * plan.groups_per_split * splits * row_groups), @intCast(s.query_heads * s.count), bytes);
+}
+/// The most rows any of `count` indexed query rows from `position` reads.
+fn indexedVisible(position: usize, count: usize, x: BlockIndex) usize {
+    var most: usize = 0;
+    for (0..count) |r| {
+        const n = position + r + 1;
+        const complete = n / x.block;
+        most = @max(most, if (complete > x.budget) x.budget * x.block + (n - complete * x.block) else n);
+    }
+    return most;
 }
 pub const PackParams = extern struct { count0: u32, count1: u32 };
 /// One F32 → F16 conversion: `count` floats of `src` into `dst`.
@@ -407,7 +456,9 @@ pub const Span = struct { begin: usize = 0, end: usize = 0 };
 /// no `q8_0` cache: the caller expands it to F16 first (`unpackQ8`).
 /// `bias` and `sinks` as in `AttentionShape`, one row per chunk row; the
 /// register-reuse body takes neither.
-pub const AttentionChunkShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, position: usize, count: usize, q_stride: usize, out_stride: usize, scale: f32, precision: Precision = .f32, window: usize = 0, span: Span = .{}, bias: ?Bias = null, rel_bias: ?RelativeBias = null, clip: ?FusedClip = null, sinks: ?Buffer = null, gate: ?Buffer = null };
+/// `index` (`attentionVerify`) and `mask` (`attentionChunkMaterialized`)
+/// restrict each row to its selected blocks; no other body takes them.
+pub const AttentionChunkShape = struct { query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, position: usize, count: usize, q_stride: usize, out_stride: usize, scale: f32, precision: Precision = .f32, window: usize = 0, span: Span = .{}, bias: ?Bias = null, rel_bias: ?RelativeBias = null, clip: ?FusedClip = null, sinks: ?Buffer = null, gate: ?Buffer = null, index: ?BlockIndex = null, mask: ?BlockMask = null };
 /// The most rows one chunk dispatch covers: a projector's whole patch
 /// set (10,080 for Gemma 4's largest image) runs as one span.
 pub const max_chunk_rows = 16384;
@@ -422,7 +473,7 @@ pub fn attentionChunkRows(count: usize) usize {
 /// (up to 512) take one threadgroup per 256 columns. Counts at or below
 /// `attention_reuse_max_rows` take the register-reuse body instead.
 pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0 or s.rel_bias != null or s.clip != null or s.gate != null) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.rel_bias != null or s.clip != null or s.gate != null or s.index != null or s.mask != null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
     const p = attentionChunkParams(s);
     const tiles = @divCeil(s.count, 32);
@@ -448,7 +499,7 @@ pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buf
 pub fn attentionChunkReuse(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
     if (s.precision == .q8_0) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
-    if (s.span.end != 0 or s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.gate != null) return error.InvalidShape;
+    if (s.span.end != 0 or s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.gate != null or s.index != null or s.mask != null) return error.InvalidShape;
     const p = attentionChunkParams(s);
     const tiles = @divCeil(s.count, 32);
     const value_splits = (s.value_width + 255) / 256;
@@ -466,7 +517,7 @@ fn chunkProfile(s: AttentionChunkShape) Shape {
 /// (docs/benchmarks/record/metal-backend.md § Gemma 4's global-layer
 /// chunk attention, measured).
 pub const materialized_min_rows = 16;
-pub const ChunkStripParams = extern struct { query_heads: u32, kv_heads: u32, key_width: u32, value_width: u32, position: u32, count: u32, q_stride: u32, out_stride: u32, scale: f32, tile0: u32, tiles: u32, row_stride: u32, window: u32, bias_extent: u32 = 0, rel_stride: u32 = 0 };
+pub const ChunkStripParams = extern struct { query_heads: u32, kv_heads: u32, key_width: u32, value_width: u32, position: u32, count: u32, q_stride: u32, out_stride: u32, scale: f32, tile0: u32, tiles: u32, row_stride: u32, window: u32, bias_extent: u32 = 0, rel_stride: u32 = 0, mask_stride: u32 = 0, mask_block: u32 = 0 };
 /// Floats of scratch `attentionChunkMaterialized` needs to run `tiles`
 /// 32-row tiles at once whose rows see at most `keys` keys: the strips and
 /// one (max, 1 / sum) pair per strip row.
@@ -495,9 +546,14 @@ pub fn attentionStripScratch(query_heads: usize, chunk: usize, capacity: usize) 
 /// F16 view). `scratch` must hold at least the widest tile's strips
 /// (`attentionChunkStripFloats(query_heads, 1, stripKeys(s, tiles))` floats);
 /// the result does not depend on how many tiles a group takes. A `bias`
-/// takes the scores' biased instantiation, `sinks` the statistics' sink one.
+/// takes the scores' biased instantiation, `sinks` the statistics' sink one,
+/// a `mask` (no other mode, no window) the scores' masked one.
 pub fn attentionChunkMaterialized(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, scratch: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0 or s.span.end != 0 or s.clip != null or s.gate != null) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.span.end != 0 or s.clip != null or s.gate != null or s.index != null) return error.InvalidShape;
+    if (s.mask) |m| {
+        if (s.bias != null or s.rel_bias != null or s.sinks != null or s.window != 0 or m.block == 0) return error.InvalidShape;
+        if (m.stride * 32 * m.block < s.position + s.count or m.words.offset % 4 != 0 or m.words.len < s.count * m.stride * 4) return error.InvalidShape;
+    }
     try checkAttentionChunk(s, keys, values, queries, output, 4);
     if (queries.offset % 16 != 0 or output.offset % 16 != 0 or scratch.offset % 16 != 0) return error.InvalidShape;
     const padded = attentionChunkRows(s.count);
@@ -527,11 +583,15 @@ pub fn attentionChunkMaterialized(self: *Backend, keys: Buffer, values: Buffer, 
             .window = @intCast(s.window),
             .bias_extent = if (s.rel_bias) |r| @intCast(r.extent) else biasExtent(s.bias),
             .rel_stride = if (s.rel_bias) |r| @intCast(r.rel_stride) else 0,
+            .mask_stride = if (s.mask) |m| @intCast(m.stride) else 0,
+            .mask_block = if (s.mask) |m| @intCast(m.block) else 0,
         };
         const n: u32 = @intCast(tiles);
         const k_tile: usize = if (half and s.rel_bias != null) 128 else 32;
         const blocks: u32 = @intCast(s.query_heads * @divCeil(row_stride, k_tile));
-        if (s.rel_bias) |r|
+        if (s.mask) |m|
+            try self.dispatch2(if (half) .chunk_scores_h_masked else .chunk_scores_masked, &.{ queries, keys, scratch, m.words }, p, n, blocks, 128)
+        else if (s.rel_bias) |r|
             try self.dispatch2(if (half) .chunk_scores_h_rel else .chunk_scores_rel, &.{ queries, keys, scratch, r.relative, r.weights }, p, n, blocks, 128)
         else if (s.bias) |x|
             try self.dispatch2(if (half) .chunk_scores_h_biased else .chunk_scores_biased, &.{ queries, keys, scratch, x.table }, p, n, blocks, 128)

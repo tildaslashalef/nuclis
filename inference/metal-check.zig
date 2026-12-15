@@ -6215,6 +6215,7 @@ pub fn main(init: std.process.Init) !void {
     try @import("attention-modes-metal-check.zig").check(alloc, b);
     try @import("inkling2-rowwise-metal-check.zig").check(alloc, io, b);
     try @import("hyper-metal-check.zig").check(alloc, io, b);
+    try @import("sparse-metal-check.zig").check(alloc, b);
     try checkAttentionVerify(alloc, b);
     try checkWindowAttention(alloc, b);
     try checkSegmentAttention(alloc, b);

@@ -355,6 +355,24 @@ test "Qwen4's two-shard set runs on the CPU, past the sparse selection budget" {
         try engine.model.step(token, again, null, null, null, null);
         if (!same(rows[i * vocabulary ..][0..vocabulary], again)) return error.NondeterministicForward;
     }
+
+    // Block keys live in the index regions' value slots: other tokens
+    // stepped past a snapshot complete blocks and leave their keys in rows
+    // the restore drops, which no row may read again. From two positions
+    // inside a block (below the budget and past it), the reference tokens
+    // after the restore give the reference logits bit for bit.
+    for ([_]usize{ 14, 18 }) |at| {
+        engine.model.reset();
+        for (tokens[0..at]) |token| try engine.model.step(token, null, null, null, null, null);
+        var snap = try engine.model.snapshot(gpa);
+        defer snap.deinit();
+        for (0..6) |i| try engine.model.step(@intCast((i * 31 + 5) % vocabulary), null, null, null, null, null);
+        try engine.model.restore(&snap);
+        for (tokens[at..], at..) |token, i| {
+            try engine.model.step(token, again, null, null, null, null);
+            if (!same(rows[i * vocabulary ..][0..vocabulary], again)) return error.StaleBlockKey;
+        }
+    }
 }
 
 /// A generated file's vocabulary and encoder, the path `Engine.open` takes.
@@ -479,9 +497,6 @@ const Bounds = struct {
     /// The plan refuses a Q8_0 cache (`UnsupportedConfiguration`), which
     /// the row then checks in place of `q8`.
     q8_refused: bool = false,
-    /// The prompt rows the Metal plan admits, when it caps its context
-    /// below the prompt's length; the reference runs the same rows.
-    rows: ?usize = null,
 };
 
 const qwen_bounds: Bounds = .{
@@ -524,16 +539,15 @@ const inkling_bounds: Bounds = .{
     .q8 = .{ .max_abs = 2e0, .rel_rms = 5e-1 },
 };
 
-/// Qwen4's dense plan holds `top_k` rows (16 here: four complete blocks,
-/// where dense attention is the selection), so the prompt is cut to them.
-/// No seed measured swapped an expert. The Q8_0 cache is not offered.
+/// Qwen4's prompt passes its 4-block budget (16 rows here), so the steps
+/// select blocks and the chunks attend under block masks. No seed measured
+/// swapped an expert. The Q8_0 cache is not offered.
 const qwen4_bounds: Bounds = .{
     .step = .{ .max_abs = 6e-5, .rel_rms = 3e-5 },
     .chunk = .{ .max_abs = 5e-2, .rel_rms = 3e-2 },
     .half = .{ .max_abs = 4e-2, .rel_rms = 2e-2 },
     .q8 = .{},
     .q8_refused = true,
-    .rows = inference.models.qwen4.top_k,
 };
 
 fn boundsOf(variant: *const tiny.Variant) *const Bounds {
@@ -555,7 +569,7 @@ const Reference = struct {
     /// does, in a family whose runtime can (`cache_rounding`); null when
     /// it cannot. `half_reads` adds the F16 expansion a chunk's attention
     /// reads a Q8_0 cache through.
-    fn init(gpa: Allocator, io: std.Io, path: []const u8, rounding: Precision, half_reads: bool, admitted: ?usize) !?Reference {
+    fn init(gpa: Allocator, io: std.Io, path: []const u8, rounding: Precision, half_reads: bool) !?Reference {
         var engine = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
         defer engine.deinit();
         if (rounding != .f32) switch (engine.model.exec) {
@@ -565,8 +579,7 @@ const Reference = struct {
                 if (@hasField(@TypeOf(e.cpu), "cache_half_reads")) e.cpu.cache_half_reads = half_reads else if (half_reads) return null;
             },
         };
-        const all = try promptTokens(gpa, &engine);
-        const tokens = if (admitted) |n| if (n < all.len) try gpa.realloc(all, n) else all else all;
+        const tokens = try promptTokens(gpa, &engine);
         errdefer gpa.free(tokens);
         const vocabulary = engine.vocab.tokens.len;
         const rows = try gpa.alloc(f32, tokens.len * vocabulary);
@@ -678,7 +691,7 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
         defer gpa.free(bytes);
         const path = try writeFile(gpa, io, dir, prefix, "model.gguf", bytes);
         defer gpa.free(path);
-        const reference = (try Reference.init(gpa, io, path, .f32, false, bounds.rows)).?;
+        const reference = (try Reference.init(gpa, io, path, .f32, false)).?;
         defer reference.deinit(gpa);
         const run = metalRun(gpa, io, path, reference, null, .f32, bounds.generic_chunk) catch |err| {
             try out.print("{s:<16} {s:>8} {t}\n", .{ variant.name, encoding_name, err });
@@ -701,12 +714,12 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 // Against a reference whose cache rounds the same way, where
                 // the family can: Inkling 2's clipped keys amplify a cache's
                 // rounding past anything a bound against F32 could hold.
-                const rounded = try Reference.init(gpa, io, path, kv, false, bounds.rows);
+                const rounded = try Reference.init(gpa, io, path, kv, false);
                 defer if (rounded) |r| r.deinit(gpa);
                 // A chunk past the few-row pass reads a Q8_0 cache through
                 // an F16 expansion; decode reads the codes.
                 const expanded = kv == .q8_0 and rounded != null and reference.tokens.len > inference.metal.Backend.verify_max_rows;
-                const half_reads = if (expanded) try Reference.init(gpa, io, path, kv, true, bounds.rows) else null;
+                const half_reads = if (expanded) try Reference.init(gpa, io, path, kv, true) else null;
                 defer if (half_reads) |r| r.deinit(gpa);
                 const cached = try metalRun(gpa, io, path, rounded orelse reference, half_reads, kv, bounds.generic_chunk);
                 const worst = cached.stepped.merge(cached.chunked);

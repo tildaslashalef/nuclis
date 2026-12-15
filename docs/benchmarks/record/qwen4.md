@@ -118,3 +118,52 @@ shard 1's weights 24.10 GB resident of 24.72 GB; the engram's shard 0.88 GB
 of 11.52 GB in the page cache, the rows the CPU has decoded, never wrapped;
 Metal buffers 0.92 GB (the 1,024-row activations and the padded mix-down
 copies); session 118.6 MB; 26.15 GB in all.
+
+## Long context on Metal (2026-12-15)
+
+M4 Pro, 48 GB; the gates' Metal build (`ReleaseSafe`) of the commit that
+adds this section, which runs index-selected sparse attention on the GPU
+past the 512-block budget; the pinned 35B-A3B set.
+
+- **The kernels against the CPU** (`sparse-metal-check`, `make
+  test-metal`, the model's geometry and the tiny model's): block keys
+  within 4.8e-7 relative RMS, scores 1.2e-6, the selection exactly
+  `cpu.sparse.select`'s on the same scores (planted ties, zeros, and `-0`),
+  the indexed verify pass (1 to 16 rows, F32 and F16 caches) 8.9e-8, the
+  masked materialized chunk and its mask bits 1.2e-7.
+- **The tiny model past its 4-block budget** (`make test-tiny`): every
+  encoding within the bounds it held densely (F32 logits 3.9e-6 relative
+  RMS); a snapshot taken mid-block and restored over six other tokens
+  gives the reference's logits bit for bit.
+- **A whole-prompt trace parts at position 1,089.** Metal's F32 steps over the
+  2,648-token prompt of `tests/fixtures/qwen4-long` against the CPU
+  reference's, every layer of every position: within 4e-6 relative RMS
+  through position 1,088, all dense. At 1,089 layers 0–3 hold 1.4e-6 and
+  layer 4 alone reads 3.4e-2. The likely cause is a router near-tie decided
+  the other way, since the jump is one layer's and such margins are common
+  here ([above](#why-the-half-tiles-move-this-model-so-far-2026-12-14)); the
+  two backends' routes at that layer were not compared. From there the
+  histories differ, 1.5e-2 to 1.4e-1 through the rest of
+  the prompt and 0.32 at the last row, whose top two tokens swap. The CPU
+  reference against itself with its cache rows rounded to F16 parts the
+  same way (0.30 at the last row, top two swapped). A trace fixture this
+  deep holds no backend to the trace bounds; `qwen4-trace-long-f32` was
+  written and dropped.
+- **One history, two backends** (`qwen4-long-history-metal`): Metal
+  prefills 2,645 of the tokens in 1,024-row chunks (two dense, the third
+  past the budget, masked) in 5.8 s, its F32 session is restored into the
+  CPU reference, and both step the last three: logits within 4.99e-7,
+  9.16e-7, and 4.97e-7 relative RMS (max abs 1.24e-5), argmax equal. The
+  gate holds 2e-3 / 1e-4, the trace gates' bounds, on the F32 cache only;
+  past the budget the F16 cache has the kernel checks above and no
+  full-model gate.
+- **Chunked against stepped across the budget** (`qwen4-generation-metal`,
+  generic F32 tiles, 2,030 seeded random tokens restored into each plan,
+  then 64 more): 32-row chunks (the masked body) and 16-row chunks (the
+  indexed verify pass) agree with each other at both rows they share, 1.4e-6
+  relative RMS. Against the steps both sit near 2e-6 through row 2,078 and
+  at 5.0e-4 at row 2,094, the same in both chunked paths. The likely cause
+  is a near-tie the steps' matvecs round the other way between those rows;
+  the selections and routes were not compared. The two chunked paths
+  are held to each other at 5e-3 / 2e-4, and to the steps at the family's
+  chunk bounds with the greedy token held.

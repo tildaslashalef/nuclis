@@ -146,6 +146,20 @@ inline float nu_distance_bias(device const float * table, uint extent, uint head
     return d < extent ? table[(ulong(row) * heads + head) * extent + d] : 0.0f;
 }
 
+// Index-selected rows (the `INDEXED` instantiations): a query row whose key
+// is cache row n − 1 has n / block complete blocks. While they fit `budget`
+// it reads every row below n; past it, the `budget` blocks of its list
+// (`[row][budget]`, ascending) row by row, then the partial block's rows.
+inline uint nu_indexed_length(uint n, uint block, uint budget) {
+    const uint complete = n / block;
+    return complete > budget ? budget * block + (n - complete * block) : n;
+}
+inline uint nu_indexed_row(device const uint * list, uint n, uint block, uint budget, uint t) {
+    const uint complete = n / block, chosen = budget * block;
+    if (complete <= budget) return t;
+    return t < chosen ? list[t / block] * block + t % block : complete * block + (t - chosen);
+}
+
 // ---------------------------------------------------------------------------
 // Flash-decoding attention: one query position over `visible` cache
 // rows in one pass, no score buffer. Grid = (kv_head, split): a threadgroup
@@ -171,15 +185,18 @@ inline float nu_distance_bias(device const float * table, uint extent, uint head
 // Keys and values of one width 128, 256, or 512 run in
 // `nu_attention_heads_t` below; this kernel takes every other shape.
 // `BIAS` adds `nu_distance_bias` (`bias`, `[row][query head][bias_extent]`)
-// to each score; the sinks join in `nu_attention_merge_t`.
-struct AttentionDecodeParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint visible; uint splits; float scale; uint rows; uint q_stride; uint out_stride; uint window; uint bias_extent; uint rows_per_tg; uint rel_stride; float q_clip; float rel_clip; uint position; uint log_floor; float log_alpha; };
+// to each score; the sinks join in `nu_attention_merge_t`. `INDEXED` reads
+// the block lists from `bias` instead: row r's key is cache row `position +
+// r`, its rows are `nu_indexed_row`'s, and `visible` is the longest row's
+// count (no window).
+struct AttentionDecodeParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint visible; uint splits; float scale; uint rows; uint q_stride; uint out_stride; uint window; uint bias_extent; uint rows_per_tg; uint rel_stride; float q_clip; float rel_clip; uint position; uint log_floor; float log_alpha; uint index_block; uint index_budget; };
 // GROUP query heads per threadgroup and CH channels per lane (widths up to
 // 32 * CH); the register budget is GROUP * CH * 2 floats per lane in both
 // instantiation pairs (8 × 8 for widths up to 256, 4 × 16 up to 512). A KV
 // head with more query heads than GROUP is covered by several threadgroups
 // per split (`head_groups`), each reading the slice once (Gemma's
 // global layers put 16 query heads of 512 channels over one KV head).
-template <typename KV, uint GROUP, uint CH, bool BIAS>
+template <typename KV, uint GROUP, uint CH, bool BIAS, bool INDEXED>
 kernel void nu_attention_decode_t(device const KV * keys [[buffer(0)]],
                                   device const KV * values [[buffer(1)]],
                                   device const float * queries [[buffer(2)]],
@@ -198,9 +215,11 @@ kernel void nu_attention_decode_t(device const KV * keys [[buffer(0)]],
     const uint hg = rest % head_groups, split = (rest / head_groups) % p.splits, row = rest / head_groups / p.splits;
     const uint h0 = hg * GROUP, hn = min(GROUP, g - h0); // this threadgroup's query heads: kv * g + h0 .. + hn
     const uint per = (p.visible + p.splits - 1) / p.splits;
-    const uint seen = p.visible - (p.rows - 1 - row);
+    const uint n = INDEXED ? p.position + row + 1 : 0;
+    const uint seen = INDEXED ? nu_indexed_length(n, p.index_block, p.index_budget) : p.visible - (p.rows - 1 - row);
     const uint low = (p.window != 0 && seen > p.window) ? seen - p.window : 0;
     const uint start = max(split * per, low), end = min(seen, split * per + per);
+    device const uint * list = (device const uint *)bias + ulong(row) * p.index_budget;
     queries += ulong(row) * p.q_stride;
     float q[GROUP][CH];
     for (uint h = 0; h < GROUP; ++h) for (uint i = 0; i < CH; ++i) {
@@ -211,8 +230,9 @@ kernel void nu_attention_decode_t(device const KV * keys [[buffer(0)]],
     for (uint h = 0; h < GROUP; ++h) { m[h] = -INFINITY; l[h] = 0.0f; for (uint i = 0; i < CH; ++i) acc[h][i] = 0.0f; }
     const ulong krow = ulong(p.kv_heads) * p.key_width, vrow = ulong(p.kv_heads) * p.value_width;
     for (uint t = start + sg; t < end; t += 4) {
-        device const KV * k = nu_kv_row(keys, ulong(t) * krow + ulong(kv) * p.key_width);
-        device const KV * v = nu_kv_row(values, ulong(t) * vrow + ulong(kv) * p.value_width);
+        const uint at = INDEXED ? nu_indexed_row(list, n, p.index_block, p.index_budget, t) : t;
+        device const KV * k = nu_kv_row(keys, ulong(at) * krow + ulong(kv) * p.key_width);
+        device const KV * v = nu_kv_row(values, ulong(at) * vrow + ulong(kv) * p.value_width);
         float kr[CH], vr[CH];
         nu_kv_load<CH>(k, lane, p.key_width, kr);
         nu_kv_load<CH>(v, lane, p.value_width, vr);
@@ -264,10 +284,13 @@ kernel void nu_attention_decode_t(device const KV * keys [[buffer(0)]],
 }
 #define NU_ATTN_DECODE_ARGS device const float *, device float *, device const float *, constant AttentionDecodeParams &, uint, uint, uint
 #define NU_ATTN_DECODE(NAME, KV, GROUP, CH) \
-    template [[host_name("nu_attention_decode" NAME)]] kernel void nu_attention_decode_t<KV, GROUP, CH, false>(device const KV *, device const KV *, NU_ATTN_DECODE_ARGS); \
-    template [[host_name("nu_attention_decode" NAME "_biased")]] kernel void nu_attention_decode_t<KV, GROUP, CH, true>(device const KV *, device const KV *, NU_ATTN_DECODE_ARGS);
+    template [[host_name("nu_attention_decode" NAME)]] kernel void nu_attention_decode_t<KV, GROUP, CH, false, false>(device const KV *, device const KV *, NU_ATTN_DECODE_ARGS); \
+    template [[host_name("nu_attention_decode" NAME "_biased")]] kernel void nu_attention_decode_t<KV, GROUP, CH, true, false>(device const KV *, device const KV *, NU_ATTN_DECODE_ARGS);
+#define NU_ATTN_DECODE_INDEXED(NAME, KV, GROUP, CH) \
+    template [[host_name("nu_attention_decode" NAME "_indexed")]] kernel void nu_attention_decode_t<KV, GROUP, CH, false, true>(device const KV *, device const KV *, NU_ATTN_DECODE_ARGS);
 NU_ATTN_DECODE("", float, 8, 8) NU_ATTN_DECODE("_h", half, 8, 8) NU_ATTN_DECODE("_w", float, 4, 16)
 NU_ATTN_DECODE("_wh", half, 4, 16) NU_ATTN_DECODE("_q8", nu_q8_0, 8, 8) NU_ATTN_DECODE("_wq8", nu_q8_0, 4, 16)
+NU_ATTN_DECODE_INDEXED("", float, 8, 8) NU_ATTN_DECODE_INDEXED("_h", half, 8, 8)
 // The split pass for one head width known at compile time, 32 × CH for
 // keys and values alike (CH 4, 8, or 16): `nu_attention_decode_t`'s
 // contract and partial layout, built for occupancy, since registers and
@@ -279,7 +302,8 @@ NU_ATTN_DECODE("_wh", half, 4, 16) NU_ATTN_DECODE("_q8", nu_q8_0, 8, 8) NU_ATTN_
 // without guards. The RL row lanes merge through `stage` as in the
 // general kernel; the host keeps HG × GROUP × 32 × CH within it when
 // RL > 1. Design and measurements: docs/engine/metal-backend.md
-// § The split pass at the memory roof.
+// § The split pass at the memory roof. `INDEXED` (with no bias) as in
+// `nu_attention_decode_t`: each row lane reads its own row's listed rows.
 template <uint CH>
 inline void nu_heads_load(device const float * row, uint lane, thread float * out) {
     device const packed_float4 * r = (device const packed_float4 *)(row + CH * lane);
@@ -414,7 +438,7 @@ inline void nu_heads_row_rel(device const nu_q8_0 * k, device const nu_q8_0 * v,
         }
     }
 }
-template <typename KV, uint GROUP, uint CH, uint BIAS_MODE>
+template <typename KV, uint GROUP, uint CH, uint BIAS_MODE, bool INDEXED>
 kernel void nu_attention_heads_t(device const KV * keys [[buffer(0)]],
                                  device const KV * values [[buffer(1)]],
                                  device const float * queries [[buffer(2)]],
@@ -448,7 +472,9 @@ kernel void nu_attention_heads_t(device const KV * keys [[buffer(0)]],
     const bool row_ok = row < p.rows;
     const uint h0 = hg * GROUP, hn = min(GROUP, g - h0);
     const uint per = (p.visible + p.splits - 1u) / p.splits;
-    const uint seen = row_ok ? (p.visible - (p.rows - 1u - row)) : 0u;
+    const uint n = INDEXED && row_ok ? p.position + row + 1u : 0u;
+    const uint seen = !row_ok ? 0u : INDEXED ? nu_indexed_length(n, p.index_block, p.index_budget) : (p.visible - (p.rows - 1u - row));
+    device const uint * list = (device const uint *)bias + ulong(row_ok ? row : 0u) * p.index_budget;
     const uint low = (row_ok && p.window != 0u && seen > p.window) ? (seen - p.window) : 0u;
     const uint start = row_ok ? max(split * per, low) : 0u;
     const uint end = row_ok ? min(seen, split * per + per) : 0u;
@@ -512,7 +538,8 @@ kernel void nu_attention_heads_t(device const KV * keys [[buffer(0)]],
     if (!split_has_bias) {
         for (uint t = start + rl; t < end; t += lanes) {
             float extra[GROUP];
-            nu_heads_row<CH, GROUP, false>(nu_kv_row(keys, ulong(t) * stride_row + ulong(kv) * W), nu_kv_row(values, ulong(t) * stride_row + ulong(kv) * W), lane, q, extra, m, l, acc);
+            const uint at = INDEXED ? nu_indexed_row(list, n, p.index_block, p.index_budget, t) : t;
+            nu_heads_row<CH, GROUP, false>(nu_kv_row(keys, ulong(at) * stride_row + ulong(kv) * W), nu_kv_row(values, ulong(at) * stride_row + ulong(kv) * W), lane, q, extra, m, l, acc);
         }
     } else if constexpr (BIAS_MODE == 1u) {
         for (uint t = start + rl; t < end; t += lanes) {
@@ -592,16 +619,19 @@ kernel void nu_attention_heads_t(device const KV * keys [[buffer(0)]],
 // ops/attention.zig.
 #define NU_ATTN_HEADS_ARGS device const float *, device float *, device const float *, device const float *, device const float *, constant AttentionDecodeParams &, uint, uint, uint, uint
 #define NU_ATTN_HEADS(NAME, KV, GROUP, CH) \
-    template [[host_name("nu_attention_heads_" NAME)]] kernel void nu_attention_heads_t<KV, GROUP, CH, 0u>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS); \
-    template [[host_name("nu_attention_heads_" NAME "_biased")]] kernel void nu_attention_heads_t<KV, GROUP, CH, 1u>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS);
+    template [[host_name("nu_attention_heads_" NAME)]] kernel void nu_attention_heads_t<KV, GROUP, CH, 0u, false>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS); \
+    template [[host_name("nu_attention_heads_" NAME "_biased")]] kernel void nu_attention_heads_t<KV, GROUP, CH, 1u, false>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS);
 #define NU_ATTN_HEADS_REL(NAME, KV, GROUP, CH) \
-    template [[host_name("nu_attention_heads_" NAME "_rel")]] kernel void nu_attention_heads_t<KV, GROUP, CH, 2u>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS);
+    template [[host_name("nu_attention_heads_" NAME "_rel")]] kernel void nu_attention_heads_t<KV, GROUP, CH, 2u, false>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS);
+#define NU_ATTN_HEADS_INDEXED(NAME, KV, GROUP, CH) \
+    template [[host_name("nu_attention_heads_" NAME "_indexed")]] kernel void nu_attention_heads_t<KV, GROUP, CH, 0u, true>(device const KV *, device const KV *, NU_ATTN_HEADS_ARGS);
 NU_ATTN_HEADS("f32_128", float, 4, 4) NU_ATTN_HEADS("f32_256", float, 2, 8) NU_ATTN_HEADS("f32_512", float, 1, 16)
 NU_ATTN_HEADS("f16_128", half, 4, 4) NU_ATTN_HEADS("f16_256", half, 2, 8) NU_ATTN_HEADS("f16_512", half, 1, 16)
 NU_ATTN_HEADS("q8_128", nu_q8_0, 4, 4) NU_ATTN_HEADS("q8_256", nu_q8_0, 3, 8) NU_ATTN_HEADS("q8_512", nu_q8_0, 1, 16)
 NU_ATTN_HEADS("f32_128_g3", float, 3, 4) NU_ATTN_HEADS("f16_128_g3", half, 3, 4) NU_ATTN_HEADS("q8_128_g3", nu_q8_0, 3, 4)
 NU_ATTN_HEADS_REL("f32_128_g3", float, 3, 4) NU_ATTN_HEADS_REL("f16_128_g3", half, 3, 4) NU_ATTN_HEADS_REL("q8_128_g3", nu_q8_0, 3, 4)
 NU_ATTN_HEADS_REL("f32_128", float, 4, 4) NU_ATTN_HEADS_REL("f16_128", half, 4, 4) NU_ATTN_HEADS_REL("q8_128", nu_q8_0, 4, 4)
+NU_ATTN_HEADS_INDEXED("f32_256", float, 2, 8) NU_ATTN_HEADS_INDEXED("f16_256", half, 2, 8)
 // One threadgroup per (row, query head), `tg_size` threads (128 for width<=128,
 // else 256) striding value channels: rescale every split's partial to the global
 // max, divide by the merged sum. `SINK` adds `exp(sinks[row][head])` to the sum;
@@ -1035,8 +1065,11 @@ template [[host_name("nu_attention_chunk_reuse_h")]] kernel void nu_attention_ch
 // caller's padding are computed over keys clamped to the chunk's end.
 // `BIAS` scores add `nu_distance_bias` (`[chunk row][query head][bias_extent]`)
 // to each visible key; `SINK` statistics add `exp(sinks[chunk row][head])`
-// to each row's sum, a key that carries no value.
-struct ChunkStripParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint position; uint count; uint q_stride; uint out_stride; float scale; uint tile0; uint tiles; uint row_stride; uint window; uint bias_extent; uint rel_stride; };
+// to each row's sum, a key that carries no value. Mode 3 (`_masked`) hides
+// the keys of every block of `mask_block` rows whose bit is clear in the
+// chunk row's mask (`bias` as `[chunk row][mask_stride]` words,
+// `nu_sparse_mask`); padding rows take no mask.
+struct ChunkStripParams { uint query_heads; uint kv_heads; uint key_width; uint value_width; uint position; uint count; uint q_stride; uint out_stride; float scale; uint tile0; uint tiles; uint row_stride; uint window; uint bias_extent; uint rel_stride; uint mask_stride; uint mask_block; };
 struct ChunkTile { uint first; uint rows; uint base; uint span; uint total; };
 inline ChunkTile nu_chunk_tile(constant ChunkStripParams & p, uint index) {
     ChunkTile t;
@@ -1273,7 +1306,13 @@ kernel void nu_chunk_scores_t(device const float * queries [[buffer(0)]],
         const uint hi = min(p.position + t.first + row + 1, t.total); // exclusive
         const uint lo = p.window != 0 && hi > p.window ? hi - p.window : 0;
         const uint key = key0 + col;
-        const bool visible = key < hi && key >= lo;
+        bool visible = key < hi && key >= lo;
+        if constexpr (BIAS_MODE == 3u) {
+            if (visible && t.first + row < p.count) {
+                const uint kb = key / p.mask_block;
+                visible = ((((device const uint *)bias)[ulong(t.first + row) * p.mask_stride + kb / 32u] >> (kb % 32u)) & 1u) != 0u;
+            }
+        }
         float x = result[e] * p.scale;
         if constexpr (BIAS_MODE == 1u) {
             if (visible && t.first + row < p.count) x += nu_distance_bias(bias, p.bias_extent, p.query_heads, t.first + row, head, hi - 1 - key);
@@ -1297,9 +1336,11 @@ kernel void nu_chunk_scores_t(device const float * queries [[buffer(0)]],
 NU_CHUNK_SCORES("", float, 0u) NU_CHUNK_SCORES("_h", half, 0u)
 NU_CHUNK_SCORES("_biased", float, 1u) NU_CHUNK_SCORES("_h_biased", half, 1u)
 NU_CHUNK_SCORES("_rel", float, 2u) NU_CHUNK_SCORES("_h_rel", half, 2u)
+NU_CHUNK_SCORES("_masked", float, 3u) NU_CHUNK_SCORES("_h_masked", half, 3u)
 
 // Statistics: one threadgroup per (tile, head), one SIMD group per strip
-// row, as `nu_segments_stats`. Every row sees at least its own key.
+// row, as `nu_segments_stats`. A row that sees no key gets (0, 0), so its
+// values come out zero.
 template <bool SINK>
 kernel void nu_chunk_stats_t(device float * scores [[buffer(0)]],
                              device const float * sinks [[buffer(1)]],
