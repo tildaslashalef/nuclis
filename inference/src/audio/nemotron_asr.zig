@@ -1,14 +1,12 @@
-//! Nemotron 3.5 ASR assembled from its checkpoint directory or its GGUF
-//! (parakeet.zig): the encoder (nemotron_encoder.zig), the transducer
-//! (nemotron_rnnt.zig), the piece table (tokenizer/pieces.zig) and the
-//! processor's language prompts, the same to everything after `open`. A
-//! `Model` is shared and immutable once open (and its Metal plan built); a
+//! Nemotron 3.5 ASR assembled from its GGUF (parakeet.zig): the encoder
+//! (nemotron_encoder.zig), the transducer (nemotron_rnnt.zig), the piece
+//! table (tokenizer/pieces.zig) and the language prompts. A `Model` is
+//! shared and immutable once open (and its Metal plan built); a
 //! `Transcriber` is one utterance stream: samples in, tokens out as each
 //! chunk of rows completes, the text and the detected language read back at
 //! any time, on the CPU reference or on Metal (`nemotron_metal.zig`, once
 //! `Model.openMetal`). docs/models/nemotron-asr.md.
 const std = @import("std");
-const safetensors = @import("../formats/safetensors.zig");
 const runtime = @import("../runtime/weights.zig");
 const pieces = @import("../tokenizer/pieces.zig");
 const parakeet = @import("parakeet.zig");
@@ -18,27 +16,13 @@ const rnnt = @import("nemotron_rnnt.zig");
 const rnnt_boost = @import("boost.zig");
 const nemotron_metal = @import("nemotron_metal.zig");
 
-/// Bytes read from each JSON file of the directory, at most.
-const max_json_bytes = 16 << 20;
-
 pub const Prompt = parakeet.Prompt;
-
-/// The open file the weights are views into.
-pub const Source = union(enum) {
-    checkpoint: safetensors.Checkpoint,
-    gguf: runtime.Mapped,
-
-    fn deinit(self: *Source, io: std.Io) void {
-        switch (self.*) {
-            inline else => |*file| file.deinit(io),
-        }
-    }
-};
 
 pub const Model = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    source: Source,
+    /// The open file the weights are views into.
+    source: runtime.Mapped,
     encoder_binding: encoder.Binding,
     transducer_binding: rnnt.Binding,
     encoder: encoder.Encoder,
@@ -54,18 +38,16 @@ pub const Model = struct {
     /// The device weights, once `openMetal` built them.
     metal: ?*nemotron_metal.Plan = null,
 
-    /// Opens the checkpoint directory (`config.json`, `processor_config.json`,
-    /// `tokenizer.json`, `model.safetensors`) or the GGUF file at `path`,
-    /// refusing what is not this model. The result is heap-allocated: the
+    /// Opens the GGUF file at `path`, refusing what is not this model (a
+    /// directory is `NotRegularFile`). The result is heap-allocated: the
     /// encoder points into it.
     pub fn open(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !*Model {
         var refusal: Refusal = .{};
         return openDiagnosed(alloc, io, path, &refusal);
     }
 
-    /// `open`, naming in `refusal` the metadata key or the tensor a GGUF was
-    /// refused for. It names none for a checkpoint directory, or when the
-    /// file could not be read at all.
+    /// `open`, naming in `refusal` the metadata key or the tensor the file was
+    /// refused for; none when it could not be read at all.
     pub fn openDiagnosed(alloc: std.mem.Allocator, io: std.Io, path: []const u8, refusal: *Refusal) !*Model {
         refusal.* = .{};
         const self = try alloc.create(Model);
@@ -75,8 +57,7 @@ pub const Model = struct {
         self.metal = null;
         self.arena = .init(alloc);
         errdefer self.arena.deinit();
-        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
-        if (stat.kind == .file) try self.openGguf(path, refusal) else try self.openCheckpoint(path);
+        try self.bindFile(path, refusal);
         errdefer {
             self.transducer_binding.deinit();
             self.encoder_binding.deinit();
@@ -96,46 +77,13 @@ pub const Model = struct {
         return self;
     }
 
-    /// Fills the table, the prompts, the source and the two bindings from a
-    /// checkpoint directory; on an error, none of them is left open.
-    fn openCheckpoint(self: *Model, directory: []const u8) !void {
+    /// Fills the source, the prompts, the table and the two bindings from the
+    /// file at `path`; on an error, none of them is left open.
+    fn bindFile(self: *Model, path: []const u8, refusal: *Refusal) !void {
         const alloc = self.alloc;
-        const io = self.io;
-        var scratch: std.heap.ArenaAllocator = .init(alloc);
-        defer scratch.deinit();
-        const s = scratch.allocator();
-        const dir = std.Io.Dir.cwd();
-
-        const config_text = try dir.readFileAlloc(io, try std.fs.path.join(s, &.{ directory, "config.json" }), s, .limited(max_json_bytes));
-        try expectArchitecture(s, config_text);
-        const encoder_config = try encoder.parseConfig(alloc, config_text);
-        const transducer_config = try rnnt.parseConfig(alloc, config_text);
-        if (transducer_config.encoder != encoder_config.hidden) return error.UnsupportedConfiguration;
-        const Defaults = struct { default_prompt_id: u32 };
-        const defaults = std.json.parseFromSliceLeaky(Defaults, s, config_text, .{ .ignore_unknown_fields = true }) catch return error.InvalidConfig;
-        if (defaults.default_prompt_id >= encoder_config.prompts) return error.InvalidConfig;
-        self.default_prompt = defaults.default_prompt_id;
-
-        const processor_text = try dir.readFileAlloc(io, try std.fs.path.join(s, &.{ directory, "processor_config.json" }), s, .limited(max_json_bytes));
-        self.prompts = try parsePrompts(self.arena.allocator(), processor_text, encoder_config.prompts);
-
-        const tokenizer_text = try dir.readFileAlloc(io, try std.fs.path.join(s, &.{ directory, "tokenizer.json" }), s, .limited(max_json_bytes));
-        self.table = try pieces.parse(alloc, tokenizer_text, .{});
-        errdefer self.table.deinit();
-
-        self.source = .{ .checkpoint = try safetensors.Checkpoint.open(alloc, io, try std.fs.path.join(s, &.{ directory, "model.safetensors" }), .{}) };
-        errdefer self.source.deinit(io);
-        self.encoder_binding = try encoder.bind(alloc, &self.source.checkpoint, encoder_config);
-        errdefer self.encoder_binding.deinit();
-        self.transducer_binding = try rnnt.bind(alloc, &self.source.checkpoint, transducer_config);
-    }
-
-    /// `openCheckpoint` from a GGUF file.
-    fn openGguf(self: *Model, path: []const u8, refusal: *Refusal) !void {
-        const alloc = self.alloc;
-        self.source = .{ .gguf = try runtime.Mapped.open(alloc, self.io, path) };
+        self.source = try .open(alloc, self.io, path);
         errdefer self.source.deinit(self.io);
-        const file = &self.source.gguf;
+        const file = &self.source;
         const doc = &file.document;
         if (!std.mem.eql(u8, doc.string("general.architecture") orelse "", parakeet.architecture)) {
             refusal.set("general.architecture");
@@ -180,7 +128,7 @@ pub const Model = struct {
     }
 
     /// Device memory the Metal plan created (its converted weights and
-    /// scratch), beside the mapped checkpoint; 0 on the CPU.
+    /// scratch), beside the mapped file; 0 on the CPU.
     pub fn deviceBytes(self: *const Model) u64 {
         return if (self.metal) |plan| plan.backend.created_bytes else 0;
     }
@@ -282,35 +230,12 @@ pub const Alternative = struct {
     tag: ?[]const u8 = null,
 };
 
-fn expectArchitecture(scratch: std.mem.Allocator, config_text: []const u8) !void {
-    const Json = struct { architectures: []const []const u8 = &.{} };
-    const j = std.json.parseFromSliceLeaky(Json, scratch, config_text, .{ .ignore_unknown_fields = true }) catch return error.InvalidConfig;
-    for (j.architectures) |a| if (std.mem.eql(u8, a, "Nemotron3_5AsrForRNNT")) return;
-    return error.NotAnAsrModel;
-}
-
 fn sortPrompts(prompts: []Prompt) void {
     std.mem.sortUnstable(Prompt, prompts, {}, struct {
         fn less(_: void, a: Prompt, b: Prompt) bool {
             return std.mem.lessThan(u8, a.locale, b.locale);
         }
     }.less);
-}
-
-/// `prompt_dictionary`: locale → prompt id, each id below `limit`. The
-/// locales are copied into `arena`; `text` may be freed after.
-fn parsePrompts(arena: std.mem.Allocator, text: []const u8, limit: usize) ![]const Prompt {
-    const Json = struct { prompt_dictionary: std.json.ArrayHashMap(u32) };
-    const j = std.json.parseFromSliceLeaky(Json, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidConfig;
-    const map = j.prompt_dictionary.map;
-    if (map.count() == 0 or map.count() > 4096) return error.InvalidConfig;
-    const out = try arena.alloc(Prompt, map.count());
-    for (map.keys(), map.values(), out) |k, v, *p| {
-        if (v >= limit) return error.InvalidConfig;
-        p.* = .{ .locale = k, .id = v };
-    }
-    sortPrompts(out);
-    return out;
 }
 
 /// Where a transcriber runs.
@@ -892,28 +817,30 @@ test "a transcript's script is its first letter's" {
     try std.testing.expectEqual(Script.none, scriptOf("\u{2581}, 42?"));
 }
 
-test "prompt_dictionary: sorted, bounded by the prompt count" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // The locales outlive the text they were read from.
-    const text = try std.testing.allocator.dupe(u8, "{\"prompt_dictionary\":{\"de-DE\":9,\"auto\":101,\"en\":0},\"num_prompts\":128}");
-    const prompts = try parsePrompts(a, text, 128);
-    @memset(text, 'x');
-    std.testing.allocator.free(text);
-    try std.testing.expectEqual(@as(usize, 3), prompts.len);
-    try std.testing.expectEqualStrings("de-DE", prompts[1].locale);
-    try std.testing.expectEqualStrings("auto", prompts[0].locale);
-    try std.testing.expectEqual(@as(usize, 9), prompts[1].id);
-    try std.testing.expectError(error.InvalidConfig, parsePrompts(a, "{\"prompt_dictionary\":{\"x\":128}}", 128));
-    try std.testing.expectError(error.InvalidConfig, parsePrompts(a, "{\"prompt_dictionary\":{}}", 128));
-}
+test "open refuses a directory, another model's file, and one without pieces, by name" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(directory);
+    var refusal: Refusal = .{};
+    try std.testing.expectError(error.NotRegularFile, Model.openDiagnosed(gpa, io, directory, &refusal));
+    try std.testing.expectEqual(null, refusal.name());
+    const path = try std.fs.path.join(gpa, &.{ directory, "m.gguf" });
+    defer gpa.free(path);
 
-test "only Nemotron3_5AsrForRNNT's config is taken" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    try expectArchitecture(arena.allocator(), "{\"architectures\":[\"Nemotron3_5AsrForRNNT\"]}");
-    try std.testing.expectError(error.NotAnAsrModel, expectArchitecture(arena.allocator(), "{\"architectures\":[\"Qwen3TTSForConditionalGeneration\"]}"));
+    const other = try @import("../formats/gguf_writer.zig").image(gpa, &.{.{ .key = "general.architecture", .value = .{ .string = "cohere_v2" } }}, &.{}, {}, struct {
+        fn fill(_: void, _: usize, _: []u8) void {}
+    }.fill);
+    defer gpa.free(other);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = other });
+    try std.testing.expectError(error.NotAnAsrModel, Model.openDiagnosed(gpa, io, path, &refusal));
+    try std.testing.expectEqualStrings("general.architecture", refusal.name().?);
+
+    try parakeet.writeInventory(gpa, io, tmp.dir, "m.gguf", &.{ "en", "auto" });
+    try std.testing.expectError(error.InvalidToken, Model.openDiagnosed(gpa, io, path, &refusal));
+    try std.testing.expectEqualStrings("tokenizer.ggml.tokens", refusal.name().?);
 }
 
 // ----- Arbiter unit tests (pure token lists, no model file) -----

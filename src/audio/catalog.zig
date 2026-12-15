@@ -1,8 +1,8 @@
 //! Speech and transcription models by name: a registry entry of the kind,
 //! an audio catalogue name (`qwen3-tts-1.7b-customvoice`, `drama-3`,
 //! `nemotron-asr-0.6b`, `cohere-transcribe-2.0-nano`), or, for the commands
-//! only, a checkpoint directory or a GGUF (Drama 3's and both transcription
-//! models' whole model is one file). Shared by `nuclis speak`,
+//! only, a path: a speech checkpoint's directory or a GGUF (Drama 3's and both
+//! transcription models' whole model is one file). Shared by `nuclis speak`,
 //! `nuclis transcribe`, and `nuclis serve`, which opens no path a client
 //! names. docs/models/catalogue.md § The catalogue.
 const std = @import("std");
@@ -93,13 +93,25 @@ pub const Recognizer = enum {
 pub const RecognizerError = error{ ModelFileNotFound, InvalidModelFile, Canceled } || DocumentError;
 pub const DocumentError = error{ NotATranscriptionModel, UnsupportedModelFile, OutOfMemory };
 
-/// The engine of the transcription model at `path`. A directory is a
-/// Nemotron ASR checkpoint; a GGUF says it in `general.architecture`, read
-/// from its header alone, within `inference.gguf.Limits`, and judged by
-/// `ofDocument`.
+/// The engine of the transcription model at `path`, a GGUF: its
+/// `general.architecture`, read from its header alone, within
+/// `inference.gguf.Limits`, and judged by `ofDocument`. A checkpoint's
+/// directory or weights are `UnsupportedModelFile`, with the pull that
+/// fetches a GGUF.
 pub fn recognizer(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *config.Diagnostic) RecognizerError!Recognizer {
-    if (!isFile(path)) return .nemotron_asr;
-    var doc = inference.gguf.open(gpa, io, path, .{}) catch |err| switch (err) {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| return unread(path, err, diag);
+    if (stat.kind == .directory or std.mem.endsWith(u8, path, ".safetensors")) {
+        // The pull comes first: a long path may be cut.
+        diag.set("a transcription model is one GGUF (`nuclis model pull {s}` fetches one), not a safetensors checkpoint: {s}", .{ defaultName(.transcription), path });
+        return error.UnsupportedModelFile;
+    }
+    var doc = inference.gguf.open(gpa, io, path, .{}) catch |err| return unread(path, err, diag);
+    defer doc.deinit();
+    return ofDocument(gpa, &doc, path, diag);
+}
+
+fn unread(path: []const u8, err: anyerror, diag: *config.Diagnostic) RecognizerError {
+    switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         error.FileNotFound => {
@@ -110,9 +122,7 @@ pub fn recognizer(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *c
             diag.set("{s}: not a GGUF nuclis reads ({s})", .{ path, @errorName(err) });
             return error.InvalidModelFile;
         },
-    };
-    defer doc.deinit();
-    return ofDocument(gpa, &doc, path, diag);
+    }
 }
 
 /// The engine of a parsed GGUF header. Another architecture is
@@ -175,27 +185,6 @@ pub fn isCohereTranscribe(doc: *const inference.gguf.Document) bool {
     return ofArchitecture(doc.string("general.architecture") orelse return false) == .cohere_transcribe;
 }
 
-/// The `model_type` of a Nemotron ASR checkpoint's `config.json`.
-pub const nemotron_model_type = "nemotron3_5_asr";
-
-/// Whether `directory` holds NVIDIA's Nemotron ASR checkpoint, by its
-/// `config.json` alone. False when that is missing or unread.
-pub fn isNemotronCheckpoint(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) error{OutOfMemory}!bool {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const text = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ directory, "config.json" }), arena, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    const Json = struct { model_type: []const u8 = "" };
-    const parsed = std.json.parseFromSliceLeaky(Json, arena, text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    return std.mem.eql(u8, parsed.model_type, nemotron_model_type);
-}
-
 /// Whether a parsed GGUF header declares an OmniVoice / VoiceTut-TTS model
 /// (`general.architecture = "audiocpp"` with `audiocpp.model_spec.family =
 /// "omnivoice"`, or `general.architecture = "omnivoice"`).
@@ -215,13 +204,13 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry:
     var located = try resolve(arena, root, registry, name, kind, paths, diag);
     var bytes: u64 = 0;
     const single: []const []const u8 = &.{""};
-    for (if (isFile(located.directory)) single else files(kind)) |file| {
+    for (if (kind == .transcription or isFile(located.directory)) single else &speech_files) |file| {
         const path = if (file.len == 0) located.directory else try std.fs.path.join(arena, &.{ located.directory, file });
         const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
             if (located.entry) |e|
                 diag.set("{s}: not pulled yet (`nuclis model pull {s}` fetches it, {d} MB)", .{ name, e.name, e.totalSize() / 1_000_000 })
             else
-                diag.set("{s}: no {s} (a {s} GGUF or checkpoint directory, a registry entry of kind {s}, or a catalogue name such as {s})", .{ located.directory, if (file.len == 0) "such file" else file, @tagName(kind), @tagName(kind), defaultName(kind) });
+                diag.set("{s}: no {s} (a {s} GGUF{s}, a registry entry of kind {s}, or a catalogue name such as {s})", .{ located.directory, if (file.len == 0) "such file" else file, @tagName(kind), if (kind == .speech) " or checkpoint directory" else "", @tagName(kind), defaultName(kind) });
             return error.ModelFileNotFound;
         };
         bytes += stat.size;
@@ -231,14 +220,9 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry:
     return located;
 }
 
-/// The files a checkpoint of `kind` cannot open without, beside its
+/// The files a speech checkpoint cannot open without, beside its
 /// configuration and tokenizer.
-fn files(kind: Kind) []const []const u8 {
-    return switch (kind) {
-        .speech => &.{ "model.safetensors", "speech_tokenizer/model.safetensors" },
-        .transcription => &.{"model.safetensors"},
-    };
-}
+const speech_files = [_][]const u8{ "model.safetensors", "speech_tokenizer/model.safetensors" };
 
 fn defaultName(kind: Kind) []const u8 {
     return switch (kind) {
@@ -360,26 +344,15 @@ pub fn describeSpeech(arena: std.mem.Allocator, io: std.Io, directory: []const u
     return .{ .mode = modeOf(&parsed), .speakers = speakers, .dialects = dialects, .languages = languages, .instructions = parsed.takesInstruction(), .quantization = "mixed" };
 }
 
-/// The `language` values a transcription model takes, from its files:
-/// Nemotron ASR's prompt names, sorted (`auto`, `de-DE`, `fr`, …), out of
-/// its GGUF or a checkpoint's `processor_config.json`, or Cohere
+/// The `language` values the transcription GGUF at `path` takes: Nemotron
+/// ASR's prompt names, sorted (`auto`, `de-DE`, `fr`, …), or Cohere
 /// Transcribe's codes (`ar`, `de`, …). Null when the file is missing or
 /// unread.
-pub fn transcriptionLanguages(arena: std.mem.Allocator, io: std.Io, directory: []const u8) !?[]const []const u8 {
-    if (isFile(directory)) return fileLanguages(arena, io, directory) catch |err| switch (err) {
+pub fn transcriptionLanguages(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const []const u8 {
+    return fileLanguages(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const path = try std.fs.path.join(arena, &.{ directory, "processor_config.json" });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    const Json = struct { prompt_dictionary: std.json.ArrayHashMap(u32) };
-    const parsed = std.json.parseFromSliceLeaky(Json, arena, text, .{ .ignore_unknown_fields = true }) catch return null;
-    const sorted = try arena.dupe([]const u8, parsed.prompt_dictionary.map.keys());
-    sortNames(sorted);
-    return sorted;
 }
 
 fn sortNames(names: [][]const u8) void {
@@ -513,22 +486,25 @@ test "a model not pulled names the pull that fetches it" {
     // An old name is refused with the one it became, for a path-taking command too.
     try std.testing.expectError(error.ModelNotFound, resolve(arena, root, .{}, "qwen3-tts-1.7b", .speech, true, &diag));
     try std.testing.expectEqualStrings("qwen3-tts-1.7b is now qwen3-tts-1.7b-customvoice: a speech model's name says CustomVoice or Base", diag.message());
-    // NVIDIA's checkpoint alone does not stand for the catalogue's file, but
-    // opens by path and by registry entry.
+    // A checkpoint directory is no transcription model, by path or by
+    // registry entry, there or not.
     const io = std.testing.io;
-    const checkpoint = "nvidia/nemotron-3.5-asr-streaming-0.6b";
+    const checkpoint = "me/ears";
+    const pull = "nuclis model pull nemotron-asr-0.6b";
+    const entries = [_]config.NamedModel{.{ .name = "ears", .entry = .{ .kind = .transcription, .repo = checkpoint, .file = "model.safetensors" } }};
+    const registry: config.Models = .{ .entries = &entries };
+    try std.testing.expectError(error.ModelFileNotFound, locate(arena, io, root, registry, "ears", .transcription, false, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "a catalogue name such as nemotron-asr-0.6b") != null);
     try tmp.dir.createDirPath(io, "models/" ++ checkpoint);
     try tmp.dir.writeFile(io, .{ .sub_path = "models/" ++ checkpoint ++ "/model.safetensors", .data = "abcd" });
-    try std.testing.expectError(error.ModelFileNotFound, locate(arena, io, root, .{}, "nemotron-asr-0.6b", .transcription, true, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "nuclis model pull nemotron-asr-0.6b") != null);
-    const entries = [_]config.NamedModel{.{ .name = "old", .entry = .{ .kind = .transcription, .repo = checkpoint, .file = "model.safetensors" } }};
-    for ([_]Located{
-        try locate(arena, io, root, .{}, checkpoint, .transcription, true, &diag),
-        try locate(arena, io, root, .{ .entries = &entries }, "old", .transcription, false, &diag),
-    }) |old| {
-        try std.testing.expectEqual(@as(u64, 4), old.bytes);
-        try std.testing.expectEqual(Recognizer.nemotron_asr, old.engine.?);
+    try std.testing.expectError(error.UnsupportedModelFile, locate(arena, io, root, registry, "ears", .transcription, false, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), pull) != null);
+    for ([_][]const u8{ checkpoint, try std.fs.path.join(arena, &.{ root, "models", checkpoint, "model.safetensors" }) }) |path| {
+        try std.testing.expectError(error.UnsupportedModelFile, locate(arena, io, root, .{}, path, .transcription, true, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), pull) != null);
     }
+    try std.testing.expectError(error.ModelFileNotFound, locate(arena, io, root, .{}, "nemotron-asr-0.6b", .transcription, true, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), pull) != null);
     const entry = catalog.find("nemotron-asr-0.6b").?;
     try tmp.dir.createDirPath(io, try std.fs.path.join(arena, &.{ "models", entry.repo }));
     try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ "models", entry.repo, entry.main().path }), .data = try testHeader(arena, inference.audio.parakeet.architecture, &.{}) });
@@ -590,25 +566,6 @@ test "a parakeet header is Nemotron ASR's only when its binding takes it; the ke
     try std.testing.expectEqualStrings("not the Nemotron ASR nuclis runs: UnsupportedConfiguration at stt.parakeet.head_kind in m.gguf", diag.message());
 }
 
-test "a checkpoint directory is Nemotron ASR's by its model_type" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir);
-    try std.testing.expect(!try isNemotronCheckpoint(gpa, io, dir));
-    for ([_]struct { []const u8, bool }{
-        .{ "{\"model_type\":\"nemotron3_5_asr\",\"vocab_size\":13088}", true },
-        .{ "{\"model_type\":\"qwen3_tts\"}", false },
-        .{ "{\"model_type\":", false },
-        .{ "[]", false },
-    }) |case| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = case[0] });
-        try std.testing.expectEqual(case[1], try isNemotronCheckpoint(gpa, io, dir));
-    }
-}
-
 test "a pulled speech checkpoint describes its speakers, instructions, and dtype" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -635,7 +592,7 @@ test "a pulled speech checkpoint describes its speakers, instructions, and dtype
     try std.testing.expectEqual(@as(?Described, null), try describeSpeech(arena, io, dir));
 }
 
-test "a transcription checkpoint's languages are its prompt dictionary's keys, sorted" {
+test "a Nemotron GGUF's languages are its prompt names, sorted" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -643,16 +600,13 @@ test "a transcription checkpoint's languages are its prompt dictionary's keys, s
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    try std.testing.expectEqual(@as(?[]const []const u8, null), try transcriptionLanguages(arena, io, dir));
-    try tmp.dir.writeFile(io, .{ .sub_path = "processor_config.json", .data = "{\"prompt_dictionary\":{\"fr\":3,\"auto\":0,\"de-DE\":1},\"other\":1}" });
-    const languages = (try transcriptionLanguages(arena, io, dir)).?;
-    try std.testing.expectEqual(@as(usize, 3), languages.len);
-    try std.testing.expectEqualStrings("auto", languages[0]);
-    try std.testing.expectEqualStrings("de-DE", languages[1]);
-    // The GGUF's, the same way; a name that is no name leaves them unread.
+    try std.testing.expectEqual(null, try transcriptionLanguages(arena, io, dir));
     const path = try std.fs.path.join(arena, &.{ dir, "m.gguf" });
     try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = try testHeader(arena, "parakeet", &.{.{ locales_key, &.{ "fr", "auto", "de-DE" } }}) });
-    for (languages, (try transcriptionLanguages(arena, io, path)).?) |want, got| try std.testing.expectEqualStrings(want, got);
+    const languages = (try transcriptionLanguages(arena, io, path)).?;
+    try std.testing.expectEqual(@as(usize, 3), languages.len);
+    for ([_][]const u8{ "auto", "de-DE", "fr" }, languages) |want, got| try std.testing.expectEqualStrings(want, got);
+    // A name that is no name leaves them unread.
     for ([_][]const []const u8{ &.{ "fr", "" }, &.{"a\nb"}, &.{} }) |names| {
         try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = try testHeader(arena, "parakeet", &.{.{ locales_key, names }}) });
         try std.testing.expectEqual(null, try transcriptionLanguages(arena, io, path));

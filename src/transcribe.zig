@@ -214,14 +214,13 @@ const Timings = struct {
     real_time_factor: f64,
 };
 
-/// Transcribes `o.file` with the model at `directory`, a GGUF or a
-/// checkpoint directory of `engine`'s.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, engine: audio_catalog.Recognizer, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
+/// Transcribes `o.file` with the GGUF at `model_path`, of `engine`'s.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, engine: audio_catalog.Recognizer, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
     if (o.backend == .metal and !inference.metal.enabled) {
         diag.set(config.no_metal_message, .{});
         return error.MetalNotEnabled;
     }
-    if (engine == .cohere_transcribe) return runCohere(gpa, io, directory, o, out, ui, step, diag);
+    if (engine == .cohere_transcribe) return runCohere(gpa, io, model_path, o, out, ui, step, diag);
     if (o.clean) {
         diag.set("--clean is Cohere Transcribe's transcript mode; Nemotron ASR writes one", .{});
         return error.InvalidOptionValue;
@@ -233,19 +232,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, engine: au
 
     var started = std.Io.Clock.awake.now(io);
     var refusal: asr.Refusal = .{};
-    const model = asr.Model.openDiagnosed(gpa, io, directory, &refusal) catch |err| {
+    const model = asr.Model.openDiagnosed(gpa, io, model_path, &refusal) catch |err| {
         if (refusal.name()) |name| {
-            diag.set("not the Nemotron ASR nuclis runs: {s} at {s} in {s}", .{ @errorName(err), name, directory });
-        } else switch (err) {
-            error.FileNotFound => diag.set("{s}: no complete Nemotron ASR model there (`nuclis model pull nemotron-asr-0.6b`, or --model <name or path>)", .{directory}),
-            error.NotAnAsrModel => diag.set("{s}: not a Nemotron 3.5 ASR checkpoint (config.json names another architecture)", .{directory}),
-            else => diag.set("{s}: not a Nemotron 3.5 ASR {s} nuclis can open ({s})", .{ directory, if (audio_catalog.isFile(directory)) "GGUF" else "checkpoint", @errorName(err) }),
-        }
+            diag.set("not the Nemotron ASR nuclis runs: {s} at {s} in {s}", .{ @errorName(err), name, model_path });
+        } else diag.set("{s}: not a Nemotron 3.5 ASR GGUF nuclis can open ({s})", .{ model_path, @errorName(err) });
         return err;
     };
     defer model.close();
     if (o.backend == .metal) model.openMetal() catch |err| {
-        diag.set("{s}: the Metal plan failed ({s}); run with --backend cpu", .{ directory, @errorName(err) });
+        diag.set("{s}: the Metal plan failed ({s}); run with --backend cpu", .{ model_path, @errorName(err) });
         return err;
     };
     const load_ns = timing.lap(io, &started);
@@ -349,7 +344,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, engine: au
         .lookahead = o.lookahead,
         .stream = o.stream,
         .backend = @tagName(o.backend),
-        .model = directory,
+        .model = model_path,
         .audio_seconds = seconds,
         .score = transcriber.score(),
         .tokens = tokens,
@@ -367,7 +362,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, engine: au
         return out.writeByte('\n');
     }
     const v = kit.values;
-    try kit.blocks.header(out, ui, std.fs.path.basename(directory), try std.fmt.allocPrint(arena, "{s} · lookahead {d} ({d} ms)", .{ report.backend, report.lookahead, (report.lookahead + 1) * 80 }));
+    try kit.blocks.header(out, ui, std.fs.path.basename(model_path), try std.fmt.allocPrint(arena, "{s} · lookahead {d} ({d} ms)", .{ report.backend, report.lookahead, (report.lookahead + 1) * 80 }));
     if (o.segments) {
         try writeSegments(out, ui, segmenter.segments.items);
     } else try out.print("{s}\n", .{report.text});
@@ -596,7 +591,7 @@ fn showPartial(arena: std.mem.Allocator, transcriber: *const asr.Transcriber, sh
     try out.flush();
 }
 
-test "transcribe's options: one file, the lookaheads the checkpoint has, cpu or metal, a format" {
+test "transcribe's options: one file, the lookaheads the model has, cpu or metal, a format" {
     var diag: config.Diagnostic = .{};
     const o = try parseArgs(&.{ "clip.wav", "--stream", "--lookahead", "13", "--language", "de-DE", "--json", "--model", "dir", "--segments", "--alternatives" }, &diag);
     try std.testing.expectEqualStrings("clip.wav", o.file.?);

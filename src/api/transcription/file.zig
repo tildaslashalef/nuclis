@@ -1257,9 +1257,7 @@ test "the form against the model: each takes its own fields, refused by name" {
     try std.testing.expectEqualStrings("transcript_style", problem.param.?);
 }
 
-/// Nemotron's name on a checkpoint directory, which opens by more than a header.
-const nemotron_dir = "models/nvidia/nemotron-3.5-asr-streaming-0.6b";
-const nemotron_entries = [_]config.NamedModel{.{ .name = "nemotron-asr-0.6b", .entry = .{ .kind = .transcription, .repo = "nvidia/nemotron-3.5-asr-streaming-0.6b", .file = "model.safetensors" } }};
+const nemotron_file = "models/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf";
 const cohere_file = "models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf";
 
 const Fixture = struct {
@@ -1274,15 +1272,15 @@ const Fixture = struct {
         const io = std.testing.io;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        try self.tmp.dir.createDirPath(io, nemotron_dir);
-        try self.tmp.dir.writeFile(io, .{ .sub_path = nemotron_dir ++ "/model.safetensors", .data = "not weights" });
+        try self.tmp.dir.createDirPath(io, comptime std.fs.path.dirnamePosix(nemotron_file).?);
+        try inference.audio.parakeet.writeInventory(gpa, io, self.tmp.dir, nemotron_file, &.{ "en-US", "de", "auto" });
         const header = try audio_catalog.testHeader(gpa, inference.audio.cohere.architecture, &.{});
         defer gpa.free(header);
         try self.tmp.dir.createDirPath(io, comptime std.fs.path.dirnamePosix(cohere_file).?);
         try self.tmp.dir.writeFile(io, .{ .sub_path = cohere_file, .data = header });
         self.root = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         self.executor = .init(max_queued);
-        self.service = .init(gpa, &self.executor, false, self.root, .{ .entries = &nemotron_entries }, "nemotron-asr-0.6b");
+        self.service = .init(gpa, &self.executor, false, self.root, .{}, "nemotron-asr-0.6b");
         self.service.files.service = &self.service;
         self.service.files.timeout_ns = 20 * std.time.ns_per_ms;
     }
@@ -1457,12 +1455,20 @@ test "files: a GGUF nuclis does not run is refused before the queue, its key nam
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try f.tmp.dir.writeFile(io, .{ .sub_path = "models/nvidia/other.gguf", .data = try audio_catalog.testHeader(arena, "parakeet", &.{}) });
-    const entries = [_]config.NamedModel{.{ .name = "other", .entry = .{ .kind = .transcription, .path = "nvidia/other.gguf" } }};
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "models/other.gguf", .data = try audio_catalog.testHeader(arena, "parakeet", &.{}) });
+    try f.tmp.dir.createDirPath(io, "models/me/ears");
+    const entries = [_]config.NamedModel{
+        .{ .name = "ears", .entry = .{ .kind = .transcription, .repo = "me/ears", .file = "model.safetensors" } },
+        .{ .name = "other", .entry = .{ .kind = .transcription, .path = "other.gguf" } },
+    };
     f.service.registry = .{ .entries = &entries };
     const r = f.service.files.answer(arena, io, try testForm(arena, &.{.{ "model", "other" }}, try testWav(arena, 1600)), test_type, null, .{});
     try expectError(r, .internal_server_error, "model_failed", "model");
     try std.testing.expect(std.mem.indexOf(u8, r.body, "MissingMetadata at stt.") != null);
+    // A checkpoint directory is none either; the answer names the pull.
+    const ears = f.service.files.answer(arena, io, try testForm(arena, &.{.{ "model", "ears" }}, try testWav(arena, 1600)), test_type, null, .{});
+    try expectError(ears, .internal_server_error, "model_failed", "model");
+    try std.testing.expect(std.mem.indexOf(u8, ears.body, "nuclis model pull nemotron-asr-0.6b") != null);
 }
 
 test "files: an unknown language is refused before the queue" {
@@ -1475,7 +1481,6 @@ test "files: an unknown language is refused before the queue" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try f.tmp.dir.writeFile(io, .{ .sub_path = nemotron_dir ++ "/processor_config.json", .data = "{\"prompt_dictionary\":{\"en-US\":0,\"de\":1,\"auto\":101}}" });
     try f.tmp.dir.writeFile(io, .{ .sub_path = cohere_file, .data = try testNames(arena) });
     const wav = try testWav(arena, 1600);
     const cases = [_]struct { model: []const u8, language: []const u8, known: bool }{

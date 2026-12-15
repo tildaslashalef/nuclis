@@ -76,17 +76,17 @@ as a cross-check, never copied.
   `Encoder` (ungated, with the Base;
   [qwen3-tts.md § The codec encoder](../benchmarks/record/qwen3-tts.md#the-codec-encoder-2026-10-29)).
 - `nemotron_encoder.zig`: Nemotron 3.5 ASR's cache-aware encoder and its
-  prompt block, the CPU reference: `bind` (the safetensors checkpoint),
-  `Weights` (each matrix in the file's own encoding), `Encoder`, `Stream`, its `FrontEnd`, and the pure functions the Metal
+  prompt block, the CPU reference: `Weights` (each matrix in the file's own
+  encoding), `Encoder`, `Stream`, its `FrontEnd`, and the pure functions the Metal
   kernels are checked against (`conv2d`, `attention`, `glu`, `depthwise`)
   ([nemotron-asr.md § The encoder](../benchmarks/record/nemotron-asr.md#the-encoder-2026-10-27)).
-- `nemotron_rnnt.zig`: its RNN-T transducer: `bind`, and `Decoder`,
+- `nemotron_rnnt.zig`: its RNN-T transducer: `Weights`, and `Decoder`,
   which turns encoder rows into tokens by greedy decoding, a row in full
   as it arrives ([nemotron-asr.md § RNN-T decoding](../benchmarks/record/nemotron-asr.md#rnn-t-decoding-2026-10-27)).
 - `parakeet.zig`: the family's GGUF (`general.architecture =
   "parakeet"`): `facts`, every speech key of the file, checked; `bind`,
-  its 653 tensors; `encoderWeights` and `transducerWeights`, the same
-  structures the checkpoint's `bind`s fill; `readPrompts` and
+  its 653 tensors; `encoderWeights` and `transducerWeights`, which fill
+  the two `Weights` above from the mapped file; `readPrompts` and
   `readTable`. `bindDiagnosed` names the key or tensor it refuses
   (`Refusal`).
 - `gguf_binding.zig`: what `parakeet.zig` and `cohere.zig` share:
@@ -139,8 +139,8 @@ as a cross-check, never copied.
   `Labeler` (a text's words and their CTC labels), `viterbi` (the path of
   the labels over the rows), `place` (the word boundaries near it)
   ([cohere-transcribe.md § Word times](../models/cohere-transcribe.md#word-times)).
-- `nemotron_asr.zig`: the family opened from its checkpoint directory or
-  its GGUF (`Model`, whose `openDiagnosed` says what refused a GGUF: the
+- `nemotron_asr.zig`: the family opened from its GGUF (`Model`,
+  whose `openDiagnosed` says what refused the file: the
   encoder, the transducer, the piece table, the language prompts, and the
   Metal plan once `openMetal` built it) and `Transcriber`, one utterance
   stream from samples to text on either engine, which `nuclis transcribe`

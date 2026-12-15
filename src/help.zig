@@ -754,9 +754,8 @@ fn transcribe(p: *Page) !void {
     try row(p, "--phrase <words>", "a name or words to expect (Siobhan, Dun");
     try more(p, "Laoghaire); repeat it, at most 64 times");
     try row(p, "--model <name|path>", "nemotron-asr-0.6b, cohere-transcribe-2.0-nano, a");
-    try more(p, "transcription registry entry, a GGUF of either, or a");
-    try more(p, "Nemotron ASR checkpoint directory; default");
-    try more(p, "transcribe.model (nemotron-asr-0.6b)");
+    try more(p, "transcription registry entry, or a GGUF of either;");
+    try more(p, "default transcribe.model (nemotron-asr-0.6b)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--format <f>", "text (default); json: the text, language, tokens");
     try more(p, "with times, timings; srt or vtt: subtitles");
@@ -998,7 +997,7 @@ fn inspect(p: *Page) !void {
     try plain(p, "or repository) adds the Hub's card and ends with the verdict: supported,");
     try plain(p, "runnable, or not runnable. --layout and --context come from the tensors");
     try plain(p, "alone, without the adapter: the context figures are estimates. Text");
-    try plain(p, "generation runs GGUF; `decide`, `speak`, and `transcribe` run safetensors");
+    try plain(p, "generation and `transcribe` run GGUF; `decide` and `speak` run safetensors");
     try plain(p, "and their own GGUFs.");
     try p.end();
 }

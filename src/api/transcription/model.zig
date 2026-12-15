@@ -1,6 +1,5 @@
-//! What the transcription slot holds: Nemotron ASR, opened from its GGUF or
-//! a checkpoint directory, or Cohere Transcribe, from its GGUF. Opened, used,
-//! and closed by the GPU worker only. docs/guide/api-transcription.md.
+//! What the transcription slot holds: Nemotron ASR or Cohere Transcribe,
+//! opened from its GGUF. Opened, used, and closed by the GPU worker only. docs/guide/api-transcription.md.
 const std = @import("std");
 const inference = @import("inference");
 const audio_catalog = @import("../../audio/catalog.zig");
@@ -30,15 +29,15 @@ pub const Model = struct {
     }
 };
 
-/// The slot's constructor: the model at `directory`, a directory or a GGUF,
-/// on the engine its header names now.
-pub fn open(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, options: Slot.Options) anyerror!*Model {
+/// The slot's constructor: the GGUF at `path`, on the engine its header
+/// names now.
+pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Slot.Options) anyerror!*Model {
     const model = try gpa.create(Model);
     errdefer gpa.destroy(model);
     var diag: config.Diagnostic = .{};
-    model.* = .{ .gpa = gpa, .engine = switch (try audio_catalog.recognizer(gpa, io, directory, &diag)) {
-        .nemotron_asr => .{ .nemotron_asr = try openNemotron(gpa, io, directory, options) },
-        .cohere_transcribe => .{ .cohere_transcribe = try openCohere(gpa, io, directory, options) },
+    model.* = .{ .gpa = gpa, .engine = switch (try audio_catalog.recognizer(gpa, io, path, &diag)) {
+        .nemotron_asr => .{ .nemotron_asr = try openNemotron(gpa, io, path, options) },
+        .cohere_transcribe => .{ .cohere_transcribe = try openCohere(gpa, io, path, options) },
     } };
     return model;
 }
@@ -52,9 +51,9 @@ pub fn close(model: *Model, io: std.Io) void {
     model.gpa.destroy(model);
 }
 
-/// The model, with its Metal plan when the server runs on Metal.
-fn openNemotron(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, options: Slot.Options) !*asr.Model {
-    const model = try asr.Model.open(gpa, io, directory);
+/// The GGUF, with its Metal plan when the server runs on Metal.
+fn openNemotron(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Slot.Options) !*asr.Model {
+    const model = try asr.Model.open(gpa, io, path);
     errdefer model.close();
     if (options.metal) try model.openMetal();
     return model;

@@ -9,9 +9,9 @@ and the streaming WebSocket route on `nuclis serve`
 ([api-transcription.md](../guide/api-transcription.md)). One catalogue
 entry, `nemotron-asr-0.6b`: the Q8_0 file of
 [handy-computer's GGUF conversion](https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf)
-(751 MB; revision and digest in `src/catalog.json`). NVIDIA's own F32
-checkpoint still opens by path. The network as read from that checkpoint
-and the transformers definition:
+(751 MB; revision and digest in `src/catalog.json`), which is the only
+format nuclis runs. The network as read from NVIDIA's checkpoint and the
+transformers definition:
 [record, 2026-10-27](../benchmarks/record/nemotron-asr.md#the-encoder-2026-10-27).
 
 ## Architecture
@@ -27,7 +27,7 @@ and the transformers definition:
 | Transducer | RNN-T: a 2-layer LSTM of 640 over a 13,088-row embedding (the blank, 13087, a zero row), joint `head · relu(e + g)` over 13,088 outputs, greedy |
 
 **Lookahead** r is 0, 3 (the default), 6, or 13 rows (80–1,120 ms of
-latency); the checkpoint has no full-context mode, and r = 1 is absent
+latency); the model has no full-context mode, and r = 1 is absent
 because `supported_num_lookahead_tokens` is `[3, 0, 6, 13]`. A stream carries per
 block the last 56 keys and values and the last 8 GLU rows, one input row
 per subsampling convolution, the open mel frames, and the LSTM state.
@@ -57,31 +57,20 @@ locale strings with their prompt ids, and the tokenizer, 653 tensors and
 
 `stt.frontend.dither` (1e-5) is a training aid: nuclis adds none.
 
-**NVIDIA's checkpoint** (`nvidia/nemotron-3.5-asr-streaming-0.6b`) is a
-directory: `config.json`, `generation_config.json`,
-`processor_config.json` (the feature extractor and `prompt_dictionary`,
-121 locale strings onto 84 prompt ids), `tokenizer.json`, and
-`model.safetensors` (655 tensors, all F32, 638 M parameters,
-2,552,062,944 B). The pinned trace was taken from it, so the stage-by-stage
-gates run on it. The catalogue neither fetches nor removes it; a copy on disk is
-listed by `nuclis model ls` and opens by path or registry entry:
+The weights are the mapped file's bytes, on the CPU and on Metal, each
+matrix in its encoding. A checkpoint directory is refused, with the pull
+that fetches the GGUF.
 
-```sh
-nuclis model pull nvidia/nemotron-3.5-asr-streaming-0.6b --file model.safetensors --register nemotron-f32
-nuclis transcribe memo.m4a --model nemotron-f32
-```
+**Tokenizer**: decode only, a piece table of 13,088 pieces, `Metaspace`
+([tokenizer.md § Decode-only piece tables](../engine/tokenizer.md#decode-only-piece-tables)).
+The last, 13087, is the blank; the 39 language tags are stripped from the
+text by id and reported beside it.
 
-The `.nemo` archive is not used. From the checkpoint:
-
-- `nemotron_encoder.bind` and `nemotron_rnnt.bind` view the F32 tensors
-  in place; the CPU reference computes from the mapped file.
-- On Metal the matrices are the mapped F32 bytes, wrapped in place; one is
-  a copy (`prompt_projector.linear_1`'s first 1024 columns).
-- Tokenizer: decode only, a piece table from `tokenizer.json`'s BPE
-  (13,087 pieces, `Metaspace`)
-  ([tokenizer.md § Decode-only piece tables](../engine/tokenizer.md#decode-only-piece-tables)).
-  The model's blank, 13087, is the tokenizer's `<pad>`; the 39 language
-  tags are stripped from the text by id and reported beside it.
+**The checks** hold the file to the trace pinned from NVIDIA's F32
+checkpoint under the authors' code: the front end's frames tightly, since
+no weight touches them, the texts exactly, and the stages and logits
+loosely. They hold the file's own tokens and top logits to its pinned CPU
+run, and Metal to the CPU tightly.
 
 ## Prompt profile
 
@@ -133,11 +122,8 @@ each final transcript and on `reset`.
 <!-- gen:gates-for:nemotron-asr -->
 | Gate | Tier | Model | Evidence |
 | --- | --- | --- | --- |
-| `nemotron-asr-encoder-cpu` | `verify-cpu` | nemotron_asr_safetensors | [nemotron-asr.md](nemotron-asr.md) |
-| `nemotron-asr-trace-cpu` | `verify-cpu` | nemotron_asr_safetensors | [nemotron-asr.md § transducer-against-the-trace-and-word-error-rate-2026-10-27](../benchmarks/record/nemotron-asr.md#transducer-against-the-trace-and-word-error-rate-2026-10-27) |
 | `nemotron-asr-gguf-trace-cpu` | `verify-cpu` | nemotron_asr | [nemotron-asr.md § files-and-encodings](nemotron-asr.md#files-and-encodings) |
 | `nemotron-asr-wer-cpu` | `verify-cpu` | nemotron_asr | [nemotron-asr.md § transducer-against-the-trace-and-word-error-rate-2026-10-27](../benchmarks/record/nemotron-asr.md#transducer-against-the-trace-and-word-error-rate-2026-10-27) |
-| `nemotron-asr-trace-metal` | `verify` | nemotron_asr_safetensors | [nemotron-asr.md § on-metal-2026-10-27](../benchmarks/record/nemotron-asr.md#on-metal-2026-10-27) |
 | `nemotron-asr-gguf-trace-metal` | `verify` | nemotron_asr | [nemotron-asr.md § files-and-encodings](nemotron-asr.md#files-and-encodings) |
 | `nemotron-asr-wer-metal` | `verify` | nemotron_asr | [nemotron-asr.md § on-metal-2026-10-27](../benchmarks/record/nemotron-asr.md#on-metal-2026-10-27) |
 | `nemotron-asr-file-route` | `verify` | nemotron_asr | [api-transcription.md § transcription-files](../guide/api-transcription.md#transcription-files) |
@@ -149,8 +135,9 @@ each final transcript and on `reset`.
 ## Current numbers
 
 Word error rate at r = 3, each clip under its locale, `nuclis transcribe
---backend cpu`, ReleaseSafe (2026-12-15), the catalogue's file beside the
-F32 checkpoint (the F32 GGUF gives the checkpoint's numbers, F16 6.55 %):
+--backend cpu`, ReleaseSafe (2026-12-15), the catalogue's file beside
+NVIDIA's F32 checkpoint, measured before nuclis stopped opening it (the F32
+GGUF gives the checkpoint's numbers, F16 6.55 %):
 
 | Language | Clips | Words | Q8_0 | F32 checkpoint |
 | --- | ---: | ---: | ---: | ---: |
@@ -163,7 +150,7 @@ F32 checkpoint (the F32 GGUF gives the checkpoint's numbers, F16 6.55 %):
 | all | 70 | 1,373 | 6.55 % | 6.63 % |
 
 Speed on Metal, an 11.70 s LibriSpeech clip, nothing else on the GPU
-(2026-12-15, ReleaseSafe, M4 Pro 48 GB), the checkpoint's in brackets:
+(2026-12-15, ReleaseSafe, M4 Pro 48 GB), the F32 checkpoint's of that day in brackets:
 
 | | r = 0 | r = 3 |
 | --- | ---: | ---: |
@@ -175,7 +162,7 @@ Device buffers take 26.7 MB beside the file. Metal's tokens are the CPU's on
 all 70 clips, whole and streamed, at every lookahead
 ([record](../benchmarks/record/nemotron-asr.md#the-encodings-on-metal-2026-12-15)).
 
-From the F32 checkpoint: with the repeated-word rule the corpus without
+Measured on the F32 checkpoint: with the repeated-word rule the corpus without
 Arabic gives 6.52, 6.11, 6.44, and 6.36 % at r = 0, 3, 6, 13 (2026-11-01).
 The corpus's 512.2 s took 12.2 s on Metal (0.024×) and 71.5 s on the CPU.
 Several languages cost 0.016× (`auto`) to 0.023× (four prompts) on a
@@ -188,7 +175,7 @@ Several languages cost 0.016× (`auto`) to 0.023× (four prompts) on a
 
 - **A short word after silence is held or lost** ("Hey", "Hi" after
   seconds of digital zeros): its first piece comes within 0.5–2 logits of
-  the blank. It matches the trace, so it is the checkpoint's behaviour; a
+  the blank. It matches the trace, so it is the model's behaviour; a
   blank penalty brings words back but changes their spelling.
 - **A change of language in one stream loses words** at the switch:
   19.0 % WER over a 30-minute mixed recording against 6.3 % for its clips
@@ -196,12 +183,10 @@ Several languages cost 0.016× (`auto`) to 0.023× (four prompts) on a
 - **A tag appears under an explicit language too** (55 of 60 clips), the
   prompt's own locale; `<sl-SL>` has no prompt key, and `mt-MT` has a
   prompt but no tag.
-- **The r = 3 chunk takes 32–37 ms on Metal from the F32 checkpoint**,
-  above 15 ms: its floor is the 2.5 GB of weights read per chunk, then about
-  220 small dispatches; the final transcript still arrives within about
-  40 ms of the end of the audio. The Q8_0 file
-  gains little there, 39.5–39.8 ms against 40.4–40.5 on one day: between
-  chunks at real time the GPU clocks down.
+- **The r = 3 chunk takes 39.5–39.8 ms on Metal at real time**, above
+  15 ms: about 220 small dispatches, and the GPU clocks down between chunks
+  (12.6–12.9 ms back to back). The final transcript arrives within 48 ms of
+  the end of the audio.
 - **On Metal a whole clip and the same clip streamed are not bit for bit
   equal** (batches of more than 8 rows take the 32×32 tile, chunks the
   few-rows product); both match the trace's tokens.

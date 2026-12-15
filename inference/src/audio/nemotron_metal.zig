@@ -8,7 +8,7 @@
 //! Matrices are the model file's bytes wrapped in place, in their own
 //! encoding: a chunk's few rows go through `asrMatmulRows`, a batch's
 //! through the tile. The plan owns its `Backend`, so every device buffer
-//! goes with `destroy`; the checkpoint and the CPU encoder must outlive it.
+//! goes with `destroy`; the mapped file and the CPU encoder must outlive it.
 //! One stream records at a time. docs/benchmarks/record/nemotron-asr.md § On Metal.
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
@@ -132,7 +132,7 @@ pub const Plan = struct {
     taps: ?Buffer = null,
 
     /// Builds the plan on a new Metal backend over `enc`'s and
-    /// `transducer`'s weights, which (with their checkpoint) must outlive it.
+    /// `transducer`'s weights, which (with their mapped file) must outlive it.
     pub fn create(alloc: std.mem.Allocator, io: std.Io, enc: *const encoder.Encoder, transducer: *const rnnt.Weights) !*Plan {
         const w = enc.weights;
         const c = w.config;

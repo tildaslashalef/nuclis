@@ -1110,9 +1110,7 @@ test "events as the client reads them" {
 
 // ----- a session over a socket pair, with a model that fails to open -----
 
-/// Nemotron's name on a checkpoint directory, which opens by more than a header.
-const nemotron_dir = "models/nvidia/nemotron-3.5-asr-streaming-0.6b";
-const nemotron_entries = [_]config.NamedModel{.{ .name = "nemotron-asr-0.6b", .entry = .{ .kind = .transcription, .repo = "nvidia/nemotron-3.5-asr-streaming-0.6b", .file = "model.safetensors" } }};
+const nemotron_file = "models/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf";
 
 const Fixture = struct {
     tmp: std.testing.TmpDir,
@@ -1120,17 +1118,17 @@ const Fixture = struct {
     executor: gpu.Executor,
     service: Service,
 
-    /// A root whose transcription model has a file that is not weights.
+    /// A root whose transcription model has a file without weights.
     fn init(self: *Fixture) !void {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        try self.tmp.dir.createDirPath(io, nemotron_dir);
-        try self.tmp.dir.writeFile(io, .{ .sub_path = nemotron_dir ++ "/model.safetensors", .data = "not weights" });
+        try self.tmp.dir.createDirPath(io, comptime std.fs.path.dirnamePosix(nemotron_file).?);
+        try inference.audio.parakeet.writeInventory(gpa, io, self.tmp.dir, nemotron_file, &.{"auto"});
         self.root = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         self.executor = .init(4);
-        self.service = .init(gpa, &self.executor, false, self.root, .{ .entries = &nemotron_entries }, "nemotron-asr-0.6b");
+        self.service = .init(gpa, &self.executor, false, self.root, .{}, "nemotron-asr-0.6b");
     }
 
     fn deinit(self: *Fixture) void {

@@ -1,26 +1,23 @@
-//! Explicit full-model check of Nemotron 3.5 ASR's front end and encoder
-//! (CPU reference) against the trace pinned from the authors' code
-//! (scripts/speech-traces/nemotron_trace.py at tag v0.11.0, tests/fixtures/nemotron-asr/).
-//! Per clip: the log-mel frames of its WAV; then at each pinned lookahead
-//! the whole-clip pass and the authors' chunks fed as a stream, both from
-//! the pinned features, stage by stage at the pinned rows; then the clip's
-//! samples streamed in 80 ms pieces, which adds the front end's error.
-//! `--transducer` checks the rest instead: the projector rows, every greedy
-//! step's row, argmax and top logits, and the final tokens and text, from
-//! the pinned features as one pass and from the samples in 80 ms pieces.
-//! `--metal` runs that check on the Metal plan, adding the encoder's stages;
-//! `--bench` times the clips instead (with `--metal`, on the device).
-//! `--agree` holds Metal's tokens to the CPU's over the `--clip` files.
-//! `--against OTHER` compares two files of the model instead, tensor by
-//! tensor, with their pieces, prompts and tags.
+//! Explicit full-model check of Nemotron 3.5 ASR against the trace pinned from
+//! the authors' code (scripts/speech-traces/nemotron_trace.py at tag v0.11.0,
+//! tests/fixtures/nemotron-asr/), on the CPU reference or, with `--metal`,
+//! the Metal plan. Per clip: the log-mel frames of its WAV; then at each
+//! pinned lookahead, from the pinned features as one pass and from the
+//! samples in 80 ms pieces, the encoder's stages and the projector at the
+//! pinned rows, every greedy step's row, argmax and top logits, and the final
+//! tokens and text. On the CPU the authors' chunks of the features, fed as a
+//! stream, must also give the one pass's rows bit for bit.
 //! A file whose matrices are Q8_0 or F16 is held to the trace's texts, and
 //! loosely to its numbers; tightly to a CPU run of its own: on Metal every
 //! stage, the projector and every logit, and for Q8_0 on both the tokens
-//! and top logits pinned in FIXTURES/q8_0.json, which `--pin` writes.
-//! MODEL is a checkpoint directory or a GGUF; FIXTURES defaults to
-//! `tests/fixtures/nemotron-asr`, read at run time. Results:
-//! docs/benchmarks/record/nemotron-asr.md § Front end and encoder against the trace,
-//! § Transducer against the trace, and word error rate, § On Metal.
+//! and top logits pinned in FIXTURES/q8_0.json, which `--pin` writes. The
+//! log-mel frames hold no weight, so every file meets the trace's tightly.
+//! `--bench` times the clips instead (with `--metal`, on the device);
+//! `--agree` holds Metal's tokens to the CPU's over the `--clip` files.
+//! MODEL is a GGUF; FIXTURES defaults to `tests/fixtures/nemotron-asr`, read
+//! at run time. Results: docs/benchmarks/record/nemotron-asr.md § Front end
+//! and encoder against the trace, § Transducer against the trace, and word
+//! error rate, § On Metal, § The GGUF.
 const std = @import("std");
 const inference = @import("inference");
 const check_stats = @import("check_stats.zig");
@@ -40,8 +37,8 @@ const encoder_bound: Bound = .{ .max = 1e-5, .rms = 2e-5 };
 const samples_bound: Bound = .{ .max = 1e-5, .rms = 2e-5 };
 
 /// A file whose matrices are requantized (Q8_0, F16) against the F32 trace,
-/// every number: about 2.5 times the worst of the Q8_0 file's first run
-/// (2026-12-15), 2.0e-2 at the prompt block's rows.
+/// every number that depends on them: about 2.5 times the worst of the Q8_0
+/// file's first run (2026-12-15), 2.0e-2 at the prompt block's rows.
 const requantized_bound: Bound = .{ .max = 5e-2, .rms = 5e-2 };
 /// The same of the logits: 8.4e-2 and 4.1e-2 in that run, at rows of a
 /// confident blank, whose logits all sink by hundreds and shift together.
@@ -206,19 +203,15 @@ pub fn main(init: std.process.Init) !void {
     const arena = arena_state.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var positional: std.ArrayList([]const u8) = .empty;
-    var transducer = false;
     var engine: asr.Engine = .cpu;
     var bench = false;
     var pin = false;
     var agree = false;
-    var against: ?[]const u8 = null;
     var clips: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--transducer")) {
-            transducer = true;
-        } else if (std.mem.eql(u8, a, "--metal")) {
+        if (std.mem.eql(u8, a, "--metal")) {
             engine = .metal;
         } else if (std.mem.eql(u8, a, "--bench")) {
             bench = true;
@@ -226,10 +219,6 @@ pub fn main(init: std.process.Init) !void {
             agree = true;
         } else if (std.mem.eql(u8, a, "--pin")) {
             pin = true;
-        } else if (std.mem.eql(u8, a, "--against")) {
-            i += 1;
-            if (i == args.len) return error.ExpectedModelPath;
-            against = args[i];
         } else if (std.mem.eql(u8, a, "--clip")) {
             i += 1;
             if (i == args.len) return error.ExpectedClipPath;
@@ -241,96 +230,8 @@ pub fn main(init: std.process.Init) !void {
     const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/nemotron-asr";
     if (agree) return checkAgreement(gpa, io, arena, model_path, clips.items);
     if (pin) return pinTokens(gpa, io, arena, model_path, fixtures);
-    if (against) |other| return compareModels(gpa, io, model_path, other);
     if (bench) return benchmark(gpa, io, arena, model_path, fixtures, clips.items, engine);
-    if (transducer or engine == .metal) return checkTransducer(gpa, io, arena, model_path, fixtures, engine);
-
-    const model = try asr.Model.open(gpa, io, model_path);
-    defer model.close();
-    const encoder = &model.encoder;
-    const config = encoder.weights.config;
-    const bank = encoder.bank orelse return error.NoFrontEnd;
-
-    const index_text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, "index.json" }), arena, .limited(1 << 20));
-    const index = try std.json.parseFromSliceLeaky(Index, arena, index_text, .{ .ignore_unknown_fields = true });
-    var check: Check = .{ .gpa = gpa, .arena = arena, .io = io, .fixtures = fixtures };
-    check.requantized = encoder.weights.linear.weight.encoding != 0;
-    const h = config.hidden;
-    if (index.clips.len == 0) return error.NoClips;
-
-    for (index.clips) |clip| {
-        std.debug.print("{s}: {d} samples, {d} mel frames, {d} rows, prompt {d}\n", .{ clip.name, clip.samples, clip.frames, clip.rows, clip.prompt_id });
-        // The front end, from the WAV the trace read.
-        const wav_path = try std.fs.path.join(arena, &.{ fixtures, clip.wav });
-        const wav = try std.Io.Dir.cwd().readFileAlloc(io, wav_path, arena, .limited(16 << 20));
-        try expectDigest(wav, clip.wav_sha256, wav_path);
-        var pcm = try audio.audio.decodeWav(gpa, wav, std.math.maxInt(u32));
-        defer pcm.deinit(gpa);
-        if (pcm.samples.len != clip.samples or mel.Spec.nemotron.frameCount(pcm.samples.len) != clip.frames) return error.ClipMismatch;
-        const want_features = try check.read(try find(clip, "features"));
-        // The authors' last frame is the zeroed one past the mask.
-        if (want_features.len != (clip.frames + 1) * mel.filters) return error.ClipMismatch;
-        for (want_features[clip.frames * mel.filters ..]) |v| if (v != 0) return error.ClipMismatch;
-        const pinned = want_features[0 .. clip.frames * mel.filters];
-        const features = try arena.alloc(f32, pinned.len);
-        try bank.features(pcm.samples, features);
-        var feature_stats: Stats = .{};
-        feature_stats.add(features, pinned);
-        check.report("features", feature_stats, features_bound);
-
-        const lookaheads = [_]usize{ 0, 3 };
-        for (lookaheads) |r| {
-            var whole = Recorder.init(arena, h, clip.rows);
-            const start = std.Io.Clock.awake.now(io);
-            const rows = try encoder.encode(gpa, pinned, r, clip.prompt_id, whole.observer());
-            gpa.free(rows);
-            const ms = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-            std.debug.print(" r = {d}: whole clip in {d} ms\n", .{ r, ms });
-            if (r == lookaheads[0]) try compare(&check, &whole, clip, "subsampling", "subsampling", "subsampling", encoder_bound);
-            var label: [64]u8 = undefined;
-            var name: [64]u8 = undefined;
-            for ([_][]const u8{ "block.0", "block.11", "block.23", "prompt" }) |stage| {
-                try compare(&check, &whole, clip, try std.fmt.bufPrint(&name, "r{d}/whole/{s}", .{ r, stage }), stage, try std.fmt.bufPrint(&label, "whole {s}", .{stage}), encoder_bound);
-            }
-
-            // The authors' chunks of the pinned features, fed as a stream.
-            var chunked = Recorder.init(arena, h, clip.rows);
-            var stream = try nemotron.Stream.init(gpa, encoder, r, clip.prompt_id);
-            defer stream.deinit();
-            stream.observer = chunked.observer();
-            var out: std.ArrayList(f32) = .empty;
-            defer out.deinit(gpa);
-            var at: usize = 0;
-            var size = 1 + 8 * r;
-            while (at < clip.frames) : (size = 8 * (r + 1)) {
-                const n = @min(size, clip.frames - at);
-                try stream.pushFeatures(pinned[at * mel.filters ..][0 .. n * mel.filters], &out);
-                at += n;
-            }
-            try stream.finish(&out);
-            if (out.items.len != clip.rows * h) return error.RowCount;
-            for ([_][]const u8{ "block.0", "block.23", "prompt" }) |stage| {
-                try compare(&check, &chunked, clip, try std.fmt.bufPrint(&name, "r{d}/stream/{s}", .{ r, stage }), stage, try std.fmt.bufPrint(&label, "chunked {s}", .{stage}), encoder_bound);
-            }
-
-            // The clip's samples in 80 ms pieces: the front end's error included.
-            var heard = Recorder.init(arena, h, clip.rows);
-            var live = try nemotron.Stream.init(gpa, encoder, r, clip.prompt_id);
-            defer live.deinit();
-            live.observer = heard.observer();
-            var spoken: std.ArrayList(f32) = .empty;
-            defer spoken.deinit(gpa);
-            at = 0;
-            while (at < pcm.samples.len) : (at += 1280) try live.push(pcm.samples[at..@min(pcm.samples.len, at + 1280)], &spoken);
-            try live.finish(&spoken);
-            if (spoken.items.len != clip.rows * h) return error.RowCount;
-            for ([_][]const u8{ "block.23", "prompt" }) |stage| {
-                try compare(&check, &heard, clip, try std.fmt.bufPrint(&name, "r{d}/stream/{s}", .{ r, stage }), stage, try std.fmt.bufPrint(&label, "samples {s}", .{stage}), samples_bound);
-            }
-        }
-    }
-    if (check.failed) return error.OutsideTolerance;
-    std.debug.print("Nemotron ASR encoder check passed ({d} clips).\n", .{index.clips.len});
+    return checkTrace(gpa, io, arena, model_path, fixtures, engine);
 }
 
 fn compare(check: *Check, recorder: *Recorder, clip: Clip, fixture: []const u8, stage: []const u8, label: []const u8, bound: Bound) !void {
@@ -342,163 +243,7 @@ fn compare(check: *Check, recorder: *Recorder, clip: Clip, fixture: []const u8, 
     check.report(label, stats, bound);
 }
 
-// ---- --against: two files of the model, tensor by tensor ----
-
-/// Counts over the tensors of two opened models.
-const Tensors = struct {
-    gpa: std.mem.Allocator,
-    count: usize = 0,
-    values: u64 = 0,
-    /// Tensors with a value that differs, and the widest difference seen
-    /// over the largest value of its tensor.
-    differing: usize = 0,
-    worst: f64 = 0,
-    /// A difference where both sides hold F32 values, or another shape.
-    failed: bool = false,
-
-    fn floats(self: *Tensors, name: []const u8, got: []const f32, want: []const f32, exact: bool) void {
-        self.count += 1;
-        if (got.len != want.len) {
-            std.debug.print("  {s}: {d} values against {d}\n", .{ name, got.len, want.len });
-            self.failed = true;
-            return;
-        }
-        self.values += got.len;
-        var different: usize = 0;
-        var diff: check_stats.Worst = .{};
-        var reference: check_stats.Worst = .{};
-        for (got, want) |g, w| {
-            different += @intFromBool(g != w);
-            diff.observe(@as(f64, g) - w);
-            reference.observe(w);
-        }
-        if (diff.non_finite or reference.non_finite) self.failed = true;
-        if (different == 0) return;
-        self.differing += 1;
-        self.worst = @max(self.worst, diff.value / reference.value);
-        if (!exact) return;
-        self.failed = true;
-        std.debug.print("  {s}: {d} of {d} values differ, worst {e:.2}\n", .{ name, different, got.len, diff.shown() });
-    }
-
-    fn matrix(self: *Tensors, name: []const u8, got: inference.cpu.Matrix, want: inference.cpu.Matrix) !void {
-        if (got.rows != want.rows or got.columns != want.columns) {
-            std.debug.print("  {s}: {d} x {d} against {d} x {d}\n", .{ name, got.rows, got.columns, want.rows, want.columns });
-            self.count += 1;
-            self.failed = true;
-            return;
-        }
-        const a = try decoded(self.gpa, got);
-        defer self.gpa.free(a);
-        const b = try decoded(self.gpa, want);
-        defer self.gpa.free(b);
-        self.floats(name, a, b, got.encoding == 0 and want.encoding == 0);
-    }
-
-    fn norm(self: *Tensors, name: []const u8, got: nemotron.Norm, want: nemotron.Norm) void {
-        self.floats(name, got.weight, want.weight, true);
-        self.floats(name, got.bias, want.bias, true);
-    }
-
-    fn linear(self: *Tensors, name: []const u8, got: nemotron.Linear, want: nemotron.Linear) !void {
-        try self.matrix(name, got.weight, want.weight);
-        self.floats(name, got.bias.?, want.bias.?, true);
-    }
-
-    fn decoded(gpa: std.mem.Allocator, m: inference.cpu.Matrix) ![]f32 {
-        const out = try gpa.alloc(f32, m.rows * m.columns);
-        errdefer gpa.free(out);
-        const stride = m.bytes.len / m.rows;
-        for (0..m.rows) |r| try inference.quant.row(m.encoding, m.bytes[r * stride ..][0..stride], out[r * m.columns ..][0..m.columns]);
-        return out;
-    }
-};
-
-/// Every tensor of `path` against `other`'s: equal value for value where both
-/// hold F32, measured otherwise; an LSTM layer's biases as their sum, which is
-/// all a GGUF holds. Then the pieces, prompts and tags, which must be equal.
-fn compareModels(gpa: std.mem.Allocator, io: std.Io, path: []const u8, other: []const u8) !void {
-    const a = try asr.Model.open(gpa, io, path);
-    defer a.close();
-    const b = try asr.Model.open(gpa, io, other);
-    defer b.close();
-    var t: Tensors = .{ .gpa = gpa };
-
-    const ea = &a.encoder_binding.weights;
-    const eb = &b.encoder_binding.weights;
-    const ta = &a.transducer_binding.weights;
-    const tb = &b.transducer_binding.weights;
-    if (!std.meta.eql(ea.config, eb.config) or !std.meta.eql(ta.config, tb.config)) return error.ConfigurationsDiffer;
-    t.floats("conv_in", ea.conv_in.weight, eb.conv_in.weight, true);
-    t.floats("conv_in bias", ea.conv_in.bias, eb.conv_in.bias, true);
-    for (0..2) |i| {
-        t.floats("subsampling depthwise", ea.depthwise[i].weight, eb.depthwise[i].weight, true);
-        t.floats("subsampling depthwise bias", ea.depthwise[i].bias, eb.depthwise[i].bias, true);
-        try t.linear("subsampling pointwise", ea.pointwise[i], eb.pointwise[i]);
-    }
-    try t.linear("subsampling linear", ea.linear, eb.linear);
-    for (ea.blocks, eb.blocks, 0..) |x, y, i| {
-        inline for (comptime std.meta.fieldNames(nemotron.Block)) |field| {
-            var buffer: [64]u8 = undefined;
-            const name = try std.fmt.bufPrint(&buffer, "block {d} {s}", .{ i, field });
-            switch (@FieldType(nemotron.Block, field)) {
-                nemotron.Matrix => try t.matrix(name, @field(x, field), @field(y, field)),
-                nemotron.Norm => t.norm(name, @field(x, field), @field(y, field)),
-                else => t.floats(name, @field(x, field), @field(y, field), true),
-            }
-        }
-    }
-    try t.linear("prompt linear_1", ea.prompt_in, eb.prompt_in);
-    try t.linear("prompt linear_2", ea.prompt_out, eb.prompt_out);
-    try t.linear("encoder projector", ta.projector, tb.projector);
-    try t.matrix("embedding", ta.embedding, tb.embedding);
-    for (ta.layers, tb.layers, 0..) |x, y, i| {
-        var buffer: [64]u8 = undefined;
-        try t.matrix(try std.fmt.bufPrint(&buffer, "LSTM {d} input", .{i}), x.input.weight, y.input.weight);
-        try t.matrix(try std.fmt.bufPrint(&buffer, "LSTM {d} recurrent", .{i}), x.recurrent.weight, y.recurrent.weight);
-        const sums = .{ try biasSum(gpa, x), try biasSum(gpa, y) };
-        defer gpa.free(sums[0]);
-        defer gpa.free(sums[1]);
-        t.floats(try std.fmt.bufPrint(&buffer, "LSTM {d} summed bias", .{i}), sums[0], sums[1], true);
-    }
-    try t.linear("decoder projector", ta.output, tb.output);
-    try t.linear("joint head", ta.head, tb.head);
-    std.debug.print("{d} tensors, {d} values: {d} tensors differ, worst |Δ| over its tensor's largest value {e:.2}\n", .{ t.count, t.values, t.differing, t.worst });
-
-    // The joint's outputs, which are all a decoder emits. The blank is never
-    // written, and the two files name it differently: special is enough.
-    var pieces: usize = 0;
-    for (0..ta.config.vocab) |n| {
-        const id: u32 = @intCast(n);
-        const same = (id == ta.config.blank or std.mem.eql(u8, a.table.piece(id) orelse "", b.table.piece(id) orelse "")) and a.table.isSpecial(id) == b.table.isSpecial(id) and
-            std.mem.eql(u8, a.tags[id] orelse "", b.tags[id] orelse "");
-        if (same) continue;
-        pieces += 1;
-        if (pieces <= 5) std.debug.print("  piece {d}: \"{s}\" special {} against \"{s}\" special {}\n", .{ id, a.table.piece(id) orelse "", a.table.isSpecial(id), b.table.piece(id) orelse "", b.table.isSpecial(id) });
-    }
-    const blank = ta.config.blank;
-    std.debug.print("blank {d}: \"{s}\" against \"{s}\"", .{ blank, a.table.piece(blank) orelse "", b.table.piece(blank) orelse "" });
-    for ([_]*const asr.Model{ a, b }) |m| for (ta.config.vocab..m.table.count()) |id| std.debug.print("; piece {d} \"{s}\" is past the joint's outputs", .{ id, m.table.piece(@intCast(id)) orelse "" });
-    std.debug.print("\n", .{});
-    const same_rules = std.mem.eql(u8, a.table.replacement, b.table.replacement) and a.table.strip_first == b.table.strip_first and std.mem.eql(bool, ta.word_start, tb.word_start);
-    var prompts: usize = 0;
-    if (a.prompts.len != b.prompts.len or a.default_prompt != b.default_prompt) prompts += 1;
-    for (a.prompts[0..@min(a.prompts.len, b.prompts.len)], b.prompts[0..@min(a.prompts.len, b.prompts.len)]) |x, y| {
-        if (x.id != y.id or !std.mem.eql(u8, x.locale, y.locale)) prompts += 1;
-    }
-    std.debug.print("{d} pieces and tags, {d} differ; decoding rules {s}; {d} prompts against {d}, {d} differ\n", .{ ta.config.vocab, pieces, if (same_rules) "equal" else "DIFFER", a.prompts.len, b.prompts.len, prompts });
-    if (t.failed or pieces > 0 or prompts > 0 or !same_rules) return error.ModelsDiffer;
-}
-
-fn biasSum(gpa: std.mem.Allocator, layer: rnnt.Layer) ![]f32 {
-    const out = try gpa.dupe(f32, layer.input.bias.?);
-    if (layer.recurrent.bias) |more| for (out, more) |*v, m| {
-        v.* += m;
-    };
-    return out;
-}
-
-// ---- --transducer: the projector, the greedy steps, the tokens and text ----
+// ---- The trace: the frames, the stages, the greedy steps, the tokens and text ----
 
 /// Relative bounds as above, about five times the first run's worst
 /// (2026-10-27): projector 3.2e-6 and 2.4e-6, the logits at the trace's top
@@ -507,7 +252,7 @@ fn biasSum(gpa: std.mem.Allocator, layer: rnnt.Layer) ![]f32 {
 const projector_bound: Bound = .{ .max = 2e-5, .rms = 2e-5 };
 const logit_bound: Bound = .{ .max = 1e-4, .rms = 5e-5 };
 const margin_bound: f64 = 1e-2;
-/// The language tags `tokenizer.json` marks special (nemotron-asr.md § Tokenizer).
+/// The language tags among the special pieces (nemotron-asr.md § Tokenizer).
 const language_tags = 39;
 
 /// Every greedy step as the decoder shows it: the row, the token, a copy of the logits.
@@ -535,7 +280,7 @@ const Steps = struct {
 /// and 3.7e-6, the prompt block's rows. The other bounds are the CPU's.
 const metal_encoder_bound: Bound = .{ .max = 2e-5, .rms = 2e-5 };
 
-fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, model_path: []const u8, fixtures: []const u8, engine: asr.Engine) !void {
+fn checkTrace(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, model_path: []const u8, fixtures: []const u8, engine: asr.Engine) !void {
     const model = try asr.Model.open(gpa, io, model_path);
     defer model.close();
     if (engine == .metal) try model.openMetal();
@@ -573,11 +318,11 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             check.report("prediction of the start", stats, projector_bound);
         }
         const transcripts = clip.transcripts orelse return error.MissingFixture;
-        const pinned = (try check.read(try find(clip, "features")))[0 .. clip.frames * mel.filters];
         const wav = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, clip.wav }), arena, .limited(16 << 20));
         try expectDigest(wav, clip.wav_sha256, clip.wav);
         var pcm = try audio.audio.decodeWav(gpa, wav, std.math.maxInt(u32));
         defer pcm.deinit(gpa);
+        const pinned = try checkFrames(&check, model.encoder.bank orelse return error.NoFrontEnd, clip, pcm.samples);
 
         for ([_]usize{ 0, 3 }) |r| {
             var name: [64]u8 = undefined;
@@ -608,6 +353,7 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
                     const encoded = try model.encoder.encode(gpa, pinned, r, clip.prompt_id, stages.observer());
                     defer gpa.free(encoded);
                     try rows.appendSlice(gpa, encoded);
+                    try checkChunks(&check, &model.encoder, clip, r, pinned, encoded);
                     var decoder = try rnnt.Decoder.init(gpa, io, weights);
                     defer decoder.deinit();
                     decoder.observer = steps.observer();
@@ -675,7 +421,44 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
         }
     }
     if (check.failed) return error.OutsideTolerance;
-    std.debug.print("Nemotron ASR transducer check passed ({s}, {d} clips).\n", .{ @tagName(engine), index.clips.len });
+    std.debug.print("Nemotron ASR check passed ({s}, {d} clips).\n", .{ @tagName(engine), index.clips.len });
+}
+
+/// The front end's frames of the clip's samples against the trace's, under
+/// the trace's own bound whatever the file's encoding. Returns the trace's.
+fn checkFrames(check: *Check, bank: *const mel.Bank, clip: Clip, samples: []const f32) ![]const f32 {
+    if (samples.len != clip.samples or mel.Spec.nemotron.frameCount(samples.len) != clip.frames) return error.ClipMismatch;
+    const traced = try check.read(try find(clip, "features"));
+    // The authors' last frame is the zeroed one past the mask.
+    if (traced.len != (clip.frames + 1) * mel.filters) return error.ClipMismatch;
+    for (traced[clip.frames * mel.filters ..]) |v| if (v != 0) return error.ClipMismatch;
+    const pinned = traced[0 .. clip.frames * mel.filters];
+    const features = try check.arena.alloc(f32, pinned.len);
+    try bank.features(samples, features);
+    var stats: Stats = .{};
+    stats.add(features, pinned);
+    check.hold("features", stats, features_bound);
+    return pinned;
+}
+
+/// The authors' chunks of `features` (`1 + 8r` frames, then `8(r + 1)`), fed
+/// as a stream, against the `whole` pass's rows, bit for bit.
+fn checkChunks(check: *Check, encoder: *const nemotron.Encoder, clip: Clip, r: usize, features: []const f32, whole: []const f32) !void {
+    var stream = try nemotron.Stream.init(check.gpa, encoder, r, clip.prompt_id);
+    defer stream.deinit();
+    var rows: std.ArrayList(f32) = .empty;
+    defer rows.deinit(check.gpa);
+    var at: usize = 0;
+    var size = 1 + 8 * r;
+    while (at < clip.frames) : (size = 8 * (r + 1)) {
+        const n = @min(size, clip.frames - at);
+        try stream.pushFeatures(features[at * mel.filters ..][0 .. n * mel.filters], &rows);
+        at += n;
+    }
+    try stream.finish(&rows);
+    const same = std.mem.eql(f32, rows.items, whole);
+    std.debug.print("  r = {d}: the authors' chunks give the one pass's rows{s}\n", .{ r, if (same) "" else "  DIFFER" });
+    if (!same) check.failed = true;
 }
 
 // ---- A requantized file against its own CPU run ----
@@ -1124,9 +907,8 @@ const Pins = struct {
 fn pinTokens(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, model_path: []const u8, fixtures: []const u8) !void {
     const model = try asr.Model.open(gpa, io, model_path);
     defer model.close();
-    if (model.source != .gguf) return error.UnsupportedFixture;
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(model.source.gguf.mapping.memory, &digest, .{});
+    std.crypto.hash.sha2.Sha256.hash(model.source.mapping.memory, &digest, .{});
     const index_text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, "index.json" }), arena, .limited(1 << 20));
     const index = try std.json.parseFromSliceLeaky(Index, arena, index_text, .{ .ignore_unknown_fields = true });
     var runs: std.ArrayList(Pins.Run) = .empty;

@@ -9,8 +9,6 @@
 //! Written from transformers' `Nemotron3_5AsrForRNNT` and
 //! `ParakeetRNNTGenerationMixin`.
 const std = @import("std");
-const builtin = @import("builtin");
-const safetensors = @import("../formats/safetensors.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const quant = @import("../quant/decode.zig");
 const mel = @import("mel.zig");
@@ -38,47 +36,13 @@ pub const Config = struct {
     pub const nemotron: Config = .{ .encoder = 1024, .hidden = 640, .layers = 2, .vocab = 13088, .blank = 13087, .max_symbols = 10 };
 };
 
-pub const ConfigError = error{ InvalidConfig, UnsupportedConfiguration, OutOfMemory };
-
-/// Reads the transducer's part of `config.json` (`Nemotron3_5AsrForRNNT`).
-pub fn parseConfig(gpa: std.mem.Allocator, text: []const u8) ConfigError!Config {
-    const Json = struct {
-        encoder_config: struct { hidden_size: u32 },
-        decoder_hidden_size: u32,
-        num_decoder_layers: u32,
-        vocab_size: u32,
-        blank_token_id: u32,
-        max_symbols_per_step: u32,
-        hidden_act: []const u8,
-    };
-    const parsed = std.json.parseFromSlice(Json, gpa, text, .{ .ignore_unknown_fields = true }) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidConfig,
-    };
-    defer parsed.deinit();
-    const j = parsed.value;
-    if (!std.mem.eql(u8, j.hidden_act, "relu")) return error.UnsupportedConfiguration;
-    if (j.encoder_config.hidden_size == 0 or j.encoder_config.hidden_size > 16384 or j.decoder_hidden_size == 0 or
-        j.decoder_hidden_size > 16384 or j.num_decoder_layers == 0 or j.num_decoder_layers > 16 or j.vocab_size < 2 or
-        j.vocab_size > 1 << 20 or j.blank_token_id >= j.vocab_size or j.max_symbols_per_step == 0 or j.max_symbols_per_step > 1000)
-        return error.InvalidConfig;
-    return .{
-        .encoder = j.encoder_config.hidden_size,
-        .hidden = j.decoder_hidden_size,
-        .layers = j.num_decoder_layers,
-        .vocab = j.vocab_size,
-        .blank = j.blank_token_id,
-        .max_symbols = j.max_symbols_per_step,
-    };
-}
-
 pub const Linear = encoder.Linear;
 
-/// One `nn.LSTM` layer: `[4 · hidden][hidden]` matrices, gates stacked
-/// `[i | f | g | o]`. A GGUF holds the two biases summed, as `input`'s.
+/// One LSTM layer: `[4 · hidden][hidden]` matrices, gates stacked
+/// `[i | f | g | o]`. `nn.LSTM`'s two biases are summed in the file, as `input`'s.
 pub const Layer = struct {
     input: Linear,
-    recurrent: Linear,
+    recurrent: cpu.Matrix,
 };
 
 pub const Weights = struct {
@@ -105,8 +69,8 @@ pub const Weights = struct {
     }
 };
 
-/// The bound tensors: views into the checkpoint's mapping, or copies where
-/// one is unaligned. Owns `layers` and the copies; borrows the checkpoint.
+/// The bound tensors: views into the file's mapping, or copies where one is
+/// unaligned. Owns `layers` and the copies; borrows the mapping.
 pub const Binding = struct {
     arena: std.heap.ArenaAllocator,
     weights: Weights,
@@ -116,34 +80,6 @@ pub const Binding = struct {
         self.* = undefined;
     }
 };
-
-pub const BindError = encoder.BindError;
-
-/// Binds `encoder_projector.*`, `decoder.*` and `joint.*` at `config`'s
-/// shapes, F32 only, as published.
-pub fn bind(gpa: std.mem.Allocator, checkpoint: *const safetensors.Checkpoint, config: Config) BindError!Binding {
-    comptime std.debug.assert(builtin.cpu.arch.endian() == .little);
-    var binding: Binding = .{ .arena = .init(gpa), .weights = undefined };
-    errdefer binding.arena.deinit();
-    var b: encoder.Binder = .{ .checkpoint = checkpoint, .arena = binding.arena.allocator() };
-    const c = config;
-    const h = c.hidden;
-    var w: Weights = undefined;
-    w.config = c;
-    w.word_start = &.{};
-    w.projector = .{ .weight = try b.matrix("encoder_projector.weight", .{}, &.{ h, c.encoder }), .bias = try b.get("encoder_projector.bias", .{}, &.{h}) };
-    w.embedding = try b.matrix("decoder.embedding.weight", .{}, &.{ c.vocab, h });
-    const layers = try b.arena.alloc(Layer, c.layers);
-    for (layers, 0..) |*l, i| l.* = .{
-        .input = .{ .weight = try b.matrix("decoder.lstm.weight_ih_l{d}", .{i}, &.{ 4 * h, h }), .bias = try b.get("decoder.lstm.bias_ih_l{d}", .{i}, &.{4 * h}) },
-        .recurrent = .{ .weight = try b.matrix("decoder.lstm.weight_hh_l{d}", .{i}, &.{ 4 * h, h }), .bias = try b.get("decoder.lstm.bias_hh_l{d}", .{i}, &.{4 * h}) },
-    };
-    w.layers = layers;
-    w.output = .{ .weight = try b.matrix("decoder.decoder_projector.weight", .{}, &.{ h, h }), .bias = try b.get("decoder.decoder_projector.bias", .{}, &.{h}) };
-    w.head = .{ .weight = try b.matrix("joint.head.weight", .{}, &.{ c.vocab, h }), .bias = try b.get("joint.head.bias", .{}, &.{c.vocab}) };
-    binding.weights = w;
-    return binding;
-}
 
 /// An emitted token and the encoder row it was emitted at (start time
 /// `row · seconds_per_row`).
@@ -299,7 +235,7 @@ pub const Decoder = struct {
             const h = self.h[l * hd ..][0..hd];
             const cell = self.c[l * hd ..][0..hd];
             try dense.product(self.io, .{ .rows = 1, .x = x, .w = layer.input.weight, .bias = layer.input.bias }, self.gates);
-            try dense.product(self.io, .{ .rows = 1, .x = h, .w = layer.recurrent.weight, .bias = layer.recurrent.bias }, self.recurrent);
+            try dense.product(self.io, .{ .rows = 1, .x = h, .w = layer.recurrent }, self.recurrent);
             lstmCell(self.gates, self.recurrent, h, cell);
             x = h;
         }
@@ -377,7 +313,7 @@ const Synthetic = struct {
         var prng = std.Random.DefaultPrng.init(seed);
         const r = prng.random();
         const h = c.hidden;
-        const total = h * (c.encoder + 1) + c.vocab * h + c.layers * 2 * (4 * h * h + 4 * h) + h * (h + 1) + c.vocab * (h + 1);
+        const total = h * (c.encoder + 1) + c.vocab * h + c.layers * (2 * 4 * h * h + 4 * h) + h * (h + 1) + c.vocab * (h + 1);
         const storage = try gpa.alloc(f32, total);
         errdefer gpa.free(storage);
         for (storage) |*v| v.* = r.float(f32) * 2 - 1;
@@ -392,7 +328,7 @@ const Synthetic = struct {
         w.embedding = matrixOf(embedding, c.vocab, h);
         for (layers) |*l| l.* = .{
             .input = .{ .weight = matrixOf(take(storage, &at, 4 * h * h), 4 * h, h), .bias = take(storage, &at, 4 * h) },
-            .recurrent = .{ .weight = matrixOf(take(storage, &at, 4 * h * h), 4 * h, h), .bias = take(storage, &at, 4 * h) },
+            .recurrent = matrixOf(take(storage, &at, 4 * h * h), 4 * h, h),
         };
         w.layers = layers;
         w.output = .{ .weight = matrixOf(take(storage, &at, h * h), h, h), .bias = take(storage, &at, h) };
@@ -509,61 +445,42 @@ test "a decoder fed rows in pieces emits what one push of them does; reset start
     try std.testing.expectEqualSlices(Token, whole.items, pieces.items);
 }
 
-test "the start state is the blank through the network from zeros" {
+test "the prediction network by hand: the start from zeros, then a token from that state" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var synthetic = try Synthetic.init(gpa, tiny, 5);
     defer synthetic.deinit(gpa);
     var decoder = try Decoder.init(gpa, io, &synthetic.weights);
     defer decoder.deinit();
-    // By hand: x = 0, h = c = 0 per layer, so each layer's gates are its two biases.
     const w = synthetic.weights;
     const hd = tiny.hidden;
-    var x: [hd]f32 = @splat(0);
-    for (w.layers) |l| {
-        var h: [hd]f32 = @splat(0);
-        var c: [hd]f32 = @splat(0);
-        var a: [4 * hd]f32 = undefined;
-        var b: [4 * hd]f32 = undefined;
-        for (0..4 * hd) |j| {
-            var s: f32 = l.input.bias.?[j];
-            for (0..hd) |k| s += floats(l.input.weight)[j * hd + k] * x[k];
-            a[j] = s;
-            b[j] = l.recurrent.bias.?[j];
+    var h: [tiny.layers][hd]f32 = @splat(@splat(0));
+    var c: [tiny.layers][hd]f32 = @splat(@splat(0));
+    // `init` has run the blank, whose embedding is zero.
+    for ([_]u32{ tiny.blank, 2 }) |token| {
+        if (token != tiny.blank) try decoder.predict(token);
+        var x: [hd]f32 = floats(w.embedding)[token * hd ..][0..hd].*;
+        for (w.layers, &h, &c) |l, *hl, *cl| {
+            var a: [4 * hd]f32 = undefined;
+            var b: [4 * hd]f32 = undefined;
+            for (&a, &b, l.input.bias.?, 0..) |*input, *recurrent, bias, j| {
+                input.* = bias;
+                recurrent.* = 0;
+                for (x, hl, 0..) |xk, hk, k| {
+                    input.* += floats(l.input.weight)[j * hd + k] * xk;
+                    recurrent.* += floats(l.recurrent)[j * hd + k] * hk;
+                }
+            }
+            lstmCell(&a, &b, hl, cl);
+            x = hl.*;
         }
-        lstmCell(&a, &b, &h, &c);
-        x = h;
+        for (decoder.g, w.output.bias.?, 0..) |got, bias, j| {
+            var s: f32 = bias;
+            for (x, 0..) |xk, k| s += floats(w.output.weight)[j * hd + k] * xk;
+            try std.testing.expectApproxEqAbs(s, got, 1e-5);
+        }
     }
-    for (0..hd) |j| {
-        var s: f32 = w.output.bias.?[j];
-        for (0..hd) |k| s += floats(w.output.weight)[j * hd + k] * x[k];
-        try std.testing.expectApproxEqAbs(s, decoder.g[j], 1e-5);
-    }
-}
-
-test "one summed bias per LSTM layer gives what the two give" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var synthetic = try Synthetic.init(gpa, tiny, 7);
-    defer synthetic.deinit(gpa);
-    var two = try Decoder.init(gpa, io, &synthetic.weights);
-    defer two.deinit();
-    var sums: [tiny.layers][4 * tiny.hidden]f32 = undefined;
-    var layers: [tiny.layers]Layer = undefined;
-    for (&layers, &sums, synthetic.weights.layers) |*l, *sum, from| {
-        for (sum, from.input.bias.?, from.recurrent.bias.?) |*s, a, b| s.* = a + b;
-        l.* = .{ .input = .{ .weight = from.input.weight, .bias = sum }, .recurrent = .{ .weight = from.recurrent.weight } };
-    }
-    var summed = synthetic.weights;
-    summed.layers = &layers;
-    var one = try Decoder.init(gpa, io, &summed);
-    defer one.deinit();
-    for ([_]u32{ 2, 5, 0 }) |token| {
-        try two.predict(token);
-        try one.predict(token);
-        for (two.g, one.g) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
-    }
-    try std.testing.expectError(error.InvalidShape, one.predict(tiny.vocab));
+    try std.testing.expectError(error.InvalidShape, decoder.predict(tiny.vocab));
 }
 
 test "language tags: <ll-CC> pieces only" {
@@ -571,19 +488,4 @@ test "language tags: <ll-CC> pieces only" {
     try std.testing.expectEqualStrings("en-US", languageTag("<en-US>").?);
     for ([_][]const u8{ "<unk>", "<pad>", "<blank>", "<DE-de>", "de-DE", "<de_DE>", "<deu-DE>" }) |p|
         try std.testing.expectEqual(@as(?[]const u8, null), languageTag(p));
-}
-
-test "config.json: the transducer's values" {
-    const gpa = std.testing.allocator;
-    const text =
-        \\{"encoder_config":{"hidden_size":1024},"decoder_hidden_size":640,"num_decoder_layers":2,"vocab_size":13088,
-        \\ "blank_token_id":13087,"max_symbols_per_step":10,"hidden_act":"relu","pad_token_id":0}
-    ;
-    try std.testing.expectEqual(Config.nemotron, try parseConfig(gpa, text));
-    const relu_free = try std.mem.replaceOwned(u8, gpa, text, "\"relu\"", "\"tanh\"");
-    defer gpa.free(relu_free);
-    try std.testing.expectError(error.UnsupportedConfiguration, parseConfig(gpa, relu_free));
-    const blank_out = try std.mem.replaceOwned(u8, gpa, text, "13087", "13088");
-    defer gpa.free(blank_out);
-    try std.testing.expectError(error.InvalidConfig, parseConfig(gpa, blank_out));
 }

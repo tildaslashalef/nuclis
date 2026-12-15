@@ -1057,7 +1057,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         .inspect, .validate => blk: {
             if (try isSafetensors(io, path)) {
                 if (options.command == .validate) {
-                    diag.set("{s}: a safetensors checkpoint; no text-generation family runs one (`decide`, `speak`, and `transcribe` do; `nuclis inspect --model` reads it)", .{path});
+                    diag.set("{s}: a safetensors checkpoint; no text-generation family runs one (`decide` and `speak` do; `nuclis inspect --model` reads it)", .{path});
                     break :blk error.NotRunnable;
                 }
                 var checkpoint = inference.safetensors.Checkpoint.open(alloc, io, path, .{}) catch |err| {
@@ -1289,7 +1289,7 @@ fn runEmbed(alloc: std.mem.Allocator, io: std.Io, root: ?[]const u8, config_path
 }
 
 /// `transcribe`: its own flags; `--model` (else `transcribe.model`) is a
-/// transcription registry entry, catalogue name, GGUF, or checkpoint directory.
+/// transcription registry entry, catalogue name, or GGUF.
 fn runTranscribe(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, root: ?[]const u8, config_path: ?[]const u8, words: []const []const u8, out: *std.Io.Writer, ui_detected: kit.Ui, diag: *config.Diagnostic) !void {
     const options = try transcribe.parseArgs(words, diag);
     const ui: kit.Ui = if (options.format != .text) .plain else ui_detected;

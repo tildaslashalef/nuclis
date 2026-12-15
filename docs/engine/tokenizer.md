@@ -289,20 +289,19 @@ fixtures does.
 
 ### Decode-only piece tables
 
-A speech recognizer only maps ids to text, so its `tokenizer.json` never
-needs the encoder above (which refuses Nemotron ASR's `Precompiled`
-normalizer by name). `pieces.parse(allocator, bytes, limits)`
-([pieces.zig](../../inference/src/tokenizer/pieces.zig)) reads a `BPE`
-model's vocabulary and the added tokens (with their `special` flag) into a
-`Table` by id, under a `Metaspace` decoder only; normalizer, pre-tokenizer
-and merges are not read. Decoding follows the library's `Metaspace`
-decoder: special ids are skipped, the replacement (`▁`) becomes a space,
-and the first piece written loses one leading `▁` unless the scheme is
-`never`. Ids are bounded by `limits.tokens`, copied piece bytes by
-`limits.text_bytes`; a piece that is empty or not UTF-8, an id given twice,
-or an added token that contradicts the vocabulary is refused. Nemotron
-ASR's use: [nemotron-asr.md § Tokenizer](../benchmarks/record/nemotron-asr.md#tokenizer-2026-10-27).
-`pieces.fromList` builds a table with `<0xNN>` byte pieces from GGUF tokens ([audio.md](audio.md#the-package)).
+A speech recognizer only maps ids to text, so Nemotron ASR and Cohere
+Transcribe never need the encoder above.
+`pieces.fromList(allocator, words, kinds, replacement, limits)`
+([pieces.zig](../../inference/src/tokenizer/pieces.zig)) builds a `Table` by
+id from a GGUF vocabulary, each piece normal, special, or a `<0xNN>` byte.
+Decoding follows Hugging Face's `Metaspace` decoder: special ids are
+skipped, the replacement (`▁`) becomes a space, the first piece written
+loses one leading `▁`, and a run of byte pieces is joined as
+`ByteFallback` does. Ids are bounded by `limits.tokens`, piece bytes by
+`limits.text_bytes`; a piece that is empty or not UTF-8 is refused. The
+two uses: [nemotron-asr.md § Files and encodings](../models/nemotron-asr.md#files-and-encodings),
+[audio.md § The package](audio.md#the-package).
+
 ## Vocabulary and merges files
 
 A `Qwen2Tokenizer` stored the slow way (Qwen3-TTS ships no

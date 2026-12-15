@@ -7,7 +7,7 @@
 //! `bind` reads only the parsed directory. The pieces and the language
 //! prompts are arrays the parser keeps lazy, so `readTable` and
 //! `readPrompts` take the directory image. The file holds no symbols-per-row
-//! cap and no mel bank: both are the checkpoint's, as `Config.nemotron` and
+//! cap and no mel bank: both are the published model's, as `Config.nemotron` and
 //! `mel.Spec.nemotron` have them. Facts: docs/models/nemotron-asr.md.
 const std = @import("std");
 const gguf = @import("../formats/gguf.zig");
@@ -315,7 +315,7 @@ pub fn transducerWeights(gpa: Allocator, view: runtime.View, b: *const Binding) 
     const layers = try f.arena.alloc(rnnt.Layer, dec.layers);
     for (layers, &b.lstm) |*to, from| to.* = .{
         .input = .{ .weight = try f.matrix(from.input), .bias = try f.floats(from.bias) },
-        .recurrent = .{ .weight = try f.matrix(from.recurrent) },
+        .recurrent = try f.matrix(from.recurrent),
     };
     out.weights = .{
         .config = dec,
@@ -416,6 +416,100 @@ pub fn readTable(gpa: Allocator, doc: *const gguf.Document, directory: []const u
 /// The Q8_0 file's directory, without weights.
 pub fn inventoryDocument(gpa: Allocator) !gguf.Document {
     return inventory.document(gpa, @embedFile("fixtures/nemotron-asr-q8_0.json"));
+}
+
+/// Writes a file that `bind` takes at `sub_path` of `dir`: the Q8_0 file's
+/// metadata and tensor directory, its weights a hole, every piece empty (so
+/// `readTable` refuses it), and `locales` as prompts 0, 1, ….
+pub fn writeInventory(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, locales: []const []const u8) !void {
+    const writer = @import("../formats/gguf_writer.zig");
+    var doc = try inventoryDocument(gpa);
+    defer doc.deinit();
+    const arena = doc.storage.allocator();
+    var entries: std.ArrayList(writer.Entry) = .empty;
+    for (doc.metadata) |m| try entries.append(arena, .{ .key = m.key, .value = switch (m.value) {
+        .unsigned => |n| .{ .uint32 = @intCast(n) },
+        .float => |x| .{ .float32 = @floatCast(x) },
+        .boolean => |b| .{ .boolean = b },
+        .string => |s| .{ .string = s },
+        .array => |a| switch (a.element_type) {
+            .string => strings: {
+                if (std.mem.eql(u8, m.key, locales_key)) break :strings .{ .strings = locales };
+                const empty = try arena.alloc([]const u8, @intCast(a.count));
+                @memset(empty, "");
+                break :strings .{ .strings = empty };
+            },
+            .int32 => ints: {
+                const prompts = std.mem.eql(u8, m.key, indices_key);
+                const ints = try arena.alloc(i32, if (prompts) locales.len else @intCast(a.count));
+                for (ints, 0..) |*n, i| n.* = if (a.values) |values| @intCast(values[i].signed) else if (prompts) @intCast(i) else 1;
+                break :ints .{ .int32s = ints };
+            },
+            else => continue,
+        },
+        else => continue,
+    } });
+    const tensors = try arena.alloc(writer.Tensor, doc.tensors.len);
+    for (tensors, doc.tensors) |*to, from| to.* = .{ .name = from.name, .dimensions = from.dimensions, .encoding = from.encoding_id };
+    const head = try writer.directory(arena, entries.items, tensors);
+    const file = try dir.createFile(io, sub_path, .{});
+    defer file.close(io);
+    try file.writePositionalAll(io, head.bytes, 0);
+    try file.setLength(io, head.file_bytes);
+}
+
+test "the weights view the file's tensors at the configuration's shapes, in its encodings" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeInventory(gpa, io, tmp.dir, "m.gguf", &.{"auto"});
+    const path = try tmp.dir.realPathFileAlloc(io, "m.gguf", gpa);
+    defer gpa.free(path);
+    var file = try runtime.Mapped.open(gpa, io, path);
+    defer file.deinit(io);
+    const b = try bind(gpa, &file.document);
+
+    var e = try encoderWeights(gpa, file.view(), &b);
+    defer e.deinit();
+    const w = e.weights;
+    try std.testing.expectEqual(enc.blocks, w.blocks.len);
+    try std.testing.expectEqual(enc.channels * 9, w.conv_in.weight.len);
+    for ([_]struct { cpu.Matrix, u32, usize, usize }{
+        .{ w.pointwise[1].weight, 0, enc.channels, enc.channels },
+        .{ w.linear.weight, 8, enc.hidden, enc.subWidth() },
+        .{ w.blocks[0].ff1_in, 8, enc.ffn, enc.hidden },
+        .{ w.blocks[1].ff2_out, 8, enc.hidden, enc.ffn },
+        .{ w.blocks[23].relative, 8, enc.hidden, enc.hidden },
+        .{ w.blocks[23].pointwise1, 1, 2 * enc.hidden, enc.hidden },
+        .{ w.prompt_in.weight, 8, enc.prompt_hidden, enc.hidden + enc.prompts },
+    }) |want| {
+        try std.testing.expectEqual(want[1], want[0].encoding);
+        try std.testing.expectEqual(want[2], want[0].rows);
+        try std.testing.expectEqual(want[3], want[0].columns);
+    }
+    try std.testing.expectEqual(enc.hidden * enc.kernel, w.blocks[1].depthwise.len);
+    try std.testing.expectEqual(enc.hidden, w.blocks[1].bias_u.len);
+    // Borrowed, not copied.
+    const at = @intFromPtr(w.blocks[1].depthwise.ptr) - @intFromPtr(file.mapping.memory.ptr);
+    try std.testing.expectEqual(file.document.data_offset + b.blocks[1].depthwise.offset, at);
+
+    var t = try transducerWeights(gpa, file.view(), &b);
+    defer t.deinit();
+    try std.testing.expectEqual(dec.layers, t.weights.layers.len);
+    try std.testing.expectEqual(4 * dec.hidden, t.weights.layers[1].recurrent.rows);
+    try std.testing.expectEqual(4 * dec.hidden, t.weights.layers[1].input.bias.?.len);
+    try std.testing.expectEqual(dec.vocab, t.weights.embedding.rows);
+    try std.testing.expectEqual(dec.vocab, t.weights.head.weight.rows);
+
+    try @import("../alloc_check.zig").checkAll(gpa, struct {
+        fn run(alloc: Allocator, view: runtime.View, bound: *const Binding) !void {
+            var one = try encoderWeights(alloc, view, bound);
+            defer one.deinit();
+            var two = try transducerWeights(alloc, view, bound);
+            defer two.deinit();
+        }
+    }.run, .{ file.view(), &b });
 }
 
 test "the binding frees its lookup on every allocation failure" {

@@ -3,21 +3,18 @@
 //! encoder, § Cache-aware streaming): log-mel frames through three causal
 //! stride-2 convolutions (8× fewer rows, one per 80 ms), 24 conformer blocks
 //! whose attention sees its own chunk of `r + 1` rows and `left` rows
-//! before it, then the prompt block. `bind` validates the safetensors
-//! checkpoint and views its F32 tensors (parakeet.zig fills the same
-//! `Weights` from the GGUF); `Encoder` holds what every stream shares;
+//! before it, then the prompt block. parakeet.zig fills `Weights` from the
+//! GGUF; `Encoder` holds what every stream shares;
 //! `Stream` turns samples or frames into rows chunk by chunk, and `finish`
 //! ends as a whole-clip pass ends, so a whole clip is one stream fed at once.
 //! Written from transformers' `Nemotron3_5AsrForRNNT`.
 const std = @import("std");
-const builtin = @import("builtin");
-const safetensors = @import("../formats/safetensors.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const mel = @import("mel.zig");
 
 const dense = cpu.dense;
 
-/// The lookaheads the checkpoint was trained with (`att_context_size`).
+/// The lookaheads the model was trained with (`att_context_size`).
 pub const lookaheads = [_]usize{ 0, 3, 6, 13 };
 pub const max_lookahead = 13;
 /// Every LayerNorm's ε (`nn.LayerNorm`'s default).
@@ -74,61 +71,6 @@ fn halve(n: usize) usize {
 pub fn rowsFor(frames: usize) usize {
     if (frames == 0) return 0;
     return halve(halve(halve(frames)));
-}
-
-pub const ConfigError = error{ InvalidConfig, UnsupportedConfiguration, OutOfMemory };
-
-/// Reads `config.json` (`Nemotron3_5AsrForRNNT`): the encoder's widths and
-/// the prompt block's, refusing what this encoder does not implement.
-pub fn parseConfig(gpa: std.mem.Allocator, text: []const u8) ConfigError!Config {
-    const EncoderJson = struct {
-        hidden_size: u32,
-        intermediate_size: u32,
-        num_hidden_layers: u32,
-        num_attention_heads: u32,
-        num_key_value_heads: u32,
-        hidden_act: []const u8,
-        attention_bias: bool,
-        convolution_bias: bool,
-        conv_kernel_size: u32,
-        subsampling_factor: u32,
-        subsampling_conv_channels: u32,
-        subsampling_conv_kernel_size: u32,
-        subsampling_conv_stride: u32,
-        num_mel_bins: u32,
-        scale_input: bool,
-        sliding_window: u32,
-        supported_num_lookahead_tokens: []const u32,
-    };
-    const Json = struct { encoder_config: EncoderJson, num_prompts: u32, prompt_intermediate_size: u32 };
-    const parsed = std.json.parseFromSlice(Json, gpa, text, .{ .ignore_unknown_fields = true }) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidConfig,
-    };
-    defer parsed.deinit();
-    const j = parsed.value;
-    const e = j.encoder_config;
-    if (!std.mem.eql(u8, e.hidden_act, "silu") or e.attention_bias or e.convolution_bias or e.scale_input or
-        e.subsampling_factor != 8 or e.subsampling_conv_kernel_size != taps or e.subsampling_conv_stride != 2 or
-        e.num_key_value_heads != e.num_attention_heads) return error.UnsupportedConfiguration;
-    for (e.supported_num_lookahead_tokens) |r| if (std.mem.indexOfScalar(usize, &lookaheads, r) == null) return error.UnsupportedConfiguration;
-    if (e.num_attention_heads == 0 or e.hidden_size % e.num_attention_heads != 0 or e.hidden_size > 16384 or
-        e.intermediate_size == 0 or e.intermediate_size > 65536 or e.num_hidden_layers == 0 or e.num_hidden_layers > 256 or
-        e.subsampling_conv_channels == 0 or e.subsampling_conv_channels > 4096 or e.num_mel_bins == 0 or e.num_mel_bins > 1024 or
-        e.conv_kernel_size < 2 or e.conv_kernel_size > 64 or e.sliding_window == 0 or e.sliding_window > 4096 or
-        j.num_prompts == 0 or j.num_prompts > 4096 or j.prompt_intermediate_size == 0 or j.prompt_intermediate_size > 65536) return error.InvalidConfig;
-    return .{
-        .hidden = e.hidden_size,
-        .heads = e.num_attention_heads,
-        .ffn = e.intermediate_size,
-        .blocks = e.num_hidden_layers,
-        .channels = e.subsampling_conv_channels,
-        .mels = e.num_mel_bins,
-        .kernel = e.conv_kernel_size,
-        .left = e.sliding_window - 1,
-        .prompts = j.num_prompts,
-        .prompt_hidden = j.prompt_intermediate_size,
-    };
 }
 
 pub const Matrix = cpu.Matrix;
@@ -188,8 +130,8 @@ pub const Weights = struct {
     prompt_out: Linear,
 };
 
-/// The bound checkpoint: views into its mapping, or copies where a tensor
-/// is unaligned. Owns `blocks` and the copies; borrows the checkpoint, which
+/// The bound weights: views into the file's mapping, or copies where a tensor
+/// is unaligned. Owns `blocks` and the copies; borrows the mapping, which
 /// must outlive it.
 pub const Binding = struct {
     arena: std.heap.ArenaAllocator,
@@ -198,101 +140,6 @@ pub const Binding = struct {
     pub fn deinit(self: *Binding) void {
         self.arena.deinit();
         self.* = undefined;
-    }
-};
-
-pub const BindError = error{ MissingTensor, TensorShapeMismatch, UnsupportedDtype, OutOfMemory, TensorOutOfBounds };
-
-/// Binds the encoder's and the prompt block's tensors of `checkpoint`
-/// (`encoder.*`, `prompt_projector.*`) at `config`'s shapes, F32 only: the
-/// file's weights run as published. The transducer's tensors are left to it.
-pub fn bind(gpa: std.mem.Allocator, checkpoint: *const safetensors.Checkpoint, config: Config) BindError!Binding {
-    comptime std.debug.assert(builtin.cpu.arch.endian() == .little);
-    var binding: Binding = .{ .arena = .init(gpa), .weights = undefined };
-    errdefer binding.arena.deinit();
-    const arena = binding.arena.allocator();
-    var b: Binder = .{ .checkpoint = checkpoint, .arena = arena };
-    const c = config;
-    const h = c.hidden;
-    var w: Weights = undefined;
-    w.config = c;
-    w.conv_in = .{ .weight = try b.get("encoder.subsampling.conv_in.weight", .{}, &.{ c.channels, 1, taps, taps }), .bias = try b.get("encoder.subsampling.conv_in.bias", .{}, &.{c.channels}) };
-    for (0..2) |i| {
-        w.depthwise[i] = .{ .weight = try b.get("encoder.subsampling.layers.{d}.depthwise_conv.weight", .{i}, &.{ c.channels, 1, taps, taps }), .bias = try b.get("encoder.subsampling.layers.{d}.depthwise_conv.bias", .{i}, &.{c.channels}) };
-        w.pointwise[i] = .{ .weight = try b.matrix("encoder.subsampling.layers.{d}.pointwise_conv.weight", .{i}, &.{ c.channels, c.channels, 1, 1 }), .bias = try b.get("encoder.subsampling.layers.{d}.pointwise_conv.bias", .{i}, &.{c.channels}) };
-    }
-    w.linear = .{ .weight = try b.matrix("encoder.subsampling.linear.weight", .{}, &.{ h, c.subWidth() }), .bias = try b.get("encoder.subsampling.linear.bias", .{}, &.{h}) };
-    const blocks = try arena.alloc(Block, c.blocks);
-    for (blocks, 0..) |*blk, i| blk.* = .{
-        .norm_ff1 = try b.norm("norm_feed_forward1", i, h),
-        .ff1_in = try b.matrix("encoder.layers.{d}.feed_forward1.linear1.weight", .{i}, &.{ c.ffn, h }),
-        .ff1_out = try b.matrix("encoder.layers.{d}.feed_forward1.linear2.weight", .{i}, &.{ h, c.ffn }),
-        .norm_attention = try b.norm("norm_self_att", i, h),
-        .q = try b.matrix("encoder.layers.{d}.self_attn.q_proj.weight", .{i}, &.{ h, h }),
-        .k = try b.matrix("encoder.layers.{d}.self_attn.k_proj.weight", .{i}, &.{ h, h }),
-        .v = try b.matrix("encoder.layers.{d}.self_attn.v_proj.weight", .{i}, &.{ h, h }),
-        .o = try b.matrix("encoder.layers.{d}.self_attn.o_proj.weight", .{i}, &.{ h, h }),
-        .relative = try b.matrix("encoder.layers.{d}.self_attn.relative_k_proj.weight", .{i}, &.{ h, h }),
-        .bias_u = try b.get("encoder.layers.{d}.self_attn.bias_u", .{i}, &.{ c.heads, c.headDim() }),
-        .bias_v = try b.get("encoder.layers.{d}.self_attn.bias_v", .{i}, &.{ c.heads, c.headDim() }),
-        .norm_conv = try b.norm("norm_conv", i, h),
-        .pointwise1 = try b.matrix("encoder.layers.{d}.conv.pointwise_conv1.weight", .{i}, &.{ 2 * h, h, 1 }),
-        .depthwise = try b.get("encoder.layers.{d}.conv.depthwise_conv.weight", .{i}, &.{ h, 1, c.kernel }),
-        .conv_norm = try b.norm("conv.norm", i, h),
-        .pointwise2 = try b.matrix("encoder.layers.{d}.conv.pointwise_conv2.weight", .{i}, &.{ h, h, 1 }),
-        .norm_ff2 = try b.norm("norm_feed_forward2", i, h),
-        .ff2_in = try b.matrix("encoder.layers.{d}.feed_forward2.linear1.weight", .{i}, &.{ c.ffn, h }),
-        .ff2_out = try b.matrix("encoder.layers.{d}.feed_forward2.linear2.weight", .{i}, &.{ h, c.ffn }),
-        .norm_out = try b.norm("norm_out", i, h),
-    };
-    w.blocks = blocks;
-    w.prompt_in = .{ .weight = try b.matrix("prompt_projector.linear_1.weight", .{}, &.{ c.prompt_hidden, h + c.prompts }), .bias = try b.get("prompt_projector.linear_1.bias", .{}, &.{c.prompt_hidden}) };
-    w.prompt_out = .{ .weight = try b.matrix("prompt_projector.linear_2.weight", .{}, &.{ h, c.prompt_hidden }), .bias = try b.get("prompt_projector.linear_2.bias", .{}, &.{h}) };
-    binding.weights = w;
-    return binding;
-}
-
-/// F32 `values` as a matrix, borrowed.
-pub fn matrixOf(values: []const f32, rows: usize, columns: usize) Matrix {
-    std.debug.assert(values.len == rows * columns);
-    return .{ .encoding = 0, .rows = rows, .columns = columns, .bytes = std.mem.sliceAsBytes(values) };
-}
-
-/// Binds tensors of `checkpoint` by name and shape, F32 only: aligned bytes
-/// are borrowed in place, others decoded into `arena`.
-pub const Binder = struct {
-    checkpoint: *const safetensors.Checkpoint,
-    arena: std.mem.Allocator,
-
-    pub fn get(self: *Binder, comptime format: []const u8, args: anytype, shape: []const usize) BindError![]const f32 {
-        var buffer: [128]u8 = undefined;
-        const name = std.fmt.bufPrint(&buffer, format, args) catch return error.MissingTensor;
-        const ref = self.checkpoint.get(name) orelse return error.MissingTensor;
-        if (ref.tensor.shape.len != shape.len) return error.TensorShapeMismatch;
-        for (ref.tensor.shape, shape) |a, want| if (a != want) return error.TensorShapeMismatch;
-        if (ref.tensor.dtype != .f32) return error.UnsupportedDtype;
-        const count: usize = @intCast(ref.tensor.elements);
-        if (@intFromPtr(ref.bytes.ptr) % @alignOf(f32) == 0)
-            return @as([*]const f32, @ptrCast(@alignCast(ref.bytes.ptr)))[0..count];
-        const copy = try self.arena.alloc(f32, count);
-        ref.decode(0, copy) catch |e| return switch (e) {
-            error.UnsupportedDtype => error.UnsupportedDtype,
-            error.TensorOutOfBounds => error.TensorOutOfBounds,
-        };
-        return copy;
-    }
-
-    /// `get` of `shape[0]` rows of `shape[1]` columns (any further
-    /// dimensions are 1).
-    pub fn matrix(self: *Binder, comptime format: []const u8, args: anytype, shape: []const usize) BindError!Matrix {
-        return matrixOf(try self.get(format, args, shape), shape[0], shape[1]);
-    }
-
-    fn norm(self: *Binder, comptime name: []const u8, block: usize, width: usize) BindError!Norm {
-        return .{
-            .weight = try self.get("encoder.layers.{d}." ++ name ++ ".weight", .{block}, &.{width}),
-            .bias = try self.get("encoder.layers.{d}." ++ name ++ ".bias", .{block}, &.{width}),
-        };
     }
 };
 
@@ -316,7 +163,7 @@ pub const Observer = struct {
     }
 };
 
-/// What every stream of one checkpoint shares: the weights, the relative
+/// What every stream of one model shares: the weights, the relative
 /// keys, and the front end's bank.
 pub const Encoder = struct {
     alloc: std.mem.Allocator,
@@ -853,6 +700,13 @@ fn trim(list: *std.ArrayList(f32), keep: usize) void {
 
 const tiny: Config = .{ .hidden = 16, .heads = 2, .ffn = 24, .blocks = 2, .channels = 3, .mels = mel.filters, .kernel = 4, .left = 8, .prompts = 5, .prompt_hidden = 12 };
 
+/// F32 `values` as a matrix, borrowed: the unit tests' weights, the
+/// transducer's too.
+pub fn matrixOf(values: []const f32, rows: usize, columns: usize) Matrix {
+    std.debug.assert(values.len == rows * columns);
+    return .{ .encoding = 0, .rows = rows, .columns = columns, .bytes = std.mem.sliceAsBytes(values) };
+}
+
 /// Random weights for `config`, all in one allocation the caller frees.
 const Synthetic = struct {
     storage: []f32,
@@ -1049,134 +903,4 @@ test "samples in 80 ms pieces give the rows of the clip's features" {
     }
     try stream.finish(&rows);
     try std.testing.expectEqualSlices(f32, whole, rows.items);
-}
-
-/// A safetensors file of `config`'s encoder tensors, all F32 zeros, with
-/// `skew`'s first dimension one larger.
-fn writeCheckpoint(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, config: Config, skew: ?[]const u8) !void {
-    const c = config;
-    const h = c.hidden;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const Entry = struct { name: []const u8, shape: []const usize };
-    var entries: std.ArrayList(Entry) = .empty;
-    const List = struct {
-        fn add(al: std.mem.Allocator, list: *std.ArrayList(Entry), comptime format: []const u8, args: anytype, shape: []const usize) !void {
-            try list.append(al, .{ .name = try std.fmt.allocPrint(al, format, args), .shape = try al.dupe(usize, shape) });
-        }
-    };
-    const add = List.add;
-    try add(a, &entries, "encoder.subsampling.conv_in.weight", .{}, &.{ c.channels, 1, 3, 3 });
-    try add(a, &entries, "encoder.subsampling.conv_in.bias", .{}, &.{c.channels});
-    for (0..2) |i| {
-        try add(a, &entries, "encoder.subsampling.layers.{d}.depthwise_conv.weight", .{i}, &.{ c.channels, 1, 3, 3 });
-        try add(a, &entries, "encoder.subsampling.layers.{d}.depthwise_conv.bias", .{i}, &.{c.channels});
-        try add(a, &entries, "encoder.subsampling.layers.{d}.pointwise_conv.weight", .{i}, &.{ c.channels, c.channels, 1, 1 });
-        try add(a, &entries, "encoder.subsampling.layers.{d}.pointwise_conv.bias", .{i}, &.{c.channels});
-    }
-    try add(a, &entries, "encoder.subsampling.linear.weight", .{}, &.{ h, c.subWidth() });
-    try add(a, &entries, "encoder.subsampling.linear.bias", .{}, &.{h});
-    for (0..c.blocks) |i| {
-        for ([_][]const u8{ "norm_feed_forward1", "norm_self_att", "norm_conv", "conv.norm", "norm_feed_forward2", "norm_out" }) |n| {
-            try add(a, &entries, "encoder.layers.{d}.{s}.weight", .{ i, n }, &.{h});
-            try add(a, &entries, "encoder.layers.{d}.{s}.bias", .{ i, n }, &.{h});
-        }
-        for ([_][]const u8{ "feed_forward1", "feed_forward2" }) |n| {
-            try add(a, &entries, "encoder.layers.{d}.{s}.linear1.weight", .{ i, n }, &.{ c.ffn, h });
-            try add(a, &entries, "encoder.layers.{d}.{s}.linear2.weight", .{ i, n }, &.{ h, c.ffn });
-        }
-        for ([_][]const u8{ "q_proj", "k_proj", "v_proj", "o_proj", "relative_k_proj" }) |n|
-            try add(a, &entries, "encoder.layers.{d}.self_attn.{s}.weight", .{ i, n }, &.{ h, h });
-        try add(a, &entries, "encoder.layers.{d}.self_attn.bias_u", .{i}, &.{ c.heads, c.headDim() });
-        try add(a, &entries, "encoder.layers.{d}.self_attn.bias_v", .{i}, &.{ c.heads, c.headDim() });
-        try add(a, &entries, "encoder.layers.{d}.conv.pointwise_conv1.weight", .{i}, &.{ 2 * h, h, 1 });
-        try add(a, &entries, "encoder.layers.{d}.conv.depthwise_conv.weight", .{i}, &.{ h, 1, c.kernel });
-        try add(a, &entries, "encoder.layers.{d}.conv.pointwise_conv2.weight", .{i}, &.{ h, h, 1 });
-    }
-    try add(a, &entries, "prompt_projector.linear_1.weight", .{}, &.{ c.prompt_hidden, h + c.prompts });
-    try add(a, &entries, "prompt_projector.linear_1.bias", .{}, &.{c.prompt_hidden});
-    try add(a, &entries, "prompt_projector.linear_2.weight", .{}, &.{ h, c.prompt_hidden });
-    try add(a, &entries, "prompt_projector.linear_2.bias", .{}, &.{h});
-
-    var header: std.Io.Writer.Allocating = .init(a);
-    var offset: usize = 0;
-    try header.writer.writeAll("{");
-    for (entries.items, 0..) |e, i| {
-        const shape = try a.dupe(usize, e.shape);
-        if (skew) |name| if (std.mem.eql(u8, name, e.name)) {
-            shape[0] += 1;
-        };
-        var elements: usize = 1;
-        for (shape) |d| elements *= d;
-        if (i > 0) try header.writer.writeAll(",");
-        try header.writer.print("\"{s}\":{{\"dtype\":\"F32\",\"shape\":[", .{e.name});
-        for (shape, 0..) |d, k| try header.writer.print("{s}{d}", .{ if (k > 0) "," else "", d });
-        try header.writer.print("],\"data_offsets\":[{d},{d}]}}", .{ offset, offset + 4 * elements });
-        offset += 4 * elements;
-    }
-    try header.writer.writeAll("}");
-    // Pad the header so the data starts aligned, as writers do.
-    while ((8 + header.written().len) % 8 != 0) try header.writer.writeAll(" ");
-    const json = header.written();
-    const bytes = try a.alloc(u8, 8 + json.len + offset);
-    std.mem.writeInt(u64, bytes[0..8], json.len, .little);
-    @memcpy(bytes[8..][0..json.len], json);
-    @memset(bytes[8 + json.len ..], 0);
-    try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = bytes });
-}
-
-test "bind views every tensor at the config's shapes and refuses a wrong one" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    for ([_]?[]const u8{ null, "encoder.layers.1.self_attn.relative_k_proj.weight", "prompt_projector.linear_1.weight" }) |skew| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        try writeCheckpoint(gpa, io, tmp.dir, tiny, skew);
-        const path = try tmp.dir.realPathFileAlloc(io, "model.safetensors", gpa);
-        defer gpa.free(path);
-        var checkpoint = try safetensors.Checkpoint.open(gpa, io, path, .{});
-        defer checkpoint.deinit(io);
-        if (skew != null) {
-            try std.testing.expectError(error.TensorShapeMismatch, bind(gpa, &checkpoint, tiny));
-            continue;
-        }
-        var binding = try bind(gpa, &checkpoint, tiny);
-        defer binding.deinit();
-        try std.testing.expectEqual(tiny.blocks, binding.weights.blocks.len);
-        try std.testing.expectEqual(tiny.hidden * tiny.kernel, binding.weights.blocks[1].depthwise.len);
-        // Another width finds the tensors but not their shapes; another depth misses one.
-        var wider = tiny;
-        wider.ffn += 1;
-        try std.testing.expectError(error.TensorShapeMismatch, bind(gpa, &checkpoint, wider));
-        var deeper = tiny;
-        deeper.blocks += 1;
-        try std.testing.expectError(error.MissingTensor, bind(gpa, &checkpoint, deeper));
-    }
-}
-
-test "config.json: the checkpoint's values, and what is refused" {
-    const gpa = std.testing.allocator;
-    const text =
-        \\{"encoder_config":{"hidden_size":1024,"intermediate_size":4096,"num_hidden_layers":24,"num_attention_heads":8,
-        \\ "num_key_value_heads":8,"hidden_act":"silu","attention_bias":false,"convolution_bias":false,"conv_kernel_size":9,
-        \\ "subsampling_factor":8,"subsampling_conv_channels":256,"subsampling_conv_kernel_size":3,"subsampling_conv_stride":2,
-        \\ "num_mel_bins":128,"scale_input":false,"sliding_window":57,"supported_num_lookahead_tokens":[3,0,6,13]},
-        \\ "num_prompts":128,"prompt_intermediate_size":2048,"vocab_size":13088}
-    ;
-    try std.testing.expectEqual(Config.nemotron, try parseConfig(gpa, text));
-    const cases = [_]struct { []const u8, []const u8, anyerror }{
-        .{ "\"silu\"", "\"gelu\"", error.UnsupportedConfiguration },
-        .{ "\"scale_input\":false", "\"scale_input\":true", error.UnsupportedConfiguration },
-        .{ "[3,0,6,13]", "[3,0,1,13]", error.UnsupportedConfiguration },
-        .{ "\"num_key_value_heads\":8", "\"num_key_value_heads\":4", error.UnsupportedConfiguration },
-        .{ "\"hidden_size\":1024", "\"hidden_size\":1020", error.InvalidConfig },
-        .{ "\"sliding_window\":57", "\"sliding_window\":0", error.InvalidConfig },
-        .{ "\"num_prompts\":128", "\"num_prompts\":\"x\"", error.InvalidConfig },
-    };
-    for (cases) |case| {
-        const bad = try std.mem.replaceOwned(u8, gpa, text, case[0], case[1]);
-        defer gpa.free(bad);
-        try std.testing.expectError(case[2], parseConfig(gpa, bad));
-    }
 }

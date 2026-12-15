@@ -257,7 +257,7 @@ pub const Config = struct {
     pub const Transcribe = struct {
         /// The transcription model `nuclis transcribe` and the server open:
         /// a registry entry of kind `transcription`, a transcription
-        /// catalogue name, or (for `transcribe`) a checkpoint directory.
+        /// catalogue name, or (for `transcribe`) a GGUF's path.
         /// Defaults to the catalogue's transcription default.
         model: []const u8 = catalog.defaultFor(.transcription).name,
     };

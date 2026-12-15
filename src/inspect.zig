@@ -374,7 +374,7 @@ pub const SafetensorsSnapshot = struct {
         try self.renderText(arena, out, ui, &.{});
         try out.writeByte('\n');
         try kit.blocks.result(out, ui, .ok, "header and byte buffer valid", "");
-        try kit.blocks.hint(out, ui, "no text-generation family runs safetensors; ", "decide, speak, transcribe", " do");
+        try kit.blocks.hint(out, ui, "no text-generation family runs safetensors; ", "decide, speak", " do");
     }
 
     /// The facts after `lead`, then the shard and dtype tables.

@@ -1310,3 +1310,23 @@ command's, `nemotron-asr-stream-route` 4 of 4 finals,
 | words that differ from the clips alone | 12 / 641, 1.87 % | 79 / 3,635, 2.17 % |
 | word error rate (the clips alone) | 5.16 % (4.06) | 4.96 % (3.86) |
 | server's peak RSS (107 MiB idle) | 197 MiB | 243 MiB |
+
+## The checkpoint path removed (2026-12-15)
+
+nuclis no longer opens NVIDIA's safetensors checkpoint; the model runs from
+its GGUF only. The commands above that name the checkpoint directory, and
+the check tool's `--transducer` and `--against`, are gone. Three gates on
+the checkpoint went with them:
+
+| Gate | What it held | What holds the GGUF |
+| --- | --- | --- |
+| `nemotron-asr-encoder-cpu` | the front end's frames, then the subsampling, blocks 0, 11, 23 and the prompt rows against the trace at F32 bounds; the authors' chunks | `nemotron-asr-gguf-trace-cpu`: the frames at the same bound, the stages within 5e-2, the authors' chunks equal to the one pass bit for bit |
+| `nemotron-asr-trace-cpu` | every greedy step, token and text of the trace, the logits at F32 bounds | `nemotron-asr-gguf-trace-cpu`: the trace's texts exactly, its logits within 2e-1, and the tokens, rows and top logits pinned from the file's own CPU run |
+| `nemotron-asr-trace-metal` | the same on Metal, at F32 bounds | `nemotron-asr-gguf-trace-metal`: the same, and every stage, projector row and logit against a CPU run of the file |
+
+The frames on the first run, one clip each: largest difference 1.45e-5 and
+1.03e-6 of the trace's largest value (bound 1e-4), relative RMS 4.5e-7 and
+5.9e-8 (bound 5e-6), the same on both backends' runs. What no gate holds
+any more is the encoder and the transducer against the authors' numbers at
+F32 precision: Q8_0 matrices are too far from them. The check tool still
+applies those bounds when it is given the F32 GGUF.
