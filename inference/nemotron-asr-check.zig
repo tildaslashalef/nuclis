@@ -10,8 +10,13 @@
 //! the pinned features as one pass and from the samples in 80 ms pieces.
 //! `--metal` runs that check on the Metal plan, adding the encoder's stages;
 //! `--bench` times the clips instead (with `--metal`, on the device).
+//! `--agree` holds Metal's tokens to the CPU's over the `--clip` files.
 //! `--against OTHER` compares two files of the model instead, tensor by
 //! tensor, with their pieces, prompts and tags.
+//! A file whose matrices are Q8_0 or F16 is held to the trace's texts, and
+//! loosely to its numbers; tightly to a CPU run of its own: on Metal every
+//! stage, the projector and every logit, and for Q8_0 on both the tokens
+//! and top logits pinned in FIXTURES/q8_0.json, which `--pin` writes.
 //! MODEL is a checkpoint directory or a GGUF; FIXTURES defaults to
 //! `tests/fixtures/nemotron-asr`, read at run time. Results:
 //! docs/benchmarks/record/nemotron-asr.md § Front end and encoder against the trace,
@@ -41,6 +46,19 @@ const requantized_bound: Bound = .{ .max = 5e-2, .rms = 5e-2 };
 /// The same of the logits: 8.4e-2 and 4.1e-2 in that run, at rows of a
 /// confident blank, whose logits all sink by hundreds and shift together.
 const requantized_logit_bound: Bound = .{ .max = 2e-1, .rms = 1e-1 };
+
+/// Metal against the CPU over one requantized file: each stage's rows, the
+/// projector's, and every logit of each step, a step's relative to itself.
+/// About five times the worst of the first runs on the Q8_0 and F16 files
+/// (2026-12-15): stages 3.1e-6 and 3.0e-6, projector 8.5e-6 and 2.3e-6,
+/// logits 7.9e-6 and 7.0e-6.
+const own_bound: Bound = .{ .max = 1.5e-5, .rms = 1.5e-5 };
+const own_projector_bound: Bound = .{ .max = 4e-5, .rms = 1.2e-5 };
+const own_logit_bound: Bound = .{ .max = 4e-5, .rms = 3.5e-5 };
+/// Either engine over the Q8_0 file against its pinned top logits, relative
+/// to their step's: about five times the first run's worst (2026-12-15),
+/// 1.6e-5 and 1.5e-5, from the trace's features; from the samples 6.9e-6.
+const pinned_logit_bound: Bound = .{ .max = 7.5e-5, .rms = 7.5e-5 };
 
 const Array = struct { name: []const u8, file: []const u8, shape: []const usize, dtype: []const u8, sha256: []const u8, rows: ?[]const usize = null };
 const Transcript = struct { ids: []const u32, rows: []const u32, steps: usize, text: []const u8 };
@@ -119,7 +137,7 @@ const Check = struct {
     fn hold(self: *Check, label: []const u8, stats: Stats, bound: Bound) void {
         const bad = check_stats.exceeds(stats.scaled(), bound.max) or check_stats.exceeds(stats.rms(), bound.rms);
         if (bad) self.failed = true;
-        std.debug.print("  {s:<26} max |Δ| {e:.2} of max |ref| {e:.2} ({e:.2}, bound {e:.0})  rel RMS {e:.2} (bound {e:.0}){s}\n", .{ label, stats.diff.shown(), stats.reference.shown(), stats.scaled(), bound.max, stats.rms(), bound.rms, if (bad) "  OVER" else "" });
+        std.debug.print("  {s:<26} max |Δ| {e:.2} of max |ref| {e:.2} ({e:.2}, bound {e:.1})  rel RMS {e:.2} (bound {e:.1}){s}\n", .{ label, stats.diff.shown(), stats.reference.shown(), stats.scaled(), bound.max, stats.rms(), bound.rms, if (bad) "  OVER" else "" });
     }
 };
 
@@ -191,6 +209,8 @@ pub fn main(init: std.process.Init) !void {
     var transducer = false;
     var engine: asr.Engine = .cpu;
     var bench = false;
+    var pin = false;
+    var agree = false;
     var against: ?[]const u8 = null;
     var clips: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
@@ -202,6 +222,10 @@ pub fn main(init: std.process.Init) !void {
             engine = .metal;
         } else if (std.mem.eql(u8, a, "--bench")) {
             bench = true;
+        } else if (std.mem.eql(u8, a, "--agree")) {
+            agree = true;
+        } else if (std.mem.eql(u8, a, "--pin")) {
+            pin = true;
         } else if (std.mem.eql(u8, a, "--against")) {
             i += 1;
             if (i == args.len) return error.ExpectedModelPath;
@@ -215,6 +239,8 @@ pub fn main(init: std.process.Init) !void {
     if (positional.items.len < 1 or positional.items.len > 2) return error.ExpectedModelPath;
     const model_path = positional.items[0];
     const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/nemotron-asr";
+    if (agree) return checkAgreement(gpa, io, arena, model_path, clips.items);
+    if (pin) return pinTokens(gpa, io, arena, model_path, fixtures);
     if (against) |other| return compareModels(gpa, io, model_path, other);
     if (bench) return benchmark(gpa, io, arena, model_path, fixtures, clips.items, engine);
     if (transducer or engine == .metal) return checkTransducer(gpa, io, arena, model_path, fixtures, engine);
@@ -516,8 +542,15 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
     const weights = &model.transducer_binding.weights;
     const c = weights.config;
     var check: Check = .{ .gpa = gpa, .arena = arena, .io = io, .fixtures = fixtures };
+    const pins: ?Pins = switch (weights.projector.weight.encoding) {
+        8 => try std.json.parseFromSliceLeaky(Pins, arena, try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, "q8_0.json" }), arena, .limited(1 << 20)), .{}),
+        else => null,
+    };
     check.requantized = weights.projector.weight.encoding != 0;
-    if (check.requantized) std.debug.print("requantized matrices: loose bounds, the trace's texts, the CPU's tokens\n", .{});
+    if (check.requantized) std.debug.print("requantized matrices: the trace's texts and its numbers loosely, the tokens {s}, {s}\n", .{
+        if (pins != null) "pinned from the CPU's run" else "of a CPU run",
+        if (engine == .metal) "every number the CPU's" else if (pins != null) "the logits too" else "no other number of its own",
+    });
     const stage_bound = if (engine == .metal) metal_encoder_bound else encoder_bound;
 
     var tags: usize = 0;
@@ -557,16 +590,18 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             var rows: std.ArrayList(f32) = .empty;
             defer rows.deinit(gpa);
             // Requantized weights may split a text into other pieces than the
-            // trace's; every path over the file must still give one answer.
-            var own: std.ArrayList(rnnt.Token) = .empty;
-            if (check.requantized) {
-                var cpu = try asr.Transcriber.init(gpa, model, r, clip.prompt_id, .cpu);
-                defer cpu.deinit();
-                _ = try cpu.push(pcm.samples);
-                _ = try cpu.finish();
-                try own.appendSlice(arena, cpu.tokens.items);
-            }
-            const reference: ?[]const rnnt.Token = if (check.requantized) own.items else null;
+            // trace's; every path over the file must still give one answer,
+            // the pinned one where its encoding has one.
+            const pin: ?Pins.Run = if (pins) |p| for (p.runs) |run| {
+                if (run.lookahead == r and std.mem.eql(u8, run.clip, clip.name)) break run;
+            } else return error.MissingFixture else null;
+            // What the device is held to: the CPU over the same file and input.
+            const device = check.requantized and engine == .metal;
+            const own_whole: ?Own = if (device) try ownOfFeatures(&check, model, r, clip, pinned) else null;
+            const own_heard: ?Own = if (device or (check.requantized and pin == null)) try ownOfSamples(&check, model, r, clip, pcm.samples) else null;
+            const reference: ?[]const rnnt.Token = if (pin) |p| try p.tokens(arena) else if (own_heard) |o| o.tokens else null;
+            var projected: Projected = undefined;
+            if (device) projected = try .init(arena, &stages, model.metal.?);
             var start = std.Io.Clock.awake.now(io);
             switch (engine) {
                 .cpu => {
@@ -581,7 +616,7 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
                 .metal => {
                     var stream = try audio.nemotron_metal.Stream.init(gpa, model.metal.?, r, clip.prompt_id);
                     defer stream.deinit();
-                    stream.observer = stages.observer();
+                    stream.observer = if (device) projected.observer() else stages.observer();
                     stream.decoder.observer = steps.observer();
                     stream.rows_out = &rows;
                     try stream.pushFeatures(pinned, &tokens);
@@ -597,13 +632,16 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             const whole = try std.fmt.bufPrint(&name, "r{d}/whole", .{r});
             try compareProjector(&check, weights, clip, whole, rows.items, h);
             try compareSteps(&check, clip, whole, &steps, tokens.items, model, transcripts.map.get(whole) orelse return error.MissingFixture, reference);
+            if (own_whole) |*own| try holdOwn(&check, whole, &stages, projected.rows, &steps, own);
+            if (pin) |p| try p.hold(&check, whole, &steps);
 
             // The samples in 80 ms pieces through a transcriber.
             var heard = Recorder.init(arena, h, clip.rows);
             var live: Steps = .{ .arena = arena };
             var transcriber = try asr.Transcriber.init(gpa, model, r, clip.prompt_id, engine);
             defer transcriber.deinit();
-            transcriber.observe(heard.observer(), live.observer());
+            if (device) projected = try .init(arena, &heard, model.metal.?);
+            transcriber.observe(if (device) projected.observer() else heard.observer(), live.observer());
             start = std.Io.Clock.awake.now(io);
             var at: usize = 0;
             while (at < pcm.samples.len) : (at += 1280) _ = try transcriber.push(pcm.samples[at..@min(pcm.samples.len, at + 1280)]);
@@ -617,6 +655,8 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
             try compareProjector(&check, weights, clip, streamed, all, h);
             const want = transcripts.map.get(streamed) orelse return error.MissingFixture;
             try compareSteps(&check, clip, streamed, &live, transcriber.tokens.items, model, want, reference);
+            if (device) try holdOwn(&check, streamed, &heard, projected.rows, &live, &own_heard.?);
+            if (pin) |p| try p.hold(&check, streamed, &live);
             var text: std.Io.Writer.Allocating = .init(arena);
             try transcriber.writeText(&text.writer);
             if (!std.mem.eql(u8, text.written(), want.text)) {
@@ -638,6 +678,165 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
     std.debug.print("Nemotron ASR transducer check passed ({s}, {d} clips).\n", .{ @tagName(engine), index.clips.len });
 }
 
+// ---- A requantized file against its own CPU run ----
+
+/// One CPU run of a clip: every stage's rows, the projector's, the steps.
+const Own = struct {
+    stages: Recorder,
+    projected: []const f32,
+    steps: Steps,
+    tokens: []const rnnt.Token,
+
+    fn init(check: *Check, model: *const asr.Model, stages: Recorder, steps: Steps, tokens: []const rnnt.Token) !Own {
+        const weights = &model.transducer_binding.weights;
+        const rows = stages.stages.get("prompt") orelse return error.StageNotTraced;
+        const projected = try check.arena.alloc(f32, stages.rows * weights.config.hidden);
+        try inference.cpu.dense.product(check.io, .{ .rows = stages.rows, .x = rows, .w = weights.projector.weight, .bias = weights.projector.bias }, projected);
+        return .{ .stages = stages, .projected = projected, .steps = steps, .tokens = try check.arena.dupe(rnnt.Token, tokens) };
+    }
+};
+
+fn ownOfFeatures(check: *Check, model: *const asr.Model, r: usize, clip: Clip, features: []const f32) !Own {
+    var stages = Recorder.init(check.arena, model.encoder.weights.config.hidden, clip.rows);
+    var steps: Steps = .{ .arena = check.arena };
+    var tokens: std.ArrayList(rnnt.Token) = .empty;
+    defer tokens.deinit(check.gpa);
+    const rows = try model.encoder.encode(check.gpa, features, r, clip.prompt_id, stages.observer());
+    defer check.gpa.free(rows);
+    var decoder = try rnnt.Decoder.init(check.gpa, check.io, &model.transducer_binding.weights);
+    defer decoder.deinit();
+    decoder.observer = steps.observer();
+    try decoder.push(rows, &tokens);
+    return .init(check, model, stages, steps, tokens.items);
+}
+
+fn ownOfSamples(check: *Check, model: *asr.Model, r: usize, clip: Clip, samples: []const f32) !Own {
+    var stages = Recorder.init(check.arena, model.encoder.weights.config.hidden, clip.rows);
+    var steps: Steps = .{ .arena = check.arena };
+    var transcriber = try asr.Transcriber.init(check.gpa, model, r, clip.prompt_id, .cpu);
+    defer transcriber.deinit();
+    transcriber.observe(stages.observer(), steps.observer());
+    _ = try transcriber.push(samples);
+    _ = try transcriber.finish();
+    return .init(check, model, stages, steps, transcriber.tokens.items);
+}
+
+/// A `Recorder` that also keeps the device's projector rows, which the plan
+/// holds until the next command buffer.
+const Projected = struct {
+    recorder: *Recorder,
+    plan: *audio.nemotron_metal.Plan,
+    width: usize,
+    rows: []f32,
+
+    fn init(arena: std.mem.Allocator, recorder: *Recorder, plan: *audio.nemotron_metal.Plan) !Projected {
+        const width = plan.transducer.config.hidden;
+        const rows = try arena.alloc(f32, recorder.rows * width);
+        @memset(rows, std.math.nan(f32));
+        return .{ .recorder = recorder, .plan = plan, .width = width, .rows = rows };
+    }
+
+    fn observer(self: *Projected) nemotron.Observer {
+        return .{ .context = self, .record = record };
+    }
+
+    fn record(context: *anyopaque, stage: nemotron.Stage, first: usize, rows: []const f32) void {
+        const self: *Projected = @ptrCast(@alignCast(context));
+        Recorder.record(self.recorder, stage, first, rows);
+        if (stage != .prompt) return;
+        const end = @min(self.recorder.rows, first + rows.len / self.recorder.hidden);
+        if (first < end) @memcpy(self.rows[first * self.width .. end * self.width], self.plan.e.floats()[0 .. (end - first) * self.width]);
+    }
+};
+
+/// Metal's rows and logits against the CPU's over the same file and input.
+fn holdOwn(check: *Check, run: []const u8, stages: *const Recorder, projected: []const f32, steps: *const Steps, own: *const Own) !void {
+    var label: [64]u8 = undefined;
+    for ([_][]const u8{ "subsampling", "block.0", "block.11", "block.23", "prompt" }) |stage| {
+        var stats: Stats = .{};
+        stats.add(stages.stages.get(stage) orelse return error.StageNotTraced, own.stages.stages.get(stage) orelse return error.StageNotTraced);
+        check.hold(try std.fmt.bufPrint(&label, "{s} {s}, CPU", .{ run, stage }), stats, own_bound);
+    }
+    var stats: Stats = .{};
+    stats.add(projected, own.projected);
+    check.hold(try std.fmt.bufPrint(&label, "{s} projector, CPU", .{run}), stats, own_projector_bound);
+
+    var logits: PerStep = .{};
+    if (steps.logits.items.len != own.steps.logits.items.len) {
+        std.debug.print("  {s}: {d} steps, the CPU {d}  OVER\n", .{ run, steps.logits.items.len, own.steps.logits.items.len });
+        check.failed = true;
+        return;
+    }
+    for (steps.logits.items, own.steps.logits.items) |got, want| logits.add(got, want);
+    logits.hold(check, run, "every logit, the CPU's", own_logit_bound);
+}
+
+/// Each step's logits relative to that step's largest: the rows of a
+/// confident blank are tens of times the others', and would hide them.
+const PerStep = struct {
+    max: check_stats.Worst = .{},
+    rms: check_stats.Worst = .{},
+
+    fn add(self: *PerStep, got: []const f32, want: []const f32) void {
+        var stats: Stats = .{};
+        stats.add(got, want);
+        self.max.observe(stats.scaled());
+        self.rms.observe(stats.rms());
+    }
+
+    fn hold(self: PerStep, check: *Check, run: []const u8, what: []const u8, bound: Bound) void {
+        const good = self.max.count > 0 and self.max.within(bound.max) and self.rms.within(bound.rms);
+        if (!good) check.failed = true;
+        std.debug.print("  {s}: {s}, {d} steps: worst step {e:.2} (bound {e:.1}), rel RMS {e:.2} (bound {e:.1}){s}\n", .{ run, what, self.max.count, self.max.shown(), bound.max, self.rms.shown(), bound.rms, if (good) "" else "  OVER" });
+    }
+};
+
+// ---- --agree: Metal's tokens against the CPU's ----
+
+/// Every `--clip` under `auto` at every lookahead: on Metal at once and in
+/// 80 ms pieces, the ids and rows the CPU gives for the clip at once.
+fn checkAgreement(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, model_path: []const u8, paths: []const []const u8) !void {
+    if (paths.len == 0) return error.ExpectedClipPath;
+    const model = try asr.Model.open(gpa, io, model_path);
+    defer model.close();
+    try model.openMetal();
+    var disagreements: usize = 0;
+    for (nemotron.lookaheads) |r| {
+        var tokens: usize = 0;
+        var differ: [2]usize = .{ 0, 0 };
+        for (paths) |path| {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(audio.audio.max_bytes));
+            var pcm = try audio.audio.decode(gpa, bytes, std.math.maxInt(u32));
+            defer pcm.deinit(gpa);
+            var cpu = try asr.Transcriber.init(gpa, model, r, model.default_prompt, .cpu);
+            defer cpu.deinit();
+            _ = try cpu.push(pcm.samples);
+            _ = try cpu.finish();
+            tokens += cpu.tokens.items.len;
+            for (&differ, [_]usize{ pcm.samples.len, 1280 }) |*count, piece| {
+                var device = try asr.Transcriber.init(gpa, model, r, model.default_prompt, .metal);
+                defer device.deinit();
+                var at: usize = 0;
+                while (at < pcm.samples.len) : (at += piece) _ = try device.push(pcm.samples[at..@min(pcm.samples.len, at + piece)]);
+                _ = try device.finish();
+                if (sameTokens(device.tokens.items, cpu.tokens.items)) continue;
+                count.* += 1;
+                const got = device.tokens.items;
+                const want = cpu.tokens.items;
+                const at_token = for (0..@min(got.len, want.len)) |k| {
+                    if (got[k].id != want[k].id or got[k].row != want[k].row) break k;
+                } else @min(got.len, want.len);
+                const same_text = std.mem.eql(u8, try textOf(arena, got, model), try textOf(arena, want, model));
+                std.debug.print("  r = {d}, {s}, pieces of {d} samples: {d} tokens, the CPU {d}, other from token {d}; text {s}\n", .{ r, std.fs.path.basename(path), piece, got.len, want.len, at_token, if (same_text) "equal" else "DIFFERS" });
+                if (at_token < got.len and at_token < want.len) std.debug.print("    {s} at row {d}, the CPU {s} at row {d}\n", .{ model.table.piece(got[at_token].id) orelse "", got[at_token].row, model.table.piece(want[at_token].id) orelse "", want[at_token].row });
+            }
+        }
+        std.debug.print("r = {d}: {d} clips, {d} tokens; Metal differs on {d} whole, {d} streamed\n", .{ r, paths.len, tokens, differ[0], differ[1] });
+        disagreements += differ[0] + differ[1];
+    }
+    if (disagreements > 0) return error.TokensDiffer;
+}
+
 // ---- --bench: time per chunk, real-time factors, the final delay ----
 
 /// Times each clip on `engine` (the trace's, or the `--clip` files under
@@ -646,9 +845,12 @@ fn checkTransducer(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
 /// completes a chunk runs the encoder), and the final transcript's delay
 /// after the audio ends: the last push and `finish`.
 fn benchmark(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, model_path: []const u8, fixtures: []const u8, paths: []const []const u8, engine: asr.Engine) !void {
+    const opening = std.Io.Clock.awake.now(io);
     const model = try asr.Model.open(gpa, io, model_path);
     defer model.close();
+    const opened = elapsedMs(io, opening);
     if (engine == .metal) try model.openMetal();
+    std.debug.print("opened in {d:.0} ms, the Metal plan in {d:.0} ms more, {d:.1} MB of device buffers beside the mapped file\n", .{ opened, elapsedMs(io, opening) - opened, @as(f64, @floatFromInt(model.deviceBytes())) / 1e6 });
     const Timed = struct { name: []const u8, file: []const u8, prompt: usize };
     var clips: std.ArrayList(Timed) = .empty;
     if (paths.len == 0) {
@@ -858,7 +1060,7 @@ fn compareSteps(check: *Check, clip: Clip, run: []const u8, steps: *const Steps,
     // Margins agree with the trace's, and the smallest exceeds their
     // disagreement: no argmax matched by luck.
     const sane = margin_gap.within(margin_bound) and !ours_smallest.non_finite and ours_smallest.value > margin_gap.value;
-    std.debug.print("  {s}: {d} steps, {d} differ; smallest margin {d:.4} (trace {d:.4}), margins within {e:.2} (bound {e:.0}){s}\n", .{ run, step_rows.len, mismatched, ours_smallest.shown(), theirs_smallest.shown(), margin_gap.shown(), margin_bound, if (mismatched > 0 or !sane) "  OVER" else "" });
+    std.debug.print("  {s}: {d} steps, {d} differ; smallest margin {d:.4} (trace {d:.4}), margins within {e:.2} (bound {e:.1}){s}\n", .{ run, step_rows.len, mismatched, ours_smallest.shown(), theirs_smallest.shown(), margin_gap.shown(), margin_bound, if (mismatched > 0 or !sane) "  OVER" else "" });
     if (mismatched > 0 or !sane) check.failed = true;
 
     const same = asTraced(tokens, want);
@@ -866,6 +1068,106 @@ fn compareSteps(check: *Check, clip: Clip, run: []const u8, steps: *const Steps,
     const text_same = std.mem.eql(u8, text, want.text);
     std.debug.print("  {s}: {d} tokens{s}, text \"{s}\"{s}\n", .{ run, tokens.len, if (same) " as traced" else " DIFFER", text, if (text_same) "" else "  DIFFERS" });
     if (!same or !text_same) check.failed = true;
+}
+
+/// `q8_0.json`: what a CPU run of the Q8_0 file gives per clip and
+/// lookahead, whole and streamed alike: the tokens, and each greedy step's
+/// `pinned_top` largest logits. The file they come from is named there.
+const Pins = struct {
+    source: []const u8,
+    sha256: []const u8,
+    runs: []const Run,
+
+    const pinned_top = 5;
+
+    const Run = struct {
+        clip: []const u8,
+        lookahead: usize,
+        ids: []const u32,
+        rows: []const u32,
+        /// `pinned_top` a step, largest first; the logits to 1e-4.
+        top_ids: []const u32,
+        top_logits: []const f64,
+
+        fn tokens(self: Run, arena: std.mem.Allocator) ![]const rnnt.Token {
+            if (self.ids.len != self.rows.len) return error.UnsupportedFixture;
+            const out = try arena.alloc(rnnt.Token, self.ids.len);
+            for (out, self.ids, self.rows) |*token, id, row| token.* = .{ .id = id, .row = row };
+            return out;
+        }
+
+        fn hold(self: Run, check: *Check, run: []const u8, steps: *const Steps) !void {
+            const n = self.top_ids.len / pinned_top;
+            if (self.top_ids.len != n * pinned_top or self.top_logits.len != self.top_ids.len) return error.UnsupportedFixture;
+            if (steps.logits.items.len != n) {
+                std.debug.print("  {s}: {d} steps, pinned {d}  OVER\n", .{ run, steps.logits.items.len, n });
+                check.failed = true;
+                return;
+            }
+            var logits: PerStep = .{};
+            for (steps.logits.items, 0..) |row, s| {
+                var got: [pinned_top]f32 = undefined;
+                var want: [pinned_top]f32 = undefined;
+                for (&got, &want, self.top_ids[s * pinned_top ..][0..pinned_top], self.top_logits[s * pinned_top ..][0..pinned_top]) |*g, *w, id, logit| {
+                    if (id >= row.len) return error.UnsupportedFixture;
+                    g.* = row[id];
+                    w.* = @floatCast(logit);
+                }
+                logits.add(&got, &want);
+            }
+            logits.hold(check, run, "top logits, the pinned", pinned_logit_bound);
+        }
+    };
+};
+
+/// Writes `Pins` of a GGUF to the standard output.
+fn pinTokens(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, model_path: []const u8, fixtures: []const u8) !void {
+    const model = try asr.Model.open(gpa, io, model_path);
+    defer model.close();
+    if (model.source != .gguf) return error.UnsupportedFixture;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(model.source.gguf.mapping.memory, &digest, .{});
+    const index_text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, "index.json" }), arena, .limited(1 << 20));
+    const index = try std.json.parseFromSliceLeaky(Index, arena, index_text, .{ .ignore_unknown_fields = true });
+    var runs: std.ArrayList(Pins.Run) = .empty;
+    for (index.clips) |clip| {
+        const wav = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ fixtures, clip.wav }), arena, .limited(16 << 20));
+        try expectDigest(wav, clip.wav_sha256, clip.wav);
+        var pcm = try audio.audio.decodeWav(gpa, wav, std.math.maxInt(u32));
+        defer pcm.deinit(gpa);
+        for ([_]usize{ 0, 3 }) |r| {
+            var transcriber = try asr.Transcriber.init(gpa, model, r, clip.prompt_id, .cpu);
+            defer transcriber.deinit();
+            var steps: Steps = .{ .arena = arena };
+            transcriber.observe(null, steps.observer());
+            _ = try transcriber.push(pcm.samples);
+            _ = try transcriber.finish();
+            const tokens = transcriber.tokens.items;
+            const top_ids = try arena.alloc(u32, steps.logits.items.len * Pins.pinned_top);
+            const top_logits = try arena.alloc(f64, top_ids.len);
+            for (steps.logits.items, 0..) |row, s| for (0..Pins.pinned_top) |k| {
+                const taken = top_ids[s * Pins.pinned_top ..][0..k];
+                var best: ?usize = null;
+                for (row, 0..) |v, id| {
+                    if (std.mem.indexOfScalar(u32, taken, @intCast(id)) == null and (best == null or v > row[best.?])) best = id;
+                }
+                top_ids[s * Pins.pinned_top + k] = @intCast(best.?);
+                top_logits[s * Pins.pinned_top + k] = @round(@as(f64, row[best.?]) * 1e4) / 1e4;
+            };
+            const ids = try arena.alloc(u32, tokens.len);
+            const rows = try arena.alloc(u32, tokens.len);
+            for (tokens, ids, rows) |token, *id, *row| {
+                id.* = token.id;
+                row.* = token.row;
+            }
+            try runs.append(arena, .{ .clip = clip.name, .lookahead = r, .ids = ids, .rows = rows, .top_ids = top_ids, .top_logits = top_logits });
+        }
+    }
+    var buffer: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writer(io, &buffer);
+    try std.json.Stringify.value(Pins{ .source = std.fs.path.basename(model_path), .sha256 = &std.fmt.bytesToHex(digest, .lower), .runs = runs.items }, .{}, &out.interface);
+    try out.interface.writeByte('\n');
+    try out.interface.flush();
 }
 
 fn asTraced(tokens: []const rnnt.Token, want: Transcript) bool {

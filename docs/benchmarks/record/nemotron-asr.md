@@ -1139,7 +1139,7 @@ zig build test-nemotron-asr -Doptimize=ReleaseSafe -- \
 checkpoint's bounds: both clips, r = 0 and 3, whole and in 80 ms pieces,
 tokens and texts as traced.
 
-### The encodings on the CPU
+### The encodings on the CPU (2026-12-15)
 
 The matrices are read in the file's own encoding: `dense.product`
 multiplies F32 in place and decodes every other encoding four rows at a
@@ -1171,8 +1171,126 @@ words says only that the two are alike).
 files is the trace's (two clips, r = 0 and 3, whole and streamed). F16
 also gives its token ids. Q8_0 gives them in two of the four clip and
 lookahead pairs; in the other two the same text is split into other pieces
-from a near tie on (step 69 of 92, step 33 of 88). So for a requantized
-file the check holds the text to the trace's, and the tokens and rows to
-the CPU's on the same file. Its numbers are held to 5 × 10⁻² (Q8_0's worst
+from one step on (the 70th of 92, the 34th of 88). So for a requantized
+file the check holds the text to the trace's, and the tokens and rows to a
+CPU run's of the same file: for Q8_0 the one pinned in
+`tests/fixtures/nemotron-asr/q8_0.json`, on the CPU and on Metal. Its numbers are held to 5 × 10⁻² (Q8_0's worst
 2.0 × 10⁻², F16's 1.0 × 10⁻³ relative RMS) and its logits to 2 × 10⁻¹ and
 10⁻¹ (worst 8.4 × 10⁻² and 4.1 × 10⁻²). The F32 bounds are unchanged.
+
+Those bounds only say that the model is the trace's: with the last 8 of
+the joint head's 640 columns zeroed, a file still passes them, with the
+same tokens. So the numbers are also held to the same file's, tightly, each
+bound about five times the first run's worst:
+
+| Held | to | Worst, max / relative RMS | Bound |
+| --- | --- | ---: | ---: |
+| Q8_0's five largest logits a step, on either engine | a CPU run's, pinned in `q8_0.json` | 1.6 × 10⁻⁵ / 1.5 × 10⁻⁵ | 7.5 × 10⁻⁵ both |
+| on Metal, the subsampling, blocks 0, 11 and 23 and the prompt block, all rows | the CPU's | 3.1 × 10⁻⁶ / 3.0 × 10⁻⁶ | 1.5 × 10⁻⁵ both |
+| on Metal, the device's projector rows | the CPU's | 8.5 × 10⁻⁶ / 2.3 × 10⁻⁶ | 4 × 10⁻⁵ / 1.2 × 10⁻⁵ |
+| on Metal, all 13,088 logits of a step | the CPU's | 7.9 × 10⁻⁶ / 7.0 × 10⁻⁶ | 4 × 10⁻⁵ / 3.5 × 10⁻⁵ |
+
+Logits are relative to their own step's largest; the last three rows are
+the worst of Q8_0 and F16. With those 8 columns zeroed in the weights both
+engines fail the pinned logits, and zeroed on the device alone Metal fails
+both comparisons: a step's logits move by up to 5 to 8 × 10⁻². The check
+takes 7 s on Metal and 15 s on the CPU.
+
+**Live on the CPU.** Decoding each weight row before its product made one
+row a chunk cost about 3.5 times the safetensors' (r = 0, 80 ms pieces back to
+back: 4.9 to 5.2 s for 5.06 s of audio, no faster than real time). For up
+to four rows `dense.product` now widens Q8_0 and F16 in the registers as
+it multiplies, the same terms in the same order, so every bit and every
+result above stands. `--bench` over the trace's two clips (5.06 s each),
+ReleaseSafe, other work on the machine, busy time over audio:
+
+| | Q8_0, decoded | Q8_0 | F16 | safetensors |
+| --- | ---: | ---: | ---: | ---: |
+| r = 0, back to back | 0.97–1.03 | 0.43–0.49 | 0.47 | 0.29 |
+| r = 0, at real time | 1.06–1.21 | 0.44–0.45 | 0.47–0.48 | 0.35 |
+| r = 3, back to back | 0.34–0.42 | 0.18–0.19 | 0.19 | 0.16–0.17 |
+| r = 3, at real time | 0.40–0.43 | 0.31–0.32 | 0.32 | 0.30 |
+| r = 0 chunk push, median, back to back | 76–81 ms | 34–38 ms | 37 ms | 23 ms |
+
+It keeps up at r = 0 with half the time to spare, at 1.5 to 1.7 times the
+safetensors' cost.
+
+### The encodings on Metal (2026-12-15)
+
+A chunk's few rows take `asrMatmulRows`, which gained Q8_0 and F16
+kernels with F32's epilogues and its three products at once; against F64
+over the decoded weights all three stay within 4.3 × 10⁻⁶ at 256 columns
+(`zig build test-metal`, bound 10⁻⁵), and within 3.7 × 10⁻⁸ of the terms'
+absolute sum at 256, 640 and 4,352 (bound 2 × 10⁻⁷). The first 1,024 columns of the
+prompt block's matrix are copied packed and the one-hot's column is decoded
+into the bias.
+
+**Tokens.** `--agree` gives each corpus clip under `auto` to Metal at
+once and in 80 ms pieces, and compares ids and rows with the CPU's:
+
+| | r = 0 | r = 3 | r = 6 | r = 13 |
+| --- | ---: | ---: | ---: | ---: |
+| Q8_0, tokens over 70 clips | 4,200 | 4,258 | 4,250 | 4,257 |
+| clips that differ, whole / streamed | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| F16, tokens over 70 clips | 4,197 | 4,255 | 4,249 | 4,260 |
+| clips that differ, whole / streamed | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+With the specialized Q8_0 tile, which rounds weights and activations to
+half, 6 of the 280 whole runs differed from the CPU (3, 2 and 1 at r = 0, 3
+and 6) and no streamed one; so this plan's batches take the generic tile,
+whose operands stay F32. It costs about 2 ms at r = 0 and 5 ms at r = 3 on
+the clip below. F16 has no
+specialized tile and never differed.
+
+`wer.py --backend metal --lookahead 3` gives the CPU's table: Q8_0 6.55 %,
+the safetensors 6.63 %, every transcript the CPU's.
+
+**Time**, the 11.70 s LibriSpeech clip (`6829-68769-0000`, `auto`),
+`--metal --bench --clip`, two runs each the same hour, ReleaseSafe, Apple
+M4 Pro, load average 3 at the start:
+
+| | Q8_0, r = 0 | safetensors, r = 0 | Q8_0, r = 3 | safetensors, r = 3 |
+| --- | ---: | ---: | ---: | ---: |
+| whole clip | 166–168 ms | 173–174 ms | 193–194 ms | 205 ms |
+| chunk push, median, back to back | 5.6–5.7 ms | 12.4 ms | 12.6–12.9 ms | 16.9–17.1 ms |
+| chunk push, median, at real time | 16.6–17.2 ms | 20.8–20.9 ms | 39.5–39.8 ms | 40.4–40.5 ms |
+| final delay, median, at real time | 18.7–20.4 ms | 23.5–24.4 ms | 45.2–47.1 ms | 44.6–47.0 ms |
+| busy over audio, back to back | 0.07 | 0.16 | 0.045–0.047 | 0.057 |
+| LSTM a round, back to back | 46–48 ms | 35 ms | 54–62 ms | 35 ms |
+
+Back to back a chunk reads 0.75 GB instead of 2.5 and costs half at r = 0
+and three quarters at r = 3. Paced at real time the r = 3 chunk gains 1 ms:
+the GPU clocks down in the 320 ms between chunks, and that decides it, not
+the bytes. The back-to-back r = 3 chunk varies with the clock too: in four
+runs of each file earlier in the day (load average 5.5) it was 31 to 38 ms
+for Q8_0 and 37 to 41 ms for the safetensors. The record of 2026-10-27 has
+32–33 ms back to back and 36–37 ms at real time; today's paced chunk is
+above that for both files. The LSTM, on the CPU one row at a time, is slower in
+Q8_0; keeping F32 copies of its 28 MB would give back about 12 ms of a
+round of 861 to 877 ms at r = 0, and was not done.
+
+**The subsampling's linear.** The last convolution's rows are
+`[column][channel]` and the matrix wants `[channel][column]`. Until now
+the plan held a permuted F32 copy of the matrix (17.8 MB); now
+`asrFlatten` permutes the rows on the device, for every encoding. The two
+measured the same, two runs each: Q8_0 whole clip at r = 3 187 and 191 ms
+permuting the rows, 186 and 188 ms with the copy; r = 0 chunk 5.7 and
+5.8 ms against 5.8 ms. So the copy went.
+
+**Memory and load**, `nuclis transcribe --json` of that clip, whole, file
+in the page cache, under `/usr/bin/time -l` (three runs on Metal, two on
+the CPU):
+
+| | Q8_0 | safetensors |
+| --- | ---: | ---: |
+| file mapped | 751 MB | 2,552 MB |
+| device buffers the plan creates | 26.7 MB | 32.9 MB |
+| peak footprint, Metal / CPU | 212 / 71 MB | 217 / 71 MB |
+| maximum resident, Metal / CPU | 197 / 823 MB | 303 / 2,598 MB |
+| load, Metal | 47–74 ms | 52–53 ms |
+| load, CPU | 15 ms | 19 ms |
+| transcription, Metal | 225–247 ms | 244–245 ms |
+| transcription, CPU | 1,513–1,518 ms | 1,432–1,433 ms |
+
+The mapped file is clean, shared memory: it is in the resident figure where
+the CPU reads it, and in neither where only the GPU does.

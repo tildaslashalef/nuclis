@@ -12,6 +12,7 @@ const safetensors = @import("../formats/safetensors.zig");
 const runtime = @import("../runtime/weights.zig");
 const pieces = @import("../tokenizer/pieces.zig");
 const parakeet = @import("parakeet.zig");
+pub const Refusal = parakeet.Refusal;
 const encoder = @import("nemotron_encoder.zig");
 const rnnt = @import("nemotron_rnnt.zig");
 const rnnt_boost = @import("boost.zig");
@@ -58,6 +59,15 @@ pub const Model = struct {
     /// refusing what is not this model. The result is heap-allocated: the
     /// encoder points into it.
     pub fn open(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !*Model {
+        var refusal: Refusal = .{};
+        return openDiagnosed(alloc, io, path, &refusal);
+    }
+
+    /// `open`, naming in `refusal` the metadata key or the tensor a GGUF was
+    /// refused for. It names none for a checkpoint directory, or when the
+    /// file could not be read at all.
+    pub fn openDiagnosed(alloc: std.mem.Allocator, io: std.Io, path: []const u8, refusal: *Refusal) !*Model {
+        refusal.* = .{};
         const self = try alloc.create(Model);
         errdefer alloc.destroy(self);
         self.alloc = alloc;
@@ -66,7 +76,7 @@ pub const Model = struct {
         self.arena = .init(alloc);
         errdefer self.arena.deinit();
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
-        if (stat.kind == .file) try self.openGguf(path) else try self.openCheckpoint(path);
+        if (stat.kind == .file) try self.openGguf(path, refusal) else try self.openCheckpoint(path);
         errdefer {
             self.transducer_binding.deinit();
             self.encoder_binding.deinit();
@@ -121,20 +131,29 @@ pub const Model = struct {
     }
 
     /// `openCheckpoint` from a GGUF file.
-    fn openGguf(self: *Model, path: []const u8) !void {
+    fn openGguf(self: *Model, path: []const u8, refusal: *Refusal) !void {
         const alloc = self.alloc;
         self.source = .{ .gguf = try runtime.Mapped.open(alloc, self.io, path) };
         errdefer self.source.deinit(self.io);
         const file = &self.source.gguf;
         const doc = &file.document;
-        if (!std.mem.eql(u8, doc.string("general.architecture") orelse "", parakeet.architecture)) return error.NotAnAsrModel;
-        const bound = try parakeet.bind(alloc, doc);
+        if (!std.mem.eql(u8, doc.string("general.architecture") orelse "", parakeet.architecture)) {
+            refusal.set("general.architecture");
+            return error.NotAnAsrModel;
+        }
+        const bound = try parakeet.bindDiagnosed(alloc, doc, refusal);
         self.default_prompt = bound.default_prompt;
         const directory = file.mapping.memory[0..@intCast(doc.directory_bytes)];
-        const prompts = try parakeet.readPrompts(self.arena.allocator(), doc, directory, .{});
+        const prompts = parakeet.readPrompts(self.arena.allocator(), doc, directory, .{}) catch |err| {
+            if (err != error.OutOfMemory) refusal.set(parakeet.locales_key);
+            return err;
+        };
         sortPrompts(prompts);
         self.prompts = prompts;
-        self.table = try parakeet.readTable(alloc, doc, directory, .{});
+        self.table = parakeet.readTable(alloc, doc, directory, .{}) catch |err| {
+            if (err != error.OutOfMemory) refusal.set("tokenizer.ggml.tokens");
+            return err;
+        };
         errdefer self.table.deinit();
         self.encoder_binding = try parakeet.encoderWeights(alloc, file.view(), &bound);
         errdefer self.encoder_binding.deinit();

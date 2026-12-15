@@ -667,13 +667,17 @@ fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
     }
     // The few-rows product in F32, F16 and Q8_0: three matrices at once, each
     // epilogue, 1–8 rows (3 and 5 run the next power of two over scratch
-    // rows), against F64 over the decoded weights.
+    // rows), against F64 over the decoded weights. A SIMD group takes 256
+    // Q8_0 columns a pass, 128 of the others: 256 columns are whole passes,
+    // 640 end in half a Q8_0 one, 4,352 are the widest matrix. A sum's
+    // rounding grows with its terms, so every width is also held relative
+    // to Σ|w·x|, carried through the epilogue.
     var product_worst: check_stats.Worst = .{};
+    var terms_worst: check_stats.Worst = .{};
     {
         const rows = 48;
-        const columns = 256;
-        const x_stride = 260;
-        for ([_]u32{ 0, 1, 8 }) |encoding| for ([_]usize{ 1, 3, 5, 8 }) |tokens| for ([_]Backend.AsrEpilogue{ .store, .silu, .{ .accumulate = 0.5 }, .glu }) |epilogue| {
+        for ([_]usize{ 256, 640, 4352 }) |columns| for ([_]u32{ 0, 1, 8 }) |encoding| for ([_]usize{ 1, 3, 5, 8 }) |tokens| for ([_]Backend.AsrEpilogue{ .store, .silu, .{ .accumulate = 0.5 }, .glu }) |epilogue| {
+            const x_stride = columns + 4;
             const matrices: usize = if (epilogue == .glu) 1 else 3;
             const activations = try Fill.values(arena, random, 8 * x_stride, 1);
             const width: usize = if (epilogue == .glu) rows / 2 else rows;
@@ -695,10 +699,15 @@ fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
             for (0..matrices) |m| for (0..tokens) |t| for (0..width) |r| {
                 // Row r's product, and for the GLU its gate's, row r + rows/2.
                 var dot: [2]f64 = .{ 0, 0 };
+                var terms: [2]f64 = .{ 0, 0 };
                 for (0..2) |half| {
                     const row = r + half * rows / 2;
                     if (row >= rows) continue;
-                    for (0..columns) |k| dot[half] += @as(f64, weights[m][row * columns + k]) * activations[t * x_stride + k];
+                    for (0..columns) |k| {
+                        const term = @as(f64, weights[m][row * columns + k]) * activations[t * x_stride + k];
+                        dot[half] += term;
+                        terms[half] += @abs(term);
+                    }
                 }
                 const s = dot[0];
                 const w: f64 = switch (epilogue) {
@@ -708,15 +717,22 @@ fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
                     .glu => s / (1 + @exp(-dot[1])),
                 };
                 const got = products[m].output.floats()[t * width + r];
-                product_worst.observe(@abs(got - w) / @max(1, @abs(w)));
+                if (columns == 256) product_worst.observe(@abs(got - w) / @max(1, @abs(w)));
+                // The gate's error moves the GLU by at most a quarter of it times s.
+                const scale: f64 = switch (epilogue) {
+                    .store, .silu => terms[0],
+                    .accumulate => |f| @abs(before[m][t * width + r]) + f * terms[0],
+                    .glu => terms[0] + @abs(s) * terms[1] / 4,
+                };
+                terms_worst.observe(@abs(got - w) / scale);
             };
         };
     }
-    if (!product_worst.within(1e-5)) {
-        std.debug.print("asr_matmul_rows: worst relative difference {e}\n", .{product_worst.shown()});
+    if (!product_worst.within(1e-5) or !terms_worst.within(2e-7)) {
+        std.debug.print("asr_matmul_rows: worst relative difference {e} at 256 columns, {e} of the terms' sum\n", .{ product_worst.shown(), terms_worst.shown() });
         return error.MetalMismatch;
     }
-    std.debug.print("Nemotron ASR kernels vs the CPU reference: subsampling convolutions, GLU, depthwise convolution within 1e-5; attention worst relative {e:.2} (bound 2e-5); the few-rows product (F32, F16, Q8_0; three matrices, every epilogue, 1-8 rows) vs F64 {e:.2} (bound 1e-5); joint input, half step, bias and ReLU, row shifts, flatten exact\n", .{ worst.shown(), product_worst.shown() });
+    std.debug.print("Nemotron ASR kernels vs the CPU reference: subsampling convolutions, GLU, depthwise convolution within 1e-5; attention worst relative {e:.2} (bound 2e-5); the few-rows product (F32, F16, Q8_0; 256, 640 and 4,352 columns, three matrices, every epilogue, 1-8 rows) vs F64 {e:.2} at 256 (bound 1e-5), {e:.2} of Σ|w·x| at any width (bound 2e-7); joint input, half step, bias and ReLU, row shifts, flatten exact\n", .{ worst.shown(), product_worst.shown(), terms_worst.shown() });
 }
 
 /// `values` as rows of F32, F16 or Q8_0 bytes.

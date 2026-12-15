@@ -77,12 +77,21 @@ as a cross-check, never copied.
   [qwen3-tts.md § The codec encoder](../benchmarks/record/qwen3-tts.md#the-codec-encoder-2026-10-29)).
 - `nemotron_encoder.zig`: Nemotron 3.5 ASR's cache-aware encoder and its
   prompt block, the CPU reference: `bind` (the safetensors checkpoint),
-  `Encoder`, `Stream`, its `FrontEnd`, and the pure functions the Metal
+  `Weights` (each matrix in the file's own encoding), `Encoder`, `Stream`, its `FrontEnd`, and the pure functions the Metal
   kernels are checked against (`conv2d`, `attention`, `glu`, `depthwise`)
   ([nemotron-asr.md § The encoder](../benchmarks/record/nemotron-asr.md#the-encoder-2026-10-27)).
 - `nemotron_rnnt.zig`: its RNN-T transducer: `bind`, and `Decoder`,
   which turns encoder rows into tokens by greedy decoding, a row in full
   as it arrives ([nemotron-asr.md § RNN-T decoding](../benchmarks/record/nemotron-asr.md#rnn-t-decoding-2026-10-27)).
+- `parakeet.zig`: the family's GGUF (`general.architecture =
+  "parakeet"`): `facts`, every speech key of the file, checked; `bind`,
+  its 653 tensors; `encoderWeights` and `transducerWeights`, the same
+  structures the checkpoint's `bind`s fill; `readPrompts` and
+  `readTable`. `bindDiagnosed` names the key or tensor it refuses
+  (`Refusal`).
+- `gguf_binding.zig`: what `parakeet.zig` and `cohere.zig` share:
+  metadata facts and their check, and `Taker`, which hands out each tensor
+  by name, shape and encoding and counts them.
 - `nemotron_metal.zig`: `Plan` (the device weights and shared scratch)
   and `Stream`, the encoder's chunk step, the projector and the joint on
   the device, the LSTM on the CPU
@@ -130,7 +139,8 @@ as a cross-check, never copied.
   `Labeler` (a text's words and their CTC labels), `viterbi` (the path of
   the labels over the rows), `place` (the word boundaries near it)
   ([cohere-transcribe.md § Word times](../models/cohere-transcribe.md#word-times)).
-- `nemotron_asr.zig`: the family opened from its directory (`Model`: the
+- `nemotron_asr.zig`: the family opened from its checkpoint directory or
+  its GGUF (`Model`, whose `openDiagnosed` says what refused a GGUF: the
   encoder, the transducer, the piece table, the language prompts, and the
   Metal plan once `openMetal` built it) and `Transcriber`, one utterance
   stream from samples to text on either engine, which `nuclis transcribe`
@@ -279,8 +289,15 @@ Google (about 1e-12).
 front end on the device, the subsampling included: its convolutions
 carry a cache, which lives on the device with the rest of a stream's
 state. Its kernels are their own (`kernels/asr.metal`, `ops/asr.zig`);
-it shares the generic F32 tile, `layerNorm`, `addBiasRows`, `silu`, `add`
-and `copy` with the other plans. The schedule, the state and the
+it shares the generic tile, `layerNorm`, `addBiasRows`, `silu`, `add`
+and `copy` with the other plans. Its matrices are the mapped file's bytes
+in F32, F16 or Q8_0: a live chunk's rows (up to 8) go through
+`asrMatmulRows`, which has a kernel for each of the three and reads each
+weight row once for all of them; larger batches take `matmulTile`. Two
+matrices need more: the last convolution's rows pass `asrFlatten`, into
+the channel-major order the subsampling's linear reads, and the prompt
+block's first matrix is copied without its one-hot columns, whose one
+column in use joins the bias per stream. The schedule, the state and the
 measurements: [nemotron-asr.md § On Metal](../benchmarks/record/nemotron-asr.md#on-metal-2026-10-27).
 
 ## Against the oracles

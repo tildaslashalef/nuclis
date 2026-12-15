@@ -3267,10 +3267,10 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
         return .{ .status = .runnable, .reason = try arena.print("transcription model (architecture \"{s}\"), run by `nuclis transcribe` on the CPU", .{architecture}) };
     }
     if (std.mem.eql(u8, architecture, inference.audio.parakeet.architecture)) {
-        var refused: ?[]const u8 = null;
-        _ = inference.audio.parakeet.bindDiagnosed(gpa, doc, &refused) catch |err| switch (err) {
+        var refusal: inference.audio.parakeet.Refusal = .{};
+        _ = inference.audio.parakeet.bindDiagnosed(gpa, doc, &refusal) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); its binding rejects the file: {s}{s}{s}", .{ architecture, @errorName(err), if (refused != null) " at " else "", refused orelse "" }) },
+            else => return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); its binding rejects the file: {s}{s}{s}", .{ architecture, @errorName(err), if (refusal.name() != null) " at " else "", refusal.name() orelse "" }) },
         };
         return .{ .status = .runnable, .reason = try arena.print("transcription model (architecture \"{s}\", Nemotron 3.5 ASR), run by `nuclis transcribe`", .{architecture}) };
     }

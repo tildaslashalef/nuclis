@@ -21,6 +21,7 @@ const rnnt = @import("nemotron_rnnt.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const Tensor = gguf.Tensor;
 const Taker = binding.Taker;
+pub const Refusal = binding.Refusal;
 const Fact = binding.Fact;
 const Allocator = std.mem.Allocator;
 
@@ -85,7 +86,7 @@ pub const facts = [_]Fact{
     .{ .key = "tokenizer.ggml.blank_token_id", .want = .{ .uint = dec.blank } },
 };
 
-const locales_key = "stt.parakeet.prompt.dictionary.locales";
+pub const locales_key = "stt.parakeet.prompt.dictionary.locales";
 const indices_key = "stt.parakeet.prompt.dictionary.indices";
 const auto_key = "stt.parakeet.prompt.auto_id";
 /// Entries a prompt dictionary may hold.
@@ -144,37 +145,39 @@ pub const Binding = struct {
 
 /// Checks every fact and binds the 653 tensors, none left over.
 pub fn bind(gpa: Allocator, doc: *const gguf.Document) Error!Binding {
-    var refused: ?[]const u8 = null;
-    return bindDiagnosed(gpa, doc, &refused);
+    var refusal: Refusal = .{};
+    return bindDiagnosed(gpa, doc, &refusal);
 }
 
-/// `bind`, naming in `refused` the metadata key that another value or a
-/// missing one refused; null when something else did.
-pub fn bindDiagnosed(gpa: Allocator, doc: *const gguf.Document, refused: *?[]const u8) Error!Binding {
+/// `bind`, naming in `refusal` the metadata key or the tensor whose absence,
+/// value, shape or encoding refused the file.
+pub fn bindDiagnosed(gpa: Allocator, doc: *const gguf.Document, refusal: *Refusal) Error!Binding {
+    refusal.set("general.architecture");
     const arch = doc.string("general.architecture") orelse return error.MissingMetadata;
     if (!std.mem.eql(u8, arch, architecture)) return error.UnsupportedArchitecture;
     for (facts) |fact| {
-        refused.* = fact.key;
+        refusal.set(fact.key);
         try binding.check(doc, fact);
     }
     for ([_]struct { []const u8, gguf.Type }{ .{ "tokenizer.ggml.tokens", .string }, .{ "tokenizer.ggml.token_type", .int32 } }) |array| {
-        refused.* = array[0];
+        refusal.set(array[0]);
         if ((try binding.requireArray(doc, array[0], array[1])).count != dec.vocab) return error.UnsupportedConfiguration;
     }
-    refused.* = locales_key;
+    refusal.set(locales_key);
     const locales = try binding.requireArray(doc, locales_key, .string);
     if (locales.count == 0 or locales.count > max_prompts) return error.UnsupportedConfiguration;
-    refused.* = indices_key;
+    refusal.set(indices_key);
     if ((try binding.requireArray(doc, indices_key, .int32)).count != locales.count) return error.UnsupportedConfiguration;
-    refused.* = auto_key;
+    refusal.set(auto_key);
     const default_prompt = try binding.uint(doc, auto_key);
     if (default_prompt >= enc.prompts) return error.UnsupportedConfiguration;
-    refused.* = null;
+    refusal.set("");
 
     const h = enc.hidden;
     const ch = enc.channels;
     var take: Taker = try .init(gpa, doc);
     defer take.deinit(gpa);
+    errdefer refusal.set(take.last);
     const conv_in = try convolution(&take, "enc.pre_encode.conv.0");
     const depthwise: [2]Linear = .{ try convolution(&take, "enc.pre_encode.conv.2"), try convolution(&take, "enc.pre_encode.conv.5") };
     const pointwise: [2]Linear = .{
@@ -225,6 +228,8 @@ pub fn bindDiagnosed(gpa: Allocator, doc: *const gguf.Document, refused: *?[]con
     const output = try projection(&take, "joint.pred", dec.hidden, dec.hidden);
     const head = try projection(&take, "joint.out", dec.hidden, dec.vocab);
 
+    // No tensor asked for is at fault past here.
+    take.last = "";
     if (take.count != doc.tensors.len) return error.UnexpectedTensor;
     return .{
         .conv_in = conv_in,
@@ -475,9 +480,9 @@ test "every fact refuses another value, by name" {
                 break :blk .{ .array = array };
             },
         };
-        var refused: ?[]const u8 = null;
-        try std.testing.expectError(error.UnsupportedConfiguration, bindDiagnosed(std.testing.allocator, &doc, &refused));
-        try std.testing.expectEqualStrings(fact.key, refused.?);
+        var refusal: Refusal = .{};
+        try std.testing.expectError(error.UnsupportedConfiguration, bindDiagnosed(std.testing.allocator, &doc, &refusal));
+        try std.testing.expectEqualStrings(fact.key, refusal.name().?);
         entry.value = saved;
     }
     const arch = metadataEntry(&doc, "general.architecture");
@@ -502,7 +507,9 @@ test "tensors: missing, misshapen, another encoding, extra, duplicated" {
     const q = tensorEntry(&doc, "enc.blocks.3.attn.linear_q.weight");
     const saved = q.*;
     q.name = "enc.blocks.3.attn.linear_query.weight";
-    try std.testing.expectError(error.MissingTensor, bind(gpa, &doc));
+    var refusal: Refusal = .{};
+    try std.testing.expectError(error.MissingTensor, bindDiagnosed(gpa, &doc, &refusal));
+    try std.testing.expectEqualStrings("enc.blocks.3.attn.linear_q.weight", refusal.name().?);
     q.* = saved;
     q.dimensions = &.{ enc.hidden, enc.ffn };
     try std.testing.expectError(error.InvalidTensorShape, bind(gpa, &doc));
@@ -521,7 +528,8 @@ test "tensors: missing, misshapen, another encoding, extra, duplicated" {
     extended[old.len] = saved;
     extended[old.len].name = "enc.blocks.3.conv.bn.running_mean";
     doc.tensors = extended;
-    try std.testing.expectError(error.UnexpectedTensor, bind(gpa, &doc));
+    try std.testing.expectError(error.UnexpectedTensor, bindDiagnosed(gpa, &doc, &refusal));
+    try std.testing.expectEqual(null, refusal.name());
     extended[old.len].name = saved.name;
     try std.testing.expectError(error.DuplicateTensor, bind(gpa, &doc));
 }

@@ -102,9 +102,28 @@ pub fn readStrings(doc: *const gguf.Document, directory: []const u8, limits: ggu
     for (out) |*s| s.* = (try reader.nextString()) orelse return error.InvalidMetadata;
 }
 
+/// The metadata key or tensor that a refused file was refused for, copied so
+/// that it outlives the file.
+pub const Refusal = struct {
+    buffer: [128]u8 = undefined,
+    len: usize = 0,
+
+    /// Null when no one key or tensor was at fault.
+    pub fn name(self: *const Refusal) ?[]const u8 {
+        return if (self.len == 0) null else self.buffer[0..self.len];
+    }
+
+    pub fn set(self: *Refusal, value: []const u8) void {
+        self.len = @min(value.len, self.buffer.len);
+        @memcpy(self.buffer[0..self.len], value[0..self.len]);
+    }
+};
+
 /// Looks tensors up by name, counting what it takes; `{d}` in a name is `layer`.
 pub const Taker = struct {
     lookup: std.StringHashMapUnmanaged(*const Tensor) = .empty,
+    /// The tensor asked for last, which an error is about.
+    last: []const u8 = "",
     layer: usize = 0,
     count: u32 = 0,
     bytes: u64 = 0,
@@ -134,6 +153,7 @@ pub const Taker = struct {
             std.fmt.bufPrint(&self.name_buf, pattern, .{self.layer}) catch unreachable
         else
             pattern;
+        self.last = name;
         const t = self.lookup.get(name) orelse return error.MissingTensor;
         if (!std.mem.eql(u64, t.dimensions, shape)) return error.InvalidTensorShape;
         self.count += 1;

@@ -79,9 +79,13 @@ pub const Product = struct {
 pub const max_decoded_columns = 8192;
 const max_tasks = 64;
 
+/// The most rows of `x` (a live chunk's) whose weights are widened in the
+/// registers; more share one decoding of each weight row.
+const direct_rows = 4;
+
 /// `matmul` of `x` and `w`'s decoded values, bit for bit, whatever the
-/// encoding: aligned F32 is read in place, any other is decoded four rows
-/// at a time.
+/// encoding: aligned F32 is read in place, Q8_0 and F16 under a few rows are
+/// widened as they are multiplied, the rest is decoded four rows at a time.
 pub fn product(io: std.Io, p: Product, y: []f32) (Error || quant.Error)!void {
     const w = p.w;
     if (p.rows == 0 or w.rows == 0 or w.columns == 0 or p.x.len / p.rows != w.columns or p.x.len % p.rows != 0 or
@@ -101,10 +105,58 @@ pub fn product(io: std.Io, p: Product, y: []f32) (Error || quant.Error)!void {
     for (0..tasks) |t| {
         const first = @min(w.rows, tiles * t / tasks * 4);
         const last = @min(w.rows, tiles * (t + 1) / tasks * 4);
-        if (first < last) group.async(io, productColumns, .{ p, y, first, last, &failures[t] });
+        if (first >= last) continue;
+        if (p.rows <= direct_rows and (w.encoding == 8 or (w.encoding == 1 and w.columns % lanes == 0))) {
+            group.async(io, directColumns, .{ p, y, first, last });
+        } else group.async(io, productColumns, .{ p, y, first, last, &failures[t] });
     }
     try group.await(io);
     for (failures[0..tasks]) |failure| if (failure) |err| return err;
+}
+
+fn directColumns(p: Product, y: []f32, first: usize, last: usize) void {
+    switch (p.w.encoding) {
+        inline 1, 8 => |encoding| switch (p.rows) {
+            inline 1...direct_rows => |R| {
+                var j = first;
+                while (j < last) : (j += 4) {
+                    if (j + 4 <= last) directTile(encoding, R, 4, p, y, j) else for (j..last) |q| directTile(encoding, R, 1, p, y, q);
+                }
+            },
+            else => unreachable, // `product` sends at most `direct_rows`.
+        },
+        else => unreachable, // And only these two encodings.
+    }
+}
+
+/// `tile` of all R rows of x against Q encoded rows of w from `j`: the same
+/// terms in the same lanes and order.
+inline fn directTile(comptime encoding: u32, comptime R: usize, comptime Q: usize, p: Product, y: []f32, j: usize) void {
+    const columns = p.w.columns;
+    const stride = p.w.bytes.len / p.w.rows;
+    const per_block = if (encoding == 8) 32 else lanes;
+    const block_bytes = if (encoding == 8) 34 else 2 * lanes;
+    var acc: [R][Q]V = @splat(@splat(@splat(0)));
+    for (0..columns / per_block) |b| {
+        var blocks: [Q]*const [block_bytes]u8 = undefined;
+        inline for (0..Q) |q| blocks[q] = p.w.bytes[(j + q) * stride + b * block_bytes ..][0..block_bytes];
+        inline for (0..per_block / lanes) |part| {
+            var xs: [R]V = undefined;
+            inline for (0..R) |r| xs[r] = load(p.x, r * columns + b * per_block + part * lanes);
+            inline for (0..Q) |q| {
+                const wv: V = if (encoding == 8) wide: {
+                    const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, blocks[q][0..2], .little)));
+                    const codes: @Vector(lanes, i8) = @bitCast(blocks[q][2 + part * lanes ..][0..lanes].*);
+                    break :wide @as(V, @splat(scale)) * @as(V, @floatFromInt(codes));
+                } else @floatCast(@as(@Vector(lanes, f16), @bitCast(blocks[q].*)));
+                inline for (0..R) |r| acc[r][q] += xs[r] * wv;
+            }
+        }
+    }
+    inline for (0..R) |r| inline for (0..Q) |q| {
+        const sum = @reduce(.Add, acc[r][q]);
+        y[r * p.w.rows + j + q] = if (p.bias) |b| sum + b[j + q] else sum;
+    };
 }
 
 fn productColumns(p: Product, y: []f32, first: usize, last: usize, failure: *?quant.Error) void {
@@ -316,7 +368,7 @@ test "a product in any encoding is the matmul of the decoded weights, bit for bi
             try quant.row(case.encoding, row, decoded[r * columns ..][0..columns]);
         }
         const w: Matrix = .{ .encoding = case.encoding, .rows = outputs, .columns = columns, .bytes = bytes };
-        for ([_]usize{ 1, 4, 7 }) |rows| {
+        for ([_]usize{ 1, 2, 3, 4, 7 }) |rows| {
             const x = try gpa.alloc(f32, rows * columns);
             defer gpa.free(x);
             fill(x, rows);

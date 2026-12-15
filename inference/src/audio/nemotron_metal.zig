@@ -43,8 +43,6 @@ pub const joint_rows = 16;
 /// alternates, each with its prompt block, projector rows and decoder.
 pub const max_prompts = 4;
 
-const permuted_copy = false;
-
 /// The widest block `Stream.promptBias` decodes.
 const max_block = 256;
 
@@ -97,8 +95,7 @@ pub const Plan = struct {
     depthwise: [2]Norm,
     pointwise: [2]Weight,
     pointwise_bias: [2]Buffer,
-    /// The subsampling's linear with its columns in `[column][channel]`
-    /// order, so it reads the last convolution's rows as they are.
+    /// The subsampling's linear, over rows `asrFlatten` put in its order.
     linear: Weight,
     linear_bias: Buffer,
     blocks: []Block,
@@ -122,9 +119,10 @@ pub const Plan = struct {
     inner: Buffer,
     prompt_bias: Buffer,
     enc: Buffer,
-    /// The depthwise subsampling convolutions' output, the pointwise input.
+    /// The depthwise subsampling convolutions' output, the pointwise input;
+    /// then the flattened rows, the linear's.
     dw: Buffer,
-    /// The last subsampling convolution's rows, the linear's input.
+    /// The last subsampling convolution's rows, `[column][channel]`.
     sub: Buffer,
     e: Buffer,
     g: Buffer,
@@ -158,20 +156,7 @@ pub const Plan = struct {
             self.pointwise[i] = try self.matrix(w.pointwise[i].weight);
             self.pointwise_bias[i] = try self.vector(w.pointwise[i].bias.?);
         }
-        const cols = c.columns(3);
-        if (!permuted_copy) self.linear = try self.matrix(w.linear.weight) else {
-            const linear = try self.created(h * c.subWidth());
-            const row = try alloc.alloc(f32, c.subWidth());
-            defer alloc.free(row);
-            const row_bytes = w.linear.weight.bytes.len / h;
-            for (0..h) |o| {
-                try quant.row(w.linear.weight.encoding, w.linear.weight.bytes[o * row_bytes ..][0..row_bytes], row);
-                for (0..cols) |f| for (0..c.channels) |ch| {
-                    linear.floats()[o * c.subWidth() + f * c.channels + ch] = row[ch * cols + f];
-                };
-            }
-            self.linear = .{ .buffer = linear, .matrix = .{ .encoding = 0, .rows = h, .columns = c.subWidth(), .bytes = linear.host[0..linear.len] } };
-        }
+        self.linear = try self.matrix(w.linear.weight);
         self.linear_bias = try self.vector(w.linear.bias.?);
 
         self.blocks = try alloc.alloc(Block, c.blocks);
@@ -225,7 +210,7 @@ pub const Plan = struct {
         self.prompt_bias = try self.created(max_prompts * c.prompt_hidden);
         self.enc = try self.created(rows * h);
         self.dw = try self.created(@max((out_rows[1] * c.columns(2) + Backend.matmul_tile) * c.channels, Backend.matmulPadded(out_rows[2]) * c.subWidth()));
-        self.sub = try self.created(@max((out_rows[2] * cols + Backend.matmul_tile) * c.channels, Backend.matmulPadded(out_rows[2]) * c.subWidth()));
+        self.sub = try self.created((out_rows[2] * c.columns(3) + Backend.matmul_tile) * c.channels);
         self.e = try self.created(max_prompts * rows * t.hidden);
         self.g = try self.created(t.hidden);
         self.jin = try self.created(Backend.matmulPadded(joint_rows) * t.hidden);
@@ -273,13 +258,20 @@ pub const Plan = struct {
         return n <= Backend.asr_matmul_rows_max and Backend.asrMatmulRowsTakes(w.matrix.encoding);
     }
 
+    /// The generic tile, whose operands stay F32 in every encoding: the
+    /// specialized Q8_0 one rounds both to half, which is enough to turn a
+    /// near tie of the joint away from the CPU's token and the stream's.
+    fn tile(self: *Plan, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, n: usize) !void {
+        try self.backend.matmulKernel(.matmul, w.buffer, w.matrix, input, in_stride, output, out_stride, n);
+    }
+
     /// `output = W · input` over `n` rows, then silu when `silu`: a chunk's
     /// few rows through the rows kernel (each weight row read once), a
     /// batch's through the tile.
     fn product(self: *Plan, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, n: usize, silu: bool) !void {
         const b = &self.backend;
         if (fewRows(w, n)) return b.asrMatmulRows(w.matrix, &.{.{ .weights = w.buffer, .output = output }}, input, in_stride, out_stride, n, if (silu) .silu else .store);
-        try b.matmulTile(w.buffer, w.matrix, input, in_stride, output, out_stride, n);
+        try self.tile(w, input, in_stride, output, out_stride, n);
         if (silu) try b.silu(output, n * out_stride);
     }
 
@@ -289,7 +281,7 @@ pub const Plan = struct {
         const b = &self.backend;
         const h = self.config().hidden;
         if (fewRows(w, n)) return b.asrMatmulRows(w.matrix, &.{.{ .weights = w.buffer, .output = self.x }}, input, in_stride, h, n, .{ .accumulate = factor });
-        try b.matmulTile(w.buffer, w.matrix, input, in_stride, self.t, h, n);
+        try self.tile(w, input, in_stride, self.t, h, n);
         if (factor == 1) try b.add(self.x, self.t, n * h) else try b.asrAddScaled(self.x, self.t, n * h, factor);
     }
 
@@ -587,7 +579,7 @@ pub const Stream = struct {
             } else {
                 try b.asrConv2d(q.buffer, plan.depthwise[stage - 1].weight, plan.depthwise[stage - 1].bias, plan.dw, conv);
                 const p = plan.pointwise[stage - 1];
-                try b.matmulTile(p.buffer, p.matrix, plan.dw, c.channels, target, c.channels, rows * width_out);
+                try plan.tile(p, plan.dw, c.channels, target, c.channels, rows * width_out);
                 try b.asrBiasRelu(target, plan.pointwise_bias[stage - 1], c.channels, rows * width_out);
             }
             // Rows before 2·end − 2 are read by no later output.
@@ -603,12 +595,8 @@ pub const Stream = struct {
             } else {
                 const at = self.pending_rows * h * 4;
                 const out = self.pending.slice(at, self.pending.len - at);
-                if (permuted_copy) {
-                    try plan.product(plan.linear, plan.sub, c.subWidth(), out, h, rows, false);
-                } else {
-                    try b.asrFlatten(plan.sub, plan.dw, rows, c.columns(3), c.channels);
-                    try plan.product(plan.linear, plan.dw, c.subWidth(), out, h, rows, false);
-                }
+                try b.asrFlatten(plan.sub, plan.dw, rows, c.columns(3), c.channels);
+                try plan.product(plan.linear, plan.dw, c.subWidth(), out, h, rows, false);
                 try b.addBiasRows(out, plan.linear_bias, h, rows, h);
                 if (taps) |tap| try b.copy(tap, out, rows * h);
                 sub_first = self.row + self.pending_rows;

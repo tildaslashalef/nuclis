@@ -5,9 +5,10 @@
 //! whose attention sees its own chunk of `r + 1` rows and `left` rows
 //! before it, then the prompt block. `bind` validates the safetensors
 //! checkpoint and views its F32 tensors (parakeet.zig fills the same
-//! `Weights` from the GGUF); `Encoder` holds what every stream shares; `Stream` turns samples or frames into rows chunk by chunk, and
-//! `finish` ends as a whole-clip pass ends, so a whole clip is one stream
-//! fed at once. Written from transformers' `Nemotron3_5AsrForRNNT`.
+//! `Weights` from the GGUF); `Encoder` holds what every stream shares;
+//! `Stream` turns samples or frames into rows chunk by chunk, and `finish`
+//! ends as a whole-clip pass ends, so a whole clip is one stream fed at once.
+//! Written from transformers' `Nemotron3_5AsrForRNNT`.
 const std = @import("std");
 const builtin = @import("builtin");
 const safetensors = @import("../formats/safetensors.zig");

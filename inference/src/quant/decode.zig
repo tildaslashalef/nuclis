@@ -57,10 +57,8 @@ pub fn row(id: u32, bytes: []const u8, output: []f32) Error!void {
             7 => fiveBlock(true, block, output[out..][0..32]),
             8 => {
                 const scale = half(block[0..2]);
-                for (block[2..], 0..) |encoded, j| {
-                    const signed: i8 = @bitCast(encoded);
-                    output[out + j] = scale * @as(f32, @floatFromInt(signed));
-                }
+                const codes: @Vector(32, i8) = @bitCast(block[2..34].*);
+                output[out..][0..32].* = @as(@Vector(32, f32), @splat(scale)) * @as(@Vector(32, f32), @floatFromInt(codes));
             },
             10 => q2Block(block, output[out..][0..256]),
             11 => q3Block(block, output[out..][0..256]),
