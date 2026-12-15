@@ -1,12 +1,13 @@
 //! Log-mel front ends: 16 kHz samples, a 512-point FFT every 160 samples,
-//! 128 mel filters over 0–8000 Hz, and a log. Two extractors share it, and a
+//! 128 mel filters over 0–8000 Hz, and a log. Three extractors share it, and a
 //! `Spec` holds what differs (docs/engine/audio.md § The front end):
 //! Gemma 4's (`Gemma4AudioFeatureExtractor`: 320-sample periodic Hann frames
 //! after 160 leading zeros, magnitude, HTK filters, `log(mel + 1e-3)`) and
 //! Nemotron ASR's (`NemotronAsrStreamingFeatureExtractor`: pre-emphasis,
 //! centered 400-sample symmetric Hann frames, power, Slaney filters,
-//! `log(mel + 2⁻²⁴)`). Sums run in F64 and cast to F32. A frame reads only
-//! its own samples, so `frames` also serves a stream. Pure: no I/O.
+//! `log(mel + 2⁻²⁴)`); Cohere Transcribe's is Nemotron's, then `normalize`
+//! per feature over the clip. Sums run in F64 and cast to F32. A frame reads
+//! only its own samples, so `frames` also serves a stream. Pure: no I/O.
 const std = @import("std");
 const Fft = @import("fft.zig").Fft;
 
@@ -55,6 +56,9 @@ pub const Spec = struct {
 
     pub const gemma: Spec = .{ .window = 320, .periodic = true, .window_at = 0, .lead = 160, .count = .ends_inside, .power = false, .scale = .htk, .guard = 1e-3, .preemphasis = 0 };
     pub const nemotron: Spec = .{ .window = 400, .periodic = false, .window_at = (fft - 400) / 2, .lead = fft / 2, .count = .centered, .power = true, .scale = .slaney, .guard = 0x1p-24, .preemphasis = 0.97 };
+    /// `CohereAsrFeatureExtractor`'s frames: Nemotron's, which `normalize` then
+    /// scales per feature.
+    pub const cohere: Spec = nemotron;
 
     /// The frames a clip of `samples` gives.
     pub fn frameCount(self: Spec, samples: usize) usize {
@@ -88,8 +92,11 @@ pub const Span = struct {
         return self.values[index - self.origin];
     }
 
-    /// The (pre-emphasized) sample at clip index `index`.
+    /// The (pre-emphasized) sample at clip index `index`. A sample the span
+    /// does not hold is zero after pre-emphasis too, as the extractors mask
+    /// past the clip's end (rather than `−c · x[L − 1]`).
     fn sample(self: Span, index: usize, c: f32) f32 {
+        if (index < self.origin or index - self.origin >= self.values.len) return 0;
         const x = self.at(index);
         if (c == 0 or index == 0) return x;
         const before = if (index == self.origin) self.previous else self.at(index - 1);
@@ -104,6 +111,8 @@ pub const Bank = struct {
     window: [fft]f32,
     /// `[bins][filters]`.
     weights: [bins * filters]f64,
+    /// Filter m's nonzero weights lie in bins `[bands[m][0], bands[m][1])`.
+    bands: [filters][2]u16,
     fourier: Fft(fft),
 
     pub fn init(self: *Bank, spec: Spec) void {
@@ -132,6 +141,14 @@ pub const Bank = struct {
                 self.weights[k * filters + m] = @max(0, @min(down, up)) * area;
             }
         }
+        for (&self.bands, 0..) |*band, m| {
+            band.* = .{ bins, 0 };
+            for (0..bins) |k| if (self.weights[k * filters + m] != 0) {
+                band[0] = @min(band[0], @as(u16, @intCast(k)));
+                band[1] = @as(u16, @intCast(k + 1));
+            };
+            if (band[1] == 0) band[0] = 0;
+        }
         self.fourier.init();
     }
 
@@ -147,31 +164,42 @@ pub const Bank = struct {
     /// windows (`Spec.frameStart`/`frameEnd`), and the one before for
     /// pre-emphasis; anything else reads as zero.
     pub fn frames(self: *const Bank, span: Span, first: usize, out: []f32) void {
+        for (0..out.len / filters) |i| {
+            var spectrum: [bins]f64 = undefined;
+            self.spectrumOf(span, first + i, &spectrum);
+            self.filter(&spectrum, out[i * filters ..][0..filters]);
+        }
+    }
+
+    /// Frame k's power or magnitude spectrum.
+    fn spectrumOf(self: *const Bank, span: Span, k: usize, spectrum: *[bins]f64) void {
         const spec = self.spec;
         var re: [fft]f64 = undefined;
         var im: [fft]f64 = undefined;
-        for (0..out.len / filters) |i| {
-            const k = first + i;
-            for (0..fft) |n| {
-                re[n] = 0;
-                im[n] = 0;
-                if (n < spec.window_at or n >= spec.window_at + spec.window) continue;
-                const at = @as(i64, @intCast(k * hop + n)) - @as(i64, @intCast(spec.lead));
-                if (at < 0) continue;
-                // The product in F32, as the extractors' float32 arrays.
-                re[n] = span.sample(@intCast(at), spec.preemphasis) * self.window[n];
-            }
-            self.fourier.transform(&re, &im);
-            var spectrum: [bins]f64 = undefined;
-            for (&spectrum, 0..) |*s, b| {
-                const p = re[b] * re[b] + im[b] * im[b];
-                s.* = if (spec.power) p else @sqrt(p);
-            }
-            for (out[i * filters ..][0..filters], 0..) |*o, m| {
-                var sum: f64 = 0;
-                for (spectrum, 0..) |v, b| sum += v * self.weights[b * filters + m];
-                o.* = @floatCast(@log(sum + spec.guard));
-            }
+        for (0..fft) |n| {
+            re[n] = 0;
+            im[n] = 0;
+            if (n < spec.window_at or n >= spec.window_at + spec.window) continue;
+            const at = @as(i64, @intCast(k * hop + n)) - @as(i64, @intCast(spec.lead));
+            if (at < 0) continue;
+            // The product in F32, as the extractors' float32 arrays.
+            re[n] = span.sample(@intCast(at), spec.preemphasis) * self.window[n];
+        }
+        self.fourier.transform(&re, &im);
+        for (spectrum, 0..) |*s, b| {
+            const p = re[b] * re[b] + im[b] * im[b];
+            s.* = if (spec.power) p else @sqrt(p);
+        }
+    }
+
+    /// The log of each filter's sum over its band. A bin outside the band
+    /// would add `v · 0 = +0.0` to a sum that is never negative, so this is
+    /// the sum over every bin, bit for bit.
+    fn filter(self: *const Bank, spectrum: *const [bins]f64, out: *[filters]f32) void {
+        for (out, self.bands, 0..) |*o, band, m| {
+            var sum: f64 = 0;
+            for (band[0]..band[1]) |b| sum += spectrum[b] * self.weights[b * filters + m];
+            o.* = @floatCast(@log(sum + self.spec.guard));
         }
     }
 
@@ -180,6 +208,32 @@ pub const Bank = struct {
         self.fourier.transform(re, im);
     }
 };
+
+/// Scales each of the `frames` rows' features to zero mean and unit
+/// deviation over the rows, as `CohereAsrFeatureExtractor` does: the
+/// unbiased variance (over n − 1), then `(x − μ) / (σ + 10⁻⁵)`. Statistics
+/// in F64. A clip needs two frames (320 samples) for a variance.
+pub fn normalize(features: []f32, frames: usize) error{ InvalidShape, ClipTooShort }!void {
+    if (features.len != frames * filters) return error.InvalidShape;
+    if (frames < 2) return error.ClipTooShort;
+    const n: f64 = @floatFromInt(frames);
+    for (0..filters) |m| {
+        var sum: f64 = 0;
+        for (0..frames) |t| sum += features[t * filters + m];
+        const mean = sum / n;
+        var squares: f64 = 0;
+        for (0..frames) |t| {
+            const d = features[t * filters + m] - mean;
+            squares += d * d;
+        }
+        const scale = 1 / (@sqrt(squares / (n - 1)) + normalize_epsilon);
+        for (0..frames) |t| {
+            const x = &features[t * filters + m];
+            x.* = @floatCast((x.* - mean) * scale);
+        }
+    }
+}
+const normalize_epsilon = 1e-5;
 
 const slaney_step = 200.0 / 3.0;
 const slaney_knee = 1000.0;
@@ -314,4 +368,79 @@ test "Nemotron's bank: Slaney edges and areas, and a constant's frame by hand" {
     const start = Spec.nemotron.frameStart(4);
     bank.frames(.{ .values = samples[start..Spec.nemotron.frameEnd(4)], .origin = start, .previous = c }, 4, &piece);
     try std.testing.expectEqualSlices(f32, out[4 * filters ..][0..filters], &piece);
+}
+
+test "the banded filter sum equals the sum over every bin, bit for bit" {
+    const bank = try std.testing.allocator.create(Bank);
+    defer std.testing.allocator.destroy(bank);
+    var prng = std.Random.DefaultPrng.init(17);
+    const random = prng.random();
+    var samples: [16000]f32 = undefined;
+    for (&samples, 0..) |*s, n| {
+        const t = @as(f64, @floatFromInt(n)) / sample_rate;
+        s.* = @floatCast(0.3 * @sin(2 * std.math.pi * 440 * t) + 0.2 * @sin(2 * std.math.pi * 3150 * t) + 0.1 * (random.float(f64) * 2 - 1));
+    }
+    samples[8000] = 1;
+    for ([_]Spec{ .gemma, .nemotron, .cohere }) |spec| {
+        bank.init(spec);
+        for (bank.bands, 0..) |band, m| {
+            // A low filter narrower than a bin's spacing may have no bin.
+            try std.testing.expect(band[0] <= band[1]);
+            for (0..bins) |b| if (b < band[0] or b >= band[1]) try std.testing.expectEqual(@as(f64, 0), bank.weights[b * filters + m]);
+        }
+        const count = spec.frameCount(samples.len);
+        for (0..count) |k| {
+            var spectrum: [bins]f64 = undefined;
+            bank.spectrumOf(.{ .values = &samples }, k, &spectrum);
+            var banded: [filters]f32 = undefined;
+            bank.filter(&spectrum, &banded);
+            for (banded, 0..) |got, m| {
+                var sum: f64 = 0;
+                for (spectrum, 0..) |v, b| sum += v * bank.weights[b * filters + m];
+                const want: f32 = @floatCast(@log(sum + spec.guard));
+                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            }
+        }
+    }
+}
+
+test "normalize: zero mean and unit unbiased deviation per feature; two frames at least" {
+    var features: [5 * filters]f32 = undefined;
+    for (0..5) |t| for (0..filters) |m| {
+        features[t * filters + m] = @floatFromInt(t * (m % 7) + m);
+    };
+    try normalize(&features, 5);
+    for (0..filters) |m| {
+        // Values t·a + m for t = 0…4: mean 2a + m, unbiased variance 2.5a².
+        const a: f64 = @floatFromInt(m % 7);
+        for (0..5) |t| {
+            const want = if (a == 0) 0 else (@as(f64, @floatFromInt(t)) - 2) * a / (@sqrt(2.5) * a + 1e-5);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), features[t * filters + m], 1e-6);
+        }
+    }
+    var one: [filters]f32 = @splat(1);
+    try std.testing.expectError(error.ClipTooShort, normalize(&one, 1));
+    try std.testing.expectError(error.InvalidShape, normalize(&one, 2));
+}
+
+test "past the clip's end, pre-emphasis gives zeros: the last frame of a clip of 960 samples" {
+    const bank = try std.testing.allocator.create(Bank);
+    defer std.testing.allocator.destroy(bank);
+    const plain = try std.testing.allocator.create(Bank);
+    defer std.testing.allocator.destroy(plain);
+    bank.init(.cohere);
+    var unemphasized = Spec.cohere;
+    unemphasized.preemphasis = 0;
+    plain.init(unemphasized);
+    // Frame 5 reads samples 600 … 999; the clip ends at 960.
+    var samples: [960]f32 = undefined;
+    for (&samples, 0..) |*s, n| s.* = @floatCast(0.4 * @sin(@as(f64, @floatFromInt(n)) * 0.21));
+    var emphasized: [960]f32 = undefined;
+    emphasized[0] = samples[0];
+    for (emphasized[1..], samples[1..], samples[0 .. samples.len - 1]) |*y, x, before| y.* = x - Spec.cohere.preemphasis * before;
+    var got: [6 * filters]f32 = undefined;
+    var want: [6 * filters]f32 = undefined;
+    try bank.features(&samples, &got);
+    try plain.features(&emphasized, &want);
+    try std.testing.expectEqualSlices(f32, &want, &got);
 }

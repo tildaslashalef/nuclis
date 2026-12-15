@@ -91,6 +91,9 @@ as a cross-check, never copied.
   the forward pass depends on, checked; `bind`, its 915 tensors; `Names`,
   the language and style names read from the directory image
   ([cohere-transcribe.md](../models/cohere-transcribe.md)).
+- `cohere_encoder.zig`: Cohere Transcribe's encoder, the CPU reference
+  (`Encoder`: subsampling, 24 Conformer blocks, the final norm and the
+  projector; an `Observer` sees each stage).
 - `nemotron_asr.zig`: the family opened from its directory (`Model`: the
   encoder, the transducer, the piece table, the language prompts, and the
   Metal plan once `openMetal` built it) and `Transcriber`, one utterance
@@ -140,7 +143,12 @@ lead (zeros before the clip), which frames a clip keeps, magnitude or power,
 HTK or Slaney filters, the log guard, and pre-emphasis.
 `Spec.nemotron` is Nemotron ASR's extractor
 ([nemotron-asr.md § The front end](../benchmarks/record/nemotron-asr.md#the-front-end-2026-10-27));
-parameterizing the bank left Gemma's features bit for bit what they were. Against the extractor's own features
+parameterizing the bank left Gemma's features bit for bit what they were.
+`Spec.cohere` is Nemotron's, followed by `mel.normalize`, Cohere
+Transcribe's per-bin scaling over the clip. Pre-emphasis reads zero past
+the clip's end, as both extractors mask it. Each filter sums only its
+nonzero bins, bit for bit the full sum
+([cohere-transcribe.md § Front end and encoder](../benchmarks/record/cohere-transcribe.md#front-end-and-encoder-against-the-trace-2026-12-15)). Against the extractor's own features
 (`tests/fixtures/embeddinggemma-audio-features/`) the largest difference
 is 4.8e-7 on all three clips.
 

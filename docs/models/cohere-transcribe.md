@@ -47,7 +47,8 @@ encoding.
 
 Everything but the 335 matrices is F32 in both: the convolutions, norms,
 biases, BatchNorm statistics, the two timestamp heads, and the file's own
-mel filter bank and window, which nuclis binds and does not read. The
+mel filter bank and window, which nuclis checks against its own and does
+not compute with. The
 binding accepts matrices in F32, F16, Q8_0 and BF16; the repository's
 K-quant files are refused. The vocabulary is BPE over 16,384 pieces with
 `▁` spaces and `<0xNN>` byte fallback; nuclis decodes it and never
@@ -67,6 +68,14 @@ no tag. The names are read from the directory image when the model opens
 
 ## Verified
 
+The front end and the encoder on the CPU, against a trace of the authors'
+code on three clips (en, de, ja): the BF16 file agrees with it to 4.1e-6
+of the largest value at every stage, the Q8_0 file to 1.6e-2, its
+requantization (gates `cohere-transcribe-encoder-cpu` and
+`cohere-transcribe-encoder-q8_0-cpu`;
+[record](../benchmarks/record/cohere-transcribe.md#front-end-and-encoder-against-the-trace-2026-12-15)).
+The front end takes 3.5 µs a frame on the M4 Pro.
+
 The binding, on the Q8_0 file's inventory
 (`inference/src/audio/fixtures/cohere-transcribe-q8_0.json`): a bind, one
 rejection per checked fact, wrong kinds, a missing key, the prompt's ids,
@@ -76,8 +85,8 @@ transcription model and reports the binding's verdict.
 
 ## Known limits
 
-- **nuclis binds the file and does not transcribe with it**: no executor
-  runs the encoder or the decoder.
+- **nuclis does not transcribe with it yet**: the encoder runs on the CPU
+  in the check tool; nothing runs the decoder.
 - **No dither.** The authors' extractor adds Gaussian noise of 10⁻⁵ seeded
   by torch's generator; the GGUF sets `stt.frontend.dither` to 0, the
   binding refuses another value, and nuclis adds none.

@@ -127,6 +127,9 @@ pub fn build(b: *std.Build) void {
     const nemotron_asr_check = b.addRunArtifact(inference.artifact("nemotron-asr-check"));
     nemotron_asr_check.addPassthruArgs();
     b.step("test-nemotron-asr", "Check Nemotron ASR against the pinned trace, or time it (-- MODEL_DIR [FIXTURES] [--transducer] [--metal] [--bench] [--clip ID])").dependOn(&nemotron_asr_check.step);
+    const cohere_transcribe_check = b.addRunArtifact(inference.artifact("cohere-transcribe-check"));
+    cohere_transcribe_check.addPassthruArgs();
+    b.step("test-cohere-transcribe", "Check Cohere Transcribe's front end and encoder against the pinned trace, or time them (-- MODEL.gguf [FIXTURES] [--bench])").dependOn(&cohere_transcribe_check.step);
     const generation_check = b.addRunArtifact(inference.artifact("generation-check"));
     generation_check.addPassthruArgs();
     b.step("test-generation", "Check a model's sessions, drafts, vision, and audio on the CPU or Metal (-- MODEL_PATH [--metal] [--draft-model F] [--vision-check MMPROJ] ...)").dependOn(&generation_check.step);
@@ -136,7 +139,7 @@ pub fn build(b: *std.Build) void {
     // Compiles the check tools without running them, so the gate runner
     // can time the build apart from the checks.
     const check_tools = b.step("check-tools", "Install the vocabulary, Laya, clef, EmbeddingGemma, Qwen3-TTS, Drama 3, OmniVoice, Nemotron ASR, generation, and cross-encoding check tools");
-    for ([_][]const u8{ "vocabulary-check", "laya-check", "clef-check", "embeddinggemma-check", "qwen3-tts-check", "drama3-check", "omnivoice-check", "nemotron-asr-check", "generation-check", "cross-encoding-check" }) |name|
+    for ([_][]const u8{ "vocabulary-check", "laya-check", "clef-check", "embeddinggemma-check", "qwen3-tts-check", "drama3-check", "omnivoice-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check" }) |name|
         check_tools.dependOn(&b.addInstallArtifact(inference.artifact(name), .{}).step);
     const metal_check = b.addRunArtifact(inference.artifact("metal-check"));
     metal_check.addPassthruArgs();

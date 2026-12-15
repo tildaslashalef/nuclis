@@ -186,6 +186,86 @@ and a decoder-token-to-label map (`ctc.token_to_label`), and the
 alignment's window (48 frames), penalty (0.05 a frame) and minimum
 duration (6 frames).
 
+## Front end and encoder against the trace (2026-12-15)
+
+**The trace.** `scripts/fixtures/cohere-trace.py` ran the authors'
+`CohereAsrV2ForConditionalGeneration` (transformers 5.27.1, torch 2.15.0,
+numpy 2.5.5, CPU, F32, in `.reference/venv-transformers/`) on the
+checkpoint at `d99838e2` (`model.safetensors` SHA-256 `4b59b6ce…`, as the
+Hub's LFS id) with the extractor's dither set to 0. Clips: the two of
+`tests/fixtures/nemotron-asr/` (LibriSpeech under `en`, FLEURS German
+under `de`; 80,880 samples, 505 frames, 64 rows) and a FLEURS Japanese
+clip from the checkpoint repository's `tests/audio/` (`ja_jp-1744`,
+160,320 samples, 1,002 frames, 126 rows), each decoded under its language
+and under `<|unklang|>`, every greedy step's five largest logits kept.
+Pinned per clip: the normalized features, the subsampling's rows, the rows
+after blocks 0, 8, 18 and 23, after the final norm, and the projector's,
+at rows 0–7 and the last 8; the CTC head's five largest logits per row and
+the boundary head's logits per frame. 2.4 MB in
+`tests/fixtures/cohere-transcribe/`. All six decodings give the clips'
+text (21, 21 and 31 tokens with the end token); under `<|unklang|>` the
+tokens are the same as under the clip's language.
+
+**The front end.** `mel.Spec.cohere` is `Spec.nemotron`; `mel.normalize`
+then scales each mel bin over the valid frames (F64 statistics). nuclis
+runs the encoder on the `⌊L/160⌋` valid frames alone: the authors' extra
+frame is masked, and their masked positions read as the zeros a
+convolution pads with, so the valid rows are the same.
+
+The Japanese clip found an error in the shared front end. Its last frame
+reads 40 samples past the clip's end (L is a multiple of 160), and
+`mel.Span` pre-emphasized the first of them to `−0.97 · x[L − 1]`, where
+both extractors (`CohereAsrFeatureExtractor` and
+`NemotronAsrStreamingFeatureExtractor`) zero every pre-emphasized sample
+past the clip. That frame was 1.2e-2 off (relative to the largest
+feature); everything else agreed to 2.8e-5. A sample a span does not hold
+now reads zero after pre-emphasis too (a unit test holds a clip's last
+frame equal to the pre-emphasized clip without it). The same frame of a
+Nemotron clip changes when `L mod 160 ≤ 39`; Nemotron's pinned clips
+(`L mod 160 = 80`) do not reach it.
+
+The filter sums run over each filter's nonzero bins only. A zero weight
+adds `+0.0` to a sum that is never negative, so the features are bit for
+bit the dense loop's (a unit test, all three specs). On the M4 Pro
+(ReleaseFast, best of 5, `zig build test-cohere-transcribe -- <file>
+--bench`, a shared machine at load average 12): **26.6 µs a frame before,
+3.5 after** (1.8 ms for a 5 s clip, 3.6 ms for 10 s).
+
+**The encoder.** `inference/src/audio/cohere_encoder.zig`: each matrix
+decoded to F32 per use and multiplied by `dense.matmul`, attention by
+`dense.attention` (F32), the subsampling and depthwise convolutions and
+the norms' statistics in F64. The gate `cohere-transcribe-encoder-cpu`
+(`zig build test-cohere-transcribe -- <BF16 file>`, tier `verify-cpu`)
+checks the file's own mel bank and window against nuclis's (2.9e-9 of
+4.2e-2, and 1.8e-7), then each stage from the pinned features and the
+projector from nuclis's own. Worst over the three clips, the largest
+difference over the largest reference value and the relative RMS:
+
+| Stage | BF16 max | BF16 RMS | Q8_0 max | Q8_0 RMS |
+| --- | ---: | ---: | ---: | ---: |
+| features | 2.8e-5 | 1.8e-6 | (the same) | |
+| subsampling | 2.4e-6 | 1.2e-6 | 1.1e-3 | 2.0e-3 |
+| block 0 | 1.2e-6 | 6.9e-7 | 1.7e-3 | 1.9e-3 |
+| block 8 | 7.8e-7 | 1.7e-6 | 6.0e-3 | 4.8e-3 |
+| block 18 | 4.6e-7 | 1.0e-6 | 1.4e-3 | 2.5e-3 |
+| block 23 | 9.8e-7 | 6.6e-7 | 3.2e-3 | 3.1e-3 |
+| final norm | 4.1e-6 | 3.5e-6 | 1.6e-2 | 1.4e-2 |
+| projector | 3.3e-6 | 3.7e-6 | 1.3e-2 | 1.6e-2 |
+| projector, own features | 4.1e-6 | 4.9e-6 | 1.3e-2 | 1.6e-2 |
+
+The BF16 file is the authors' arithmetic to F32 rounding. The bounds are
+about five times its worst (features 1.5e-4 and 1e-5, stages 2e-5,
+nuclis's own features 2.5e-5). The Q8_0 file's deviation is its
+requantization: `zig build test-cross-encoding -- <Q8_0> <BF16>` finds
+its 335 matrices at cosine 0.99995 or more (mean 0.99998) and relative RMS
+at most 1.0e-2 against BF16's, and 24 blocks compound that to 1.6e-2 at
+the projector. `cohere-transcribe-encoder-q8_0-cpu` holds it at 5e-2;
+the decoder's tokens and word error rate hold it from the next unit.
+
+The CPU encoder takes 0.60 s for a 5 s clip and 1.06 s for 10 s on the
+Q8_0 file, and 1.46 s and 1.86 s on BF16, whose rows decode more slowly
+(best of 3; a reference, not a path to speed).
+
 ## Decisions (2026-12-15)
 
 - **Where it lives.** `inference/src/audio/`, beside Nemotron, not the
@@ -203,3 +283,9 @@ duration (6 frames).
   retains no family's keys, so `cohere.Names.read` reads the languages,
   styles and `no_space_languages` from the directory image at open; the
   binding checks their counts and the ids.
+- **The encoder runs on the valid frames alone**, not on the authors'
+  padded batch with its masks: the masked positions are the zeros a
+  convolution pads with, so the valid rows agree, and nothing past the
+  clip is computed.
+- **Two encoder gates**: the BF16 file at the trace's bounds, the Q8_0
+  file at a requantized bound the cross-encoding check justifies.

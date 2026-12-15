@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
         "vocabulary-check",     "laya-check",         "clef-check",
         "embeddinggemma-check", "qwen3-tts-check",    "drama3-check",
         "omnivoice-check",      "nemotron-asr-check", "generation-check",
-        "cross-encoding-check", "metal-check",
+        "cross-encoding-check", "metal-check",        "cohere-transcribe-check",
     };
     for (checks) |name| {
         b.installArtifact(b.addExecutable(.{

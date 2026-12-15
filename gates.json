@@ -80,6 +80,14 @@
   "inkling2_dspark_pair": {
    "artifact": "inkling-2-mini",
    "draft": "dspark"
+  },
+  "cohere_transcribe_bf16": {
+   "path": "~/.nuclis/models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-BF16.gguf",
+   "note": "Cohere Transcribe enters the catalogue at its acceptance; until then its gates name the pulled files (docs/models/cohere-transcribe.md)"
+  },
+  "cohere_transcribe_q8_0": {
+   "path": "~/.nuclis/models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf",
+   "note": "Cohere Transcribe enters the catalogue at its acceptance; until then its gates name the pulled files (docs/models/cohere-transcribe.md)"
   }
  },
  "data": {
@@ -231,7 +239,8 @@
     "inference/src/vision/inkling2v.zig",
     "inference/src/vision/muse_glimmer.zig",
     "inference/src/vision/qwen3vl.zig",
-    "inference/src/vision/rows_cpu.zig"
+    "inference/src/vision/rows_cpu.zig",
+    "inference/src/audio/mel.zig"
    ],
    "reason": "may change what the CPU reference computes; not required for an addition nothing calls yet or a refactor a unit test pins (AGENTS.md, Validation and definition of done)"
   },
@@ -342,6 +351,11 @@
    "inference/src/vision/fixtures/inkling2*/**",
    "inference/src/vision/fixtures/inkling2-mmproj.json",
    "inference/src/vision/rows_cpu.zig"
+  ],
+  "cohere-transcribe": [
+   "inference/cohere-transcribe-check.zig",
+   "inference/src/audio/cohere*.zig",
+   "tests/fixtures/cohere-transcribe/**"
   ]
  },
  "aggregators": [
@@ -2538,6 +2552,40 @@
    },
    "note": "the round trip: the 20 pinned sentences spoken by nuclis speak on Metal (speaker ryan, english, each its own seed), recognized by nuclis transcribe --backend cpu (the baseline model, Nemotron ASR), words scored against the text (scripts/gate/wer.py's normalization): the word error rate must stay at most 6% (first run 2026-10-27: 5 errors in 190 words, 2.63 %, mostly the recognizer's spelling, dr for doctor and heres for here is; the bound allows six more)",
    "evidence": "docs/benchmarks/record/qwen3-tts.md#on-metal-2026-10-27"
+  },
+  {
+   "name": "cohere-transcribe-encoder-cpu",
+   "family": "cohere-transcribe",
+   "tier": "verify-cpu",
+   "model": "cohere_transcribe_bf16",
+   "command": [
+    "{zig-cpu}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the file's mel bank and window, the normalized front end, and the encoder's subsampling, blocks 0, 8, 18, 23, final norm and projector rows of three clips (en, de, ja), from the pinned features and from nuclis's own, against the trace pinned from transformers 5.27.1 (relative bounds in the check tool)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
+   "name": "cohere-transcribe-encoder-q8_0-cpu",
+   "family": "cohere-transcribe",
+   "tier": "verify-cpu",
+   "model": "cohere_transcribe_q8_0",
+   "command": [
+    "{zig-cpu}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "the same on the Q8_0 file, at the requantized bound justified by test-cross-encoding against the BF16 file (relative bounds in the check tool)",
+   "evidence": "docs/models/cohere-transcribe.md"
   },
   {
    "name": "nemotron-asr-encoder-cpu",

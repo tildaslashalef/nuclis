@@ -84,7 +84,10 @@ are cut and rounded to 16-bit PCM.
   [google/fleurs `70bb2e84`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)):
   `tests/fixtures/nemotron-asr/fleurs-de/clip.wav` (German test sentence
   1660) and 20 transcripts in German, French, Spanish, and Russian in the
-  same corpus file.
+  same corpus file; `tests/fixtures/cohere-transcribe/fleurs-ja/clip.wav`
+  (a Japanese test clip as shipped, uncut, in
+  [CohereLabs/cohere-transcribe-2.0-nano `d99838e2`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/tree/d99838e261282b5198596c33d7a106ca66230ff0)'s
+  `tests/audio/ja_jp-1744__row_000641.wav`).
 
 ## Projects consulted, not copied
 
@@ -102,6 +105,7 @@ are its outputs, pinned before nuclis became its own reference
 | [fish-speech](https://github.com/fishaudio/fish-speech) `0f8a12e8` (Fish Audio Community License 1.0) | Drama 3's backbone, codebook tower, prompt, sampler, codec | `tests/fixtures/drama3/` |
 | [k2-fsa/OmniVoice](https://github.com/k2-fsa/OmniVoice) (Apache-2.0 code; base weights CC-BY-NC), [VoiceTut-TTS](https://huggingface.co/mohammedaly22/VoiceTut-TTS-GGUF) (Apache-2.0), and [Higgs Audio 2 Tokenizer](https://huggingface.co/bosonai/higgs-audio-v2-tokenizer) (Boson Higgs Audio 2 Community License) | OmniVoice / VoiceTut-TTS masked-diffusion backbone, prompt/tag schema, and Higgs Audio V2 codec | `tests/fixtures/omnivoice/` |
 | [transformers](https://github.com/huggingface/transformers) `c0d024fb` (Apache-2.0) | Nemotron 3.5 ASR: features, encoder, streaming, transducer | `tests/fixtures/nemotron-asr/` |
+| [transformers](https://github.com/huggingface/transformers) 5.27.1 (Apache-2.0) | Cohere Transcribe (`cohere_asr_v2`): features, chunking, encoder, decoder, timestamp heads | `tests/fixtures/cohere-transcribe/` |
 
 Drama 3's weights are under the Fish Audio Community License: no hosted
 service for third parties without Fish Audio's agreement, consent from
