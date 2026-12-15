@@ -80,10 +80,6 @@
    "artifact": "inkling-2-mini",
    "draft": "dspark"
   },
-  "cohere_transcribe_bf16": {
-   "path": "~/.nuclis/models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-BF16.gguf",
-   "note": "the checkpoint's own values; the catalogue pins the Q8_0 file, so this gate names the BF16 file pulled beside it (docs/models/cohere-transcribe.md)"
-  },
   "cohere_transcribe_q8_0": {
    "artifact": "cohere-transcribe-2.0-nano"
   }
@@ -2570,25 +2566,6 @@
    "name": "cohere-transcribe-encoder-cpu",
    "family": "cohere-transcribe",
    "tier": "verify-cpu",
-   "model": "cohere_transcribe_bf16",
-   "command": [
-    "{zig-cpu}",
-    "test-cohere-transcribe",
-    "--",
-    "{model}",
-    "--part",
-    "encoder"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "note": "the file's mel bank and window, the normalized front end, and the encoder's subsampling, blocks 0, 8, 18, 23, final norm and projector rows of three clips (en, de, ja), from the pinned features and from nuclis's own, against the trace pinned from transformers 5.27.1 (relative bounds in the check tool)",
-   "evidence": "docs/models/cohere-transcribe.md"
-  },
-  {
-   "name": "cohere-transcribe-encoder-q8_0-cpu",
-   "family": "cohere-transcribe",
-   "tier": "verify-cpu",
    "model": "cohere_transcribe_q8_0",
    "command": [
     "{zig-cpu}",
@@ -2601,32 +2578,13 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "the same on the Q8_0 file, at the requantized bound justified by test-cross-encoding against the BF16 file (relative bounds in the check tool)",
+   "note": "the catalogue's Q8_0 file on the CPU against the trace pinned from transformers 5.27.1, three clips (en, de, ja): what no matrix touches, the file's mel bank and window within 1e-6 of nuclis's and the normalized front end within 1.5e-4 of the trace's largest and 1e-5 relative RMS (first run 2026-12-15: 2.8e-5, 1.8e-6); the encoder's subsampling, blocks 0, 8, 18, 23, final norm and projector rows, from the pinned features and from nuclis's own, within 5e-2, which allows for the file's requantization (1.6e-2) and not for a damaged matrix: cohere-transcribe-trace-cpu finds that",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
    "name": "cohere-transcribe-trace-cpu",
    "family": "cohere-transcribe",
    "tier": "verify-cpu",
-   "model": "cohere_transcribe_bf16",
-   "command": [
-    "{zig-cpu}",
-    "test-cohere-transcribe",
-    "--",
-    "{model}",
-    "--part",
-    "decoder"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "note": "greedy decoding of three clips (en, de, ja) under the clip's language and under <|unklang|>, from the pinned features and from the samples: every step's token the trace's, the logits at the trace's five largest within 5e-6 of the largest (first run 2026-12-15: 7.9e-7), and the prompt, ids and text as the authors' generate gave them",
-   "evidence": "docs/models/cohere-transcribe.md"
-  },
-  {
-   "name": "cohere-transcribe-trace-q8_0-cpu",
-   "family": "cohere-transcribe",
-   "tier": "verify-cpu",
    "model": "cohere_transcribe_q8_0",
    "command": [
     "{zig-cpu}",
@@ -2639,14 +2597,14 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "the same on the catalogue's Q8_0 file: every token and text the trace's, the logits within 2e-2 of the largest (first run 2026-12-15: 4.1e-3, its requantization)",
+   "note": "greedy decoding on the catalogue's Q8_0 file, three clips (en, de, ja) under the clip's language and under <|unklang|>, from the pinned features and from the samples: every step's token the trace's, the prompt, ids and text as the authors' generate gave them, the logits at the trace's five largest within 2e-2 of the largest (first run 2026-12-15: 4.1e-3, the file's requantization); and each step's five largest logits within 2e-5 of the step's largest, pinned from the file's own CPU run (tests/fixtures/cohere-transcribe/q8_0.json; first run 3.4e-6, its rounding)",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
    "name": "cohere-transcribe-times-cpu",
    "family": "cohere-transcribe",
    "tier": "verify-cpu",
-   "model": "cohere_transcribe_bf16",
+   "model": "cohere_transcribe_q8_0",
    "command": [
     "{zig-cpu}",
     "test-cohere-transcribe",
@@ -2658,7 +2616,7 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "word times against the authors' align_word_timestamps (times.json): the words and CTC labels of 23 texts exactly; the CTC head's five largest logits a row and the boundary head's logits from the pinned features within 2e-5 of the largest (first run 2026-12-15: 4.9e-6); the words of four clips (en, de, ja, ar) from their samples, under the clip's language and under <|unklang|>, every start and end within one 10 ms frame (first run: none moved); and four texts the clip does not say: two within the same frame, one that cannot be aligned, and one that keeps the CTC head's times on rows cut in two, where noise of 1e-7 moves the authors' own times by up to 64 frames: for it the spans and times from the authors' pinned log probabilities exactly, and from the audio its words, labels, source and order",
+   "note": "word times on the catalogue's Q8_0 file against the authors' align_word_timestamps (times.json): the words and CTC labels of 23 texts exactly; from the pinned features of three clips (en, de, ja), the CTC head's five largest logits a row and the boundary head's logits within 5e-2 of the trace's largest and 2.5e-2 relative RMS (first run 2026-12-15: 9.7e-3, 5.0e-3) and, pinned from the file's own CPU run (q8_0.json), within 7.5e-5 and 8.5e-5 (1.3e-7, 2.5e-6); the words of four clips (en, de, ja, ar) from their samples, under the clip's language and under <|unklang|>, with every start and end the authors' and the pinned run's; and four texts the clip does not say: two the same, one that cannot be aligned, and one that keeps the CTC head's times on rows cut in two, where noise of 1e-7 moves the authors' own times by up to 64 frames: for it the spans and times from the authors' pinned log probabilities exactly, and from the audio its words, labels, source and order",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
@@ -2719,24 +2677,6 @@
    "name": "cohere-transcribe-trace-metal",
    "family": "cohere-transcribe",
    "tier": "verify",
-   "model": "cohere_transcribe_bf16",
-   "command": [
-    "{zig-metal}",
-    "test-cohere-transcribe",
-    "--",
-    "{model}",
-    "--metal"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "note": "the encoder and the greedy decoder on Metal against the trace pinned from transformers 5.27.1, three clips (en, de, ja): the encoder's pinned stages within the CPU gate's 2e-5 (first run 2026-12-15: 4.4e-6 max, 3.7e-6 RMS), every row of every stage within 2e-4 of the CPU reference's (2.6e-5), every step's token the trace's under the clip's language and under <|unklang|>, from the pinned features and from the samples, and the logits at the trace's five largest within 5e-6 of the largest (5.5e-7); then the clips repeated to a full 35 s chunk (438 rows): every row of every stage (2.6e-5) and every step's logits (6.9e-7) within 2e-4 of the CPU's, its 55 tokens the CPU's, and the first clip on the same plan bit for bit as before it",
-   "evidence": "docs/models/cohere-transcribe.md"
-  },
-  {
-   "name": "cohere-transcribe-trace-q8_0-metal",
-   "family": "cohere-transcribe",
-   "tier": "verify",
    "model": "cohere_transcribe_q8_0",
    "command": [
     "{zig-metal}",
@@ -2748,14 +2688,14 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "the same on the catalogue's Q8_0 file, whose products take a tile of their own: the pinned stages within the requantized 5e-2 (first run 2026-12-15: 1.6e-2), every token and text the trace's with the logits within 2e-2 (4.1e-3), every row of every stage within 2e-4 of the CPU's on the same file (4.2e-5), and the full chunk's stages (3.1e-5), logits (5.2e-7) and 55 tokens the CPU's, the first clip bit for bit as before it",
+   "note": "the encoder and the greedy decoder on Metal, the catalogue's Q8_0 file, against the trace pinned from transformers 5.27.1, three clips (en, de, ja): the encoder's pinned stages within 5e-2 (first run 2026-12-15: 1.6e-2, the file's requantization), every row of every stage within 2e-4 of the CPU reference's on the same file (4.2e-5); every step's token and every text the trace's under the clip's language and under <|unklang|>, from the pinned features and from the samples, the logits at the trace's five largest within 2e-2 of the largest (4.1e-3), and each step's five largest within the CPU gate's 2e-5 of those pinned from a CPU run (first run 3.4e-6); then the clips repeated to a full 35 s chunk (438 rows): every row of every stage (3.1e-5) and every step's logits (5.2e-7) within 2e-4 of the CPU's, its 55 tokens the CPU's, and the first clip on the same plan bit for bit as before it",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
    "name": "cohere-transcribe-times-metal",
    "family": "cohere-transcribe",
    "tier": "verify",
-   "model": "cohere_transcribe_bf16",
+   "model": "cohere_transcribe_q8_0",
    "command": [
     "{zig-metal}",
     "test-cohere-transcribe",
@@ -2768,7 +2708,7 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "word times from a chunk encoded on Metal, whose command buffer also copies block 8's rows and runs the boundary head; the CTC head's product and the alignment are the CPU's, from the copied rows. From the pinned features of three clips (en, de, ja), the CTC head's five largest logits a row and the boundary head's logits within the CPU gate's 2e-5 of the trace, and block 8's rows, the CTC logits of every class computed from them and the boundary head's logits of every frame within 2e-4 of the all-CPU path's; on the clips repeated to a full 35 s chunk (438 rows) the same against the CPU, its words the CPU's with every start and end within one 10 ms frame, and its tokens and logits bit for bit what they are when no words are timed; then, after that chunk, the CPU gate's words of four clips (en, de, ja, ar) and of the texts they do not say, within one frame of the authors' (first run 2026-12-15: no start or end moves anywhere; the largest differences 3.5e-6 and 1.4e-5 of the trace's CTC and boundary logits; from the CPU 5.1e-6 in block 8's rows, 1.6e-5 and 2.7e-5 in the two heads' logits)",
+   "note": "word times on the catalogue's Q8_0 file from a chunk encoded on Metal, whose command buffer also copies block 8's rows and runs the boundary head; the CTC head's product and the alignment are the CPU's, from the copied rows. From the pinned features of three clips (en, de, ja), the two heads' logits within the CPU gate's bounds of the trace and of the pinned CPU run, and block 8's rows, the CTC logits of every class computed from them and the boundary head's logits of every frame within 2e-4 of the all-CPU path's; on the clips repeated to a full 35 s chunk (438 rows) the same against the CPU, its words the CPU's with every start and end within one 10 ms frame, and its tokens and logits bit for bit what they are when no words are timed; then, after that chunk, the CPU gate's words of four clips (en, de, ja, ar) and of the texts they do not say, every start and end the authors' (first run 2026-12-15: no start or end moves anywhere; the heads 9.7e-3 of the trace, the CTC head 1.5e-5 and the boundary head 1.7e-5 of the pinned run; from the CPU 5.9e-6 in block 8's rows, 1.1e-5 and 2.4e-5 in the two heads' logits)",
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {

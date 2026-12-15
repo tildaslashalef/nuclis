@@ -74,7 +74,7 @@ encoding.
 | File | Size | Matrices | Role |
 | --- | ---: | --- | --- |
 | `cohere-transcribe-2.0-nano-Q8_0.gguf` | 527.8 MB | Q8_0 | the file nuclis runs |
-| `cohere-transcribe-2.0-nano-BF16.gguf` | 941.9 MB | BF16 (the checkpoint's own values) | bring-up: the same weights as the authors' checkpoint |
+| `cohere-transcribe-2.0-nano-BF16.gguf` | 941.9 MB | BF16 (the checkpoint's own values) | none; what the bring-up of 2026-12-15 was measured on |
 
 Everything but the 335 matrices is F32 in both: the convolutions, norms,
 biases, BatchNorm statistics, the two timestamp heads, and the file's own
@@ -117,16 +117,13 @@ chunks as above. It runs on Metal where the build has it, or with
 <!-- gen:gates-for:cohere-transcribe -->
 | Gate | Tier | Model | Evidence |
 | --- | --- | --- | --- |
-| `cohere-transcribe-encoder-cpu` | `verify-cpu` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
-| `cohere-transcribe-encoder-q8_0-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
-| `cohere-transcribe-trace-cpu` | `verify-cpu` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
-| `cohere-transcribe-trace-q8_0-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
-| `cohere-transcribe-times-cpu` | `verify-cpu` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-encoder-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-trace-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-times-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-arabic-wer-cpu` | `verify-cpu` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
-| `cohere-transcribe-trace-metal` | `verify` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
-| `cohere-transcribe-trace-q8_0-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
-| `cohere-transcribe-times-metal` | `verify` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-trace-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-times-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-wer-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-times-batch` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-batch` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
@@ -135,29 +132,29 @@ chunks as above. It runs on Metal where the build has it, or with
 | `cohere-transcribe-long` | `verify` | cohere_transcribe_q8_0 | [api-transcription.md § cohere-transcribe](../guide/api-transcription.md#cohere-transcribe) |
 <!-- /gen -->
 
-Greedy decoding on the CPU against the authors' `generate` on the same
-three clips, under each clip's language and `<|unklang|>`, from their
-features and from nuclis's own: every step's token is theirs, and the
-logits agree to 7.9e-7 of the largest on the BF16 file and 4.1e-3 on Q8_0
-(`cohere-transcribe-trace-cpu`, `cohere-transcribe-trace-q8_0-cpu`).
-Three recordings of 40–78 s are cut where the authors' processor cuts them,
-and on the BF16 file their texts are the authors' to the character
+Against the authors' code on three clips (en, de, ja), CPU: the features
+agree to 2.8e-5 of the largest value and every encoder stage to 1.6e-2, the
+file's requantization (`cohere-transcribe-encoder-cpu`;
+[record](../benchmarks/record/cohere-transcribe.md#front-end-and-encoder-against-the-trace-2026-12-15)).
+Greedy decoding under each clip's language and `<|unklang|>`, from their
+features and from nuclis's own, gives their every token, the logits to 4.1e-3
+(`cohere-transcribe-trace-cpu`). On 2026-12-15 the BF16 file agreed to 4.1e-6
+and 7.9e-7, and gave the authors' texts to the character on three recordings
+of 40–78 s, cut where their processor cuts them
 ([record](../benchmarks/record/cohere-transcribe.md#decoder-and-transcription-2026-12-15)).
 
-Word times against the authors' `align_word_timestamps`: on the BF16 file
-every word, label, start and end of the four pinned clips (en, de, ja, ar),
-38 corpus clips and seven recordings of 45–79 s is theirs. On Q8_0 six words
-of the 38 clips' 721 move, five by 10 ms and one by 100
+Word times against the authors' `align_word_timestamps`: every word,
+label, start and end of the four pinned clips (en, de, ja, ar) is theirs
+(`cohere-transcribe-times-cpu`). Over 38 corpus clips six words of 721
+move, five by 10 ms and one by 100; on the BF16 file none did
 ([record](../benchmarks/record/cohere-transcribe.md#word-times-2026-12-15)).
 On Metal every time is the CPU's, over 65 corpus clips and 50 minutes of
 Egyptian Arabic, and chunks decoded together give the times each gives alone.
 
-The front end and the encoder on the CPU, against a trace of the authors'
-code on three clips (en, de, ja): the BF16 file agrees with it to 4.1e-6
-of the largest value at every stage, the Q8_0 file to 1.6e-2, its
-requantization (gates `cohere-transcribe-encoder-cpu` and
-`cohere-transcribe-encoder-q8_0-cpu`;
-[record](../benchmarks/record/cohere-transcribe.md#front-end-and-encoder-against-the-trace-2026-12-15)).
+A bound that allows for requantization also passes a damaged matrix, so both
+engines are held tightly to the file's own CPU run too: the decoder's and the
+two heads' logits and the word times in `tests/fixtures/cohere-transcribe/q8_0.json`
+([record](../benchmarks/record/cohere-transcribe.md#the-gates-on-q8_0-alone-2026-12-15)).
 
 ## Current numbers
 

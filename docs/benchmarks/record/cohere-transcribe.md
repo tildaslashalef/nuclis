@@ -894,3 +894,54 @@ table:
 | most chunks together | 8 | 8 |
 | errors over words | 17 / 640, 2.66 % | 75 / 3,631, 2.07 % |
 | server's peak RSS (372 MiB idle) | 399 MiB | 445 MiB |
+
+## The gates on Q8_0 alone (2026-12-15)
+
+The catalogue ships the Q8_0 file, and no gate reads the BF16 file any more.
+Five did. Three are gone, their Q8_0 twins (`…-q8_0-…`) now under the plain
+names; the two of the word times moved to Q8_0.
+
+| Gate | What it held on BF16 | What holds Q8_0 |
+| --- | --- | --- |
+| `cohere-transcribe-encoder-cpu` | mel bank, window and features; the encoder's stages within 2e-5 of the trace | the first three at the same bounds; the stages within 5e-2 |
+| `cohere-transcribe-trace-cpu` | every token and text; the logits within 5e-6 | the same tokens and texts; the logits within 2e-2, and within 2e-5 of the file's own CPU run |
+| `cohere-transcribe-trace-metal` | the same on Metal, and every stage against the CPU's | the same, at Q8_0's bounds; the CPU's at the same 2e-4 |
+| `cohere-transcribe-times-cpu` | labels; the two heads' logits within 2e-5; starts and ends within one frame | the same labels; the logits within 5e-2, and tightly of the file's own CPU run; starts and ends exactly |
+| `cohere-transcribe-times-metal` | the same on Metal, and the heads against the CPU's | the same, at Q8_0's bounds; the CPU's at the same 2e-4 |
+
+**The file's own run.** `tests/fixtures/cohere-transcribe/q8_0.json` (64 kB,
+`zig build test-cohere-transcribe -- <Q8_0> --pin`) holds, from the pinned
+features of the three clips, the five largest logits of every decoder step
+and of every CTC row, and every boundary logit, rounded to 1e-4; and the
+start and end of every word timed at a word boundary. First runs, the largest
+difference and the relative RMS (of a step, of a row, of a clip):
+
+| | CPU | Metal | Bound |
+| --- | ---: | ---: | ---: |
+| decoder, against the pinned run | 3.4e-6, 3.2e-6 | 3.4e-6, 3.2e-6 | 2e-5, 2e-5 |
+| CTC head, the same | 9.4e-8, 1.3e-7 | 1.5e-5, 9.7e-6 | 7.5e-5, 5e-5 |
+| boundary head, the same | 2.5e-6, 2.5e-6 | 1.7e-5, 7.6e-6 | 8.5e-5, 4e-5 |
+| decoder, against the trace | 4.1e-3, 2.4e-3 | 4.1e-3, 2.4e-3 | 2e-2, 2e-2 |
+| CTC head, the same | 9.4e-3, 4.3e-3 | 9.4e-3, 4.3e-3 | 5e-2, 2.5e-2 |
+| boundary head, the same | 9.7e-3, 5.0e-3 | 9.7e-3, 5.0e-3 | 5e-2, 2.5e-2 |
+| starts and ends moved, four clips and two given texts | 0 | 0 | 0 |
+
+The CPU's differences from its own run are the rounding. The 100 short words
+that keep the CTC head's times are not pinned: rounding alone moves them
+([Word times](#word-times-2026-12-15)).
+
+**What it catches.** Copies of the file with the last 8 input columns of one
+matrix zeroed, on the CPU; the largest difference, and what failed:
+
+| Matrix | Against the trace | Against the pinned run |
+| --- | --- | --- |
+| decoder layer 2, cross-attention values | logits 8.6e-3, passes; every token and text right | 1.0e-2, fails |
+| encoder block 12, second FFN's output | stages 1.4e-2, logits 4.4e-3, pass; every token and text right | decoder 1.8e-3, boundary head 2.4e-3, both fail |
+| CTC head | 7.4e-2 on the Japanese clip, fails; 3.8e-2 and 2.5e-2 on the others, pass | 2.1e-1, fails on all three |
+
+The last two also move Japanese words, by up to 8 and 16 frames. On Metal the
+same gates fail on the same files.
+
+**What no gate holds any more** is the encoder, the decoder and the two heads
+against the authors' numbers at F32 precision, which only the checkpoint's
+own values allow.

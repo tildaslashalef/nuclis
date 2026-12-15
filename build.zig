@@ -129,7 +129,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-nemotron-asr", "Check Nemotron ASR against the pinned trace, or time it (-- MODEL.gguf [FIXTURES] [--metal] [--bench] [--clip FILE]... [--agree] [--pin])").dependOn(&nemotron_asr_check.step);
     const cohere_transcribe_check = b.addRunArtifact(inference.artifact("cohere-transcribe-check"));
     cohere_transcribe_check.addPassthruArgs();
-    b.step("test-cohere-transcribe", "Check Cohere Transcribe's front end and encoder against the pinned trace, or time them (-- MODEL.gguf [FIXTURES] [--bench])").dependOn(&cohere_transcribe_check.step);
+    b.step("test-cohere-transcribe", "Check Cohere Transcribe against the pinned trace and the Q8_0 file's pinned CPU run, or time it (-- MODEL.gguf [FIXTURES] [--metal] [--part encoder|decoder|times] [--bench] [--compare] [--batch] [--pin])").dependOn(&cohere_transcribe_check.step);
     const generation_check = b.addRunArtifact(inference.artifact("generation-check"));
     generation_check.addPassthruArgs();
     b.step("test-generation", "Check a model's sessions, drafts, vision, and audio on the CPU or Metal (-- MODEL_PATH [--metal] [--draft-model F] [--vision-check MMPROJ] ...)").dependOn(&generation_check.step);
