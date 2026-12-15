@@ -854,3 +854,43 @@ recording of silence, 19.6 MB of FLAC, is refused from its header in 9 ms.
   line**: under `--quiet` every streaming route (chat, speech,
   transcription) lost them. The gates read `largest_group` there.
 - **24 hours at most**, since the upload's size does not bound its length.
+
+### The route on Metal (2026-12-15)
+
+One `nuclis serve` with Qwen3-TTS 1.7B, Gemma 4 E4B and the transcription
+model open, ReleaseSafe, M4 Pro 48 GB, nothing else on the GPU. The file is
+10 minutes of Egyptian Arabic, a private MP3. Speech is 18.56 s of audio
+streamed as PCM, the chat reply 298 streamed deltas; each was asked
+1.5 s into the file, and the file outlasted both. One run each.
+
+| | alone | beside Cohere Transcribe | beside Nemotron ASR |
+| --- | ---: | ---: | ---: |
+| speech, first audio | 0.13 s | 0.31 s | 0.16 s |
+| speech, whole | 7.95 s | 10.35 s | 9.79 s |
+| seconds a player would have waited | 0 | 0 | 0 |
+| chat, deltas a second | 73.0 | 58.2 | 55.9 |
+| chat, longest gap | 0.13 s | 0.26 s | 0.12 s |
+
+| The file | Cohere Transcribe | Nemotron ASR |
+| --- | ---: | ---: |
+| alone | 5.8 s | 14.8 s |
+| beside speech | 12.5 s | 22.7 s |
+| beside the chat | 8.2 s | 18.9 s |
+| alone, `verbose_json` with word times | 5.9 s | 14.8 s |
+
+`/v1/health` counts 871,066,820 B for Cohere Transcribe when it opens and
+the same after the timed file. A client that closed its connection 1.5 s into
+the file left the next request served in 0.69 s; Ctrl-C at the same
+point let the file finish and ended the server in 4.3 s.
+
+The gates on Metal: `cohere-transcribe-file-route` 65 of 65 clips byte for
+byte the command's; `cohere-transcribe-long`, the recordings of the CPU's
+table:
+
+| | 5 minutes | 30 minutes |
+| --- | ---: | ---: |
+| wall time | 1.3 s (244 times real time) | 6.8 s (264 times) |
+| first delta | 0.2 s | 0.3 s |
+| most chunks together | 8 | 8 |
+| errors over words | 17 / 640, 2.66 % | 75 / 3,631, 2.07 % |
+| server's peak RSS (372 MiB idle) | 399 MiB | 445 MiB |

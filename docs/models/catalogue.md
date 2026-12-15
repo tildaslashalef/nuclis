@@ -289,7 +289,7 @@ sidecars, never by hashing, so a listing is instant.
 | `drama-3` | speech | extra | archived | Q4_K | 20.79 GB |
 | `voicetut-tts` | speech | extra | verified | Q8_0 | 1.35 GB |
 | `nemotron-asr-0.6b` | transcription | default | verified | Q8_0 | 751.1 MB |
-| `cohere-transcribe-2.0-nano` | transcription | extra | preview | Q8_0 | 527.8 MB |
+| `cohere-transcribe-2.0-nano` | transcription | extra | verified | Q8_0 | 527.8 MB |
 <!-- /gen -->
 
 **Decision artifacts** (`laya`, `laya-multilingual`, `clef-flash`) are

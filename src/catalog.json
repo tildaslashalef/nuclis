@@ -726,7 +726,7 @@
    "title": "Cohere Transcribe 2.0 Nano",
    "kind": "transcription",
    "role": "extra",
-   "support": "preview",
+   "support": "verified",
    "summary": "14 languages, language detection, a clean or verbatim transcript; whole recordings",
    "base": null,
    "repo": "handy-computer/cohere-transcribe-2.0-nano-gguf",

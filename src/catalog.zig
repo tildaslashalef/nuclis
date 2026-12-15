@@ -584,10 +584,7 @@ pub const artifacts = [_]Artifact{
         .name = "cohere-transcribe-2.0-nano",
         .title = "Cohere Transcribe 2.0 Nano",
         .kind = .transcription,
-        .support = .preview,
         .summary = "14 languages, language detection, a clean or verbatim transcript; whole recordings",
-        .reason = "the server's file route is not measured on Metal yet",
-        .promote_when = "the route's gates pass on Metal and its speed is recorded",
         .repo = "handy-computer/cohere-transcribe-2.0-nano-gguf",
         .revision = "e964315c3683c5c767418452ccce0819f455ac11",
         .architecture = "cohere_v2",
@@ -960,17 +957,15 @@ test "the picks: one default per kind, the extras, and the archived entries" {
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "clef-flash", "voicetut-tts" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }
     const archived = [_][]const u8{ "gemma-4-12b-qat", "muse-glimmer-30b", "gemma-4-26b-a4b", "laya-multilingual", "qwen3-tts-0.6b-customvoice", "qwen3-tts-0.6b-base", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign", "drama-3" };
     for (archived) |name| try std.testing.expect(find(name).?.role == .extra and find(name).?.support == .archived);
-    const previews = [_][]const u8{"cohere-transcribe-2.0-nano"};
-    for (previews) |name| try std.testing.expect(find(name).?.role == .extra and find(name).?.support == .preview);
     var verified: usize = 0;
     for (&artifacts) |*a| verified += @intFromBool(a.support == .verified);
-    try std.testing.expectEqual(artifacts.len - archived.len - previews.len, verified);
+    try std.testing.expectEqual(artifacts.len - archived.len, verified);
     try std.testing.expectEqualStrings("k2-fsa/OmniVoice", find("voicetut-tts").?.base.?);
     for (&artifacts) |*a| try std.testing.expect(a.summary.len > 0 and a.summary.len <= summary_max);
 }
