@@ -75,6 +75,13 @@ pub fn isFile(directory: []const u8) bool {
     return std.mem.endsWith(u8, directory, ".gguf");
 }
 
+/// Whether a parsed GGUF header declares Cohere Transcribe
+/// (`general.architecture = "cohere_v2"`).
+pub fn isCohereTranscribe(doc: *const inference.gguf.Document) bool {
+    const arch = doc.string("general.architecture") orelse return false;
+    return std.mem.eql(u8, arch, inference.audio.cohere.architecture);
+}
+
 /// Whether a parsed GGUF header declares an OmniVoice / VoiceTut-TTS model
 /// (`general.architecture = "audiocpp"` with `audiocpp.model_spec.family =
 /// "omnivoice"`, or `general.architecture = "omnivoice"`).

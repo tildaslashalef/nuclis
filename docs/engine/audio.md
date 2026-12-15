@@ -87,6 +87,10 @@ as a cross-check, never copied.
   and `Stream`, the encoder's chunk step, the projector and the joint on
   the device, the LSTM on the CPU
   ([nemotron-asr.md § On Metal](../benchmarks/record/nemotron-asr.md#on-metal-2026-10-27)).
+- `cohere.zig`: Cohere Transcribe 2.0 Nano's GGUF: `facts`, the metadata
+  the forward pass depends on, checked; `bind`, its 915 tensors; `Names`,
+  the language and style names read from the directory image
+  ([cohere-transcribe.md](../models/cohere-transcribe.md)).
 - `nemotron_asr.zig`: the family opened from its directory (`Model`: the
   encoder, the transducer, the piece table, the language prompts, and the
   Metal plan once `openMetal` built it) and `Transcriber`, one utterance

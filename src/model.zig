@@ -866,6 +866,10 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
                 const arch = doc.string("general.architecture") orelse "";
                 if (std.mem.eql(u8, arch, "drama3") or audio_catalog.isOmniVoice(&doc)) {
                     registration.kind = .speech;
+                } else if (audio_catalog.isCohereTranscribe(&doc)) {
+                    // Registering would make it `transcribe.model`, which opens Nemotron only.
+                    diag.set("{s} is a transcription model (architecture \"{s}\") that nuclis binds but does not run; pulled, not registered", .{ std.fs.path.basename(p), arch });
+                    return error.NotRunnable;
                 }
             }
         }
@@ -1749,6 +1753,7 @@ fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8
     if (std.mem.eql(u8, arch, inference.embed.architecture)) return .{ .kind = .embedding, .architecture = arch, .runnable = true };
     if (std.mem.eql(u8, arch, "drama3")) return .{ .kind = .speech, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };
     if (audio_catalog.isOmniVoice(&doc)) return .{ .kind = .speech, .architecture = inference.models.omnivoice.family_name, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else "Q8_0" };
+    if (audio_catalog.isCohereTranscribe(&doc)) return .{ .kind = .transcription, .architecture = arch, .runnable = false, .quantization = if (file_type) |t| fileTypeName(t) else null };
     const adapter = inference.models.adapterFor(arch);
     return .{
         .kind = if (adapter != null) .generation else null,
@@ -3256,6 +3261,13 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
         const family = if (audio_catalog.isOmniVoice(doc)) inference.models.omnivoice.family_name else "drama3";
         return .{ .status = .runnable, .reason = try arena.print("speech model (architecture \"{s}\"), run by `nuclis speak`", .{family}) };
     }
+    if (audio_catalog.isCohereTranscribe(doc)) {
+        _ = inference.audio.cohere.bind(gpa, doc) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); its binding rejects the file: {s}", .{ architecture, @errorName(err) }) },
+        };
+        return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); the binding accepts the file, but nuclis does not run it yet", .{architecture}) };
+    }
     const adapter = inference.models.adapterFor(architecture) orelse {
         if (in_catalog and pinned.?.file.role != .main) return .{
             .status = .not_runnable,
@@ -3836,6 +3848,23 @@ fn serializeDirectory(alloc: Allocator, doc: inference.gguf.Document, mutation: 
         try w.writeInt(u64, tensor.offset, .little);
     }
     return out.toOwnedSlice();
+}
+
+test "inspect knows Cohere Transcribe from its header and reports its binding" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var doc = try inference.audio.cohere.inventoryDocument(gpa);
+    defer doc.deinit();
+    const id: Identity = .{ .name = null, .repo = "handy-computer/cohere-transcribe-2.0-nano-gguf", .file = "other.gguf", .requested_revision = "main", .revision = "main", .size = doc.file_bytes, .sha256 = "" };
+    const accepted = try judge(arena, gpa, &doc, id);
+    try std.testing.expectEqual(.not_runnable, accepted.status);
+    try std.testing.expect(std.mem.indexOf(u8, accepted.reason, "the binding accepts the file") != null);
+    const tensor = @constCast(&doc.tensors[0]);
+    tensor.name = "enc.pre_encode.conv.0.renamed";
+    const rejected = try judge(arena, gpa, &doc, id);
+    try std.testing.expect(std.mem.indexOf(u8, rejected.reason, "MissingTensor") != null);
 }
 
 fn inspectFixture(arena: Allocator, gpa: Allocator, mutation: Mutation, sha256: []const u8, chunk: usize) !InspectReport {
