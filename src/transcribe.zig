@@ -406,8 +406,24 @@ const ChunkReport = struct {
     truncated: bool,
 };
 
-/// Cohere Transcribe on the GGUF at `model_path`: the whole recording
-/// held, split into chunks of at most 35 s, each decoded greedily.
+/// The live line of a recording's groups.
+const CohereProgress = struct {
+    step: *kit.Step,
+    /// The file's length in seconds, as its container tells it.
+    total: f64,
+
+    fn show(self: *CohereProgress, seconds: f64) void {
+        if (self.step.live()) self.step.update("transcribing  {d:.0} of {d:.0} s of audio", .{ @min(seconds, self.total), self.total });
+    }
+    fn done(context: *anyopaque, samples: usize) error{Canceled}!void {
+        const self: *CohereProgress = @ptrCast(@alignCast(context));
+        self.show(@as(f64, @floatFromInt(samples)) / audio.sample_rate);
+    }
+};
+
+/// Cohere Transcribe on the GGUF at `model_path`: the recording split into
+/// chunks of at most 35 s as it decodes, each decoded greedily, on Metal
+/// several together.
 fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
     const nemotron_only: ?[]const u8 = if (o.stream) "--stream" else if (o.lookahead_named) "--lookahead" else if (o.phrase_count > 0) "--phrase" else if (o.alternatives) "--alternatives" else null;
     if (nemotron_only) |flag| {
@@ -461,13 +477,8 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         return err;
     };
     defer reader.close();
-    var samples: std.ArrayList(f32) = .empty;
-    while (true) {
-        try samples.ensureUnusedCapacity(arena, 16 * audio.sample_rate);
-        const n = reader.read(samples.unusedCapacitySlice()) catch |err| return midway(diag, path, samples.items.len, err);
-        if (n == 0) break;
-        samples.items.len += n;
-    }
+    var source: cohere.ReaderSource = try .init(gpa, &reader);
+    defer source.deinit();
     const decode_ns = timing.lap(io, &started);
 
     var transcriber: cohere.Transcriber = try .init(gpa, io, model, switch (o.backend) {
@@ -475,14 +486,15 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         .metal => .metal,
     });
     defer transcriber.deinit();
-    const seconds = @as(f64, @floatFromInt(samples.items.len)) / audio.sample_rate;
-    if (step.live()) step.update("transcribing  {d:.0} s of audio", .{seconds});
-    const result = transcriber.transcribe(arena, samples.items, prompt) catch |err| {
+    var progress: CohereProgress = .{ .step = step, .total = @as(f64, @floatFromInt(reader.total)) / audio.sample_rate };
+    progress.show(0);
+    const result = transcriber.transcribeFrom(arena, source.source(), prompt, .{ .context = &progress, .done = CohereProgress.done }) catch |err| {
         step.clear();
-        return err;
+        return if (err == error.SourceFailed) midway(diag, path, source.samples, source.failure.?) else err;
     };
     step.clear();
     const transcribe_ns = timing.lap(io, &started);
+    const seconds = @as(f64, @floatFromInt(source.samples)) / audio.sample_rate;
 
     const chunks = try arena.alloc(ChunkReport, result.chunks.len);
     for (result.chunks, chunks) |c, *r| {

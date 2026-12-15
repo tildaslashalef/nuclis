@@ -463,6 +463,8 @@ const shipped = enum(u32) {
     cohere_attend_self,
     cohere_attend_cross,
     cohere_embed,
+    cohere_argmax,
+    cohere_rows_q8_0,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

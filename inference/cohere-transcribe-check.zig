@@ -18,9 +18,13 @@
 //! the decoder steps per command buffer, `--profile` adds the GPU time per
 //! kernel, and `--capture PATH` records one decoder command buffer.
 //! `--compare` decodes each `--clip FILE` on both backends and reports the
-//! first differing token of a chunk. `--half` runs the encoder's Q8_0
-//! products on the half tile, for an A/B. `--language CODE` is the clips' prompt
-//! (detection by default). Results: docs/benchmarks/record/cohere-transcribe.md.
+//! first differing token of a chunk. `--batch` holds groups of chunks to each
+//! chunk alone, on Metal (`batched`); `--group B` limits the bench's table to
+//! one group size. `--clips DIR` names every .flac and .wav of a directory,
+//! and `--minutes M` adds to `--batch` a recording of that length joined from
+//! the clips. `--half` runs the encoder's Q8_0 products on the half tile, for
+//! an A/B. `--language CODE` is the clips' prompt (detection by default).
+//! Results: docs/benchmarks/record/cohere-transcribe.md.
 const std = @import("std");
 const inference = @import("inference");
 const check_stats = @import("check_stats.zig");
@@ -237,7 +241,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = arena_state.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var positional: std.ArrayList([]const u8) = .empty;
-    var mode: enum { check, bench, compare } = .check;
+    var mode: enum { check, bench, compare, batch } = .check;
     var part: Part = .all;
     var backend: transcribe.Backend = .cpu;
     var options: BenchOptions = .{};
@@ -249,6 +253,12 @@ pub fn main(init: std.process.Init) !void {
             mode = .bench;
         } else if (std.mem.eql(u8, a, "--compare")) {
             mode = .compare;
+        } else if (std.mem.eql(u8, a, "--batch")) {
+            mode = .batch;
+        } else if (std.mem.eql(u8, a, "--group") and i + 1 < args.len) {
+            i += 1;
+            options.group = try std.fmt.parseInt(usize, args[i], 10);
+            if (options.group.? == 0 or options.group.? > transcribe.max_group) return error.InvalidGroup;
         } else if (std.mem.eql(u8, a, "--metal")) {
             backend = .metal;
         } else if (std.mem.eql(u8, a, "--profile")) {
@@ -256,6 +266,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--clip") and i + 1 < args.len) {
             i += 1;
             try files.append(arena, args[i]);
+        } else if (std.mem.eql(u8, a, "--clips") and i + 1 < args.len) {
+            i += 1;
+            try listClips(arena, io, args[i], &files);
+        } else if (std.mem.eql(u8, a, "--minutes") and i + 1 < args.len) {
+            i += 1;
+            options.minutes = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, a, "--language") and i + 1 < args.len) {
             i += 1;
             options.language = args[i];
@@ -275,7 +291,7 @@ pub fn main(init: std.process.Init) !void {
         } else try positional.append(arena, a);
     }
     if (positional.items.len < 1 or positional.items.len > 2) {
-        std.debug.print("usage: cohere-transcribe-check MODEL.gguf [FIXTURES] [--metal] [--part encoder|decoder] [--bench [--steps K] [--profile] [--capture PATH] | --compare] [--half] [--clip FILE]... [--language CODE]\n", .{});
+        std.debug.print("usage: cohere-transcribe-check MODEL.gguf [FIXTURES] [--metal] [--part encoder|decoder] [--bench [--steps K] [--group B] [--profile] [--capture PATH] | --compare | --batch [--minutes M]] [--half] [--clip FILE | --clips DIR]... [--language CODE]\n", .{});
         return error.ExpectedModelFile;
     }
     const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/cohere-transcribe";
@@ -284,9 +300,10 @@ pub fn main(init: std.process.Init) !void {
     defer model.close(io);
     const binding = &model.binding;
     const view = model.view();
-    if (backend == .metal or mode == .compare) try model.openMetal();
+    if (backend == .metal or mode == .compare or mode == .batch) try model.openMetal();
     if (model.metal) |plan| plan.half_products = options.half;
     if (mode == .compare) return compare(io, model, files.items, options);
+    if (mode == .batch) return batched(io, model, files.items, options);
     var transcriber: transcribe.Transcriber = try .init(gpa, io, model, backend);
     defer transcriber.deinit();
     const bank = transcriber.bank;
@@ -533,7 +550,7 @@ fn encode(transcriber: *transcribe.Transcriber, features: []const f32, frames: u
     switch (transcriber.run) {
         .cpu => |*r| try r.encoder.encode(features, frames, out, observer),
         .metal => |plan| {
-            try plan.encode(features, frames, observer);
+            try plan.encode(0, features, frames, observer);
             @memcpy(out, plan.projected.floats()[0..out.len]);
         },
     }
@@ -559,10 +576,29 @@ const BenchOptions = struct {
     steps: ?usize = null,
     profile: bool = false,
     capture: ?[]const u8 = null,
+    /// The length of `--batch`'s joined recording; 0 for none.
+    minutes: usize = 0,
+    /// The bench's only group size; null for 1, 2, 4 and 8.
+    group: ?usize = null,
     /// The encoder's Q8_0 products on the half tile.
     half: bool = false,
 };
 const Timed = struct { name: []const u8, samples: []const f32, language: ?[]const u8 };
+
+/// Appends the .flac and .wav files of `dir`, in name order.
+fn listClips(arena: std.mem.Allocator, io: std.Io, dir: []const u8, files: *std.ArrayList([]const u8)) !void {
+    const first = files.items.len;
+    var opened = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer opened.close(io);
+    var it = opened.iterate();
+    while (try it.next(io)) |entry| if (std.mem.endsWith(u8, entry.name, ".flac") or std.mem.endsWith(u8, entry.name, ".wav")) try files.append(arena, try std.fs.path.join(arena, &.{ dir, entry.name }));
+    if (files.items.len == first) return error.NoClips;
+    std.mem.sort([]const u8, files.items[first..], {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+}
 
 /// A recording decoded to 16 kHz mono samples.
 fn readFile(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]const f32 {
@@ -628,6 +664,7 @@ fn benchmark(arena: std.mem.Allocator, io: std.Io, transcriber: *transcribe.Tran
                 .metal => |plan| {
                     plan.split_cross = true;
                     defer plan.split_cross = false;
+                    plan.stats = .{};
                     _ = try transcriber.decodeFeatures(features, n, prompt, &tokens, null);
                     const s = plan.stats;
                     for (best[1..], [_]f64{ nsToMs(s.encoder_ns), s.encoder_gpu * 1000, nsToMs(s.cross_ns), s.cross_gpu * 1000, nsToMs(s.decoder_ns), s.decoder_gpu * 1000 }) |*b, v| b.* = @min(b.*, v);
@@ -654,6 +691,11 @@ fn benchmark(arena: std.mem.Allocator, io: std.Io, transcriber: *transcribe.Tran
         return;
     }
     const plan = transcriber.run.metal;
+    for ([_]usize{ 1, 2, 4, 8 }) |size| {
+        if (options.group) |only| if (only != size) continue;
+        try benchmarkGroups(io, transcriber, clip, spans, prompt, size, rounds);
+    }
+
     // The whole recording as a caller runs it.
     var whole = std.math.inf(f64);
     for (0..rounds) |_| {
@@ -679,24 +721,87 @@ fn benchmark(arena: std.mem.Allocator, io: std.Io, transcriber: *transcribe.Tran
     try mel.normalize(features, n);
     var diagnostic: [512]u8 = @splat(0);
     if (options.capture) |path| {
-        try plan.encode(features, n, null);
+        try plan.encode(0, features, n, null);
         plan.backend.captureNext(try arena.dupeSentinel(u8, path, 0), &diagnostic) catch |err| {
             std.debug.print("{s}\n", .{std.mem.sliceTo(&diagnostic, 0)});
             return err;
         };
         tokens.clearRetainingCapacity();
-        _ = try plan.generate(gpa, transcriber.model.promptIds(prompt), plan.steps_per_batch, &tokens, null);
+        var streams = [_]audio.cohere_metal.Stream{.{ .tokens = &tokens }};
+        try plan.generate(gpa, transcriber.model.promptIds(prompt), plan.steps_per_batch, &streams);
     }
     if (!options.profile) return;
     if (plan.backend.profile == null) try plan.backend.enableProfiling(8192, &diagnostic);
     const profile = &plan.backend.profile.?;
     profile.clear();
-    try plan.encode(features, n, null);
+    try plan.encode(0, features, n, null);
     try printProfile(arena, profile, "encoder and cross keys and values, the first chunk");
     profile.clear();
     tokens.clearRetainingCapacity();
-    _ = try plan.generate(gpa, transcriber.model.promptIds(prompt), transcribe.max_generated, &tokens, null);
+    var streams = [_]audio.cohere_metal.Stream{.{ .tokens = &tokens }};
+    try plan.generate(gpa, transcriber.model.promptIds(prompt), transcribe.max_generated, &streams);
     try printProfile(arena, profile, "decoder, the first chunk");
+    const size = @min(options.group orelse transcribe.max_group, spans.len);
+    if (size == 1) return;
+    const group = try arena.alloc(audio.cohere_metal.Stream, size);
+    try plan.reserve(size);
+    for (group, spans[0..size], 0..) |*g, s, i| {
+        const held = clip.samples[s.start..s.end];
+        const rows = try arena.alloc(f32, Spec.frameCount(held.len) * mel.filters);
+        try transcriber.bank.features(held, rows);
+        try mel.normalize(rows, rows.len / mel.filters);
+        try plan.encode(i, rows, rows.len / mel.filters, null);
+        const ids = try arena.create(std.ArrayList(u32));
+        ids.* = .empty;
+        g.* = .{ .tokens = ids };
+    }
+    defer for (group) |g| g.tokens.deinit(gpa);
+    profile.clear();
+    try plan.generate(gpa, transcriber.model.promptIds(prompt), transcribe.max_generated, group);
+    try printProfile(arena, profile, try std.fmt.allocPrint(arena, "decoder, the first {d} chunks together", .{size}));
+}
+
+/// A recording in groups of `size` chunks, the front end in its own task:
+/// the round with the fastest whole, its longest group, and the first chunk's
+/// latency when it is a group of its own.
+fn benchmarkGroups(io: std.Io, transcriber: *transcribe.Transcriber, clip: Timed, spans: []const transcribe.Span, prompt: transcribe.Prompt, size: usize, rounds: usize) !void {
+    const plan = transcriber.run.metal;
+    var group: [transcribe.max_group]transcribe.Decoded = @splat(.{});
+    defer for (&group) |*d| d.tokens.deinit(transcriber.gpa);
+    var best: struct { whole: f64 = std.math.inf(f64), longest: f64 = 0, stats: audio.cohere_metal.Stats = .{}, tokens: usize = 0 } = .{};
+    var first = std.math.inf(f64);
+    for (0..rounds) |_| for ([_]bool{ false, true }) |only_first| {
+        var slices: transcribe.Slices = .{ .samples = clip.samples, .spans = spans };
+        plan.stats = .{};
+        const began = std.Io.Clock.awake.now(io);
+        var recording: transcribe.Recording = undefined;
+        recording.start(transcriber, slices.source(), prompt);
+        defer recording.finish();
+        var longest: f64 = 0;
+        var tokens: usize = 0;
+        while (true) {
+            for (&group) |*d| d.tokens.clearRetainingCapacity();
+            const t0 = std.Io.Clock.awake.now(io);
+            const n = try recording.next(group[0..if (only_first) 1 else size]);
+            if (only_first) {
+                first = @min(first, elapsedMs(io, began));
+                break;
+            }
+            if (n == 0) break;
+            longest = @max(longest, elapsedMs(io, t0));
+            for (group[0..n]) |d| tokens += d.tokens.items.len + @intFromBool(!d.truncated);
+        }
+        const whole = elapsedMs(io, began);
+        if (!only_first and whole < best.whole) best = .{ .whole = whole, .longest = longest, .stats = plan.stats, .tokens = tokens };
+    };
+    const s = best.stats;
+    const decoder = nsToMs(s.decoder_ns);
+    std.debug.print("  groups of {d}: {d:.1} ms whole ({d:.1}x real time, best of {d}); longest group {d:.1} ms, first chunk alone {d:.1} ms; encoder {d:.1} ms, decoder {d:.1} ms ({d:.1} GPU) for {d} tokens, {d:.3} ms each; {d} steps, {d:.3} ms each; {d:.1} MB of device buffers\n", .{
+        size,                                                best.whole,                                                @as(f64, @floatFromInt(clip.samples.len)) / mel.sample_rate / best.whole * 1000, rounds,
+        best.longest,                                        first,                                                     nsToMs(s.encoder_ns),                                                            decoder,
+        s.decoder_gpu * 1000,                                best.tokens,                                               decoder / @as(f64, @floatFromInt(best.tokens)),                                  s.steps,
+        decoder / @as(f64, @floatFromInt(@max(1, s.steps))), @as(f64, @floatFromInt(plan.backend.created_bytes)) / 1e6,
+    });
 }
 
 /// GPU time per kernel and shape (each dispatch in its own encoder, so the
@@ -766,6 +871,150 @@ fn compare(io: std.Io, model: *transcribe.Model, files: []const []const u8, opti
     }
     std.debug.print("{d} files, {d} chunks, {d} steps: {d} chunks differ; the CPU's smallest margin {e:.2}\n", .{ files.len, chunks, compared, differing, smallest });
     if (differing > 0) return error.CheckFailed;
+}
+
+/// Every chunk of the files decoded alone, then in groups of 2, 4 and 8 and,
+/// of 8 again, with fewer tokens allowed and with the first chunk's first
+/// token ending a stream too, so that one ends at once: the same ids and the
+/// same end, or the first differing step with its two largest logits on each
+/// path. Ahead of the files' chunks come the first one's opening second,
+/// silence and a piece too short to decode, so every group size meets unequal
+/// lengths and a chunk without frames; their count is kept odd, so every size
+/// has a last group that is not full. A group must also take the decoder steps
+/// of its longest stream, not of all, and on Q8_0 and BF16 every step's largest
+/// logit must be the same float.
+fn batched(io: std.Io, model: *transcribe.Model, files: []const []const u8, options: BenchOptions) !void {
+    const gpa = model.gpa;
+    if (files.len == 0) return error.NoClips;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var transcriber: transcribe.Transcriber = try .init(gpa, io, model, .metal);
+    defer transcriber.deinit();
+    if (options.steps) |k| model.metal.?.steps_per_batch = k;
+    const prompt = try promptOf(model, options.language);
+
+    var chunks: std.ArrayList([]const f32) = .empty;
+    const silence = try arena.alloc(f32, mel.sample_rate / 2);
+    @memset(silence, 0);
+    var recordings: std.ArrayList([]const f32) = .empty;
+    for (files) |path| try recordings.append(arena, try readFile(arena, io, path));
+    if (options.minutes > 0) {
+        const joined = try arena.alloc(f32, options.minutes * 60 * mel.sample_rate);
+        var filled: usize = 0;
+        var from: usize = 0;
+        while (filled < joined.len) : (from += 1) {
+            const samples = recordings.items[from % files.len];
+            if (samples.len == 0) return error.EmptyClip;
+            const n = @min(samples.len, joined.len - filled);
+            @memcpy(joined[filled..][0..n], samples[0..n]);
+            filled += n;
+        }
+        try recordings.append(arena, joined);
+    }
+    for (recordings.items) |samples| {
+        for (try transcribe.split(arena, samples)) |span| {
+            const chunk = samples[span.start..span.end];
+            if (chunks.items.len == 0) try chunks.appendSlice(arena, &.{ chunk, chunk[0..@min(chunk.len, mel.sample_rate)], silence, silence[0..mel.hop] });
+            try chunks.append(arena, chunk);
+        }
+    }
+    if (chunks.items.len % 2 == 0) try chunks.append(arena, silence);
+
+    const Alone = struct { tokens: []const u32, truncated: bool, steps: []const Tops.Top };
+    const alone = try arena.alloc(Alone, chunks.items.len);
+    var steps: usize = 0;
+    var smallest = std.math.inf(f64);
+    for (chunks.items, alone) |chunk, *a| {
+        var tops: Tops = .{ .arena = arena };
+        var tokens: std.ArrayList(u32) = .empty;
+        defer tokens.deinit(gpa);
+        const truncated = try transcriber.decodeSamples(chunk, prompt, &tokens, tops.observer());
+        a.* = .{ .tokens = try arena.dupe(u32, tokens.items), .truncated = truncated, .steps = tops.steps.items };
+        steps += tops.steps.items.len;
+        for (tops.steps.items) |s| smallest = @min(smallest, s.margin());
+    }
+    std.debug.print("{d} chunks of {d} files alone: {d} steps, the smallest margin {e:.2}\n", .{ chunks.items.len, files.len, steps, smallest });
+    const plan = model.metal.?;
+    if (alone[0].tokens.len == 0) return error.NoTokens;
+    defer plan.also_end = null;
+
+    // The kernels of these two sum a row's terms in one order whatever the
+    // number of rows; another encoding takes the generic multi-row kernel.
+    const same_sums = switch (model.binding.blocks[0].q.encoding_id) {
+        8, 30 => true,
+        else => false,
+    };
+
+    var failed = false;
+    for ([_]struct { size: usize, limit: usize = transcribe.max_generated, end: ?u32 = null }{ .{ .size = 2 }, .{ .size = 4 }, .{ .size = 8 }, .{ .size = 8, .limit = 20 }, .{ .size = 8, .end = alone[0].tokens[0] } }) |run| {
+        transcriber.limit = run.limit;
+        plan.also_end = run.end;
+        var at_once: usize = 0;
+        var differing: usize = 0;
+        var truncated: usize = 0;
+        var worst: f64 = 0;
+        var group_steps: usize = 0;
+        var first: usize = 0;
+        while (first < chunks.items.len) : (first += run.size) {
+            const n = @min(run.size, chunks.items.len - first);
+            var tops: [transcribe.max_group]Tops = @splat(.{ .arena = arena });
+            var out: [transcribe.max_group]transcribe.Decoded = @splat(.{});
+            defer for (&out) |*d| d.tokens.deinit(gpa);
+            for (out[0..n], tops[0..n]) |*d, *t| d.observer = t.observer();
+            plan.stats = .{};
+            try transcriber.decodeBatch(chunks.items[first..][0..n], prompt, out[0..n]);
+            // Together, a group runs its longest stream's steps, in whole
+            // command buffers; one after another, the sum of them all.
+            var longest: usize = 0;
+            for (tops[0..n]) |t| longest = @max(longest, t.steps.items.len);
+            const k = plan.steps_per_batch;
+            const together = if (longest == 0) 0 else transcribe.prompt_length - 1 + @min(run.limit, std.mem.alignForward(usize, longest, k));
+            if (plan.stats.steps != together) {
+                failed = true;
+                std.debug.print("  groups of {d}, chunks {d} to {d}: {d} decoder steps, {d} when decoded together  NOT TOGETHER\n", .{ run.size, first, first + n - 1, plan.stats.steps, together });
+            }
+            group_steps += plan.stats.steps;
+            for (out[0..n], tops[0..n], alone[first..][0..n], first..) |d, t, a, index| {
+                if (d.truncated) truncated += 1;
+                const shared = @min(t.steps.items.len, a.steps.len);
+                for (t.steps.items[0..shared], a.steps[0..shared]) |x, y| if (x.ids[0] == y.ids[0]) {
+                    worst = @max(worst, @abs(@as(f64, x.values[0]) - y.values[0]));
+                };
+                // What the chunk alone gives up to this run's end.
+                const ends = if (run.end) |id| std.mem.findScalar(u32, a.tokens, id) orelse a.tokens.len else a.tokens.len;
+                const want = a.tokens[0..@min(ends, run.limit)];
+                const cut = ends >= run.limit;
+                if (t.steps.items.len == 1) at_once += 1;
+                if (std.mem.eql(u32, want, d.tokens.items) and d.truncated == cut) continue;
+                differing += 1;
+                const s = std.mem.findDiff(u32, want, d.tokens.items) orelse want.len;
+                if (s >= shared) {
+                    std.debug.print("  groups of {d}, chunk {d}: {d} tokens (truncated {}), alone {d} ({})  DIFFERS\n", .{ run.size, index, d.tokens.items.len, d.truncated, want.len, cut });
+                    continue;
+                }
+                const x = t.steps.items[s];
+                const y = a.steps[s];
+                std.debug.print("  groups of {d}, chunk {d} step {d}: {d} over {d} by {e:.2}, alone {d} over {d} by {e:.2}  DIFFERS\n", .{ run.size, index, s, x.ids[0], x.ids[1], x.margin(), y.ids[0], y.ids[1], y.margin() });
+            }
+        }
+        if (differing > 0) failed = true;
+        std.debug.print("groups of {d}, at most {d} tokens, also ended by {?d}: {d} of {d} chunks differ, {d} cut at the limit, {d} ended at once; {d} decoder steps, the largest logit within {e:.2}\n", .{ run.size, run.limit, run.end, differing, chunks.items.len, truncated, at_once, group_steps, worst });
+        if (same_sums and worst != 0) {
+            std.debug.print("a step's largest logit is not the float it is alone\n", .{});
+            failed = true;
+        }
+        if (run.limit < transcribe.max_generated and truncated == 0) {
+            std.debug.print("no chunk reached the limit\n", .{});
+            failed = true;
+        }
+        if (run.end != null and at_once == 0) {
+            std.debug.print("no chunk ended at its first step\n", .{});
+            failed = true;
+        }
+    }
+    if (failed) return error.CheckFailed;
+    std.debug.print("ok\n", .{});
 }
 
 /// The two largest logits of every step.

@@ -204,32 +204,106 @@ fn checkCohereKernels(alloc: std.mem.Allocator, b: *Backend) !void {
     }
 
     // A decoder step's attention: the first token, a block of four part
-    // full, one past a whole round of parts, and a chunk's rows.
+    // full, one past a whole round of parts, and a chunk's rows; one stream,
+    // and eight whose cross-attention rows differ, one of them ended.
     const dim = cohere.decoder_head_dim;
     const heads = cohere.decoder_heads;
     const scale: f32 = @floatCast(1 / @sqrt(@as(f64, dim)));
-    for ([_]bool{ true, false }) |own| for ([_]usize{ 1, 6, 65, most }) |visible| {
+    for ([_]bool{ true, false }) |own| for ([_]usize{ 1, 8 }) |streams| for ([_]usize{ 1, 6, 65, most }) |longest| {
         const kv_heads: usize = if (own) cohere.decoder_kv_heads else heads;
-        const raw = try fill(arena, random, (heads + kv_heads) * dim, 1);
+        const raw_stride = (heads + kv_heads) * dim + 4;
+        const cache_stride = (longest + 1) * kv_heads * dim;
+        var visible: [8]usize = @splat(longest);
+        if (streams > 1) visible[2] = 0;
+        if (!own) for (visible[0..streams], 0..) |*v, s| {
+            if (v.* != 0) v.* = @max(1, longest -| s);
+        };
+        const raw = try fill(arena, random, streams * raw_stride, 1);
         const norms = try fill(arena, random, 2 * dim, 1.5);
-        const keys = try fill(arena, random, visible * kv_heads * dim, 1);
-        const values = try fill(arena, random, visible * kv_heads * dim, 1);
-        const table = try b.create(visible * dim * 4);
-        try Backend.ropeTable(table, visible, dim, cohere.rope_theta, null);
+        const keys = try fill(arena, random, streams * cache_stride, 1);
+        const values = try fill(arena, random, streams * cache_stride, 1);
+        const table = try b.create(longest * dim * 4);
+        try Backend.ropeTable(table, longest, dim, cohere.rope_theta, null);
         const device_keys = try upload(b, keys);
-        const out = try b.create(heads * dim * 4);
+        const out = try b.create(streams * heads * dim * 4);
+        @memset(out.floats(), 7);
         try b.begin();
-        try b.cohereAttend(try upload(b, raw), try upload(b, norms), device_keys, try upload(b, values), out, .{ .heads = heads, .kv_heads = kv_heads, .visible = visible, .scale = scale, .eps = cohere.rms_norm_eps, .turns = if (own) table else null });
+        try b.cohereAttend(try upload(b, raw), try upload(b, norms), device_keys, try upload(b, values), out, .{ .heads = heads, .kv_heads = kv_heads, .visible = visible[0..streams], .raw_stride = raw_stride, .cache_stride = cache_stride, .scale = scale, .eps = cohere.rms_norm_eps, .turns = if (own) .{ .table = table, .position = longest - 1 } else null });
         try b.commit();
-        const position: ?usize = if (own) visible - 1 else null;
+        const position: ?usize = if (own) longest - 1 else null;
         const queries = try arena.alloc(f32, heads * dim);
-        for (0..heads) |h| try normedHead(raw[h * dim ..][0..dim], norms[0..dim], position, queries[h * dim ..][0..dim]);
-        if (own) for (0..kv_heads) |h| try normedHead(raw[(heads + h) * dim ..][0..dim], norms[dim..], position, keys[((visible - 1) * kv_heads + h) * dim ..][0..dim]);
-        const want = try arena.alloc(f32, heads * dim);
-        try cpu.attention.apply(.{ .query_heads = heads, .kv_heads = kv_heads, .key_width = dim, .value_width = dim, .tokens = visible, .visible_tokens = visible, .scale = scale, .queries = queries, .keys = keys, .values = values }, want, try arena.alloc(f64, visible));
+        const want = try arena.alloc(f32, streams * heads * dim);
+        @memset(want, 7);
+        for (visible[0..streams], 0..) |rows, s| {
+            if (rows == 0) continue;
+            const products = raw[s * raw_stride ..];
+            const cache = rows * kv_heads * dim;
+            const own_keys = keys[s * cache_stride ..][0..cache];
+            for (0..heads) |h| try normedHead(products[h * dim ..][0..dim], norms[0..dim], position, queries[h * dim ..][0..dim]);
+            if (own) for (0..kv_heads) |h| try normedHead(products[(heads + h) * dim ..][0..dim], norms[dim..], position, own_keys[((rows - 1) * kv_heads + h) * dim ..][0..dim]);
+            try cpu.attention.apply(.{ .query_heads = heads, .kv_heads = kv_heads, .key_width = dim, .value_width = dim, .tokens = rows, .visible_tokens = rows, .scale = scale, .queries = queries, .keys = own_keys, .values = values[s * cache_stride ..][0..cache] }, want[s * heads * dim ..][0 .. heads * dim], try arena.alloc(f64, rows));
+        }
         for (device_keys.floats(), keys) |got, w| try expectClose("cohere_attend's keys", got, w, 5e-6 * @max(1, @abs(w)));
         for (out.floats(), want) |got, w| try expectClose(if (own) "cohere_attend_self" else "cohere_attend_cross", got, w, 1e-5 * @max(1, @abs(w)));
     };
+
+    // A few rows through Q8_0, bit for bit the single row's, at a row count
+    // that fills neither a SIMD group's rows nor a threadgroup's, and nothing
+    // written between the outputs.
+    {
+        const rows = 70;
+        const columns = 1024;
+        const stride = columns / 32 * 34;
+        const bytes = try arena.alloc(u8, rows * stride);
+        random.bytes(bytes);
+        tameScales(bytes, 8);
+        const matrix: cpu.Matrix = .{ .rows = rows, .columns = columns, .encoding = 8, .bytes = bytes };
+        const weights = try uploadBytes(b, bytes);
+        const streams = Backend.matvec_rows_max;
+        const in_stride = columns + 4;
+        const out_stride = rows + 3;
+        const input = try upload(b, try fill(arena, random, streams * in_stride, 1));
+        const single = try b.create(streams * rows * 4);
+        const out = try b.create(streams * out_stride * 4);
+        for (2..streams + 1) |tokens| {
+            @memset(out.floats(), 7);
+            try b.begin();
+            for (0..tokens) |t| try b.matvec(weights, matrix, input.slice(t * in_stride * 4, columns * 4), single.slice(t * rows * 4, rows * 4));
+            try b.cohereRows(weights, matrix, input, in_stride, out, out_stride, tokens);
+            try b.commit();
+            for (0..streams) |t| for (0..out_stride) |r| {
+                const want = if (t < tokens and r < rows) single.floats()[t * rows + r] else 7;
+                const got = out.floats()[t * out_stride + r];
+                if (got == want) continue;
+                std.debug.print("cohere_rows_q8_0: {d} rows, row {d} output {d}: {e}, want {e}\n", .{ tokens, t, r, got, want });
+                return error.MetalMismatch;
+            };
+        }
+    }
+
+    // Each stream's argmax over a vocabulary: the lowest index of equals, in
+    // and across SIMD groups, and a NaN or an infinity anywhere refused.
+    {
+        const count = cohere.vocab_size;
+        const streams = 7;
+        const logits = try fill(arena, random, streams * count, 3);
+        for ([_][]const usize{ &.{ 9000, 9001 }, &.{ 40, 300, 16383 }, &.{0}, &.{16383} }, 0..) |tops, s| for (tops) |at| {
+            logits[s * count + at] = 100;
+        };
+        logits[4 * count + 12345] = std.math.nan(f32);
+        logits[5 * count + 77] = -std.math.inf(f32);
+        @memset(logits[6 * count ..], -2);
+        const stride = 5;
+        const ids = try b.create(streams * stride * 4);
+        try b.begin();
+        try b.cohereArgmax(try upload(b, logits), count, .{ .buffer = ids, .slot = 3, .stride = stride, .streams = streams });
+        try b.commit();
+        const got: []const u32 = @as([*]const u32, @ptrCast(@alignCast(ids.host)))[0 .. streams * stride];
+        for ([_]u32{ 9000, 40, 0, 16383, Backend.argmax_nonfinite, Backend.argmax_nonfinite, 0 }, 0..) |want, s| if (got[s * stride + 3] != want or got[s * stride + 2] != 0) {
+            std.debug.print("cohere_argmax: stream {d}: {d}, want {d}\n", .{ s, got[s * stride + 3], want });
+            return error.MetalMismatch;
+        };
+    }
 
     // An embedding row chosen by a slot, and Q8_0's F32 tile against F64 and,
     // bit for bit, the generic tile.
@@ -257,11 +331,12 @@ fn checkCohereKernels(alloc: std.mem.Allocator, b: *Backend) !void {
         const out = try b.create(Backend.matmulPadded(tokens) * rows * 4);
         const generic = try b.create(Backend.matmulPadded(tokens) * rows * 4);
         try b.begin();
-        for (0..4) |slot| try b.cohereEmbed(weights, matrix, ids, slot, row.slice(slot * columns * 4, columns * 4));
+        for (0..2) |slot| try b.cohereEmbed(weights, matrix, .{ .buffer = ids, .slot = slot, .stride = 2, .streams = 2 }, row.slice(slot * 2 * columns * 4, 2 * columns * 4));
         try b.matmulKernel(.matmul, weights, matrix, input, columns, generic, rows, tokens);
         if (id == 8) try b.matmulKernel(.matmul_q8_0_f32, weights, matrix, input, columns, out, rows, tokens);
         try b.commit();
-        for ([_]usize{ 0, 5, rows - 1, rows - 1 }, 0..) |r, slot| if (!std.mem.eql(f32, row.floats()[slot * columns ..][0..columns], floats[r * columns ..][0..columns])) {
+        // Slots 0 and 2 (two streams), then 1 and 3.
+        for ([_]usize{ 0, rows - 1, 5, rows - 1 }, 0..) |r, slot| if (!std.mem.eql(f32, row.floats()[slot * columns ..][0..columns], floats[r * columns ..][0..columns])) {
             std.debug.print("cohere_embed: encoding {d}, slot {d}\n", .{ id, slot });
             return error.MetalMismatch;
         };
@@ -281,7 +356,7 @@ fn checkCohereKernels(alloc: std.mem.Allocator, b: *Backend) !void {
             }
         };
     }
-    std.debug.print("Cohere Transcribe kernels vs the CPU reference: padded convolutions, activations, residual, and over up to 438 rows the flattening, the GLU convolution with BatchNorm folded in, the normed and rotated heads and one token's attention; embedding rows by slot and the Q8_0 F32 tile (against the generic one) bit for bit\n", .{});
+    std.debug.print("Cohere Transcribe kernels vs the CPU reference: padded convolutions, activations, residual, and over up to 438 rows the flattening, the GLU convolution with BatchNorm folded in, the normed and rotated heads and one token's attention for one and eight streams; the few-row Q8_0 product; argmaxes and embedding rows by slot, and the Q8_0 F32 tile (against the generic one) bit for bit\n", .{});
 }
 
 /// A head's RMS norm times `weight` and, with a position, its rotation.

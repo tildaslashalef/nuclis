@@ -100,16 +100,18 @@ as a cross-check, never copied.
   logits; at most 512 positions).
 - `cohere_metal.zig`: `Plan`, both on Metal: `encode` runs a chunk's
   encoder, projector and cross-attention keys and values in one command
-  buffer, `generate` several decoder steps a command buffer, each reading
-  the id the step before chose on the device; one chunk at a time
-  ([cohere-transcribe.md § On Metal](../benchmarks/record/cohere-transcribe.md#on-metal-2026-12-15)).
+  buffer, `generate` decodes up to 8 encoded chunks in step, several steps a
+  command buffer, each reading the ids the step before chose on the device
+  ([cohere-transcribe.md § Batched decoding](../benchmarks/record/cohere-transcribe.md#batched-decoding-2026-12-15)).
 - `cohere_transcribe.zig`: the model opened from its GGUF (`Model`: the
   binding, the Metal plan once `openMetal` built it, the names, and the piece table that `pieces.fromList` builds from
   the token types, byte runs written as UTF-8 or one U+FFFD a byte),
   `split` (35 s chunks cut at the
-  quietest 100 ms of each one's last 5 s), and `Transcriber`, greedy
-  decoding per chunk and the joined text, which `nuclis transcribe`
-  drives ([cohere-transcribe.md](../models/cohere-transcribe.md)).
+  quietest 100 ms of each one's last 5 s), `ReaderSource` (the same chunks
+  as a file decodes), `Recording` (a source decoded a group of chunks at a
+  time, the front end ahead in a task of its own), and `Transcriber`: one
+  chunk, `decodeBatch` for ready ones, and a whole recording's joined text,
+  which `nuclis transcribe` drives ([cohere-transcribe.md](../models/cohere-transcribe.md)).
 - `nemotron_asr.zig`: the family opened from its directory (`Model`: the
   encoder, the transducer, the piece table, the language prompts, and the
   Metal plan once `openMetal` built it) and `Transcriber`, one utterance

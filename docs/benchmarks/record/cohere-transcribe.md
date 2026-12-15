@@ -472,3 +472,119 @@ Mode off.
   with the separate ones.
 - **A chunk at a time**: the plan's scratch holds one, so two transcribers of
   one model never run at once.
+
+## Batched decoding (2026-12-15)
+
+A recording's chunks run in groups of up to 8. Their encoders run one after
+another, each in its own command buffer; their decoders step together, every
+matrix product over one row a stream with each weight read once, and the
+embedding, the attention and the argmax in one dispatch for all streams. A
+stream that has ended keeps its row in the products and loses only its
+attention. A task of its own reads the file, cuts it and computes the next
+chunks' features into a ring of 8 while the device runs
+(`Recording`, `FrontEnd` in `cohere_transcribe.zig`).
+
+**Batched against alone** (`--batch`): each chunk decoded alone, then in
+groups of 2, 4 and 8, of 8 stopped at 20 tokens, and of 8 with a second end
+token that ends at least one stream at its first step. Every list of chunks
+also holds one second of speech, half a second of silence and a piece
+without frames, and leaves a last group that is not full.
+
+| Chunks | File | Steps | Smallest margin | Chunks that differ |
+| --- | --- | ---: | ---: | ---: |
+| corpus and a 30-minute recording joined from it (the gate) | Q8_0 | 10,202 | 3.69e-4 | 0 of 125 |
+| 30 minutes of Egyptian Arabic | Q8_0 | 12,438 | 9.5e-6 | 0 of 61 |
+| 10 minutes of Egyptian Arabic | Q8_0 | 4,165 | 1.0e-3 | 0 of 23 |
+| 10 minutes of Egyptian Arabic | BF16 | 4,173 | 1.9e-3 | 0 of 23 |
+
+The largest logit of every step is the same float in every group size, on
+both files: their multi-row kernels sum a row's terms in the single-row
+kernel's order. The check fails when it is not, and when a group takes more
+decoder steps than its longest stream: with one chunk a group forced, every
+token still matched and the gate failed (456 steps where the group takes 85).
+
+**Speed by group size** (`cohere-transcribe-check <Q8_0> --metal --bench
+--clip F`, ReleaseFast, M4 Pro 48 GB, best of 5, the 30-minute recording,
+56 chunks and 12,158 tokens, samples already in memory; load average 6.1
+falling to 0.4):
+
+| Chunks together | Whole | Real time | Decoder | A token | A step | Longest group | Device buffers |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| before this change | 13.98 s | 129× | 7.77 s | 0.639 ms | 0.615 ms | | |
+| 1 | 13.32 s | 135× | 7.74 s | 0.637 ms | 0.613 ms | 301 ms | 133.8 MB |
+| 2 | 10.33 s | 174× | 4.76 s | 0.391 ms | 0.694 ms | 422 ms | 158.0 MB |
+| 4 | 8.96 s | 201× | 3.39 s | 0.279 ms | 0.927 ms | 694 ms | 206.3 MB |
+| 8 | **8.37 s** | **215×** | 2.79 s | **0.230 ms** | 1.422 ms | 1,265 ms | 303.0 MB |
+
+Both targets are met: 0.25 ms a token at 8 streams and 200× real time. The
+10-minute recording gives 0.239 ms and 214×. The BF16 file, whose products
+have no kernel of their own here, gives 0.516 ms and 151×. The encoder is
+now two thirds of the time (5.56 s). At 8 streams 77 % of the decoded rows
+are kept; the rest are streams that ended before their group did.
+
+- **Latency**: the first chunk as a group of its own is ready after 279 ms;
+  in a group of 8 it waits for the group, up to 1.27 s. A caller stops, or
+  lets other work in, between groups, and canceling is seen between
+  encoders too.
+- **Memory**: a stream adds 24.2 MB of device buffers (cross-attention keys
+  and values 14.7, self-attention's 8.4, logits and scratch 1.1), 169 MB for
+  the seven past the first. The plan grows to 1, 2, 4 and 8 streams as a
+  group's chunks arrive and keeps what it grew to: 133.8 MB after a one-chunk
+  recording, 158.0 after two chunks, 206.3 after four.
+- **One chunk** costs what it did. The 34.98 s chunk takes 279 ms, and the
+  build before this change 280 ms measured minutes apart, against the 263 ms
+  of the section above: the same code ran slower this day, the decoder by
+  11 % and the encoder by 1 %, for a reason not found. The 260 ms target
+  stays missed. The 11.70 s clip takes 78–79 ms against the 74 ms of that
+  section (two runs, best of 5 each, load average 0.4 and about 1).
+
+**The products** (`--profile --group 8`, the first 8 chunks of a 5-minute
+recording, GB/s of weights, each read once for 8 rows):
+
+| Matrix | Calls | `nu_matvec_rows_q8_0` | `nu_cohere_rows_q8_0` |
+| --- | ---: | ---: | ---: |
+| 3,072 × 1,024 (gate, up) | 1,896 | 43.9 | 62.4 |
+| 1,024 × 1,024 | 3,792 | 43.2 | 72.0 |
+| 1,024 × 3,072 (down) | 948 | 63.1 | 108.6 |
+| 16,384 × 1,024 (head) | 232 | 82.9 | 137.6 |
+| 512 × 1,024 (self k, v) | 1,896 | 27.7 | 37.9 |
+| GPU time of the decoder | | 438 ms | 333 ms |
+
+The shared kernel gives a SIMD group one row and so loads all eight input
+rows again for every weight row; on these narrow matrices those loads are
+the bound. With four rows a SIMD group the same loads serve four. With the
+shared kernel 8 streams gave 0.298 ms a token and 196×, short of both
+targets. Cross-attention is per stream and reads 240 GB/s; it is 28 % of
+the decoder's GPU time.
+
+**From the command line** (`nuclis transcribe F --language ar`,
+ReleaseSafe, best of 3, model load and file decoding included, load average
+0.9–2.6): the recording as a 16 kHz mono WAV takes 8.41 s, as FLAC 8.41 s,
+and as its own 44.1 kHz stereo MP3 **16.9 s**. The difference is
+AudioToolbox's sample-rate converter at the `Mastering` setting
+([audio.md § Decoding](../../engine/audio.md#decoding)), about 15 s of one
+core, which the device then waits for. Peak resident memory is 430 MB.
+
+Against the commit before, file decoding and transcription together (single
+runs, ReleaseSafe, other jobs running):
+
+| 44.1 kHz MP3 | Before | Now |
+| --- | ---: | ---: |
+| 30 minutes | 40.0 s (24.5 s decoding, then 15.6 s transcribing) | 16.9 s |
+| 5 minutes | 5.0 s | 3.1 s |
+
+Decoding the file now overlaps the device.
+
+**Decisions.**
+- **A kernel of the family's own** for the few-row Q8_0 product, rather than
+  a change to the shared one: the values are the same, but the shared one's
+  speed on Inkling 2's wider matrices was not measured against it.
+- **Each caller picks its group size**: `Recording.next` decodes as many
+  chunks as it is given room for, so a caller that wants its first text soon
+  asks for one first. `nuclis transcribe`, which prints at the end, asks
+  for 8.
+- **A recording's samples are never all held**: one chunk's samples and 8
+  chunks' features are.
+- **A file that stops decoding late fails late**: `nuclis transcribe` used
+  to decode the whole file before the first chunk ran; now the groups before
+  the damage have run when it fails, with the same error and no transcript.

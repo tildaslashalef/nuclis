@@ -94,6 +94,7 @@ chunks as above. It runs on Metal where the build has it, or with
 | `cohere-transcribe-trace-metal` | `verify` | cohere_transcribe_bf16 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-trace-q8_0-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-wer-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
+| `cohere-transcribe-batch` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 | `cohere-transcribe-egyptian-roundtrip-metal` | `verify` | cohere_transcribe_q8_0 | [cohere-transcribe.md](cohere-transcribe.md) |
 <!-- /gen -->
 
@@ -136,10 +137,13 @@ four errors English words written in Arabic letters ("ميتينج" for
 (`cohere-transcribe-egyptian-roundtrip-metal`). Speed: 3.1 µs a frame of
 front end, the encoder 0.48 s for 5 s of audio and 0.80 s for 10 s, the
 decoder 12.6–13.9 ms a token; a clip takes 0.12–0.15 of its length,
-model load excluded. On Metal the same 65 clips give the same 3.60 %, and
-the 11.70 s clip takes 74 ms, a 35 s chunk 263 ms (encoder 103, decoder
-146, 0.57 ms a token) and a 30-minute recording 14.3 s
-([record](../benchmarks/record/cohere-transcribe.md#on-metal-2026-12-15)).
+model load excluded. On Metal the same 65 clips give the same 3.60 %,
+the 11.70 s clip takes 74–79 ms and a 35 s chunk 263–279 ms. Longer
+recordings decode 8 chunks together, at 0.23 ms a token against 0.64 for one
+alone and with the same tokens (`cohere-transcribe-batch`): 30 minutes take
+8.4 s, 215 times real time, when the file is already at 16 kHz; a 44.1 kHz
+MP3 takes 16.9 s, most of it resampling
+([record](../benchmarks/record/cohere-transcribe.md#batched-decoding-2026-12-15)).
 
 The binding, on the Q8_0 file's inventory
 (`inference/src/audio/fixtures/cohere-transcribe-q8_0.json`): a bind, one

@@ -2756,6 +2756,39 @@
    "evidence": "docs/models/cohere-transcribe.md"
   },
   {
+   "name": "cohere-transcribe-batch",
+   "family": "cohere-transcribe",
+   "tier": "verify",
+   "model": "cohere_transcribe_q8_0",
+   "data": [
+    "speech-corpus"
+   ],
+   "command": [
+    "{zig-metal}",
+    "test-cohere-transcribe",
+    "--",
+    "{model}",
+    "--batch",
+    "--clips",
+    ".reference/speech/librispeech",
+    "--clips",
+    ".reference/speech/fleurs/de_de",
+    "--clips",
+    ".reference/speech/fleurs/fr_fr",
+    "--clips",
+    ".reference/speech/fleurs/es_419",
+    "--clips",
+    ".reference/speech/fleurs/ar_eg",
+    "--minutes",
+    "30"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "cohere-transcribe-check --batch on the catalogue's Q8_0 file under language detection: the speech corpus without its Russian clips, then a 30-minute recording joined from them, every chunk decoded alone on Metal and in groups of 2, 4 and 8, of 8 stopped at 20 tokens, and of 8 with a second end token that ends at least one stream at its first step; one second of speech, half a second of silence and a piece without frames come first, and no group size divides the count. Each chunk's tokens and end must be the ones it gives alone, every step's largest logit the same float, and each group's decoder steps its longest stream's, so chunks decoded one after another fail (first run 2026-12-15: 125 chunks, 10,202 steps, none differs; smallest margin 3.69e-4)",
+   "evidence": "docs/models/cohere-transcribe.md"
+  },
+  {
    "name": "cohere-transcribe-egyptian-roundtrip-metal",
    "family": "cohere-transcribe",
    "tier": "verify",

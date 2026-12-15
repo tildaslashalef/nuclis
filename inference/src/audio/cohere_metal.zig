@@ -1,13 +1,14 @@
 //! Cohere Transcribe on Metal: a chunk's mel frames through the encoder, the
 //! projector and the decoder's cross-attention keys and values in one
-//! command buffer (`encode`), then greedy decoding, several tokens a command
-//! buffer (`generate`). Each stage computes what cohere_encoder.zig and
-//! cohere_decoder.zig compute, in F32: every product reads the mapped matrix
-//! in its own encoding through a tile or matvec with F32 operands.
+//! command buffer (`encode`), then greedy decoding of up to `max_streams`
+//! chunks in step, several tokens a command buffer (`generate`). Each stage
+//! computes what cohere_encoder.zig and cohere_decoder.zig compute, in F32:
+//! every product reads the mapped matrix in its own encoding through a tile
+//! or matvec with F32 operands.
 //!
 //! A `Plan` owns its `Backend`, the folded BatchNorm weights, the caches and
-//! the scratch, so one chunk runs at a time; the model's mapping and binding
-//! must outlive it. docs/benchmarks/record/cohere-transcribe.md.
+//! the scratch, so one group of chunks runs at a time; the model's mapping
+//! and binding must outlive it. docs/benchmarks/record/cohere-transcribe.md.
 const std = @import("std");
 const gguf = @import("../formats/gguf.zig");
 const weights = @import("../runtime/weights.zig");
@@ -35,6 +36,8 @@ const StepObserver = transcribe.StepObserver;
 
 /// Decoder steps one command buffer may hold.
 pub const max_steps = 16;
+/// Chunks decoded together: what the multi-row matvecs serve.
+pub const max_streams = Backend.cohere_streams_max;
 /// Output rows of the first depthwise convolution computed at once, so the
 /// stem's 64 × 256 floats a row never exist for the whole chunk.
 const band_rows = 128;
@@ -98,7 +101,43 @@ const Layer = struct {
 };
 const Conv = struct { weight: Buffer, bias: Buffer };
 
-/// Wall and GPU time of the last chunk's parts.
+/// One chunk `generate` decodes.
+pub const Stream = struct {
+    /// Takes the generated ids, `<|endoftext|>` excluded.
+    tokens: *std.ArrayList(u32),
+    observer: ?StepObserver = null,
+    /// Set when it stopped at the limit instead of the end token.
+    truncated: bool = false,
+};
+
+/// What each of `count` streams decodes with, stream s's part of a buffer
+/// after stream s − 1's.
+const Streams = struct {
+    count: usize,
+    /// `ids[s · ids_stride + p]`: the token fed at position p, the prompt's by
+    /// the host, the rest by the step before.
+    ids: Buffer,
+    /// A command buffer's steps, each a row for every stream.
+    logits: Buffer,
+    x: Buffer,
+    n: Buffer,
+    /// `raw_stride` a stream: the query's product, then self-attention's key's.
+    raw: Buffer,
+    attended: Buffer,
+    o: Buffer,
+    hidden: Buffer,
+    up: Buffer,
+    self_k: [cohere.decoder_layers]Buffer,
+    self_v: [cohere.decoder_layers]Buffer,
+    cross_k: [cohere.decoder_layers]Buffer,
+    cross_v: [cohere.decoder_layers]Buffer,
+};
+const ids_stride = cohere.max_tokens + 1;
+const raw_stride = wide + kv_width;
+const self_stride = cohere.max_tokens * kv_width;
+const kv_width = cohere.decoder_kv_heads * cohere.decoder_head_dim;
+
+/// Wall and GPU time of the parts since the caller last cleared it.
 pub const Stats = struct {
     encoder_ns: u64 = 0,
     encoder_gpu: f64 = 0,
@@ -109,7 +148,8 @@ pub const Stats = struct {
     decoder_ns: u64 = 0,
     decoder_gpu: f64 = 0,
     /// Decoder steps run, the prompt's and those discarded past the end
-    /// token included, and the command buffers they took.
+    /// token included, each once for all its streams, and the command
+    /// buffers they took.
     steps: usize = 0,
     batches: usize = 0,
 };
@@ -120,6 +160,8 @@ pub const Plan = struct {
     backend: Backend,
     view: weights.View,
     max_rows: usize,
+    /// A token that ends a stream as `<|endoftext|>` does; only a check sets one.
+    also_end: ?u32 = null,
     /// Decoder steps per command buffer, at most `max_steps`.
     steps_per_batch: usize = 8,
     /// A measurement's: the encoder's Q8_0 products on the half tile.
@@ -166,21 +208,11 @@ pub const Plan = struct {
     /// block's, the final norm's.
     stages: ?Buffer = null,
 
-    /// Rows of the chunk last encoded.
-    rows: usize = 0,
-    cross_k: [cohere.decoder_layers]Buffer,
-    cross_v: [cohere.decoder_layers]Buffer,
-    self_k: [cohere.decoder_layers]Buffer,
-    self_v: [cohere.decoder_layers]Buffer,
-    /// `ids[p]`: the token fed at position p, the prompt's by the host, the
-    /// rest by the step before.
-    ids: Buffer,
-    /// One row per step of a command buffer.
-    logits: Buffer,
-    best_value: Buffer,
-    best_index: Buffer,
-    /// One row each; `q` the query's product, then self-attention's key's.
-    step: struct { x: Buffer, n: Buffer, q: Buffer, attended: Buffer, o: Buffer, hidden: Buffer },
+    /// Encoder rows of the chunk each stream holds; 0 for none.
+    rows: [max_streams]usize = @splat(0),
+    streams: Streams,
+    /// A zero bias: `cohereGateUp` without one.
+    no_bias: Buffer,
 
     /// Builds the plan on a new Metal backend for chunks of up to
     /// `max_rows` encoder rows.
@@ -225,15 +257,8 @@ pub const Plan = struct {
             .up = undefined,
             .scores = undefined,
             .projected = undefined,
-            .cross_k = undefined,
-            .cross_v = undefined,
-            .self_k = undefined,
-            .self_v = undefined,
-            .ids = undefined,
-            .logits = undefined,
-            .best_value = undefined,
-            .best_index = undefined,
-            .step = undefined,
+            .streams = undefined,
+            .no_bias = undefined,
         };
         errdefer self.backend.deinit();
         try self.bindWeights(binding);
@@ -257,30 +282,62 @@ pub const Plan = struct {
         self.projected = try self.created(rows * wide);
         const strips = Backend.attentionChunkRows(max_rows) * std.mem.alignForward(usize, max_rows, 32);
         self.scores = try self.created(heads * strips + heads * strips / 16);
-        for (&self.cross_k, &self.cross_v, &self.self_k, &self.self_v) |*ck, *cv, *sk, *sv| {
-            ck.* = try self.created(rows * wide);
-            cv.* = try self.created(rows * wide);
-            sk.* = try self.created(cohere.max_tokens * kv_width);
-            sv.* = try self.created(cohere.max_tokens * kv_width);
-        }
-        self.ids = try self.created(cohere.max_tokens + 1);
-        self.logits = try self.created(max_steps * cohere.vocab_size);
-        self.best_value = try self.created(Backend.argmax_partials);
-        self.best_index = try self.created(Backend.argmax_partials);
-        self.step = .{
-            .x = try self.created(wide),
-            .n = try self.created(wide),
-            .q = try self.created(wide + kv_width),
-            .attended = try self.created(wide),
-            .o = try self.created(wide),
-            .hidden = try self.created(cohere.decoder_ff),
-        };
+        self.streams = try self.createStreams(1);
+        self.no_bias = try self.created(cohere.decoder_ff);
         var bytes: usize = 0;
         self.attention = try .init(alloc, &self.backend, max_rows, &bytes);
         return self;
     }
 
-    const kv_width = cohere.decoder_kv_heads * cohere.decoder_head_dim;
+    /// Floats of one stream's cross-attention keys, or values.
+    fn crossStride(self: *const Plan) usize {
+        return Backend.matmulPadded(self.max_rows) * wide;
+    }
+
+    fn createStreams(self: *Plan, count: usize) Error!Streams {
+        var made: std.ArrayList(Buffer) = .empty;
+        defer made.deinit(self.alloc);
+        errdefer for (made.items) |buffer| self.backend.release(buffer) catch {};
+        var out: Streams = undefined;
+        out.count = count;
+        const sizes = .{
+            .ids = ids_stride,
+            .logits = max_steps * cohere.vocab_size,
+            .x = wide,
+            .n = wide,
+            .raw = raw_stride,
+            .attended = wide,
+            .o = wide,
+            .hidden = cohere.decoder_ff,
+            .up = cohere.decoder_ff,
+            .self_k = self_stride,
+            .self_v = self_stride,
+            .cross_k = self.crossStride(),
+            .cross_v = self.crossStride(),
+        };
+        inline for (@typeInfo(@TypeOf(sizes)).@"struct".field_names) |name| {
+            const target = &@field(out, name);
+            const each: []Buffer = if (@TypeOf(target) == *Buffer) target[0..1] else target;
+            for (each) |*buffer| {
+                try made.ensureUnusedCapacity(self.alloc, 1);
+                buffer.* = try self.created(count * @field(sizes, name));
+                made.appendAssumeCapacity(buffer.*);
+            }
+        }
+        return out;
+    }
+
+    /// Makes room for `count` streams, keeping the chunks already encoded.
+    /// What a larger group allocated stays.
+    pub fn reserve(self: *Plan, count: usize) Error!void {
+        if (count == 0 or count > max_streams) return error.InvalidShape;
+        if (count <= self.streams.count) return;
+        const grown = try self.createStreams(count);
+        const old = self.streams;
+        for (grown.cross_k ++ grown.cross_v, old.cross_k ++ old.cross_v) |to, from| @memcpy(to.host[0..from.len], from.host[0..from.len]);
+        self.streams = grown;
+        for ([_]Buffer{ old.ids, old.logits, old.x, old.n, old.raw, old.attended, old.o, old.hidden, old.up } ++ old.self_k ++ old.self_v ++ old.cross_k ++ old.cross_v) |buffer| try self.backend.release(buffer);
+    }
 
     pub fn destroy(self: *Plan) void {
         const alloc = self.alloc;
@@ -407,16 +464,16 @@ pub const Plan = struct {
     }
 
     /// `frames` normalized mel rows to `rowsFor(frames)` projected rows in
-    /// `projected` and the decoder's cross-attention keys and values.
-    pub fn encode(self: *Plan, features: []const f32, frames: usize, observer: ?encoder.Observer) Error!void {
+    /// `projected`, until the next `encode`, and the cross-attention keys and
+    /// values of `stream` (below what `reserve` made room for).
+    pub fn encode(self: *Plan, stream: usize, features: []const f32, frames: usize, observer: ?encoder.Observer) Error!void {
         const n = encoder.rowsFor(frames);
-        if (frames == 0 or n > self.max_rows or features.len != frames * mel.filters) return error.InvalidShape;
+        if (stream >= self.streams.count or frames == 0 or n > self.max_rows or features.len != frames * mel.filters) return error.InvalidShape;
         if (observer != null and self.stages == null) self.stages = try self.created((cohere.encoder_layers + 2) * self.stageFloats());
         const b = &self.backend;
         @memcpy(self.features.floats()[0..features.len], features);
         try self.attention.plan(&[_]spans.Window{.{ .begin = 0, .count = @intCast(n) }}, n, heads);
-        self.rows = 0;
-        self.stats = .{};
+        self.rows[stream] = 0;
 
         const started = std.Io.Clock.awake.now(self.io);
         const gpu = b.gpuSeconds();
@@ -436,22 +493,22 @@ pub const Plan = struct {
         try self.product(self.projector, self.n, self.projected, n);
         if (self.split_cross) {
             try b.commit();
-            self.stats.encoder_ns = lapse(self.io, started);
-            self.stats.encoder_gpu = b.gpuSeconds() - gpu;
+            self.stats.encoder_ns += lapse(self.io, started);
+            self.stats.encoder_gpu += b.gpuSeconds() - gpu;
             const then = std.Io.Clock.awake.now(self.io);
             const gpu_then = b.gpuSeconds();
             try b.begin();
-            try self.recordCross(n);
+            try self.recordCross(stream, n);
             try b.commit();
-            self.stats.cross_ns = lapse(self.io, then);
-            self.stats.cross_gpu = b.gpuSeconds() - gpu_then;
+            self.stats.cross_ns += lapse(self.io, then);
+            self.stats.cross_gpu += b.gpuSeconds() - gpu_then;
         } else {
-            try self.recordCross(n);
+            try self.recordCross(stream, n);
             try b.commit();
-            self.stats.encoder_ns = lapse(self.io, started);
-            self.stats.encoder_gpu = b.gpuSeconds() - gpu;
+            self.stats.encoder_ns += lapse(self.io, started);
+            self.stats.encoder_gpu += b.gpuSeconds() - gpu;
         }
-        self.rows = n;
+        self.rows[stream] = n;
         if (observer) |o| {
             o.record(o.context, "subsampling", self.stage(0).floats()[0 .. n * width]);
             for (0..cohere.encoder_layers) |i| {
@@ -538,94 +595,137 @@ pub const Plan = struct {
         try b.cohereResidual(self.x, self.y, f.down_bias, width, n, 0.5);
     }
 
-    /// Each decoder layer's normed cross-attention keys, and values, from
-    /// `projected`.
-    fn recordCross(self: *Plan, n: usize) Error!void {
-        for (&self.layers, self.cross_k, self.cross_v) |*l, k, v| {
+    /// Each decoder layer's normed cross-attention keys, and values, of
+    /// `stream` from `projected`.
+    fn recordCross(self: *Plan, stream: usize, n: usize) Error!void {
+        const bytes = self.crossStride() * 4;
+        for (&self.layers, self.streams.cross_k, self.streams.cross_v) |*l, all_k, all_v| {
+            const k = all_k.slice(stream * bytes, bytes);
+            const v = all_v.slice(stream * bytes, bytes);
             try self.product(l.cross_k, self.projected, k, n);
             try self.backend.rmsNorm(k, l.cross_k_norm, k, headNorm(n * cohere.decoder_heads));
             try self.product(l.cross_v, self.projected, v, n);
         }
     }
 
-    /// Greedy decoding of the chunk `encode` ran last, from `prompt` to
-    /// `<|endoftext|>` (excluded) or `limit` tokens, appended to `tokens`;
-    /// returns whether it stopped at `limit`. Each step reads the id the
-    /// step before chose on the device, so a command buffer holds
-    /// `steps_per_batch` of them; those past the end token are discarded.
-    pub fn generate(self: *Plan, gpa: std.mem.Allocator, prompt: [prompt_length]u32, limit: usize, tokens: *std.ArrayList(u32), observer: ?StepObserver) Error!bool {
-        if (self.rows == 0 or limit == 0 or prompt_length + limit > cohere.max_tokens) return error.InvalidShape;
+    /// Greedy decoding of the chunks `encode` put in streams 0 … n − 1, in
+    /// step: each from `prompt` to `<|endoftext|>` or `limit` tokens. A step
+    /// reads the ids the step before chose on the device, so a command buffer
+    /// holds `steps_per_batch` of them; those past a stream's end token are
+    /// discarded. A stream that has ended keeps its row in every product, so
+    /// the others' arithmetic does not change; only its attention is skipped.
+    pub fn generate(self: *Plan, gpa: std.mem.Allocator, prompt: [prompt_length]u32, limit: usize, streams: []Stream) Error!void {
+        const n = streams.len;
+        if (n == 0 or n > self.streams.count or limit == 0 or prompt_length + limit > cohere.max_tokens) return error.InvalidShape;
         if (self.steps_per_batch == 0 or self.steps_per_batch > max_steps) return error.InvalidShape;
         for (prompt) |id| if (id >= cohere.vocab_size) return error.InvalidToken;
+        for (self.rows[0..n]) |rows| if (rows == 0) return error.InvalidShape;
         const b = &self.backend;
-        const ids: []u32 = @as([*]u32, @ptrCast(@alignCast(self.ids.host)))[0 .. self.ids.len / 4];
-        @memcpy(ids[0..prompt.len], &prompt);
+        const ids: []u32 = @as([*]u32, @ptrCast(@alignCast(self.streams.ids.host)))[0 .. self.streams.ids.len / 4];
+        for (0..n) |s| @memcpy(ids[s * ids_stride ..][0..prompt.len], &prompt);
         const started = std.Io.Clock.awake.now(self.io);
         const gpu = b.gpuSeconds();
         defer {
             self.stats.decoder_ns += lapse(self.io, started);
             self.stats.decoder_gpu += b.gpuSeconds() - gpu;
         }
+        // The encoder rows each stream attends to, 0 once it has ended.
+        var visible: [max_streams]usize = self.rows;
+        var left = n;
         var position: usize = 0;
         var done: usize = 0;
         while (done < limit) {
             const count = @min(self.steps_per_batch, limit - done);
+            const before = position;
             {
                 try b.begin();
                 errdefer b.discard();
-                while (position + 1 < prompt.len) : (position += 1) try self.recordStep(position, null);
-                for (0..count) |s| {
-                    try self.recordStep(position, s);
+                while (position + 1 < prompt.len) : (position += 1) try self.recordStep(visible[0..n], position, null);
+                for (0..count) |step| {
+                    try self.recordStep(visible[0..n], position, step);
                     position += 1;
                 }
                 try b.commit();
             }
             self.stats.batches += 1;
-            self.stats.steps = position;
-            for (0..count) |s| {
-                const id = ids[prompt.len + done];
-                if (id == Backend.argmax_nonfinite) return error.NonFiniteResult;
-                if (observer) |o| o.step(o.context, done, self.logits.floats()[s * cohere.vocab_size ..][0..cohere.vocab_size]);
-                if (id == cohere.eos_token) return false;
-                try tokens.append(gpa, id);
-                done += 1;
+            self.stats.steps += position - before;
+            for (streams, visible[0..n], 0..) |*stream, *rows, s| {
+                if (rows.* == 0) continue;
+                for (0..count) |step| {
+                    const id = ids[s * ids_stride + prompt.len + done + step];
+                    if (id == Backend.argmax_nonfinite) return error.NonFiniteResult;
+                    if (stream.observer) |o| o.step(o.context, done + step, self.streams.logits.floats()[(step * n + s) * cohere.vocab_size ..][0..cohere.vocab_size]);
+                    if (id == cohere.eos_token or id == self.also_end) {
+                        rows.* = 0;
+                        left -= 1;
+                        break;
+                    }
+                    try stream.tokens.append(gpa, id);
+                }
             }
+            if (left == 0) return;
+            done += count;
         }
-        return true;
+        for (streams, visible[0..n]) |*stream, rows| stream.truncated = rows != 0;
     }
 
-    /// One token at position `p`: `Decoder.feed`. With `slot`, the next
-    /// token's logits go to that row of `logits` and their argmax to
-    /// `ids[p + 1]`.
-    fn recordStep(self: *Plan, p: usize, slot: ?usize) Error!void {
+    /// One token a stream at position `p`: `Decoder.feed`. `visible` holds
+    /// each stream's encoder rows, 0 for one that has ended. With `slot`, the
+    /// next tokens' logits go to that step's rows of `logits` and their
+    /// argmaxes to each stream's `ids[p + 1]`.
+    fn recordStep(self: *Plan, visible: []const usize, p: usize, slot: ?usize) Error!void {
         const b = &self.backend;
-        const s = self.step;
-        const row: Backend.Norm = .{ .rows = 1, .width = wide, .in_stride = wide, .out_stride = wide, .eps = eps, .vec4 = true };
+        const s = &self.streams;
+        const n = visible.len;
+        const row: Backend.Norm = .{ .rows = n, .width = wide, .in_stride = wide, .out_stride = wide, .eps = eps, .vec4 = true };
         const scale: f32 = @floatCast(1 / @sqrt(@as(f64, cohere.decoder_head_dim)));
-        try b.cohereEmbed(self.embedding.buffer, self.embedding.matrix, self.ids, p, s.x);
+        var held: [max_streams]usize = undefined;
+        for (held[0..n], visible) |*h, v| h.* = if (v == 0) 0 else p + 1;
+        const self_attend: Backend.CohereAttend = .{ .heads = cohere.decoder_heads, .kv_heads = cohere.decoder_kv_heads, .visible = held[0..n], .raw_stride = raw_stride, .cache_stride = self_stride, .scale = scale, .eps = eps, .turns = .{ .table = self.decoder_turns, .position = p } };
+        const cross_attend: Backend.CohereAttend = .{ .heads = cohere.decoder_heads, .kv_heads = cohere.decoder_heads, .visible = visible, .raw_stride = raw_stride, .cache_stride = self.crossStride(), .scale = scale, .eps = eps };
+        try b.cohereEmbed(self.embedding.buffer, self.embedding.matrix, .{ .buffer = s.ids, .slot = p, .stride = ids_stride, .streams = n }, s.x);
         try b.rmsNorm(s.x, self.layers[0].self_norm, s.n, row);
         for (&self.layers, 0..) |*l, i| {
             const at = p * kv_width * 4;
-            const values = self.self_v[i].slice(at, kv_width * 4);
-            try b.matvecSegments(&.{ segment(l.self_q, s.q), segment(l.self_k, s.q.slice(wide * 4, kv_width * 4)), segment(l.self_v, values) }, s.n, .plain);
-            try b.cohereAttend(s.q, l.self_norms, self.self_k[i], self.self_v[i], s.attended, .{ .heads = cohere.decoder_heads, .kv_heads = cohere.decoder_kv_heads, .visible = p + 1, .scale = scale, .eps = eps, .turns = self.decoder_turns });
-            try b.matvec(l.self_out.buffer, l.self_out.matrix, s.attended, s.o);
+            const values = s.self_v[i].slice(at, s.self_v[i].len - at);
+            const key = s.raw.slice(wide * 4, s.raw.len - wide * 4);
+            if (n == 1) {
+                try b.matvecSegments(&.{ segment(l.self_q, s.raw), segment(l.self_k, key), segment(l.self_v, values) }, s.n, .plain);
+            } else {
+                try self.rowsOf(l.self_q, s.n, s.raw, raw_stride, n);
+                try self.rowsOf(l.self_k, s.n, key, raw_stride, n);
+                try self.rowsOf(l.self_v, s.n, values, self_stride, n);
+            }
+            try b.cohereAttend(s.raw, l.self_norms, s.self_k[i], s.self_v[i], s.attended, self_attend);
+            try self.rowsOf(l.self_out, s.attended, s.o, wide, n);
             try b.addRmsNorm(s.x, s.o, l.cross_norm, s.n, row);
 
-            try b.matvec(l.cross_q.buffer, l.cross_q.matrix, s.n, s.q);
-            try b.cohereAttend(s.q, l.cross_q_norm, self.cross_k[i], self.cross_v[i], s.attended, .{ .heads = cohere.decoder_heads, .kv_heads = cohere.decoder_heads, .visible = self.rows, .scale = scale, .eps = eps });
-            try b.matvec(l.cross_out.buffer, l.cross_out.matrix, s.attended, s.o);
+            try self.rowsOf(l.cross_q, s.n, s.raw, raw_stride, n);
+            try b.cohereAttend(s.raw, l.cross_q_norm, s.cross_k[i], s.cross_v[i], s.attended, cross_attend);
+            try self.rowsOf(l.cross_out, s.attended, s.o, wide, n);
             try b.addRmsNorm(s.x, s.o, l.ff_norm, s.n, row);
 
-            try b.matvecSegments(&.{ segment(l.gate, s.hidden), segment(l.up, s.hidden) }, s.n, .silu_mul_pair);
-            try b.matvec(l.down.buffer, l.down.matrix, s.hidden, s.o);
+            if (n == 1) {
+                try b.matvecSegments(&.{ segment(l.gate, s.hidden), segment(l.up, s.hidden) }, s.n, .silu_mul_pair);
+            } else {
+                try self.rowsOf(l.gate, s.n, s.hidden, cohere.decoder_ff, n);
+                try self.rowsOf(l.up, s.n, s.up, cohere.decoder_ff, n);
+                try b.cohereGateUp(s.hidden, s.up, self.no_bias, self.no_bias, cohere.decoder_ff, n);
+            }
+            try self.rowsOf(l.down, s.hidden, s.o, wide, n);
             const last = i + 1 == self.layers.len;
             try b.addRmsNorm(s.x, s.o, if (last) self.decoder_norm else self.layers[i + 1].self_norm, s.n, row);
         }
-        const at = (slot orelse return) * cohere.vocab_size * 4;
-        const logits = self.logits.slice(at, cohere.vocab_size * 4);
-        try b.matvec(self.embedding.buffer, self.embedding.matrix, s.n, logits);
-        try b.argmax(logits, cohere.vocab_size, self.best_value, self.best_index, self.ids.slice((p + 1) * 4, 4));
+        const bytes = n * cohere.vocab_size * 4;
+        const logits = s.logits.slice((slot orelse return) * bytes, bytes);
+        try self.rowsOf(self.embedding, s.n, logits, cohere.vocab_size, n);
+        try b.cohereArgmax(logits, cohere.vocab_size, .{ .buffer = s.ids, .slot = p + 1, .stride = ids_stride, .streams = n });
+    }
+
+    /// One matrix's product with a packed row a stream, each weight read once.
+    fn rowsOf(self: *Plan, w: Weight, input: Buffer, output: Buffer, out_stride: usize, n: usize) Error!void {
+        if (n == 1) return self.backend.matvec(w.buffer, w.matrix, input, output);
+        try self.backend.cohereRows(w.buffer, w.matrix, input, w.matrix.columns, output, out_stride, n);
     }
 };
 
