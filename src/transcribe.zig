@@ -1,6 +1,6 @@
 //! `nuclis transcribe`: speech to text with Nemotron 3.5 ASR
 //! (`inference.audio.nemotron_asr`), or with Cohere Transcribe when the
-//! model is its GGUF (`runCohere`: the file read as it goes and cut into
+//! model's file is its GGUF (`runCohere`: the file read as it goes and cut into
 //! chunks, on Metal up to eight transcribed together). For Nemotron the file
 //! is decoded in pieces and fed to one stream as the server's file route
 //! feeds it (`audio/transcript.zig`, so both give the same text), or in 80 ms
@@ -214,13 +214,14 @@ const Timings = struct {
     real_time_factor: f64,
 };
 
-/// Transcribes `o.file` with the checkpoint directory `directory`.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
+/// Transcribes `o.file` with the model at `directory`, a GGUF or a
+/// checkpoint directory of `engine`'s.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, engine: audio_catalog.Recognizer, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
     if (o.backend == .metal and !inference.metal.enabled) {
         diag.set(config.no_metal_message, .{});
         return error.MetalNotEnabled;
     }
-    if (audio_catalog.isFile(directory)) return runCohere(gpa, io, directory, o, out, ui, step, diag);
+    if (engine == .cohere_transcribe) return runCohere(gpa, io, directory, o, out, ui, step, diag);
     if (o.clean) {
         diag.set("--clean is Cohere Transcribe's transcript mode; Nemotron ASR writes one", .{});
         return error.InvalidOptionValue;
@@ -231,11 +232,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, o: Options
     const path = o.file.?;
 
     var started = std.Io.Clock.awake.now(io);
-    const model = asr.Model.open(gpa, io, directory) catch |err| {
-        switch (err) {
-            error.FileNotFound => diag.set("{s}: no Nemotron ASR checkpoint there (`nuclis model pull nemotron-asr-0.6b`, or --model <name or directory>)", .{directory}),
+    var refusal: asr.Refusal = .{};
+    const model = asr.Model.openDiagnosed(gpa, io, directory, &refusal) catch |err| {
+        if (refusal.name()) |name| {
+            diag.set("not the Nemotron ASR nuclis runs: {s} at {s} in {s}", .{ @errorName(err), name, directory });
+        } else switch (err) {
+            error.FileNotFound => diag.set("{s}: no complete Nemotron ASR model there (`nuclis model pull nemotron-asr-0.6b`, or --model <name or path>)", .{directory}),
             error.NotAnAsrModel => diag.set("{s}: not a Nemotron 3.5 ASR checkpoint (config.json names another architecture)", .{directory}),
-            else => diag.set("{s}: not a checkpoint nuclis can transcribe with ({s})", .{ directory, @errorName(err) }),
+            else => diag.set("{s}: not a Nemotron 3.5 ASR {s} nuclis can open ({s})", .{ directory, if (audio_catalog.isFile(directory)) "GGUF" else "checkpoint", @errorName(err) }),
         }
         return err;
     };
@@ -634,10 +638,10 @@ test "Cohere Transcribe refuses Nemotron's options before opening the file" {
         .{ .{ .file = "a.wav", .alternatives = true }, "--alternatives is Nemotron" },
     };
     for (cases) |case| {
-        try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/model.gguf", case[0], &out, .plain, &step, &diag));
+        try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/model.gguf", .cohere_transcribe, case[0], &out, .plain, &step, &diag));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), case[1]) != null);
     }
-    try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/dir", .{ .file = "a.wav", .clean = true, .backend = .cpu }, &out, .plain, &step, &diag));
+    try std.testing.expectError(error.InvalidOptionValue, run(std.testing.allocator, std.testing.io, "nowhere/dir", .nemotron_asr, .{ .file = "a.wav", .clean = true, .backend = .cpu }, &out, .plain, &step, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--clean is Cohere") != null);
 }
 
@@ -647,5 +651,5 @@ test "--backend metal without Metal is refused before anything is opened" {
     var buffer: [64]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buffer);
     var step: kit.Step = .{ .io = std.testing.io, .ui = .plain, .offset_s = 0 };
-    try std.testing.expectError(error.MetalNotEnabled, run(std.testing.allocator, std.testing.io, "nowhere", .{ .file = "a.wav", .backend = .metal }, &out, .plain, &step, &diag));
+    try std.testing.expectError(error.MetalNotEnabled, run(std.testing.allocator, std.testing.io, "nowhere", .nemotron_asr, .{ .file = "a.wav", .backend = .metal }, &out, .plain, &step, &diag));
 }

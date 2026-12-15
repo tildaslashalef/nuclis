@@ -162,8 +162,8 @@ requantization (gates `cohere-transcribe-encoder-cpu` and
 ## Current numbers
 
 Word error rate of `nuclis transcribe` on the Q8_0 file, CPU, verbatim,
-each clip under its language (2026-12-15, M4 Pro 48 GB; the speech corpus
-without its Russian, which the model does not speak):
+each clip under its language (2026-12-15, M4 Pro 48 GB; the corpus without
+Russian, which the model does not speak; Nemotron ASR from its F32 checkpoint):
 
 | Language | Clips | Words | WER | Nemotron ASR |
 | --- | ---: | ---: | ---: | ---: |

@@ -702,10 +702,10 @@
    "support": "verified",
    "summary": "streaming recognition with punctuation and word times",
    "base": null,
-   "repo": "nvidia/nemotron-3.5-asr-streaming-0.6b",
-   "revision": "ea30d66debe3740a08b573244286791d423d6b3e",
-   "architecture": "nemotron3_5_asr",
-   "quantization": "F32",
+   "repo": "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
+   "revision": "53ce288f69326b415aeef030cfcb02a08a8096dd",
+   "architecture": "parakeet",
+   "quantization": "Q8_0",
    "defaults": {
     "profile": null,
     "draft": null
@@ -714,9 +714,9 @@
     {
      "role": "main",
      "variant": null,
-     "local": "nvidia/nemotron-3.5-asr-streaming-0.6b/model.safetensors",
-     "size": 2552062944,
-     "sha256": "9eebdd6590289cb3030f310858f3df93256600a800a3e8200c5993d5f967e174",
+     "local": "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+     "size": 751094240,
+     "sha256": "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c",
      "verdict": null
     }
    ]

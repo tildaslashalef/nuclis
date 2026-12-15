@@ -64,8 +64,11 @@
    "file": "directory"
   },
   "nemotron_asr": {
-   "artifact": "nemotron-asr-0.6b",
-   "file": "directory"
+   "artifact": "nemotron-asr-0.6b"
+  },
+  "nemotron_asr_safetensors": {
+   "path": "~/.nuclis/models/nvidia/nemotron-3.5-asr-streaming-0.6b",
+   "note": "NVIDIA's F32 checkpoint, whose values the pinned trace was taken from; the catalogue ships a GGUF of it, so the gates that compare stage by stage name this directory (docs/models/nemotron-asr.md)"
   },
   "omnivoice": {
    "artifact": "voicetut-tts"
@@ -324,6 +327,10 @@
   "nemotron-asr": [
    "inference/nemotron-asr-check.zig",
    "inference/src/audio/nemotron_*.zig",
+   "inference/src/audio/parakeet.zig",
+   "inference/src/audio/gguf_binding.zig",
+   "inference/src/backends/metal/kernels/asr.metal",
+   "inference/src/backends/metal/ops/asr.zig",
    "tests/fixtures/nemotron-asr/**",
    "tests/fixtures/speech-corpus.json",
    "inference/src/tokenizer/pieces.zig"
@@ -396,7 +403,7 @@
   "laya-metal",
   "clef-sequences",
   "qwen3-tts-1.7b-trace-metal",
-  "nemotron-asr-trace-metal",
+  "nemotron-asr-gguf-trace-metal",
   "omnivoice-trace-metal"
  ],
  "retired": [
@@ -2949,7 +2956,7 @@
    "name": "nemotron-asr-encoder-cpu",
    "family": "nemotron-asr",
    "tier": "verify-cpu",
-   "model": "nemotron_asr",
+   "model": "nemotron_asr_safetensors",
    "command": [
     "{zig-cpu}",
     "test-nemotron-asr",
@@ -2959,11 +2966,29 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "the front end's frames and the encoder's subsampling, blocks 0, 11, 23 and prompt rows of two clips at lookaheads 0 and 3, whole clip, the authors' chunks, and the samples in 80 ms pieces, against the trace pinned from transformers c0d024fb (relative bounds in the check tool)",
+   "note": "NVIDIA's F32 checkpoint: the front end's frames and the encoder's subsampling, blocks 0, 11, 23 and prompt rows of two clips at lookaheads 0 and 3, whole clip, the authors' chunks, and the samples in 80 ms pieces, against the trace pinned from transformers c0d024fb (relative bounds in the check tool)",
    "evidence": "docs/models/nemotron-asr.md"
   },
   {
    "name": "nemotron-asr-trace-cpu",
+   "family": "nemotron-asr",
+   "tier": "verify-cpu",
+   "model": "nemotron_asr_safetensors",
+   "command": [
+    "{zig-cpu}",
+    "test-nemotron-asr",
+    "--",
+    "{model}",
+    "--transducer"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "NVIDIA's F32 checkpoint: the transducer against the trace pinned from transformers c0d024fb, two clips at lookaheads 0 and 3, from the pinned features in one pass and from the samples in 80 ms pieces: every greedy step's row and argmax exactly equal, the final token ids, rows and text exactly equal; the projector rows and the logits at the trace's top five ids within relative bounds, the margins within 1e-2 of the trace's and above their own disagreement (first run: 1.4e-5 relative, margins 1.7e-3 apart, smallest margin 0.011)",
+   "evidence": "docs/benchmarks/record/nemotron-asr.md#transducer-against-the-trace-and-word-error-rate-2026-10-27"
+  },
+  {
+   "name": "nemotron-asr-gguf-trace-cpu",
    "family": "nemotron-asr",
    "tier": "verify-cpu",
    "model": "nemotron_asr",
@@ -2977,8 +3002,8 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "the transducer against the trace pinned from transformers c0d024fb, two clips at lookaheads 0 and 3, from the pinned features in one pass and from the samples in 80 ms pieces: every greedy step's row and argmax exactly equal, the final token ids, rows and text exactly equal; the projector rows and the logits at the trace's top five ids within relative bounds, the margins within 1e-2 of the trace's and above their own disagreement (first run: 1.4e-5 relative, margins 1.7e-3 apart, smallest margin 0.011)",
-   "evidence": "docs/benchmarks/record/nemotron-asr.md#transducer-against-the-trace-and-word-error-rate-2026-10-27"
+   "note": "the catalogue's Q8_0 file on the CPU, two clips at lookaheads 0 and 3, from the pinned features in one pass and from the samples in 80 ms pieces: the trace's texts exactly; the token ids and rows, and each step's five largest logits within 7.5e-5 of the step's largest, pinned from the file's own CPU run (tests/fixtures/nemotron-asr/q8_0.json; first run 2026-12-15: 1.5e-5); the F32 trace's stages within 5e-2 and logits within 2e-1",
+   "evidence": "docs/models/nemotron-asr.md#files-and-encodings"
   },
   {
    "name": "nemotron-asr-wer-cpu",
@@ -3003,11 +3028,29 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "nuclis transcribe --backend cpu (lookahead 3, each clip under its locale) over six clips of the speech corpus (make speech-corpus), three LibriSpeech test-clean and one FLEURS clip each in German, French and Russian: the word error rate over all must stay at most 11 % (first run 2026-10-27: 10 errors in 123 words, 8.13 %; the bound allows three more). The Metal build's binary, for its AudioToolbox FLAC reader; the transcription runs on the CPU",
+   "note": "nuclis transcribe --backend cpu (lookahead 3, each clip under its locale) over six clips of the speech corpus (make speech-corpus), three LibriSpeech test-clean and one FLEURS clip each in German, French and Russian: the word error rate over all must stay at most 11 % (first run 2026-10-27, on the F32 checkpoint: 10 errors in 123 words, 8.13 %; the bound allows three more). The Metal build's binary, for its AudioToolbox FLAC reader; the transcription runs on the CPU",
    "evidence": "docs/benchmarks/record/nemotron-asr.md#transducer-against-the-trace-and-word-error-rate-2026-10-27"
   },
   {
    "name": "nemotron-asr-trace-metal",
+   "family": "nemotron-asr",
+   "tier": "verify",
+   "model": "nemotron_asr_safetensors",
+   "command": [
+    "{zig-metal}",
+    "test-nemotron-asr",
+    "--",
+    "{model}",
+    "--metal"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "note": "NVIDIA's F32 checkpoint: the encoder, projector and joint on Metal against the trace pinned from transformers c0d024fb, two clips at lookaheads 0 and 3, from the pinned features in one pass and from the samples in 80 ms pieces: the subsampling, blocks 0, 11, 23 and prompt rows within 2e-5 relative (first run 2.4e-6 max, 3.7e-6 RMS); every greedy step's row and argmax, the final token ids, rows and text exactly equal; the logits at the trace's top five ids within the CPU's bounds (first run 6.2e-6), the margins within 1e-2 of the trace's and above their own disagreement (first run 9.2e-4 apart, smallest margin 0.0107)",
+   "evidence": "docs/benchmarks/record/nemotron-asr.md#on-metal-2026-10-27"
+  },
+  {
+   "name": "nemotron-asr-gguf-trace-metal",
    "family": "nemotron-asr",
    "tier": "verify",
    "model": "nemotron_asr",
@@ -3021,8 +3064,8 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "the encoder, projector and joint on Metal against the trace pinned from transformers c0d024fb, two clips at lookaheads 0 and 3, from the pinned features in one pass and from the samples in 80 ms pieces: the subsampling, blocks 0, 11, 23 and prompt rows within 2e-5 relative (first run 2.4e-6 max, 3.7e-6 RMS); every greedy step's row and argmax, the final token ids, rows and text exactly equal; the logits at the trace's top five ids within the CPU's bounds (first run 6.2e-6), the margins within 1e-2 of the trace's and above their own disagreement (first run 9.2e-4 apart, smallest margin 0.0107)",
-   "evidence": "docs/benchmarks/record/nemotron-asr.md#on-metal-2026-10-27"
+   "note": "the catalogue's Q8_0 file on Metal, through nemotron-asr-gguf-trace-cpu's check, and every number held to a CPU run of the same file: the stages within 1.5e-5, the device's projector rows within 4e-5, all 13,088 logits of each step within 4e-5 of the step's largest (first run 2026-12-15: 3.1e-6, 8.5e-6, 7.9e-6)",
+   "evidence": "docs/models/nemotron-asr.md#files-and-encodings"
   },
   {
    "name": "nemotron-asr-wer-metal",
@@ -3047,7 +3090,7 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "nuclis transcribe --backend metal (lookahead 3, each clip under its locale) over the whole speech corpus (make speech-corpus), 40 LibriSpeech test-clean and 30 FLEURS clips in German, French, Spanish, Russian (5 each) and Egyptian Arabic (10): the word error rate over all must stay at most 7.5 % (first run 2026-10-27, without the Arabic clips: 74 errors in 1211 words, 6.11 %, every transcript word for word the CPU's; with them, 2026-12-15: 91 errors in 1373 words, 6.63 %, Arabic 17 in 162; the bound allows eleven more)",
+   "note": "nuclis transcribe --backend metal (lookahead 3, each clip under its locale) over the whole speech corpus (make speech-corpus), 40 LibriSpeech test-clean and 30 FLEURS clips in German, French, Spanish, Russian (5 each) and Egyptian Arabic (10): the word error rate over all must stay at most 7.5 % (on the F32 checkpoint: first run 2026-10-27, without the Arabic clips: 74 errors in 1211 words, 6.11 %, every transcript word for word the CPU's; with them, 2026-12-15: 91 errors in 1373 words, 6.63 %, Arabic 17 in 162; the bound allows eleven more)",
    "evidence": "docs/benchmarks/record/nemotron-asr.md#on-metal-2026-10-27"
   },
   {
@@ -3070,7 +3113,7 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "a fresh nuclis serve (the checkpoint named by a temporary registry) transcribes every clip of the speech corpus (make speech-corpus) through POST /v1/audio/transcriptions (response_format json, language the clip's locale), and nuclis transcribe --json --backend metal the same file: the two texts must be equal byte for byte, clip by clip (first run 2026-10-27: 60 of 60 equal, 512.2 s of audio)",
+   "note": "a fresh nuclis serve (the model named by a temporary registry) transcribes every clip of the speech corpus (make speech-corpus) through POST /v1/audio/transcriptions (response_format json, language the clip's locale), and nuclis transcribe --json --backend metal the same file: the two texts must be equal byte for byte, clip by clip (first run 2026-10-27, on the F32 checkpoint: 60 of 60 equal, 512.2 s of audio)",
    "evidence": "docs/guide/api-transcription.md#transcription-files"
   },
   {
@@ -3093,7 +3136,7 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "5- and 30-minute recordings built under .zig-cache/transcription/ from the 40 LibriSpeech clips of the speech corpus in a seeded order, each followed by 1.5-3 s of silence, through the route on a fresh server (verbose_json, auto): every segment within one clip's span widened by one 80 ms row (every join a boundary), the words against each clip transcribed alone differing by at most 3 % (the carried state changes a clip's first words), the stream's deltas and done text equal to the response's, and the 30-minute peak RSS above the 5-minute one by at most the larger upload plus 64 MiB (first run 2026-10-27: 0 segments across a join; 1.98 % and 2.18 % of words differ, WER against the references 5.04 % and 5.47 % against 4.08 % and 4.06 % for the clips alone; peak RSS +46 MiB for +45.7 MiB of upload; 64x real time)",
+   "note": "5- and 30-minute recordings built under .zig-cache/transcription/ from the 40 LibriSpeech clips of the speech corpus in a seeded order, each followed by 1.5-3 s of silence, through the route on a fresh server (verbose_json, auto): every segment within one clip's span widened by one 80 ms row (every join a boundary), the words against each clip transcribed alone differing by at most 3 % (the carried state changes a clip's first words), the stream's deltas and done text equal to the response's, and the 30-minute peak RSS above the 5-minute one by at most the larger upload plus 64 MiB (first run 2026-10-27, on the F32 checkpoint: 0 segments across a join; 1.98 % and 2.18 % of words differ, WER against the references 5.04 % and 5.47 % against 4.08 % and 4.06 % for the clips alone; peak RSS +46 MiB for +45.7 MiB of upload; 64x real time)",
    "evidence": "docs/guide/api-transcription.md#transcription-files"
   },
   {
@@ -3120,7 +3163,7 @@
    "comparator": {
     "kind": "exit"
    },
-   "note": "nuclis serve's GET /v1/audio/transcriptions/stream on Metal: four corpus clips (make speech-corpus; two LibriSpeech test-clean, one FLEURS German, one French) streamed at three times real time on one WebSocket, each under its locale (a language message before its audio, a finish after it), lookahead 3: every final's text must equal nuclis transcribe --json of the same 16-bit samples exactly (first run 2026-10-27: 4 of 4)",
+   "note": "nuclis serve's GET /v1/audio/transcriptions/stream on Metal: four corpus clips (make speech-corpus; two LibriSpeech test-clean, one FLEURS German, one French) streamed at three times real time on one WebSocket, each under its locale (a language message before its audio, a finish after it), lookahead 3: every final's text must equal nuclis transcribe --json of the same 16-bit samples exactly (first run 2026-10-27, on the F32 checkpoint: 4 of 4)",
    "evidence": "docs/guide/api-transcription.md#live-transcription"
   },
   {

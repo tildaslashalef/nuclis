@@ -3,13 +3,13 @@
 recordings through it. The gates (gates.json) of both transcription models
 and the measurements of docs/benchmarks/record/api.md § File transcription:
 
-    transcription-check.py route --model DIR   # the corpus: route text == CLI text, per clip
-    transcription-check.py long --model DIR    # synthetic 5- and 30-minute recordings
-    transcription-check.py long --model DIR --minutes 30 --chat gemma-4-e4b-qat   # beside a chat
+    transcription-check.py route --model PATH  # the corpus: route text == CLI text, per clip
+    transcription-check.py long --model PATH   # synthetic 5- and 30-minute recordings
+    transcription-check.py long --model PATH --minutes 30 --chat gemma-4-e4b-qat   # beside a chat
 
 Each run starts a fresh `nuclis serve` (`--nuclis`, default the fresh
 ./zig-out/bin/nuclis) under a temporary NUCLIS_HOME whose registry names
-the checkpoint directory `transcription-check` (with `--chat`, the user's
+the model at PATH `transcription-check` (with `--chat`, the user's
 own home and catalogue names instead), so the user's configuration is not
 read; `--backend` is the server's and the command's. The corpus is `make speech-corpus` (`.reference/speech/`).
 
@@ -36,7 +36,8 @@ its larger upload adds plus `--rss-margin-mb`. Then once with
 `stream=true`: the time to the first segment event. With `--chat`, a
 chat stream runs during the transcription and alone, for its rate.
 
-A `--model` that is a GGUF is Cohere Transcribe. `route` then requires
+PATH is a GGUF or a checkpoint directory. For Cohere Transcribe's GGUF
+(`cohere_v2`, as `nuclis inspect` reads it), `route` requires
 the model's listing to name exactly the 14 languages in `CODES`, and
 takes the `CLIPS` clips of the corpus in them, each under its code. Before
 them, a German and a Japanese recording of several chunks: `srt` and `vtt`
@@ -244,8 +245,15 @@ def corpus(speech: pathlib.Path) -> list[Json]:
     return clips
 
 
-def is_cohere(model: str) -> bool:
-    return model.endswith(".gguf")
+def is_cohere(args: argparse.Namespace) -> bool:
+    """Whether --model is Cohere Transcribe's GGUF, by the architecture its header declares."""
+    if not str(args.model).endswith(".gguf"):
+        return False
+    command = [args.nuclis, "inspect", "--json", "--model", args.model]
+    done = subprocess.run(command, capture_output=True, check=False)
+    if done.returncode != 0:
+        raise Failure(f"{' '.join(command)}: exit {done.returncode}\n{done.stderr.decode(errors='replace')}")
+    return cast(Json, json.loads(done.stdout))["architecture"] == "cohere_v2"
 
 
 def get_json(port: int, path: str) -> Json:
@@ -323,7 +331,7 @@ def route(args: argparse.Namespace) -> int:
     audio_s = 0.0
     try:
         listed = served_model(server, args.backend)
-        if is_cohere(args.model):
+        if is_cohere(args):
             if listed["languages"] != CODES:
                 raise Failure(f"the server lists {listed['languages']}, not {CODES}")
             clips = with_codes(clips, CODES)
@@ -686,7 +694,7 @@ def long_cohere(args: argparse.Namespace) -> int:
 
 
 def long(args: argparse.Namespace) -> int:
-    if is_cohere(args.model):
+    if is_cohere(args):
         return long_cohere(args)
     languages = str(args.languages).split(",")
     clips = [c for c in corpus(args.speech) if "all" in languages or c["language"] in languages]
@@ -911,7 +919,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("route", "long", "languages", "self-test"))
     parser.add_argument("--nuclis", default=str(ROOT / "zig-out/bin/nuclis"), help="the binary to run")
-    parser.add_argument("--model", help="the checkpoint directory (with --chat, a catalogue name)")
+    parser.add_argument("--model", help="a GGUF or a checkpoint directory (with --chat, a catalogue name)")
     parser.add_argument("--backend", default="metal", choices=("cpu", "metal"), help="the CLI's, as the server's")
     parser.add_argument("--backends", default="metal,cpu", help="languages: comma-separated backends to check")
     parser.add_argument("--speech", type=pathlib.Path, default=wer.SPEECH, help="the fetched corpus")

@@ -3,7 +3,7 @@
 
     python3 scripts/gate/ws-transcribe.py clip.wav                      # a server on 127.0.0.1:9000
     python3 scripts/gate/ws-transcribe.py clip.flac --speed 4 --language en-US --lookahead 3
-    python3 scripts/gate/ws-transcribe.py --check --model DIR --clips ID,ID,...   # the gate
+    python3 scripts/gate/ws-transcribe.py --check --model PATH --clips ID,ID,...   # the gate
     python3 scripts/gate/ws-transcribe.py --measure --clips ID --beside-chat gemma-4-e4b-qat
 
 A clip is streamed to `GET /v1/audio/transcriptions/stream` as 16 kHz mono
@@ -496,7 +496,7 @@ def main() -> int:
     parser.add_argument("--piece-ms", type=int, default=20, help="audio per binary message")
     parser.add_argument("--lookahead", type=int, default=3, choices=(0, 3, 6, 13))
     parser.add_argument("--language", help="a locale (en-US, de-DE, ...); default auto")
-    parser.add_argument("--model", help="a transcription model's name (a clip); its directory (--check)")
+    parser.add_argument("--model", help="a transcription model's name (a clip); its path (--check)")
     parser.add_argument("--json", action="store_true", help="print the events as JSON lines")
     parser.add_argument("--check", action="store_true", help="the gate: finals against nuclis transcribe")
     parser.add_argument("--measure", action="store_true", help="delays at real time, alone and beside a chat")
@@ -513,7 +513,7 @@ def main() -> int:
             if not args.clips:
                 parser.error("--check and --measure need --clips")
             if args.check and not args.model:
-                parser.error("--check needs --model, the checkpoint directory transcribe reads")
+                parser.error("--check needs --model, the path transcribe reads")
             return check(args) if args.check else measure(args)
         if args.clip is None:
             parser.error("give a clip, or --check / --measure")

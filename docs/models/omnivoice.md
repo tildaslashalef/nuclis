@@ -126,7 +126,7 @@ verbatim (no implicit text normalizer):
   between near-tied logits; cancel and cleanup verified).
 - `omnivoice-roundtrip-metal` (`verify`): 8 pinned Egyptian Arabic and
   Arabic–English code-switching sentences synthesized on Metal and recognized
-  by `nemotron-asr-0.6b` (`CER ≤ 22 %`; measured `15.42 %`).
+  by `nemotron-asr-0.6b` (`CER ≤ 22 %`; measured `15.42 %` with its F32 checkpoint).
 
 ## Current numbers
 

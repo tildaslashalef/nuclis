@@ -1294,3 +1294,19 @@ the CPU):
 
 The mapped file is clean, shared memory: it is in the resident figure where
 the CPU reads it, and in neither where only the GPU does.
+
+### The server on the Q8_0 file (2026-12-15)
+
+On Metal, ReleaseSafe, M4 Pro 48 GB, nothing else on the GPU:
+`nemotron-asr-file-route` 70 of 70 clips (605.5 s) byte for byte the
+command's, `nemotron-asr-stream-route` 4 of 4 finals,
+`nemotron-asr-languages` on both engines. `transcription-check.py long`:
+
+| | 5 minutes | 30 minutes |
+| --- | ---: | ---: |
+| wall time | 4.3 s (71.5 times real time) | 24.7 s (72.9 times) |
+| first segment | 0.16 s | 0.19 s |
+| segments across a join | 0 | 0 |
+| words that differ from the clips alone | 12 / 641, 1.87 % | 79 / 3,635, 2.17 % |
+| word error rate (the clips alone) | 5.16 % (4.06) | 4.96 % (3.86) |
+| server's peak RSS (107 MiB idle) | 197 MiB | 243 MiB |

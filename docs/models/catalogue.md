@@ -157,16 +157,18 @@ sidecar, so `convaiinnovations/laya --file model.safetensors` gives:
 `multilingual/model.safetensors` and `typed-decisions/model.safetensors`
 are separate choices with their own support files. `model ls` lists the
 weights (not the support files). `--register` takes a safetensors artifact
-in two layouts. With `rl_agent_config.json` beside the weights (Laya's)
+in three layouts. With `rl_agent_config.json` beside the weights (Laya's)
 it writes the entry with `"kind": "decision"`, which `nuclis decide`
 opens. With a `config.json` that `nuclis speak` opens (a Qwen3-TTS
 CustomVoice checkpoint, judged by the same parse once the files are
 verified) it writes `"kind": "speech"`; the codec is the separate
-`--file speech_tokenizer/model.safetensors` pull. Text commands refuse
-both kinds. Any other safetensors artifact is `NotRunnable`, before the
+`--file speech_tokenizer/model.safetensors` pull. With Nemotron ASR's
+`config.json` (`"model_type": "nemotron3_5_asr"`) it writes `"kind":
+"transcription"`, which `nuclis transcribe` opens. Text commands refuse
+all three kinds. Any other safetensors artifact is `NotRunnable`, before the
 download when no `config.json` comes with it, after it (the files kept,
 nothing registered) when its `config.json` is not one of these. `config init` and `config sync` register a safetensors artifact outside the index
-only in these two layouts, with its kind; remote `model
+only in these layouts, with its kind; remote `model
 inspect` reads GGUF directories only.
 
 ### The catalogue
@@ -286,7 +288,7 @@ sidecars, never by hashing, so a listing is instant.
 | `qwen3-tts-1.7b-voicedesign` | speech | extra | archived | BF16 | 3.83 GB |
 | `drama-3` | speech | extra | archived | Q4_K | 20.79 GB |
 | `voicetut-tts` | speech | extra | verified | Q8_0 | 1.35 GB |
-| `nemotron-asr-0.6b` | transcription | default | verified | F32 | 2.55 GB |
+| `nemotron-asr-0.6b` | transcription | default | verified | Q8_0 | 751.1 MB |
 | `cohere-transcribe-2.0-nano` | transcription | extra | preview | Q8_0 | 527.8 MB |
 <!-- /gen -->
 
@@ -310,14 +312,18 @@ records a GGUF whose header says `gemma-embedding2` as `"kind":
 
 **The audio artifacts** are kind `speech` (`nuclis speak`: the five
 Qwen3-TTS names and `drama-3`) and `transcription` (`nuclis transcribe`:
-`nemotron-asr-0.6b`). A Qwen3-TTS name says CustomVoice (built-in
+`nemotron-asr-0.6b` and `cohere-transcribe-2.0-nano`, each one GGUF
+whose `general.architecture`, `parakeet` or `cohere_v2`, says which
+engine runs it; a GGUF of another architecture, or a `parakeet` file of
+another network, is refused with what refuses it named, by `transcribe`,
+`--register`, and the server, and `model ls` lists it as not runnable). A Qwen3-TTS name says CustomVoice (built-in
 speakers), Base (a saved voice), or VoiceDesign (a described voice); the
 names before 0.11.0, `qwen3-tts-1.7b` and `qwen3-tts-0.6b`, resolve to
 nothing, and every command and the server refuse them with the name each
 became (`catalog.renamedAudio`). `nuclis model pull <name>` lists the
 repository once at the pinned commit and fetches the weights with their
 support files and, for a Qwen3-TTS voice, the codec
-`speech_tokenizer/model.safetensors` with its own (Drama 3's one GGUF
+`speech_tokenizer/model.safetensors` with its own (a one-file GGUF
 needs nothing else), each digest checked before anything downloads
 (`CatalogMismatch`). The codec's sidecar records the role `codec`.
 `--with`, `--all`, `--file`, `--revision`, and `--register` are refused

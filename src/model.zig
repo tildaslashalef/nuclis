@@ -701,11 +701,11 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
         if (plan == null) if (main_file) |f| if (hf.format(f) == .safetensors) {
             // Laya's layout registers as a decision model; any other
             // checkpoint only once its downloaded config.json proves it a
-            // speech model (`speechCheckpoint`, after the transfer).
+            // speech or transcription model (`audioCheckpoint`, after the transfer).
             if (besideWeights(f, jobs.items, "rl_agent_config.json")) {
                 model_kind = .decision;
             } else if (!besideWeights(f, jobs.items, "config.json")) {
-                diag.set("{s} is a safetensors artifact with neither rl_agent_config.json nor config.json beside it; only a Laya decision or a Qwen3-TTS CustomVoice checkpoint registers (pull it without --register)", .{f});
+                diag.set("{s} is a safetensors artifact with neither rl_agent_config.json nor config.json beside it; only a Laya decision, Qwen3-TTS, or Nemotron ASR checkpoint registers (pull it without --register)", .{f});
                 return error.NotRunnable;
             }
         };
@@ -858,17 +858,12 @@ fn pullOne(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, 
     display.finish(pull_started);
     if (options.register != null and registration.kind == null) if (main_path) |p| {
         if (hf.format(p) == .safetensors) {
-            registration.kind = try speechCheckpoint(gpa, io, p, diag);
+            registration.kind = try audioCheckpoint(gpa, io, p, diag);
         } else if (hf.format(p) == .gguf) {
             if (inference.gguf.open(arena, io, p, .{}) catch null) |doc_val| {
                 var doc = doc_val;
                 defer doc.deinit();
-                const arch = doc.string("general.architecture") orelse "";
-                if (std.mem.eql(u8, arch, "drama3") or audio_catalog.isOmniVoice(&doc)) {
-                    registration.kind = .speech;
-                } else if (audio_catalog.isCohereTranscribe(&doc)) {
-                    registration.kind = .transcription;
-                }
+                registration.kind = try audioFile(gpa, &doc, p, diag);
             }
         }
     };
@@ -906,12 +901,28 @@ fn besideWeights(weights: []const u8, jobs: []const Job, name: []const u8) bool 
     return false;
 }
 
-/// `.speech` when the configuration beside the pulled `weights` is one
-/// `nuclis speak` opens (the same parse it runs); otherwise `NotRunnable`,
-/// with the files kept and nothing registered.
-fn speechCheckpoint(gpa: Allocator, io: std.Io, weights: []const u8, diag: *config.Diagnostic) !catalog.ModelKind {
+/// The kind of a pulled GGUF when it is an audio model's, else null. One of
+/// a transcription architecture that nuclis does not run is `NotRunnable`,
+/// with the file kept and nothing registered.
+fn audioFile(gpa: Allocator, doc: *const inference.gguf.Document, path: []const u8, diag: *config.Diagnostic) !?catalog.ModelKind {
+    const arch = doc.string("general.architecture") orelse "";
+    if (std.mem.eql(u8, arch, "drama3") or audio_catalog.isOmniVoice(doc)) return .speech;
+    if (audio_catalog.ofArchitecture(arch) == null) return null;
+    _ = audio_catalog.ofDocument(gpa, doc, path, diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotATranscriptionModel, error.UnsupportedModelFile => return error.NotRunnable,
+    };
+    return .transcription;
+}
+
+/// `.transcription` when the configuration beside the pulled `weights` is
+/// Nemotron ASR's, `.speech` when it is one `nuclis speak` opens (the same
+/// parse it runs); otherwise `NotRunnable`, with the files kept and nothing
+/// registered.
+fn audioCheckpoint(gpa: Allocator, io: std.Io, weights: []const u8, diag: *config.Diagnostic) !catalog.ModelKind {
     const max_config_bytes = 1024 * 1024;
     const dir = std.fs.path.dirname(weights) orelse ".";
+    if (try audio_catalog.isNemotronCheckpoint(gpa, io, dir)) return .transcription;
     const config_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(config_path);
     const generation_path = try std.fs.path.join(gpa, &.{ dir, "generation_config.json" });
@@ -926,7 +937,7 @@ fn speechCheckpoint(gpa: Allocator, io: std.Io, weights: []const u8, diag: *conf
     var parsed = inference.models.qwen3_tts.parseConfig(gpa, config_json, generation_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            diag.set("{s}: {s}; only Laya decision and Qwen3-TTS CustomVoice checkpoints register (the files stay, nothing was registered)", .{ config_path, @errorName(err) });
+            diag.set("{s}: {s}; only Laya decision, Qwen3-TTS, and Nemotron ASR checkpoints register (the files stay, nothing was registered)", .{ config_path, @errorName(err) });
             return error.NotRunnable;
         },
     };
@@ -1732,12 +1743,14 @@ fn kindOrder(kind: ?catalog.ModelKind) u8 {
 /// beside it (safetensors): its kind, architecture, and whether an adapter
 /// runs it, and the quantization its header declares. Only the GGUF
 /// directory is read, within `inference.gguf.Limits`.
-fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8) !struct { kind: ?catalog.ModelKind, architecture: ?[]const u8, runnable: bool, quantization: ?[]const u8 = null } {
+fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8) !struct { kind: ?catalog.ModelKind, architecture: ?[]const u8, runnable: bool, quantization: ?[]const u8 = null, warning: ?[]const u8 = null } {
     const absolute = try std.fs.path.join(arena, &.{ models, path });
     if (hf.format(path) == .safetensors) {
         const dir = std.fs.path.dirname(absolute) orelse ".";
         if (try exists(io, try std.fs.path.join(arena, &.{ dir, "rl_agent_config.json" }))) return .{ .kind = .decision, .architecture = null, .runnable = true };
         if (try exists(io, try std.fs.path.join(arena, &.{ dir, "speech_tokenizer", "model.safetensors" }))) return .{ .kind = .speech, .architecture = null, .runnable = true };
+        // The loader takes this checkpoint in F32 only.
+        if (try audio_catalog.isNemotronCheckpoint(arena, io, dir)) return .{ .kind = .transcription, .architecture = audio_catalog.nemotron_model_type, .runnable = true, .quantization = "F32" };
         return .{ .kind = null, .architecture = null, .runnable = false };
     }
     var doc = inference.gguf.open(arena, io, absolute, .{}) catch return .{ .kind = null, .architecture = null, .runnable = false };
@@ -1751,7 +1764,15 @@ fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8
     if (std.mem.eql(u8, arch, inference.embed.architecture)) return .{ .kind = .embedding, .architecture = arch, .runnable = true };
     if (std.mem.eql(u8, arch, "drama3")) return .{ .kind = .speech, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };
     if (audio_catalog.isOmniVoice(&doc)) return .{ .kind = .speech, .architecture = inference.models.omnivoice.family_name, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else "Q8_0" };
-    if (audio_catalog.isCohereTranscribe(&doc)) return .{ .kind = .transcription, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };
+    if (audio_catalog.ofArchitecture(arch) != null) {
+        var diag: config.Diagnostic = .{};
+        _ = audio_catalog.ofDocument(arena, &doc, path, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // No kind, so that `config sync` does not register it.
+            error.NotATranscriptionModel, error.UnsupportedModelFile => return .{ .kind = null, .architecture = arch, .runnable = false, .quantization = if (file_type) |t| fileTypeName(t) else null, .warning = try arena.dupe(u8, diag.message()) },
+        };
+        return .{ .kind = .transcription, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };
+    }
     const adapter = inference.models.adapterFor(arch);
     return .{
         .kind = if (adapter != null) .generation else null,
@@ -1885,6 +1906,7 @@ pub fn list(arena: Allocator, io: std.Io, root: []const u8, registry: config.Mod
         const judged = try judgeLocal(arena, io, models, f.path);
         var warnings: std.ArrayList([]const u8) = .empty;
         if (f.sidecar) |s| if (s.size != f.size) try warnings.append(arena, try arena.print("{s}: the size differs from its sidecar's", .{f.path}));
+        if (judged.warning) |w| try warnings.append(arena, w);
         try installed.append(arena, .{ .name = f.path, .kind = judged.kind, .architecture = judged.architecture, .quantization = judged.quantization orelse quantizationOf(f.path), .runnable = judged.runnable, .size = size, .files = row_files.items, .warnings = warnings.items });
     }
     // A companion with no main file beside it is a row of its own.
@@ -3587,6 +3609,65 @@ test "a registry entry outside the index shows its GGUF header's family and quan
     try std.testing.expect(fileTypeName(141) == null);
 }
 
+test "ls lists NVIDIA's Nemotron ASR checkpoint beside the catalogue's file, and rm leaves it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const repo = "nvidia/nemotron-3.5-asr-streaming-0.6b";
+    const base = "models/" ++ repo ++ "/";
+    try plant(arena, io, tmp.dir, base ++ "model.safetensors", repo, .main);
+    try plant(arena, io, tmp.dir, base ++ "config.json", repo, .support);
+    try tmp.dir.writeFile(io, .{ .sub_path = base ++ "config.json", .data = "{\"model_type\":\"nemotron3_5_asr\"}" });
+    const alone = try list(arena, io, root, .{}, null);
+    try std.testing.expectEqual(@as(usize, 1), alone.installed.len);
+    const old = alone.installed[0];
+    try std.testing.expect(old.artifact == null and old.kind == .transcription and old.runnable);
+    try std.testing.expectEqualStrings("F32", old.quantization);
+
+    const entry = catalog.find("nemotron-asr-0.6b").?;
+    const pulled = try std.fs.path.join(arena, &.{ "models", entry.repo, entry.main().path });
+    try plant(arena, io, tmp.dir, pulled, entry.repo, .main);
+    try std.testing.expectEqual(@as(usize, 2), (try list(arena, io, root, .{}, null)).installed.len);
+    var diag: config.Diagnostic = .{};
+    _ = try remove(arena, io, root, .{}, entry.name, .every, &diag);
+    try std.testing.expect(!try exists(io, try std.fs.path.join(arena, &.{ root, pulled })));
+    for ([_][]const u8{ "model.safetensors", "model.safetensors" ++ sidecar_suffix, "config.json" }) |name|
+        try std.testing.expect(try exists(io, try std.fs.path.join(arena, &.{ root, base, name })));
+}
+
+test "another parakeet file is listed as not runnable and not registered, its refused key named" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "models/me/ears");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/me/ears/ears.gguf", .data = try audio_catalog.testHeader(arena, "parakeet", &.{}) });
+    const row = (try list(arena, io, root, .{}, null)).installed[0];
+    try std.testing.expect(row.kind == null and !row.runnable);
+    const named = for (row.warnings) |w| {
+        if (std.mem.indexOf(u8, w, "MissingMetadata at stt.") != null) break true;
+    } else false;
+    try std.testing.expect(named);
+
+    var doc = try inference.audio.parakeet.inventoryDocument(gpa);
+    defer doc.deinit();
+    var diag: config.Diagnostic = .{};
+    try std.testing.expectEqual(catalog.ModelKind.transcription, (try audioFile(gpa, &doc, "ears.gguf", &diag)).?);
+    for (@constCast(doc.metadata)) |*entry| if (std.mem.eql(u8, entry.key, "stt.parakeet.head_kind")) {
+        entry.value = .{ .string = "tdt" };
+    };
+    try std.testing.expectError(error.NotRunnable, audioFile(gpa, &doc, "ears.gguf", &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "stt.parakeet.head_kind") != null);
+}
+
 test "ls lists what is installed, grouped by kind, with the index one flag away" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -3928,26 +4009,29 @@ test "--register knows a speech checkpoint from its config.json and refuses anot
     defer gpa.free(tts_json);
     var diag: config.Diagnostic = .{};
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = tts_json });
-    try std.testing.expectEqual(catalog.ModelKind.speech, try speechCheckpoint(gpa, io, weights, &diag));
+    try std.testing.expectEqual(catalog.ModelKind.speech, try audioCheckpoint(gpa, io, weights, &diag));
     // A greedy generation config is one `speak` runs, so it registers too.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = generation_path, .data = "{\"do_sample\":false,\"max_new_tokens\":256}" });
-    try std.testing.expectEqual(catalog.ModelKind.speech, try speechCheckpoint(gpa, io, weights, &diag));
+    try std.testing.expectEqual(catalog.ModelKind.speech, try audioCheckpoint(gpa, io, weights, &diag));
     // A Base and a VoiceDesign register as speech; another type does not.
     const base_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, "base");
     defer gpa.free(base_json);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = base_json });
-    try std.testing.expectEqual(catalog.ModelKind.speech, try speechCheckpoint(gpa, io, weights, &diag));
+    try std.testing.expectEqual(catalog.ModelKind.speech, try audioCheckpoint(gpa, io, weights, &diag));
     const design_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, "voice_design");
     defer gpa.free(design_json);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = design_json });
-    try std.testing.expectEqual(catalog.ModelKind.speech, try speechCheckpoint(gpa, io, weights, &diag));
+    try std.testing.expectEqual(catalog.ModelKind.speech, try audioCheckpoint(gpa, io, weights, &diag));
     const other_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, "voice_clone");
     defer gpa.free(other_json);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = other_json });
-    try std.testing.expectError(error.NotRunnable, speechCheckpoint(gpa, io, weights, &diag));
+    try std.testing.expectError(error.NotRunnable, audioCheckpoint(gpa, io, weights, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "UnsupportedModelType") != null);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "{\"model_type\":\"bert\"}" });
-    try std.testing.expectError(error.NotRunnable, speechCheckpoint(gpa, io, weights, &diag));
+    try std.testing.expectError(error.NotRunnable, audioCheckpoint(gpa, io, weights, &diag));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "{\"model_type\":\"nemotron3_5_asr\"}" });
+    try std.testing.expectEqual(catalog.ModelKind.transcription, try audioCheckpoint(gpa, io, weights, &diag));
 
     const jobs = [_]Job{
         .{ .name = "model.safetensors", .role = .main, .sha256 = null, .size = 1 },
@@ -4290,7 +4374,7 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectEqual(files[0].size, after[0].present);
     var out: std.Io.Writer.Allocating = .init(arena);
     try renderCataloguePlan(arena, &out.writer, after, .plain);
-    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 11 entries, 21 files, 68.44 GB · ");
+    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 11 entries, 21 files, 66.64 GB · ");
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nqwen3.8-27b                 main mmproj dflash2  19.55 GB  ○ partly here\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya                        main                 842.6 MB  – to fetch\n") != null);
 }

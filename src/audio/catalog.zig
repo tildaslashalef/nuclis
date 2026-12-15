@@ -1,8 +1,8 @@
 //! Speech and transcription models by name: a registry entry of the kind,
 //! an audio catalogue name (`qwen3-tts-1.7b-customvoice`, `drama-3`,
 //! `nemotron-asr-0.6b`, `cohere-transcribe-2.0-nano`), or, for the commands
-//! only, a checkpoint directory or a GGUF (Drama 3's and Cohere Transcribe's
-//! whole model is one file). Shared by `nuclis speak`,
+//! only, a checkpoint directory or a GGUF (Drama 3's and both transcription
+//! models' whole model is one file). Shared by `nuclis speak`,
 //! `nuclis transcribe`, and `nuclis serve`, which opens no path a client
 //! names. docs/models/catalogue.md § The catalogue.
 const std = @import("std");
@@ -30,9 +30,11 @@ pub const Located = struct {
     /// What the weights (and a speech model's codec) hold on disk, from the
     /// catalogue when it pins them.
     bytes: u64 = 0,
+    /// A transcription model's engine: set by `locate`, null from `resolve`.
+    engine: ?Recognizer = null,
 };
 
-pub const Error = error{ WrongKind, ModelNotFound, ModelFileNotFound, MissingHome, PathEscapesModels, InvalidRegistryEntry, OutOfMemory };
+pub const Error = error{ WrongKind, ModelNotFound, MissingHome, PathEscapesModels, InvalidRegistryEntry } || RecognizerError;
 
 /// The directory `name` names for a model of `kind`, without touching the
 /// disk. A model of another kind is `WrongKind`; with `paths` false (the
@@ -88,15 +90,110 @@ pub const Recognizer = enum {
     }
 };
 
-pub fn recognizer(directory: []const u8) Recognizer {
-    return if (isFile(directory)) .cohere_transcribe else .nemotron_asr;
+pub const RecognizerError = error{ ModelFileNotFound, InvalidModelFile, Canceled } || DocumentError;
+pub const DocumentError = error{ NotATranscriptionModel, UnsupportedModelFile, OutOfMemory };
+
+/// The engine of the transcription model at `path`. A directory is a
+/// Nemotron ASR checkpoint; a GGUF says it in `general.architecture`, read
+/// from its header alone, within `inference.gguf.Limits`, and judged by
+/// `ofDocument`.
+pub fn recognizer(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *config.Diagnostic) RecognizerError!Recognizer {
+    if (!isFile(path)) return .nemotron_asr;
+    var doc = inference.gguf.open(gpa, io, path, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.FileNotFound => {
+            diag.set("{s}: no such file", .{path});
+            return error.ModelFileNotFound;
+        },
+        else => {
+            diag.set("{s}: not a GGUF nuclis reads ({s})", .{ path, @errorName(err) });
+            return error.InvalidModelFile;
+        },
+    };
+    defer doc.deinit();
+    return ofDocument(gpa, &doc, path, diag);
+}
+
+/// The engine of a parsed GGUF header. Another architecture is
+/// `NotATranscriptionModel`, named in `diag`; a `parakeet` file that is not
+/// the network nuclis runs is `UnsupportedModelFile`, with the metadata key
+/// that says so. `path` is for the message.
+pub fn ofDocument(gpa: std.mem.Allocator, doc: *const inference.gguf.Document, path: []const u8, diag: *config.Diagnostic) DocumentError!Recognizer {
+    const architecture = doc.string("general.architecture") orelse {
+        diag.set("{s}: the file declares no general.architecture", .{path});
+        return error.NotATranscriptionModel;
+    };
+    const engine = ofArchitecture(architecture) orelse {
+        diag.set("{s}: architecture {s} is not a transcription model's (Nemotron ASR's {s}, Cohere Transcribe's {s})", .{ path, if (printable(architecture)) architecture else "(unprintable)", inference.audio.parakeet.architecture, inference.audio.cohere.architecture });
+        return error.NotATranscriptionModel;
+    };
+    if (engine == .nemotron_asr) {
+        var refusal: inference.audio.parakeet.Refusal = .{};
+        _ = inference.audio.parakeet.bindDiagnosed(gpa, doc, &refusal) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                // The key comes first: a long path may be cut.
+                diag.set("not the Nemotron ASR nuclis runs: {s} at {s} in {s}", .{ @errorName(err), refusal.name() orelse "its tensors", path });
+                return error.UnsupportedModelFile;
+            },
+        };
+    }
+    return engine;
+}
+
+/// The engine of a model that may not be on disk: its file's when that can
+/// be read, for a catalogue entry not pulled the entry's, else null.
+pub fn recognizerOf(gpa: std.mem.Allocator, io: std.Io, located: Located) error{ Canceled, OutOfMemory }!?Recognizer {
+    if (located.engine) |engine| return engine;
+    var diag: config.Diagnostic = .{};
+    return recognizer(gpa, io, located.directory, &diag) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        error.ModelFileNotFound => if (located.entry) |entry| ofArchitecture(entry.architecture) else null,
+        error.InvalidModelFile, error.NotATranscriptionModel, error.UnsupportedModelFile => null,
+    };
+}
+
+/// The engine of a GGUF's `general.architecture`; null for any other model's.
+pub fn ofArchitecture(architecture: []const u8) ?Recognizer {
+    if (std.mem.eql(u8, architecture, inference.audio.parakeet.architecture)) return .nemotron_asr;
+    if (std.mem.eql(u8, architecture, inference.audio.cohere.architecture)) return .cohere_transcribe;
+    return null;
+}
+
+/// Whether a file's own string can go into a message: short, and nothing a
+/// terminal would interpret.
+fn printable(text: []const u8) bool {
+    if (text.len == 0 or text.len > 64) return false;
+    for (text) |c| if (c <= ' ' or c > '~') return false;
+    return true;
 }
 
 /// Whether a parsed GGUF header declares Cohere Transcribe
 /// (`general.architecture = "cohere_v2"`).
 pub fn isCohereTranscribe(doc: *const inference.gguf.Document) bool {
-    const arch = doc.string("general.architecture") orelse return false;
-    return std.mem.eql(u8, arch, inference.audio.cohere.architecture);
+    return ofArchitecture(doc.string("general.architecture") orelse return false) == .cohere_transcribe;
+}
+
+/// The `model_type` of a Nemotron ASR checkpoint's `config.json`.
+pub const nemotron_model_type = "nemotron3_5_asr";
+
+/// Whether `directory` holds NVIDIA's Nemotron ASR checkpoint, by its
+/// `config.json` alone. False when that is missing or unread.
+pub fn isNemotronCheckpoint(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) error{OutOfMemory}!bool {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ directory, "config.json" }), arena, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const Json = struct { model_type: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(Json, arena, text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.mem.eql(u8, parsed.model_type, nemotron_model_type);
 }
 
 /// Whether a parsed GGUF header declares an OmniVoice / VoiceTut-TTS model
@@ -111,7 +208,9 @@ pub fn isOmniVoice(doc: *const inference.gguf.Document) bool {
 }
 
 /// `resolve`, then the weights' presence: `ModelFileNotFound` names the
-/// pull that fetches them. `bytes` is the files' size on disk.
+/// pull that fetches them. `bytes` is the files' size on disk. A
+/// transcription model's `engine` is read here too, so a GGUF of another
+/// architecture is refused before anything opens it.
 pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry: config.Models, name: []const u8, kind: Kind, paths: bool, diag: *config.Diagnostic) Error!Located {
     var located = try resolve(arena, root, registry, name, kind, paths, diag);
     var bytes: u64 = 0;
@@ -122,12 +221,13 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry:
             if (located.entry) |e|
                 diag.set("{s}: not pulled yet (`nuclis model pull {s}` fetches it, {d} MB)", .{ name, e.name, e.totalSize() / 1_000_000 })
             else
-                diag.set("{s}: no {s} (a {s} checkpoint directory, a registry entry of kind {s}, or a catalogue name such as {s})", .{ located.directory, if (file.len == 0) "such file" else file, @tagName(kind), @tagName(kind), defaultName(kind) });
+                diag.set("{s}: no {s} (a {s} GGUF or checkpoint directory, a registry entry of kind {s}, or a catalogue name such as {s})", .{ located.directory, if (file.len == 0) "such file" else file, @tagName(kind), @tagName(kind), defaultName(kind) });
             return error.ModelFileNotFound;
         };
         bytes += stat.size;
     }
     located.bytes = bytes;
+    if (kind == .transcription) located.engine = try recognizer(arena, io, located.directory, diag);
     return located;
 }
 
@@ -260,12 +360,13 @@ pub fn describeSpeech(arena: std.mem.Allocator, io: std.Io, directory: []const u
     return .{ .mode = modeOf(&parsed), .speakers = speakers, .dialects = dialects, .languages = languages, .instructions = parsed.takesInstruction(), .quantization = "mixed" };
 }
 
-/// The `language` values a transcription model takes: a checkpoint's
-/// `processor_config.json`'s `prompt_dictionary` keys, as the model reads
-/// them (`auto`, `de-DE`, `fr`, …), or Cohere Transcribe's codes (`ar`,
-/// `de`, …) from its GGUF. Null when the file is missing or unread.
+/// The `language` values a transcription model takes, from its files:
+/// Nemotron ASR's prompt names, sorted (`auto`, `de-DE`, `fr`, …), out of
+/// its GGUF or a checkpoint's `processor_config.json`, or Cohere
+/// Transcribe's codes (`ar`, `de`, …). Null when the file is missing or
+/// unread.
 pub fn transcriptionLanguages(arena: std.mem.Allocator, io: std.Io, directory: []const u8) !?[]const []const u8 {
-    if (recognizer(directory) == .cohere_transcribe) return cohereLanguages(arena, io, directory) catch |err| switch (err) {
+    if (isFile(directory)) return fileLanguages(arena, io, directory) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -276,25 +377,87 @@ pub fn transcriptionLanguages(arena: std.mem.Allocator, io: std.Io, directory: [
     };
     const Json = struct { prompt_dictionary: std.json.ArrayHashMap(u32) };
     const parsed = std.json.parseFromSliceLeaky(Json, arena, text, .{ .ignore_unknown_fields = true }) catch return null;
-    const keys = parsed.prompt_dictionary.map.keys();
-    const sorted = try arena.dupe([]const u8, keys);
-    std.mem.sort([]const u8, sorted, {}, struct {
+    const sorted = try arena.dupe([]const u8, parsed.prompt_dictionary.map.keys());
+    sortNames(sorted);
+    return sorted;
+}
+
+fn sortNames(names: [][]const u8) void {
+    std.mem.sort([]const u8, names, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
     }.less);
-    return sorted;
 }
 
-fn cohereLanguages(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const []const u8 {
+/// Nemotron ASR's prompt names in its GGUF, and how many are read at most.
+const locales_key = "stt.parakeet.prompt.dictionary.locales";
+const max_locales = 4096;
+
+fn fileLanguages(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const []const u8 {
     var mapped = try inference.weights.Mapped.open(arena, io, path);
     defer mapped.deinit(io);
-    if (!isCohereTranscribe(&mapped.document)) return null;
-    const directory = mapped.mapping.memory[0..@intCast(mapped.document.directory_bytes)]; // checked: the parser read the directory from this file
-    const names = try inference.audio.cohere.Names.read(&mapped.document, directory, .{});
-    const codes = try arena.alloc([]const u8, names.languages.len);
-    for (codes, names.languages) |*code, name| code.* = try arena.dupe(u8, name);
-    return codes;
+    const doc = &mapped.document;
+    const directory = mapped.mapping.memory[0..@intCast(doc.directory_bytes)]; // checked: the parser read the directory from this file
+    switch (ofArchitecture(doc.string("general.architecture") orelse return null) orelse return null) {
+        .cohere_transcribe => {
+            const names = try inference.audio.cohere.Names.read(doc, directory, .{});
+            const codes = try arena.alloc([]const u8, names.languages.len);
+            for (codes, names.languages) |*code, name| code.* = try arena.dupe(u8, name);
+            return codes;
+        },
+        .nemotron_asr => {
+            const array = switch (doc.get(locales_key) orelse return null) {
+                .array => |a| a,
+                else => return null,
+            };
+            if (array.count == 0 or array.count > max_locales) return null;
+            var reader = try inference.gguf.ArrayReader.init(array, directory, .{});
+            const names = try arena.alloc([]const u8, @intCast(array.count)); // checked: at most `max_locales`
+            for (names) |*name| {
+                const text = (try reader.nextString()) orelse return null;
+                if (!printable(text)) return null;
+                name.* = try arena.dupe(u8, text);
+            }
+            sortNames(names);
+            return names;
+        },
+    }
+}
+
+/// One string array of `testHeader`.
+pub const TestArray = struct { []const u8, []const []const u8 };
+
+/// For tests: a GGUF of `architecture` (null declares none) with these
+/// string arrays and no tensors; the caller's.
+pub fn testHeader(gpa: std.mem.Allocator, architecture: ?[]const u8, arrays: []const TestArray) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const string = struct {
+        fn write(to: *std.Io.Writer, text: []const u8) !void {
+            try to.writeInt(u64, text.len, .little);
+            try to.writeAll(text);
+        }
+    }.write;
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, arrays.len + @intFromBool(architecture != null), .little);
+    if (architecture) |name| {
+        try string(w, "general.architecture");
+        try w.writeInt(u32, @backingInt(inference.gguf.Type.string), .little);
+        try string(w, name);
+    }
+    for (arrays) |a| {
+        try string(w, a[0]);
+        try w.writeInt(u32, @backingInt(inference.gguf.Type.array), .little);
+        try w.writeInt(u32, @backingInt(inference.gguf.Type.string), .little);
+        try w.writeInt(u64, a[1].len, .little);
+        for (a[1]) |v| try string(w, v);
+    }
+    try w.splatByteAll(0, 64);
+    return out.toOwnedSlice();
 }
 
 test "names resolve by kind; another kind's name is refused by name; the server takes no path" {
@@ -310,10 +473,15 @@ test "names resolve by kind; another kind's name is refused by name; the server 
     try std.testing.expectEqualStrings(gguf_path, (try resolve(arena, "/r", .{}, "cohere-transcribe-2.0-nano", .transcription, true, &diag)).directory);
     const whole = try resolve(arena, "/r", .{}, "cohere-transcribe-2.0-nano", .transcription, false, &diag);
     try std.testing.expectEqualStrings(gguf_path, whole.directory);
-    try std.testing.expect(recognizer(whole.directory) == .cohere_transcribe and !recognizer(whole.directory).streams());
-    try std.testing.expect(recognizer(ears.directory) == .nemotron_asr and recognizer(ears.directory).streams());
+    // Not on disk: the catalogue says which engine each would run on.
+    const io = std.testing.io;
+    try std.testing.expectEqual(Recognizer.cohere_transcribe, (try recognizerOf(arena, io, whole)).?);
+    try std.testing.expectEqual(Recognizer.nemotron_asr, (try recognizerOf(arena, io, ears)).?);
+    try std.testing.expect(Recognizer.nemotron_asr.streams() and !Recognizer.cohere_transcribe.streams());
+    try std.testing.expectEqual(null, try recognizerOf(arena, io, .{ .directory = "/r/nowhere.gguf" }));
+    for (&catalog.artifacts) |*a| if (a.kind == .transcription) try std.testing.expect(ofArchitecture(a.architecture) != null);
     try std.testing.expectEqual(null, try transcriptionLanguages(arena, std.testing.io, "/r/nowhere.gguf"));
-    try std.testing.expectEqualStrings("/r/models/nvidia/nemotron-3.5-asr-streaming-0.6b", ears.directory);
+    try std.testing.expectEqualStrings("/r/models/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", ears.directory);
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "nemotron-asr-0.6b", .speech, true, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "transcription model") != null);
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "qwen3.8-27b", .speech, true, &diag));
@@ -345,9 +513,100 @@ test "a model not pulled names the pull that fetches it" {
     // An old name is refused with the one it became, for a path-taking command too.
     try std.testing.expectError(error.ModelNotFound, resolve(arena, root, .{}, "qwen3-tts-1.7b", .speech, true, &diag));
     try std.testing.expectEqualStrings("qwen3-tts-1.7b is now qwen3-tts-1.7b-customvoice: a speech model's name says CustomVoice or Base", diag.message());
-    try tmp.dir.createDirPath(std.testing.io, "models/nvidia/nemotron-3.5-asr-streaming-0.6b");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models/nvidia/nemotron-3.5-asr-streaming-0.6b/model.safetensors", .data = "abcd" });
-    try std.testing.expectEqual(@as(u64, 4), (try locate(arena, std.testing.io, root, .{}, "nemotron-asr-0.6b", .transcription, false, &diag)).bytes);
+    // NVIDIA's checkpoint alone does not stand for the catalogue's file, but
+    // opens by path and by registry entry.
+    const io = std.testing.io;
+    const checkpoint = "nvidia/nemotron-3.5-asr-streaming-0.6b";
+    try tmp.dir.createDirPath(io, "models/" ++ checkpoint);
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/" ++ checkpoint ++ "/model.safetensors", .data = "abcd" });
+    try std.testing.expectError(error.ModelFileNotFound, locate(arena, io, root, .{}, "nemotron-asr-0.6b", .transcription, true, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "nuclis model pull nemotron-asr-0.6b") != null);
+    const entries = [_]config.NamedModel{.{ .name = "old", .entry = .{ .kind = .transcription, .repo = checkpoint, .file = "model.safetensors" } }};
+    for ([_]Located{
+        try locate(arena, io, root, .{}, checkpoint, .transcription, true, &diag),
+        try locate(arena, io, root, .{ .entries = &entries }, "old", .transcription, false, &diag),
+    }) |old| {
+        try std.testing.expectEqual(@as(u64, 4), old.bytes);
+        try std.testing.expectEqual(Recognizer.nemotron_asr, old.engine.?);
+    }
+    const entry = catalog.find("nemotron-asr-0.6b").?;
+    try tmp.dir.createDirPath(io, try std.fs.path.join(arena, &.{ "models", entry.repo }));
+    try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ "models", entry.repo, entry.main().path }), .data = try testHeader(arena, inference.audio.parakeet.architecture, &.{}) });
+    try std.testing.expectError(error.UnsupportedModelFile, locate(arena, io, root, .{}, entry.name, .transcription, false, &diag));
+    const cohere = catalog.find("cohere-transcribe-2.0-nano").?;
+    const data = try testHeader(arena, inference.audio.cohere.architecture, &.{});
+    try tmp.dir.createDirPath(io, try std.fs.path.join(arena, &.{ "models", cohere.repo }));
+    try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ "models", cohere.repo, cohere.main().path }), .data = data });
+    const pulled = try locate(arena, io, root, .{}, cohere.name, .transcription, false, &diag);
+    try std.testing.expectEqual(data.len, pulled.bytes);
+    try std.testing.expectEqual(Recognizer.cohere_transcribe, pulled.engine.?);
+}
+
+test "a GGUF's header names its engine; another architecture is refused by name" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ root, "m.gguf" });
+    const gpa = std.testing.allocator;
+    var diag: config.Diagnostic = .{};
+    try std.testing.expectError(error.ModelFileNotFound, recognizer(gpa, io, path, &diag));
+    const cases = [_]struct { data: []const u8, want: RecognizerError!Recognizer, says: []const u8 = "" }{
+        .{ .data = try testHeader(arena, "parakeet", &.{}), .want = error.UnsupportedModelFile, .says = "MissingMetadata at stt." },
+        .{ .data = try testHeader(arena, "cohere_v2", &.{}), .want = .cohere_transcribe },
+        .{ .data = try testHeader(arena, "qwen35", &.{}), .want = error.NotATranscriptionModel, .says = "architecture qwen35 is not" },
+        .{ .data = try testHeader(arena, "\x1b[2Jx", &.{}), .want = error.NotATranscriptionModel, .says = "(unprintable)" },
+        .{ .data = try testHeader(arena, null, &.{}), .want = error.NotATranscriptionModel, .says = "no general.architecture" },
+        .{ .data = "not a GGUF", .want = error.InvalidModelFile, .says = "not a GGUF nuclis reads" },
+        .{ .data = (try testHeader(arena, "parakeet", &.{}))[0..40], .want = error.InvalidModelFile, .says = "not a GGUF nuclis reads" },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = case.data });
+        if (case.want) |engine| {
+            try std.testing.expectEqual(engine, try recognizer(gpa, io, path, &diag));
+            try std.testing.expectEqual(engine, (try locate(arena, io, root, .{}, path, .transcription, true, &diag)).engine.?);
+        } else |err| {
+            try std.testing.expectError(err, recognizer(gpa, io, path, &diag));
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), case.says) != null);
+            try std.testing.expectError(err, locate(arena, io, root, .{}, path, .transcription, true, &diag));
+            try std.testing.expectEqual(null, try recognizerOf(gpa, io, .{ .directory = path }));
+        }
+    }
+}
+
+test "a parakeet header is Nemotron ASR's only when its binding takes it; the key it refuses is named" {
+    const gpa = std.testing.allocator;
+    var doc = try inference.audio.parakeet.inventoryDocument(gpa);
+    defer doc.deinit();
+    var diag: config.Diagnostic = .{};
+    try std.testing.expectEqual(Recognizer.nemotron_asr, try ofDocument(gpa, &doc, "m.gguf", &diag));
+    for (@constCast(doc.metadata)) |*entry| if (std.mem.eql(u8, entry.key, "stt.parakeet.head_kind")) {
+        entry.value = .{ .string = "tdt" };
+    };
+    try std.testing.expectError(error.UnsupportedModelFile, ofDocument(gpa, &doc, "m.gguf", &diag));
+    try std.testing.expectEqualStrings("not the Nemotron ASR nuclis runs: UnsupportedConfiguration at stt.parakeet.head_kind in m.gguf", diag.message());
+}
+
+test "a checkpoint directory is Nemotron ASR's by its model_type" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    try std.testing.expect(!try isNemotronCheckpoint(gpa, io, dir));
+    for ([_]struct { []const u8, bool }{
+        .{ "{\"model_type\":\"nemotron3_5_asr\",\"vocab_size\":13088}", true },
+        .{ "{\"model_type\":\"qwen3_tts\"}", false },
+        .{ "{\"model_type\":", false },
+        .{ "[]", false },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = case[0] });
+        try std.testing.expectEqual(case[1], try isNemotronCheckpoint(gpa, io, dir));
+    }
 }
 
 test "a pulled speech checkpoint describes its speakers, instructions, and dtype" {
@@ -390,4 +649,12 @@ test "a transcription checkpoint's languages are its prompt dictionary's keys, s
     try std.testing.expectEqual(@as(usize, 3), languages.len);
     try std.testing.expectEqualStrings("auto", languages[0]);
     try std.testing.expectEqualStrings("de-DE", languages[1]);
+    // The GGUF's, the same way; a name that is no name leaves them unread.
+    const path = try std.fs.path.join(arena, &.{ dir, "m.gguf" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = try testHeader(arena, "parakeet", &.{.{ locales_key, &.{ "fr", "auto", "de-DE" } }}) });
+    for (languages, (try transcriptionLanguages(arena, io, path)).?) |want, got| try std.testing.expectEqualStrings(want, got);
+    for ([_][]const []const u8{ &.{ "fr", "" }, &.{"a\nb"}, &.{} }) |names| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = try testHeader(arena, "parakeet", &.{.{ locales_key, names }}) });
+        try std.testing.expectEqual(null, try transcriptionLanguages(arena, io, path));
+    }
 }

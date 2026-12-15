@@ -335,7 +335,7 @@ pub const commands = [_]Command{
         .{ .name = "--lookahead", .value = .{ .choice = &.{ "0", "3", "6", "13" } }, .summary = "rows of 80 ms the encoder waits for" },
         .{ .name = "--language", .value = .text, .summary = "a locale, auto, or a list (ar,en-US,auto)" },
         .{ .name = "--clean", .summary = "Cohere Transcribe: no fillers or repetitions" },
-        .{ .name = "--model", .value = .dir, .summary = "the checkpoint directory" },
+        .{ .name = "--model", .value = .file, .summary = "a transcription model's name or path" },
         .{ .name = "--format", .value = .{ .choice = &.{ "text", "json", "srt", "vtt" } }, .summary = "the transcript, JSON, or subtitles" },
         .{ .name = "--segments", .summary = "the segments with their times" },
         backend,

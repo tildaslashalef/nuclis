@@ -753,9 +753,9 @@ fn transcribe(p: *Page) !void {
     try more(p, "(the default transcript is verbatim)");
     try row(p, "--phrase <words>", "a name or words to expect (Siobhan, Dun");
     try more(p, "Laoghaire); repeat it, at most 64 times");
-    try row(p, "--model <name|dir>", "nemotron-asr-0.6b, cohere-transcribe-2.0-nano, a");
-    try more(p, "transcription registry entry, a checkpoint directory, or");
-    try more(p, "a Cohere Transcribe GGUF; default");
+    try row(p, "--model <name|path>", "nemotron-asr-0.6b, cohere-transcribe-2.0-nano, a");
+    try more(p, "transcription registry entry, a GGUF of either, or a");
+    try more(p, "Nemotron ASR checkpoint directory; default");
     try more(p, "transcribe.model (nemotron-asr-0.6b)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--format <f>", "text (default); json: the text, language, tokens");

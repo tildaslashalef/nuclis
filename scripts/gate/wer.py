@@ -257,7 +257,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--nuclis", default="./zig-out/bin/nuclis", help="the binary to run")
     parser.add_argument(
-        "--model", help="the checkpoint directory (required unless --self-test); with --chat, a language model's name"
+        "--model",
+        help="a GGUF or checkpoint directory (required unless --self-test); with --chat, a language model's name",
     )
     parser.add_argument(
         "--chat", action="store_true", help="a language model hears each clip (nuclis generate --audio)"

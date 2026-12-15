@@ -143,7 +143,7 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
     var problem: Problem = .{};
     const query = parseQuery(request, &problem) catch return refuse(arena, .bad_request, "invalid_request", problem.param, "{s}", .{problem.message});
     const name = query.model orelse openStreaming(service, arena, io) orelse service.default_model;
-    if (service.recognizer(arena, name)) |r| if (!r.streams())
+    if (service.recognizer(arena, io, name)) |r| if (!r.streams())
         return refuse(arena, .bad_request, "unsupported_feature", "model", "{s} transcribes whole recordings, not a stream: send the recording to POST {s}, or name a model that streams", .{ name, file.path });
     var diag: config.Diagnostic = .{};
     const located = audio_catalog.locate(arena, io, service.root, service.registry, name, .transcription, false, &diag) catch |err| return switch (err) {
@@ -175,7 +175,7 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
 /// The open model's name, when it streams.
 fn openStreaming(service: *Service, arena: std.mem.Allocator, io: std.Io) ?[]const u8 {
     const name = (service.slot.openName(io, arena) catch null) orelse return null;
-    const recognizer = service.recognizer(arena, name) orelse return null;
+    const recognizer = service.recognizer(arena, io, name) orelse return null;
     return if (recognizer.streams()) name else null;
 }
 
@@ -1110,24 +1110,27 @@ test "events as the client reads them" {
 
 // ----- a session over a socket pair, with a model that fails to open -----
 
+/// Nemotron's name on a checkpoint directory, which opens by more than a header.
+const nemotron_dir = "models/nvidia/nemotron-3.5-asr-streaming-0.6b";
+const nemotron_entries = [_]config.NamedModel{.{ .name = "nemotron-asr-0.6b", .entry = .{ .kind = .transcription, .repo = "nvidia/nemotron-3.5-asr-streaming-0.6b", .file = "model.safetensors" } }};
+
 const Fixture = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
     executor: gpu.Executor,
     service: Service,
 
-    /// A root whose transcription model has a file that is not a checkpoint.
+    /// A root whose transcription model has a file that is not weights.
     fn init(self: *Fixture) !void {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        const dir = "models/nvidia/nemotron-3.5-asr-streaming-0.6b";
-        try self.tmp.dir.createDirPath(io, dir);
-        try self.tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/model.safetensors", .data = "not weights" });
+        try self.tmp.dir.createDirPath(io, nemotron_dir);
+        try self.tmp.dir.writeFile(io, .{ .sub_path = nemotron_dir ++ "/model.safetensors", .data = "not weights" });
         self.root = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         self.executor = .init(4);
-        self.service = .init(gpa, &self.executor, false, self.root, .{}, "nemotron-asr-0.6b");
+        self.service = .init(gpa, &self.executor, false, self.root, .{ .entries = &nemotron_entries }, "nemotron-asr-0.6b");
     }
 
     fn deinit(self: *Fixture) void {

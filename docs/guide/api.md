@@ -66,8 +66,8 @@ language model, its attention cache and the saved states it may keep (`cache.mem
 created on opening (its converted weights, caches, and scratch). Qwen3.8 counts 22.0 GiB, `laya-multilingual` 0.6 GiB, clef-flash
 8.4 GiB, Gemma 4 E4B 8.9 GiB, `qwen3-tts-1.7b-customvoice` 4.7 GiB (5,095,675,552 B:
 the BF16 talker and the F32 codec, 4,515,695,644 B, and 553 MiB of
-device buffers), `nemotron-asr-0.6b` 2.4 GiB (2,602,777,056 B: 2,552,062,944
-and 48 MiB). What a request holds while it runs is not counted: a
+device buffers), `nemotron-asr-0.6b` 0.7 GiB (777,833,440 B: its file, 751,094,240 B,
+and 25.5 MiB of device buffers). What a request holds while it runs is not counted: a
 speech request's synthesizer (about 33 MiB on the device), a live
 transcription session (about 70 MB), a file's upload.
 
@@ -106,7 +106,7 @@ each entry's `memory_bytes`, with `memory_source` saying how it knows:
 | --- | --- |
 | `open` | what it counts now, the number `/v1/health` reports |
 | `measured` | what it counted the last time it opened, with the same files and, for a language model, the same `ctx_size`, `kv_precision`, `cache.memory_bytes`, and speculative decoding; kept in `~/.nuclis/cache/memory.json` across starts |
-| `estimate` | what it counts before it opens. Exact for an embedding and a decision model; for a speech or transcription model its files, under the count by the device memory (none for Drama 3 and Qwen3-TTS, 49 MiB for Nemotron ASR); for a language model its files and `cache.memory_bytes`, under the count by its attention cache and draft file |
+| `estimate` | what it counts before it opens. Exact for an embedding and a decision model; for a speech or transcription model its files, under the count by the device memory (none for Drama 3 and Qwen3-TTS, 25.5 MiB for Nemotron ASR); for a language model its files and `cache.memory_bytes`, under the count by its attention cache and draft file |
 
 A model opened once on this machine is `measured`, exact until its
 files or those settings change. How close the estimate comes: [record, 2026-10-30](../benchmarks/record/api.md#memory-counted-against-the-estimate-2026-10-30).

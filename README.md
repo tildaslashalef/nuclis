@@ -99,7 +99,7 @@ measured.
 
 | Name | What it is | Size |
 | --- | --- | --- |
-| `nemotron-asr-0.6b` (default) | streaming recognition with punctuation and word times | 2.6 GB |
+| `nemotron-asr-0.6b` (default) | streaming recognition with punctuation and word times | 0.8 GB |
 | `cohere-transcribe-2.0-nano` | *preview:* 14 languages, language detection, a clean or verbatim transcript; whole recordings | 0.5 GB |
 
 Archived, still pulled and run by name; not offered: `gemma-4-12b-qat`, `gemma-4-26b-a4b`, `muse-glimmer-30b`, `laya-multilingual`, `qwen3-tts-0.6b-customvoice`, `qwen3-tts-1.7b-base`, `qwen3-tts-0.6b-base`, `qwen3-tts-1.7b-voicedesign`, `drama-3`.

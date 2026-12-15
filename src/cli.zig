@@ -1289,7 +1289,7 @@ fn runEmbed(alloc: std.mem.Allocator, io: std.Io, root: ?[]const u8, config_path
 }
 
 /// `transcribe`: its own flags; `--model` (else `transcribe.model`) is a
-/// transcription registry entry, catalogue name, or checkpoint directory.
+/// transcription registry entry, catalogue name, GGUF, or checkpoint directory.
 fn runTranscribe(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, root: ?[]const u8, config_path: ?[]const u8, words: []const []const u8, out: *std.Io.Writer, ui_detected: kit.Ui, diag: *config.Diagnostic) !void {
     const options = try transcribe.parseArgs(words, diag);
     const ui: kit.Ui = if (options.format != .text) .plain else ui_detected;
@@ -1300,7 +1300,8 @@ fn runTranscribe(alloc: std.mem.Allocator, io: std.Io, environ: *const std.proce
     defer arena_state.deinit();
     const located = try audio_catalog.locate(arena_state.allocator(), io, root, loaded.config.models, options.model orelse loaded.config.transcribe.model, .transcription, true, diag);
     previewNotice(located.directory);
-    return transcribe.run(alloc, io, located.directory, options, out, ui, &step, diag);
+    const recognizer = located.engine.?; // checked: `locate` sets it for a transcription model
+    return transcribe.run(alloc, io, located.directory, recognizer, options, out, ui, &step, diag);
 }
 
 /// `serve`: the API over every model kind, each opened on its first request

@@ -1,9 +1,10 @@
-//! What the transcription slot holds: Nemotron ASR, opened from its
-//! checkpoint directory, or Cohere Transcribe, from its GGUF. Opened, used,
+//! What the transcription slot holds: Nemotron ASR, opened from its GGUF or
+//! a checkpoint directory, or Cohere Transcribe, from its GGUF. Opened, used,
 //! and closed by the GPU worker only. docs/guide/api-transcription.md.
 const std = @import("std");
 const inference = @import("inference");
 const audio_catalog = @import("../../audio/catalog.zig");
+const config = @import("../../config.zig");
 const slot_mod = @import("../slot.zig");
 
 const asr = inference.audio.nemotron_asr;
@@ -29,11 +30,13 @@ pub const Model = struct {
     }
 };
 
-/// The slot's constructor: the model at `directory`, a directory or a GGUF.
+/// The slot's constructor: the model at `directory`, a directory or a GGUF,
+/// on the engine its header names now.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, options: Slot.Options) anyerror!*Model {
     const model = try gpa.create(Model);
     errdefer gpa.destroy(model);
-    model.* = .{ .gpa = gpa, .engine = switch (audio_catalog.recognizer(directory)) {
+    var diag: config.Diagnostic = .{};
+    model.* = .{ .gpa = gpa, .engine = switch (try audio_catalog.recognizer(gpa, io, directory, &diag)) {
         .nemotron_asr => .{ .nemotron_asr = try openNemotron(gpa, io, directory, options) },
         .cohere_transcribe => .{ .cohere_transcribe = try openCohere(gpa, io, directory, options) },
     } };
@@ -49,7 +52,7 @@ pub fn close(model: *Model, io: std.Io) void {
     model.gpa.destroy(model);
 }
 
-/// The checkpoint, with its Metal plan when the server runs on Metal.
+/// The model, with its Metal plan when the server runs on Metal.
 fn openNemotron(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, options: Slot.Options) !*asr.Model {
     const model = try asr.Model.open(gpa, io, directory);
     errdefer model.close();

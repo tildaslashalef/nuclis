@@ -158,8 +158,8 @@ A speech or transcription model's:
 | `default` | `speech.model` or `transcribe.model` |
 | `voices` | speech: what a request's `voice` takes: on CustomVoice the speakers, in the checkpoint's order (`spk_id`; for a model not pulled, the catalogue's; for a registered one, empty before the pull); on a Base the saved voices' names; on VoiceDesign none |
 | `speakers` | speech: the same as objects, `{"id": "eric", "dialect": "sichuan_dialect"}`: a dialect speaker speaks its dialect for `auto` and `chinese` (`dialect` null before the pull) |
-| `languages` | speech: the `language` values besides `auto`, the codec's (`english`, …, and the dialects `beijing_dialect`, `sichuan_dialect` on Qwen's); transcription: the locales of its `prompt_dictionary` (121 on Nemotron, `auto` among them), or Cohere Transcribe's 14 codes. Empty before the pull |
-| `streaming` | transcription: whether it serves the live route; when false, `endpoints` has the file route alone |
+| `languages` | speech: the `language` values besides `auto`, the codec's (`english`, …, and the dialects `beijing_dialect`, `sichuan_dialect` on Qwen's); transcription: Nemotron's 121 locale names (`auto` among them), or Cohere Transcribe's 14 codes, read from the file. Empty before the pull |
+| `streaming` | transcription: whether it serves the live route; when false, `endpoints` has the file route alone; null for a registered GGUF that is not there or that nuclis does not run (its `options` are then empty) |
 | `backend` | transcription: where this model runs, `cpu` or `metal` |
 | `instructions` | speech: whether it performs a request's `instructions` (the 1.7B CustomVoice, and VoiceDesign, whose instructions describe the voice); null before the pull |
 | `cloning` | speech: on a Base `{"modes": ["audio", "audio_and_transcript"], "voices_route": "/v1/audio/voices"}` (a voice from a clip alone, or a clip and its words), else null; null for a registered model not pulled |

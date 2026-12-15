@@ -188,11 +188,10 @@ fn admit(arena: std.mem.Allocator, engine: Recognizer, request: Request, problem
     }
 }
 
-/// `admit`, and a language the model at `directory` does not know: from
-/// its files, so that no model opens for it. Files that do not say leave
-/// it to the open model.
-fn admitTo(arena: std.mem.Allocator, io: std.Io, name: []const u8, directory: []const u8, request: Request, problem: *Problem) error{ Refused, OutOfMemory }!void {
-    const engine = audio_catalog.recognizer(directory);
+/// `admit`, and a language the model at `directory`, `engine`'s, does not
+/// know: from its files, so that no model opens for it. Files that do not
+/// say leave it to the open model.
+fn admitTo(arena: std.mem.Allocator, io: std.Io, name: []const u8, directory: []const u8, engine: Recognizer, request: Request, problem: *Problem) error{ Refused, OutOfMemory }!void {
     try admit(arena, engine, request, problem);
     const list = request.language orelse return;
     const codes = try audio_catalog.transcriptionLanguages(arena, io, directory) orelse return;
@@ -337,7 +336,8 @@ pub const Files = struct {
         var diag: config.Diagnostic = .{};
         const located = audio_catalog.locate(arena, io, service.root, service.registry, name, .transcription, false, &diag) catch return null;
         var problem: Problem = .{};
-        admitTo(arena, io, name, located.directory, request, &problem) catch return null;
+        const engine = located.engine.?; // checked: `locate` sets it for a transcription model
+        admitTo(arena, io, name, located.directory, engine, request, &problem) catch return null;
         return name;
     }
 
@@ -362,8 +362,8 @@ pub const Files = struct {
         };
         fields.text("model", name);
         fields.flag("stream", parsed.stream);
-        const engine = audio_catalog.recognizer(located.directory);
-        admitTo(arena, io, name, located.directory, parsed, &problem) catch |err| return switch (err) {
+        const engine = located.engine.?; // checked: `locate` sets it for a transcription model
+        admitTo(arena, io, name, located.directory, engine, parsed, &problem) catch |err| return switch (err) {
             error.Refused => .{ .refused = refusal(arena, .bad_request, problem.code, problem.param, "{s}", .{problem.message}) },
             error.OutOfMemory => .{ .refused = internal(arena) },
         };
@@ -1257,27 +1257,32 @@ test "the form against the model: each takes its own fields, refused by name" {
     try std.testing.expectEqualStrings("transcript_style", problem.param.?);
 }
 
+/// Nemotron's name on a checkpoint directory, which opens by more than a header.
+const nemotron_dir = "models/nvidia/nemotron-3.5-asr-streaming-0.6b";
+const nemotron_entries = [_]config.NamedModel{.{ .name = "nemotron-asr-0.6b", .entry = .{ .kind = .transcription, .repo = "nvidia/nemotron-3.5-asr-streaming-0.6b", .file = "model.safetensors" } }};
+const cohere_file = "models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf";
+
 const Fixture = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
     executor: gpu.Executor,
     service: service_mod.Service,
 
-    /// A root whose transcription models have weights that are no model's.
+    /// A root whose transcription models have files without weights.
     fn init(self: *Fixture, max_queued: usize) !void {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        const dir = "models/nvidia/nemotron-3.5-asr-streaming-0.6b";
-        try self.tmp.dir.createDirPath(io, dir);
-        try self.tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/model.safetensors", .data = "not weights" });
-        const gguf_dir = "models/handy-computer/cohere-transcribe-2.0-nano-gguf";
-        try self.tmp.dir.createDirPath(io, gguf_dir);
-        try self.tmp.dir.writeFile(io, .{ .sub_path = gguf_dir ++ "/cohere-transcribe-2.0-nano-Q8_0.gguf", .data = "not a GGUF" });
+        try self.tmp.dir.createDirPath(io, nemotron_dir);
+        try self.tmp.dir.writeFile(io, .{ .sub_path = nemotron_dir ++ "/model.safetensors", .data = "not weights" });
+        const header = try audio_catalog.testHeader(gpa, inference.audio.cohere.architecture, &.{});
+        defer gpa.free(header);
+        try self.tmp.dir.createDirPath(io, comptime std.fs.path.dirnamePosix(cohere_file).?);
+        try self.tmp.dir.writeFile(io, .{ .sub_path = cohere_file, .data = header });
         self.root = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         self.executor = .init(max_queued);
-        self.service = .init(gpa, &self.executor, false, self.root, .{}, "nemotron-asr-0.6b");
+        self.service = .init(gpa, &self.executor, false, self.root, .{ .entries = &nemotron_entries }, "nemotron-asr-0.6b");
         self.service.files.service = &self.service;
         self.service.files.timeout_ns = 20 * std.time.ns_per_ms;
     }
@@ -1437,35 +1442,27 @@ test "files: a file that waits for a generation is still queued, and times out" 
 
 /// A GGUF header with the names Cohere Transcribe's prompt reads, no tensors.
 fn testNames(arena: std.mem.Allocator) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    const string = struct {
-        fn write(to: *std.Io.Writer, text: []const u8) !void {
-            try to.writeInt(u64, text.len, .little);
-            try to.writeAll(text);
-        }
-    }.write;
-    try w.writeAll("GGUF");
-    try w.writeInt(u32, 3, .little);
-    try w.writeInt(u64, 0, .little);
-    try w.writeInt(u64, 4, .little);
-    try string(w, "general.architecture");
-    try w.writeInt(u32, 8, .little);
-    try string(w, inference.audio.cohere.architecture);
-    const arrays = [_]struct { []const u8, []const []const u8 }{
+    return audio_catalog.testHeader(arena, inference.audio.cohere.architecture, &.{
         .{ "stt.cohere_v2.prompt.languages", &.{ "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh" } },
         .{ "stt.cohere_v2.prompt.transcript_styles", &.{ "verbatim", "clean" } },
         .{ "stt.cohere_v2.no_space_languages", &.{ "ja", "zh" } },
-    };
-    for (arrays) |a| {
-        try string(w, a[0]);
-        try w.writeInt(u32, 9, .little);
-        try w.writeInt(u32, 8, .little);
-        try w.writeInt(u64, a[1].len, .little);
-        for (a[1]) |v| try string(w, v);
-    }
-    try w.splatByteAll(0, 64);
-    return out.written();
+    });
+}
+
+test "files: a GGUF nuclis does not run is refused before the queue, its key named" {
+    const io = std.testing.io;
+    var f: Fixture = undefined;
+    try f.init(4);
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "models/nvidia/other.gguf", .data = try audio_catalog.testHeader(arena, "parakeet", &.{}) });
+    const entries = [_]config.NamedModel{.{ .name = "other", .entry = .{ .kind = .transcription, .path = "nvidia/other.gguf" } }};
+    f.service.registry = .{ .entries = &entries };
+    const r = f.service.files.answer(arena, io, try testForm(arena, &.{.{ "model", "other" }}, try testWav(arena, 1600)), test_type, null, .{});
+    try expectError(r, .internal_server_error, "model_failed", "model");
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "MissingMetadata at stt.") != null);
 }
 
 test "files: an unknown language is refused before the queue" {
@@ -1478,8 +1475,8 @@ test "files: an unknown language is refused before the queue" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try f.tmp.dir.writeFile(io, .{ .sub_path = "models/nvidia/nemotron-3.5-asr-streaming-0.6b/processor_config.json", .data = "{\"prompt_dictionary\":{\"en-US\":0,\"de\":1,\"auto\":101}}" });
-    try f.tmp.dir.writeFile(io, .{ .sub_path = "models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf", .data = try testNames(arena) });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = nemotron_dir ++ "/processor_config.json", .data = "{\"prompt_dictionary\":{\"en-US\":0,\"de\":1,\"auto\":101}}" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = cohere_file, .data = try testNames(arena) });
     const wav = try testWav(arena, 1600);
     const cases = [_]struct { model: []const u8, language: []const u8, known: bool }{
         .{ .model = "cohere-transcribe-2.0-nano", .language = "ru", .known = false },

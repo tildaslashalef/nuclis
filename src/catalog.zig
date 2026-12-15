@@ -562,7 +562,8 @@ pub const artifacts = [_]Artifact{
         .traits = .{ .mode = .clone, .instructions = true },
         .files = &.{.{ .role = .main, .path = "voicetut-tts-q8_0.gguf", .size = 1_350_264_224, .sha256 = "995a1fc8973cf376b490231aa107bd22ab1f5da003e89d11ada48f6d5058f67a" }},
     },
-    // NVIDIA's Nemotron 3.5 ASR streaming 0.6B, F32 as published
+    // NVIDIA's Nemotron 3.5 ASR streaming 0.6B as one Q8_0 GGUF holding the
+    // encoder, transducer, language prompts, and tokenizer
     // (docs/models/nemotron-asr.md).
     .{
         .name = "nemotron-asr-0.6b",
@@ -570,11 +571,11 @@ pub const artifacts = [_]Artifact{
         .kind = .transcription,
         .role = .default,
         .summary = "streaming recognition with punctuation and word times",
-        .repo = "nvidia/nemotron-3.5-asr-streaming-0.6b",
-        .revision = "ea30d66debe3740a08b573244286791d423d6b3e",
-        .architecture = "nemotron3_5_asr",
-        .quantization = "F32",
-        .files = &.{.{ .role = .main, .path = "model.safetensors", .size = 2_552_062_944, .sha256 = "9eebdd6590289cb3030f310858f3df93256600a800a3e8200c5993d5f967e174", .support = &.{ "config.json", "generation_config.json", "processor_config.json", "tokenizer.json", "tokenizer_config.json" } }},
+        .repo = "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
+        .revision = "53ce288f69326b415aeef030cfcb02a08a8096dd",
+        .architecture = "parakeet",
+        .quantization = "Q8_0",
+        .files = &.{.{ .role = .main, .path = "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", .size = 751_094_240, .sha256 = "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c" }},
     },
     // Cohere Labs' Cohere Transcribe 2.0 Nano as one Q8_0 GGUF holding the
     // encoder, decoder, timestamp heads, and tokenizer
@@ -1138,7 +1139,7 @@ test "checkpoint directories: the weights' directory, or a single GGUF" {
     try std.testing.expectEqualStrings("/m/convaiinnovations/laya/multilingual", multilingual);
     const asr = try checkpointDirectory(alloc, "/m", find("nemotron-asr-0.6b").?);
     defer alloc.free(asr);
-    try std.testing.expectEqualStrings("/m/nvidia/nemotron-3.5-asr-streaming-0.6b", asr);
+    try std.testing.expectEqualStrings("/m/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", asr);
     const drama = try checkpointDirectory(alloc, "/m", find("drama-3").?);
     defer alloc.free(drama);
     try std.testing.expectEqualStrings("/m/sakasegawa/drama-3-GGUF/Drama-35B-A3B-v3-Q4_K.gguf", drama);

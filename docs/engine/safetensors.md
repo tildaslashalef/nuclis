@@ -8,7 +8,8 @@ and `inference/src/formats/safetensors.zig` reads and maps it. The families
 that run from one bind through it: Laya's typed-decision encoder
 ([laya.md](../models/laya.md)), Clef's head
 ([clef-flash.md](../models/clef-flash.md)), Qwen3-TTS
-([qwen3-tts.md](../models/qwen3-tts.md)), and Nemotron ASR
+([qwen3-tts.md](../models/qwen3-tts.md)), and NVIDIA's Nemotron ASR
+checkpoint, beside the GGUF the catalogue ships
 ([nemotron-asr.md](../models/nemotron-asr.md)); no text-generation family
 does. The format contract and independent reads of real files are the checks.
 

@@ -131,7 +131,7 @@ lists the ones not installed):
 | `qwen3-tts-1.7b-voicedesign` | speech | extra | archived | BF16 | 3.83 GB |
 | `drama-3` | speech | extra | archived | Q4_K | 20.79 GB |
 | `voicetut-tts` | speech | extra | verified | Q8_0 | 1.35 GB |
-| `nemotron-asr-0.6b` | transcription | default | verified | F32 | 2.55 GB |
+| `nemotron-asr-0.6b` | transcription | default | verified | Q8_0 | 751.1 MB |
 | `cohere-transcribe-2.0-nano` | transcription | extra | preview | Q8_0 | 527.8 MB |
 <!-- /gen -->
 

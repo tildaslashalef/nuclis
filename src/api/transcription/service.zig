@@ -57,12 +57,12 @@ pub const Service = struct {
         }
     }
 
-    /// The engine `name` runs on; null when it names no transcription model.
-    /// Reads no file.
-    pub fn recognizer(self: *const Service, arena: std.mem.Allocator, name: []const u8) ?audio_catalog.Recognizer {
+    /// The engine `name` runs on, on disk or not; null when it names no
+    /// transcription model or nothing says which.
+    pub fn recognizer(self: *const Service, arena: std.mem.Allocator, io: std.Io, name: []const u8) ?audio_catalog.Recognizer {
         var diag: config.Diagnostic = .{};
         const located = audio_catalog.resolve(arena, self.root, self.registry, name, .transcription, false, &diag) catch return null;
-        return audio_catalog.recognizer(located.directory);
+        return audio_catalog.recognizerOf(arena, io, located) catch null;
     }
 
     fn list(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, out: *std.ArrayList(models.Entry)) anyerror!void {
@@ -73,17 +73,18 @@ pub const Service = struct {
             const details = &e.details.object;
             var diag: config.Diagnostic = .{};
             const resolved = audio_catalog.resolve(arena, self.root, self.registry, e.id, .transcription, false, &diag) catch continue;
-            const engine = audio_catalog.recognizer(resolved.directory);
+            // Null: a registered GGUF that is not there, or no transcription model's.
+            const engine = try audio_catalog.recognizerOf(arena, io, resolved);
             if (details.getPtr("limits")) |l| {
-                if (engine == .cohere_transcribe) l.* = .{ .object = .empty };
+                if (engine != .nemotron_asr) l.* = .{ .object = .empty };
                 try l.object.put(arena, "max_file_bytes", .{ .integer = @intCast(self.files.max_bytes) }); // checked: a host limit
                 if (engine == .cohere_transcribe) try l.object.put(arena, "max_audio_seconds", .{ .integer = chunked.max_hours * std.time.s_per_hour });
             }
             const languages = (try audio_catalog.transcriptionLanguages(arena, io, resolved.directory)) orelse &.{};
-            try details.put(arena, "streaming", .{ .bool = engine.streams() });
+            try details.put(arena, "streaming", if (engine) |known| .{ .bool = known.streams() } else .null);
             try details.put(arena, "backend", .{ .string = if (self.slot.options.metal) "metal" else "cpu" });
             try details.put(arena, "languages", .{ .array = try models.strings(arena, languages) });
-            try details.put(arena, "options", .{ .object = try requestOptions(arena, engine, languages) });
+            try details.put(arena, "options", .{ .object = if (engine) |known| try requestOptions(arena, known, languages) else .empty });
         }
     }
 };
@@ -120,6 +121,18 @@ test "the list: what each model takes, and whether it streams" {
         try std.testing.expect(options.contains("timestamp_granularities"));
     }
     try std.testing.expectEqual(@as(usize, 2), seen);
+
+    // A registered GGUF that is not there: nothing says what it takes.
+    const registered = [_]config.NamedModel{.{ .name = "mine", .entry = .{ .kind = .transcription, .repo = "me/ears", .file = "ears.gguf" } }};
+    service.registry = .{ .entries = &registered };
+    entries = .empty;
+    try Service.list(&service, arena, io, &entries);
+    const mine = entries.items[entries.items.len - 1];
+    try std.testing.expectEqualStrings("mine", mine.id);
+    const details = mine.details.object;
+    try std.testing.expect(!details.get("present").?.bool and details.get("streaming").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), details.get("options").?.object.count());
+    try std.testing.expect(!details.get("limits").?.object.contains("max_phrases"));
 }
 
 /// The request fields a transcription model takes (the file route's; the
