@@ -158,6 +158,31 @@ kernel void nu_matvec_multi(device const uchar * weights [[buffer(0)]],
 // SIMD group (8 rows/TG), reading each Q8_0 or BF16 weight block once across
 // compile-time `TOKENS` (2..4) and reusing input loads across the 2 rows.
 struct MultiMatvecRowsParams { uint columns, count, tokens; MultiMatvecSeg segs[8]; };
+// The lane partials of two Q8_0 rows times TOKENS inputs `in_stride` apart,
+// added to `a0` and `a1` in `nu_matvec_q8_0_body`'s order.
+template <uint TOKENS>
+inline void nu_q8_0_rows_sums(device const uchar * wrow0, device const uchar * wrow1, device const float * x,
+                              uint columns, uint in_stride, uint lane, thread float * a0, thread float * a1) {
+    const uint units = columns / 8u;
+    for (uint u = lane; u < units; u += 32u) {
+        const uint boff = (u >> 2) * 34u, qoff = 2u + 8u * (u & 3u);
+        device const uchar * b0 = wrow0 + boff;
+        const float d0 = float(as_type<half>(*(device const ushort *)b0));
+        const packed_ushort4 l0 = *(device const packed_ushort4 *)(b0 + qoff);
+        const float4 w00 = nu_signed_bytes(nu_word(l0, 0)), w01 = nu_signed_bytes(nu_word(l0, 1));
+        device const uchar * b1 = wrow1 + boff;
+        const float d1 = float(as_type<half>(*(device const ushort *)b1));
+        const packed_ushort4 l1 = *(device const packed_ushort4 *)(b1 + qoff);
+        const float4 w10 = nu_signed_bytes(nu_word(l1, 0)), w11 = nu_signed_bytes(nu_word(l1, 1));
+#pragma unroll
+        for (uint t = 0; t < TOKENS; ++t) {
+            device const float4 * xv = (device const float4 *)(x + ulong(t) * in_stride + u * 8u);
+            const float4 x0 = xv[0], x1 = xv[1];
+            a0[t] = fma(d0, nu_dot(w00, x0, nu_dot(w01, x1, 0.0f)), a0[t]);
+            a1[t] = fma(d1, nu_dot(w10, x0, nu_dot(w11, x1, 0.0f)), a1[t]);
+        }
+    }
+}
 template <uint TOKENS>
 inline void nu_matvec_multi_rows_t(device const uchar * w, device const float * x, device float * out,
                                    uint columns, uint stride, uint rows, uint encoding, uint row0, uint lane) {
@@ -168,25 +193,7 @@ inline void nu_matvec_multi_rows_t(device const uchar * w, device const float * 
 #pragma unroll
     for (uint t = 0; t < TOKENS; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
     if (encoding == 8u) {
-        const uint units = columns / 8u;
-        for (uint u = lane; u < units; u += 32u) {
-            const uint boff = (u >> 2) * 34u, qoff = 2u + 8u * (u & 3u);
-            device const uchar * b0 = wrow0 + boff;
-            const float d0 = float(as_type<half>(*(device const ushort *)b0));
-            const packed_ushort4 l0 = *(device const packed_ushort4 *)(b0 + qoff);
-            const float4 w00 = nu_signed_bytes(nu_word(l0, 0)), w01 = nu_signed_bytes(nu_word(l0, 1));
-            device const uchar * b1 = wrow1 + boff;
-            const float d1 = float(as_type<half>(*(device const ushort *)b1));
-            const packed_ushort4 l1 = *(device const packed_ushort4 *)(b1 + qoff);
-            const float4 w10 = nu_signed_bytes(nu_word(l1, 0)), w11 = nu_signed_bytes(nu_word(l1, 1));
-#pragma unroll
-            for (uint t = 0; t < TOKENS; ++t) {
-                device const float4 * xv = (device const float4 *)(x + ulong(t) * columns + u * 8u);
-                const float4 x0 = xv[0], x1 = xv[1];
-                a0[t] = fma(d0, nu_dot(w00, x0, nu_dot(w01, x1, 0.0f)), a0[t]);
-                a1[t] = fma(d1, nu_dot(w10, x0, nu_dot(w11, x1, 0.0f)), a1[t]);
-            }
-        }
+        nu_q8_0_rows_sums<TOKENS>(wrow0, wrow1, x, columns, columns, lane, a0, a1);
     } else {
         for (uint c = lane * 4u; c < columns; c += 128u) {
             const float4 wv0 = nu_bf16_f32x4(*(device const ushort4 *)(wrow0 + c * 2u));
@@ -236,3 +243,51 @@ kernel void nu_matvec_multi_rows(device const uchar * weights [[buffer(0)]],
     }
 }
 
+// `nu_matvec_segments` for TOKENS rows of one input, Q8_0 only: each weight
+// block is read once, and every row gets the single-row kernel's bits. The
+// gate pair (mode 1: silu) gives two SIMD groups to gate and two to up.
+struct MatvecRowsSegment { uint rows, weight_slot, weight_offset, stride, output_slot, output_offset, out_stride; };
+struct MatvecRowsSegments { uint columns, in_stride, count, mode; MatvecRowsSegment segments[4]; };
+template <uint TOKENS>
+kernel void nu_matvec_segments_rows_t(device const float * input [[buffer(0)]],
+    device uchar * b1 [[buffer(1)]], device uchar * b2 [[buffer(2)]], device uchar * b3 [[buffer(3)]],
+    device uchar * b4 [[buffer(4)]], device uchar * b5 [[buffer(5)]], device uchar * b6 [[buffer(6)]],
+    constant MatvecRowsSegments & p [[buffer(7)]], uint group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float pair_values[2][4 * TOKENS];
+    const bool pair = p.mode != 0u;
+    uint index = pair ? sg / 2u : 0u, local = group;
+    if (!pair) while (index + 1u < p.count && local >= (p.segments[index].rows + 7u) / 8u) {
+        local -= (p.segments[index].rows + 7u) / 8u;
+        ++index;
+    }
+    const MatvecRowsSegment s = p.segments[index];
+    const uint row0 = pair ? local * 4u + (sg & 1u) * 2u : (local * 4u + sg) * 2u;
+    if (row0 >= s.rows) return;
+    device const uchar * w = nu_segment_buffer(s.weight_slot, b1, b2, b3, b4, b5, b6) + s.weight_offset;
+    device float * out = (device float *)(nu_segment_buffer(s.output_slot, b1, b2, b3, b4, b5, b6) + s.output_offset);
+    float a0[TOKENS], a1[TOKENS];
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    nu_q8_0_rows_sums<TOKENS>(w + ulong(row0) * s.stride, w + ulong(min(row0 + 1u, s.rows - 1u)) * s.stride, input, p.columns, p.in_stride, lane, a0, a1);
+#pragma unroll
+    for (uint t = 0; t < TOKENS; ++t) {
+        const float s0 = simd_sum(a0[t]), s1 = simd_sum(a1[t]);
+        if (lane != 0u) continue;
+        if (pair) {
+            pair_values[index][t * 4u + (sg & 1u) * 2u] = s0;
+            pair_values[index][t * 4u + (sg & 1u) * 2u + 1u] = s1;
+        } else {
+            out[ulong(t) * s.out_stride + row0] = s0;
+            if (row0 + 1u < s.rows) out[ulong(t) * s.out_stride + row0 + 1u] = s1;
+        }
+    }
+    if (!pair) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) for (uint i = sg; i < 4u * TOKENS; i += 4u)
+        out[ulong(i / 4u) * s.out_stride + local * 4u + i % 4u] = nu_silu(pair_values[0][i]) * pair_values[1][i];
+}
+#define NU_SEGMENTS_ROWS_ARGS device const float *, device uchar *, device uchar *, device uchar *, device uchar *, device uchar *, device uchar *, constant MatvecRowsSegments &, uint, uint, uint
+template [[host_name("nu_matvec_segments_rows_2")]] kernel void nu_matvec_segments_rows_t<2>(NU_SEGMENTS_ROWS_ARGS);
+template [[host_name("nu_matvec_segments_rows_3")]] kernel void nu_matvec_segments_rows_t<3>(NU_SEGMENTS_ROWS_ARGS);
+template [[host_name("nu_matvec_segments_rows_4")]] kernel void nu_matvec_segments_rows_t<4>(NU_SEGMENTS_ROWS_ARGS);

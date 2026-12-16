@@ -453,3 +453,63 @@ fn matvecSegmentsImpl(self: *Backend, segments: []const Segment, input: Buffer, 
     const groups = if (mode == .plain) total_groups else p.segments[0].rows / 8;
     try self.dispatch(.matvec_segments, &bindings, p, groups, 128, .{ .rows = total_rows, .columns = p.columns, .bytes = bytes });
 }
+
+/// The most input rows `matvecSegmentsRows` takes, two being the fewest: at
+/// five the half tiles of `matmul` run a verify batch faster.
+pub const segment_rows_max = 4;
+/// `Segment` whose output rows lie `out_stride` floats apart.
+pub const RowsSegment = struct { weights: Buffer, matrix: cpu.Matrix, output: Buffer, out_stride: usize };
+const RowsSegmentParams = extern struct { rows: u32, weight_slot: u32, weight_offset: u32, stride: u32, output_slot: u32, output_offset: u32, out_stride: u32 };
+const MatvecRowsSegments = extern struct { columns: u32, in_stride: u32, count: u32, mode: u32, segments: [4]RowsSegmentParams };
+/// `matvecSegments` over 2 to `segment_rows_max` input rows `in_stride`
+/// floats apart: each weight is read once, and every row gets the bits of
+/// its own `matvecSegments` or `matvec`. `error.InvalidShape`, with nothing
+/// recorded, for anything but aligned Q8_0 and for the GELU pair; a caller
+/// falls back on `matmul`.
+pub fn matvecSegmentsRows(self: *Backend, segments: []const RowsSegment, input: Buffer, in_stride: usize, tokens: usize, mode: SegmentMode) !void {
+    if (segments.len == 0 or segments.len > 4 or tokens < 2 or tokens > segment_rows_max or mode == .gelu_mul_pair or self.generic_only) return error.InvalidShape;
+    const columns = segments[0].matrix.columns;
+    if (columns == 0 or columns % 16 != 0 or in_stride < columns or in_stride % 4 != 0 or input.offset % 16 != 0) return error.InvalidShape;
+    const span = ((tokens - 1) * in_stride + columns) * 4;
+    if (input.len < span) return error.InvalidShape;
+    const pair = mode != .plain;
+    if (pair and (segments.len != 2 or segments[0].matrix.rows != segments[1].matrix.rows or segments[0].matrix.rows % 4 != 0)) return error.InvalidShape;
+    var bindings: [7]Buffer = @splat(input);
+    var used: usize = 1;
+    var p: MatvecRowsSegments = std.mem.zeroes(MatvecRowsSegments);
+    p.columns = @intCast(columns);
+    p.in_stride = std.math.cast(u32, in_stride) orelse return error.InvalidShape;
+    p.count = @intCast(segments.len);
+    p.mode = @backingInt(mode);
+    var rows: u32 = 0;
+    var groups: u32 = 0;
+    var bytes: u64 = 0;
+    for (segments, 0..) |s, i| {
+        const m = s.matrix;
+        if (m.encoding != 8 or m.rows == 0 or m.rows > std.math.maxInt(u32) / 4 or m.columns != columns or m.bytes.len % m.rows != 0 or s.out_stride < m.rows) return error.InvalidShape;
+        const stride = m.bytes.len / m.rows;
+        try quant.validateRow(m.encoding, stride, columns);
+        const out_len = ((tokens - 1) * s.out_stride + m.rows) * 4;
+        if (!blockAligned(m.encoding, s.weights.offset, stride) or s.weights.len < m.bytes.len or s.output.len < out_len or s.output.offset % 4 != 0) return error.InvalidShape;
+        if (Buffer.overlaps(s.output, out_len, input, span)) return error.InvalidShape;
+        rows = std.math.add(u32, rows, @intCast(m.rows)) catch return error.InvalidShape;
+        groups += @intCast(@divCeil(m.rows, 2 * simdgroups_per_matvec_group));
+        bytes += m.bytes.len;
+        p.segments[i] = .{
+            .rows = @intCast(m.rows),
+            .weight_slot = try segmentSlot(&bindings, &used, s.weights),
+            .weight_offset = std.math.cast(u32, s.weights.offset) orelse return error.InvalidShape,
+            .stride = std.math.cast(u32, stride) orelse return error.InvalidShape,
+            .output_slot = try segmentSlot(&bindings, &used, s.output),
+            .output_offset = std.math.cast(u32, s.output.offset) orelse return error.InvalidShape,
+            .out_stride = std.math.cast(u32, s.out_stride) orelse return error.InvalidShape,
+        };
+    }
+    if (pair) groups = @intCast(segments[0].matrix.rows / 4);
+    const kernel: Kernel = switch (tokens) {
+        2 => .matvec_segments_rows_2,
+        3 => .matvec_segments_rows_3,
+        else => .matvec_segments_rows_4,
+    };
+    try self.dispatch(kernel, &bindings, p, groups, 32 * simdgroups_per_matvec_group, .{ .encoding = 8, .rows = rows, .columns = p.columns, .bytes = bytes });
+}

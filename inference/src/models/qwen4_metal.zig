@@ -467,6 +467,7 @@ pub const Plan = struct {
     fn project(self: *Plan, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
         const b = self.backend;
         if (count == 1) return b.matvec(w.buffer, w.matrix, input, output);
+        if (try self.fewRows(&.{.{ .weights = w.buffer, .matrix = w.matrix, .output = output, .out_stride = out_stride }}, input, in_stride, .plain, count)) return;
         if (w.matrix.columns % 64 == 0 and w.matrix.rows % 8 == 0) {
             const stride = w.matrix.bytes.len / w.matrix.rows;
             if (!b.generic_only and metal.Backend.specializedTile(w.matrix.encoding, w.buffer.offset, stride, count) == .matmul_q8_0 and
@@ -475,6 +476,16 @@ pub const Plan = struct {
             return b.matmul(w.buffer, w.matrix, input, in_stride, output, out_stride, count);
         }
         for (0..count) |t| try b.matvec(w.buffer, w.matrix, input.slice(t * in_stride * 4, w.matrix.columns * 4), output.slice(t * out_stride * 4, w.matrix.rows * 4));
+    }
+    /// A verify batch's Q8_0 projections in one dispatch, each row with the
+    /// bits a step gives it; false, with nothing recorded, for any other.
+    fn fewRows(self: *Plan, segments: []const metal.Backend.RowsSegment, input: Buffer, in_stride: usize, mode: metal.Backend.SegmentMode, count: usize) !bool {
+        if (count < 2 or count > metal.Backend.segment_rows_max) return false;
+        self.backend.matvecSegmentsRows(segments, input, in_stride, count, mode) catch |err| switch (err) {
+            error.InvalidShape => return false,
+            else => return err,
+        };
+        return true;
     }
     const Projection = struct { weight: Weight, output: Buffer };
     /// Projections of the layer's input, each into rows as wide as its
@@ -492,6 +503,9 @@ pub const Plan = struct {
             };
             return;
         }
+        var segments: [4]metal.Backend.RowsSegment = undefined;
+        for (parts, segments[0..parts.len]) |part, *s| s.* = .{ .weights = part.weight.buffer, .matrix = part.weight.matrix, .output = if (mode == .plain) part.output else parts[0].output, .out_stride = part.weight.matrix.rows };
+        if (try self.fewRows(segments[0..parts.len], self.input, hidden, mode, count)) return;
         for (parts) |part| try self.project(part.weight, self.input, hidden, part.output, part.weight.matrix.rows, count);
         if (mode == .silu_mul_pair) try b.siluMul(parts[0].output, parts[1].output, count * parts[0].weight.matrix.rows);
     }

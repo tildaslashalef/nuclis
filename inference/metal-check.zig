@@ -6958,6 +6958,40 @@ pub fn main(init: std.process.Init) !void {
                 try b.commit();
                 if (!std.mem.eql(f32, large.floats()[0 .. tokens * mm_rows], small.floats()[0 .. tokens * mm_rows])) return error.SmallTileMismatch;
             }
+            // A few rows of merged Q8_0 projections are each row's own bits,
+            // plain and as a SiLU pair, over strided rows.
+            const row_bytes = columns / 32 * 34;
+            const stride = columns + 16;
+            const cuts = [_]usize{ 0, 48, 206, 264 };
+            for (2..Backend.segment_rows_max + 1) |tokens| {
+                const merged = [2]Buffer{ try b.create(tokens * (mm_rows + 8) * 4), try b.create(tokens * 128 * 4) };
+                const single = [2]Buffer{ try b.create(tokens * (mm_rows + 8) * 4), try b.create(tokens * 128 * 4) };
+                var plain: [3]Backend.RowsSegment = undefined;
+                for (&plain, cuts[0..3], cuts[1..4]) |*s, from, to| s.* = .{
+                    .weights = weights.slice(from * row_bytes, (to - from) * row_bytes),
+                    .matrix = .{ .columns = columns, .rows = to - from, .encoding = 8, .bytes = bytes[from * row_bytes .. to * row_bytes] },
+                    .output = merged[0].slice(from * 4, merged[0].len - from * 4),
+                    .out_stride = mm_rows + 8,
+                };
+                var pair: [2]Backend.RowsSegment = undefined;
+                for (&pair, 0..) |*s, i| s.* = .{
+                    .weights = weights.slice(i * 128 * row_bytes, 128 * row_bytes),
+                    .matrix = .{ .columns = columns, .rows = 128, .encoding = 8, .bytes = bytes[i * 128 * row_bytes ..][0 .. 128 * row_bytes] },
+                    .output = merged[1],
+                    .out_stride = 128,
+                };
+                try b.begin();
+                try b.matvecSegmentsRows(&plain, in, stride, tokens, .plain);
+                try b.matvecSegmentsRows(&pair, in, stride, tokens, .silu_mul_pair);
+                for (0..tokens) |t| {
+                    const x = in.slice(t * stride * 4, columns * 4);
+                    try b.matvec(weights, matrix, x, single[0].slice(t * (mm_rows + 8) * 4, mm_rows * 4));
+                    const out = single[1].slice(t * 128 * 4, 128 * 4);
+                    try b.matvecSegments(&.{ .{ .weights = pair[0].weights, .matrix = pair[0].matrix, .output = out }, .{ .weights = pair[1].weights, .matrix = pair[1].matrix, .output = out } }, x, .silu_mul_pair);
+                }
+                try b.commit();
+                for (merged, single) |got, want| if (!std.mem.eql(f32, got.floats(), want.floats())) return error.SegmentRowsMismatch;
+            }
         }
         // L2 norm: 2 heads of width 4 at stride 8 within rows of stride 20.
         const l2_seq = try b.create(rows * 20 * 4);
