@@ -105,6 +105,9 @@ const index_query_width = model.indexer_heads * index_width;
 /// selection, 16 rows a dispatch; up to it the masked dense strips are
 /// cheaper (docs/benchmarks/record/qwen4.md § Sparse prefill).
 const masked_max_rows = 5120;
+/// The most score scratch that body gets: a chunk's strips run in groups that
+/// fit it, and larger groups were not faster.
+const strip_bytes: usize = 64 << 20;
 /// The 64×64 tiles up to which a Q8_0 projection of a chunk takes the 32×32
 /// tile, which computes the same bits: fewer leave GPU cores idle.
 const few_tiles = 128;
@@ -345,7 +348,7 @@ pub const Plan = struct {
         };
         inline for (widths) |entry| @field(self, entry[0]) = try created.create(n * entry[1] * 4);
         self.delta_gram = try created.create(metal.Backend.deltaGramFloats(vh, self.chunk) * 4);
-        self.strips = try created.create(metal.Backend.attentionStripScratch(model.heads, self.chunk, rows));
+        self.strips = try created.create(@min(strip_bytes, metal.Backend.attentionStripScratch(model.heads, self.chunk, @min(rows, masked_max_rows))));
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hs) * 4);
         self.expert_lists = try created.create(metal.Backend.expertListsLayout(n * k_used, model.experts).words * 4);
         // Selection buffers exist only when a row can pass the budget.
@@ -770,7 +773,9 @@ pub const Plan = struct {
     /// Records the block's layer over `tokens` at cache rows `position ..`,
     /// each paired with the residual of the row before it in `trunk`; the
     /// block's own residual rows are left in `streams_rows`.
-    fn recordDraft(self: *Plan, d: Draft, tokens: []const u32, position: usize) !void {
+    /// With `cache_only` only what later rows read of these is recorded, their
+    /// keys and values, and `streams_rows` is left as scratch.
+    fn recordDraft(self: *Plan, d: Draft, tokens: []const u32, position: usize, cache_only: bool) !void {
         const b = self.backend;
         const count = tokens.len;
         const eps = model.rms_epsilon;
@@ -783,7 +788,10 @@ pub const Plan = struct {
             try b.rmsNorm(d.trunk.slice(c * hidden * 4, d.trunk.len - c * hidden * 4), d.hnorm.slice(c * hidden * 4, hidden * 4), d.pair.slice(at, d.pair.len - at), .{ .rows = count, .width = hidden, .in_stride = residual, .out_stride = 2 * residual, .eps = eps });
         }
         try self.mm(self.binding.draft.?.eh_proj, d.pair, 2 * hidden, self.streams_rows, hidden, count * streams);
-        try self.recordLayer(model.mtp_block, position, count);
+        if (!cache_only) return self.recordLayer(model.mtp_block, position, count);
+        const c = self.constants[model.mtp_block];
+        try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
+        try self.attention(self.binding.layerAt(model.mtp_block).mixer.sparse_attention, c, model.mtp_block, position, count, true);
     }
 
     /// One row of the block at `position`, paired with the residual in
@@ -802,7 +810,7 @@ pub const Plan = struct {
         const r = &self.readout;
         try b.begin();
         errdefer b.discard();
-        try self.recordDraft(d, &.{token}, position);
+        try self.recordDraft(d, &.{token}, position, false);
         try b.add(d.trunk, self.streams_rows, residual);
         try self.hyperRead(d.head, self.streams_rows, 1, null, self.draft_h);
         try self.mm(self.binding.output, self.draft_h, hidden, d.logits, model.vocabulary, 1);
@@ -900,7 +908,7 @@ pub const Plan = struct {
             self.syncRope(start + base, count);
             try b.begin();
             errdefer b.discard();
-            try self.recordDraft(d, tokens[base..][0..count], start + base);
+            try self.recordDraft(d, tokens[base..][0..count], start + base, true);
             try b.commit();
             base += count;
         }
@@ -1043,7 +1051,7 @@ pub const Plan = struct {
         try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
         switch (layer.mixer) {
             .delta_net => |d| try self.deltaNet(d, c, il, count),
-            .sparse_attention => |s| try self.attention(s, c, il, position, count),
+            .sparse_attention => |s| try self.attention(s, c, il, position, count, false),
         }
         try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
         try self.hyperRead(c.ffn_hc, self.streams_rows, count, self.alpha, self.input);
@@ -1123,7 +1131,8 @@ pub const Plan = struct {
     /// and once the last row's pass it every row attends over its selection
     /// (`sparseIndex`): through the verify pass up to 16 rows, else the
     /// materialized body under each row's block mask.
-    fn attention(self: *Plan, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize) !void {
+    /// With `cache_only` it ends once the rows are in the cache.
+    fn attention(self: *Plan, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize, cache_only: bool) !void {
         const b = self.backend;
         const k = c.mixer.sparse_attention;
         const heads = model.heads;
@@ -1131,18 +1140,19 @@ pub const Plan = struct {
         const qw = model.query_width;
         const kw = model.kv_width;
         const dims = model.rope_dimensions;
-        try self.projections(&.{
-            .{ .weight = try self.weight(s.query_gate), .output = self.qg },
+        const parts = [_]Projection{
             .{ .weight = try self.weight(s.key), .output = self.k },
             .{ .weight = try self.weight(s.value), .output = self.v },
-        }, .plain, count);
+            .{ .weight = try self.weight(s.query_gate), .output = self.qg },
+        };
+        try self.projections(if (cache_only) parts[0..2] else &parts, .plain, count);
         if (count == 1) {
-            try b.rmsNormRope(self.qg, k.query_norm, self.rope_table, self.q, .{ .rows = heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
+            if (!cache_only) try b.rmsNormRope(self.qg, k.query_norm, self.rope_table, self.q, .{ .rows = heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
             try b.rmsNormRope(self.k, k.key_norm, self.rope_table, self.k, .{ .rows = kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
         } else {
-            try b.rmsNorm(self.qg, k.query_norm, self.q, .{ .rows = count * heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon });
+            if (!cache_only) try b.rmsNorm(self.qg, k.query_norm, self.q, .{ .rows = count * heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon });
             try b.rmsNorm(self.k, k.key_norm, self.k, .{ .rows = count * kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon });
-            try b.ropeRows(self.q, self.rope_table, heads, hs, dims, position, count, qw, .split_half);
+            if (!cache_only) try b.ropeRows(self.q, self.rope_table, heads, hs, dims, position, count, qw, .split_half);
             try b.ropeRows(self.k, self.rope_table, kv_heads, hs, dims, position, count, kw, .split_half);
         }
         const cache = self.state.layers[runtime.cacheSlot(il)].attention;
@@ -1157,6 +1167,7 @@ pub const Plan = struct {
         const before = position / ratio;
         const after = total / ratio;
         if (after > before) try b.sparseBlockKeys(self.stateSlice(index.keys.range(0, after * ratio)), k.index_key_norm, self.rope_table, self.stateSlice(index.values.range(0, after * ratio)), index_width, ratio, before, after - before, index_width, index_width, model.rope_dimensions, model.rms_epsilon);
+        if (cache_only) return;
         const sparse = after > budget;
         if (sparse) try self.sparseIndex(s, k, il, position, count);
         const keys = self.stateSlice(cache.keys.range(0, total));

@@ -150,6 +150,12 @@ pub fn Executor(comptime Family: type) type {
                     return error.VisionUnsupported,
             }
         }
+        fn promptChunk(self: *const Self) usize {
+            return switch (self.*) {
+                .cpu => prefill_chunk,
+                .metal => |*m| if (comptime @hasField(Family.Plan, "chunk")) m.plan.chunk else prefill_chunk,
+            };
+        }
         pub fn prefill(self: *Self, tokens: []const u32, logits: ?[]f32, greedy: ?*u32, topk: ?*inference.sampling.TopK, penalties: ?inference.sampling.Penalties, hidden: ?[]f32, observer: ?Observer) !void {
             if (tokens.len == 0) return error.InvalidShape;
             switch (self.*) {
@@ -479,6 +485,12 @@ pub const Model = struct {
             inline else => |*e| try e.verifyGreedy(tokens, out, h_rows, observer),
         }
     }
+    /// Rows one prompt command buffer takes: the plan's own chunk.
+    fn promptChunk(self: *const Model) usize {
+        switch (self.exec) {
+            inline else => |*e| return e.promptChunk(),
+        }
+    }
     /// Whether `prefill` processes the prompt as chunks rather than per-token
     /// steps for this observer (the per-token hooks then run once per prompt).
     pub fn chunkedPrefill(self: *const Model, observer: ?Observer) bool {
@@ -778,7 +790,7 @@ const SpeculativeScratch = struct {
     choices: []u32,
     p: []inference.sampling.Candidate,
 
-    fn init(alloc: std.mem.Allocator, vocabulary: usize, hidden_width: usize, proposals: usize) !SpeculativeScratch {
+    fn init(alloc: std.mem.Allocator, vocabulary: usize, hidden_width: usize, proposals: usize, chunk: usize) !SpeculativeScratch {
         const rows = proposals + 1;
         const drafts = try alloc.alloc(u32, proposals);
         errdefer alloc.free(drafts);
@@ -788,7 +800,7 @@ const SpeculativeScratch = struct {
         errdefer alloc.free(tops);
         // The prompt commit harvests a full prefill chunk's hidden rows at
         // once; the verify batch uses only the first `rows` of it.
-        const hidden = try alloc.alloc(f32, prefill_chunk * hidden_width);
+        const hidden = try alloc.alloc(f32, @max(chunk, rows) * hidden_width);
         errdefer alloc.free(hidden);
         const tokens = try alloc.alloc(u32, rows);
         errdefer alloc.free(tokens);
@@ -1056,7 +1068,7 @@ pub const Engine = struct {
         // drafter was requested, so a plain run pays nothing.
         var spec: ?SpeculativeScratch = null;
         errdefer if (spec) |*s| s.deinit(alloc);
-        if (model.drafter()) |drafter| spec = try SpeculativeScratch.init(alloc, vocab.tokens.len, drafter.hidden, drafter.max_proposals);
+        if (model.drafter()) |drafter| spec = try SpeculativeScratch.init(alloc, vocab.tokens.len, drafter.hidden, drafter.max_proposals, model.promptChunk());
         var encoder = try inference.tokenizer.Encoder.init(alloc, vocab);
         errdefer encoder.deinit();
         return .{
@@ -1665,7 +1677,7 @@ pub fn rewindSession(eng: *Engine, position: usize, last: u32) !void {
 }
 
 /// Commits a prompt to the loaded drafter: the target consumes it in
-/// `prefill_chunk` chunks and the block's cache is filled from the target
+/// the plan's chunks and the block's cache is filled from the target
 /// hidden of every committed position, so the drafter can `propose` from
 /// after the last token. `logits`, when given, receives the last chunk's
 /// last-token logits. Requires a loaded drafter and its scratch.
@@ -1677,7 +1689,7 @@ pub fn commitPrompt(eng: *Engine, tokens: []const u32, logits: ?[]f32, observer:
     const inner: ?Observer = if (observer) |o| .{ .context = o.context, .check = o.check, .layer = o.layer } else null;
     var offset: usize = 0;
     while (offset < tokens.len) {
-        const count = @min(tokens.len - offset, prefill_chunk);
+        const count = @min(tokens.len - offset, s.hidden.len / drafter.hidden);
         const chunk = tokens[offset..][0..count];
         const hidden = s.hidden[0 .. count * drafter.hidden];
         try eng.model.prefill(chunk, if (offset + count == tokens.len) logits else null, null, null, null, hidden, inner);
