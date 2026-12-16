@@ -212,10 +212,39 @@ the existing encoders lack:
 | Read gates, mix, write, stream copy | none mixes streams | `hyperGates` (silu of the rank values, 2σ of the inject values, both over the stream count), `hyperMix`, `hyperWrite`, `hyperExpand` |
 | Engram gate | `sigmoidGate` multiplies by σ of a vector | a per-stream dot product, then σ(sign(s)√max(\|s\|, 10⁻⁶)) times the shared value: `engramGate` |
 | Engram conv | `convolutionRows`: dilation 1 | taps 3 rows apart over a 9-row history, and the residual add: `engramConv`, one thread per channel walking the chunk's rows |
-| DeltaNet | Qwen3.8's kernels | nothing: the fused `[q k v z]` and `[β α]` projections are read as row views of the wrapped tensor; the output gate is σ(z), so `rmsNorm` is followed by `sigmoidGate` instead of the silu multiplier |
+| DeltaNet | Qwen3.8's kernels | for the arithmetic, nothing (a chunk takes the two-dispatch form, below): the fused `[q k v z]` and `[β α]` projections are read as row views of the wrapped tensor; the output gate is σ(z), so `rmsNorm` is followed by `sigmoidGate` instead of the silu multiplier |
 | Experts | the gathered K-quant kernels | nothing |
+| Projections of one input | `matvecSegments` for one row | 2 to 4 rows of a verify batch: `matvecSegmentsRows` (below) |
 | Dense attention (below the budget) | the decode, verify, and materialized chunk attention | nothing |
 | Sparse attention (past the budget) | the same three bodies, over every causal row | block keys, scores, an exact top-k per row, and a body that reads only the chosen rows: `sparseBlockKeys`, `sparseScores`, `sparseSelect`, the indexed decode and verify kernels, and `sparseMask` with the masked materialized scores ([metal-attention.md § Index-selected attention](metal-attention.md#index-selected-attention)) |
+
+Three kernels are its own forms of shared ones, each bit for bit the
+original:
+
+- `Backend.matvecSegmentsRows` (`nu_matvec_segments_rows_{2,3,4}`) is the
+  merged pass of [metal-kernels.md](metal-kernels.md#merged-projections) over
+  2 to 4 rows of a verify batch, for `Q8_0` segments. It decodes a weight row
+  once for every input row and sums in the one-row kernels' order; five rows
+  cost more than the tiles
+  ([record](../benchmarks/record/qwen4.md#drafting-overhead-2026-12-16)).
+- `nu_matmul_q8_0_32` is the 64 × 64 tile in four times the threadgroups, for
+  a projection that would make at most 128 of the larger ones, too few to fill
+  the GPU's cores
+  ([record](../benchmarks/record/qwen4.md#small-projections-in-a-chunk-2026-12-16)).
+- `nu_delta_chunk_gram` and `nu_delta_chunk_split` are `nu_delta_chunk` in
+  two dispatches: the first computes each sub-chunk's token products once per
+  value head, where the head's four row groups each did, and the second solves
+  (right-looking, in vector operations) and applies them
+  ([record](../benchmarks/record/qwen4.md#deltanet-in-a-chunk-2026-12-16)).
+
+Two parts of the schedule are the host's. Before a chunk is gathered, 32
+threads touch the engram rows it needs (`warmEngram`), so a table that is not
+in the page cache is read many rows at a time instead of one fault after
+another; nothing they read is kept. And `replayRows` records the tape's
+replay with `Backend.beginIndependent`, a pass that does not order its
+dispatches, because each one advances a state no other touches. A whole
+forward gains nothing from such a pass with barriers
+([record](../benchmarks/record/qwen4.md#rejected-2026-12-16)).
 
 `hyper-metal-check.zig` holds the composition against `cpu.hyper` and
 `cpu.engram` at the model's geometry (`make test-metal`).

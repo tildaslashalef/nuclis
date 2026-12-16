@@ -219,6 +219,10 @@ and the row's trailing partial block, so a row costs its selection, not the
 depth. The **masked** score instantiations (`nu_chunk_scores_masked`,
 `_h_masked`) keep the materialized body and drop a key whose block bit is
 clear; the body still walks every causal key, so its cost is the depth's.
+Qwen4's plan therefore masks a chunk only while it ends within 5,120 cache
+rows (`masked_max_rows`); past that it attends 16 rows a dispatch through the
+indexed verify kernel, whose cost stays the selection's
+([record](../benchmarks/record/qwen4.md#sparse-prefill-2026-12-16)).
 Neither mode combines with a window, sinks, or a bias; Q8_0 caches are
 refused. `sparse-metal-check.zig` (`make test-metal`) holds the block keys
 and scores to the CPU in relative RMS, the selection to `cpu.sparse.select`

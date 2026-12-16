@@ -295,3 +295,267 @@ the first swap, at least one, and the generic batch on every row.
 **Vision on Metal** (`qwen4-vision-metal`): projector rows within 1.73e-6
 (2.84e-6 relative RMS) of the CPU's, the same eight greedy tokens, and seven
 steps after the image within 7.43e-3 of one prefill.
+
+## Perplexity and the first speed record (2026-12-16)
+
+M4 Pro, 48 GB, AC power; nuclis at `1ddd8f8`, `ReleaseSafe`, Metal, F16
+cache, no drafter; the pinned 35B-A3B set.
+
+**Perplexity** on `wiki.test.raw` (`nuclis eval`, the references of
+`qwen4-perplexity` and `qwen4-perplexity-long`):
+
+| Windows | Perplexity | Error |
+| --- | ---: | ---: |
+| 8 of 512 | 7.1295 | 0.41625 |
+| 8 of 4,096 | 6.5361 | 0.12966 |
+
+**The CPU against Metal**, the first 512-token window:
+
+| Backend | F32 cache | F16 cache |
+| --- | ---: | ---: |
+| CPU reference | 3.82853 | 3.82296 |
+| Metal, generic F32 kernels | 3.82855 | 3.82371 |
+| Metal, the plan's kernels | 3.82996 | 3.84403 |
+
+On the generic kernels Metal is within 0.0004 % (F32) and 0.02 % (F16) of the
+CPU, so neither the schedule nor the cache is at fault. The plan's
+half-operand tiles are 0.04 % away on an F32 cache and 0.55 % on an F16 one:
+over the 0.05 % this check asked for, and the CPU's own two caches are 0.15 %
+apart. The likely cause is the near-tied experts
+[above](#why-the-half-tiles-move-this-model-so-far-2026-12-14); the routes
+were not compared. One window says nothing of a bias. The references hold the
+plan's kernels on an F16 cache, what a user runs.
+
+**Speed** (`make workload NAME=qwen4/acceptance` and `acceptance64`), tok/s:
+
+| Prompt | Context | Prefill | Decode |
+| ---: | ---: | ---: | ---: |
+| 512 | 32,768 | 543.22 | 47.88 |
+| 4,096 | 32,768 | 567.59 | 45.86 |
+| 16,384 | 32,768 | 467.88 | 45.29 |
+| 32,639 | 32,768 | 366.75 | 44.80 |
+| 32,639 | 65,536 | 370.09 | 45.85 |
+| 65,407 | 65,536 | 266.35 | 44.05 |
+
+Prefill at 65,407 is under the 283 tok/s the milestone asked for at least.
+
+**Where prefill goes at 32,639** (`bench --profile-prefill`, ms per 1,024
+rows; a profile times each dispatch alone): the attention scores 563, the
+values 442, DeltaNet 303, the `Q8_0` 8,192 × 2,048 projections 303. The
+first two grow with depth, because the masked body walks every causal key.
+
+**The masked body against 16-row indexed slices**, prefill tok/s, one value a
+run:
+
+| Prompt | Masked | Slices |
+| ---: | --- | --- |
+| 4,096 | 541, 542.6, 540.5 | 525.6, 524.3, 525.1 |
+| 16,384 | 443.8, 393.5 | 486.8, 450.8 |
+| 65,407 | 259.3 | not finished |
+
+## The drafter's verdict (2026-12-16)
+
+`make spec-matrix` on the code of [Drafting overhead](#drafting-overhead-2026-12-16)
+below: the six arrays, greedy and the profile's sampling (temperature 1, top-p
+0.95, top-k 20), 1 and 2 drafts, the chain's stop at 0.3 and 0.4, three pairs
+of 128 tokens a cell. Decode with the drafter over decode without it, at a
+stop of 0.3:
+
+| Prompt | Greedy, 1 draft | Greedy, 2 | Sampled, 1 | Sampled, 2 | tok/s, 2 drafts (greedy, sampled) |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 512 | 1.223 | 1.295 | 1.208 | 1.202 | 62.29, 55.97 |
+| 4,096 | 1.253 | 1.240 | 1.257 | 1.230 | 57.18, 60.50 |
+| 16,384 | 1.288 | 1.271 | 1.322 | 1.378 | 58.21, 60.42 |
+| 32,639 | 1.258 | 1.247 | 1.360 | 1.442 | 56.63, 66.11 |
+| 65,407 | 1.280 | 1.303 | 1.239 | 1.199 | 58.02, 55.47 |
+| code | 1.315 | 1.271 | 1.274 | 1.357 | |
+| geometric mean | 1.269 | 1.271 | 1.276 | 1.298 | |
+
+A stop of 0.4 gives 1.260 and 1.256 greedy, 1.241 and 1.300 sampled. Three
+drafts and the engine's default stop were worse on an earlier build. **On, at
+2 drafts and a stop of 0.3**: no pair of it is under 1.10. One draft is the
+better choice for greedy code (1.315 against 1.271).
+
+**The agent's task list** (`make agent-eval`, 18 tasks, seeds 1 and 2):
+
+| Run | Passed | Steps (mean) | Model seconds (median, mean) | Prefill, decode s in all |
+| --- | ---: | ---: | --- | --- |
+| no drafter, `low` | 36/36 | 4.28 | 9.9, 22.7 | 504, 350 |
+| no drafter, `high` | 35/36 | 4.67 | 14.5, 23.3 | 410, 474 |
+| drafter, `low`, 256-row prompt chunks | 34/36 | 4.25 | 10.6, 25.1 | 665, 276 |
+| drafter, `high`, 256-row prompt chunks | 34/36 | 4.50 | 10.2, 23.3 | 583, 296 |
+| drafter, `low` | 34/36 | 4.11 | 9.4, 22.1 | 565, 267 |
+| drafter, `high` | 34/36 | 4.42 | 9.4, 21.1 | 489, 304 |
+
+The first two drafter runs found the defect
+[below](#the-prompt-with-the-drafter-on-2026-12-16). The four failures of the
+last two runs are the model's: the largest of a column compared as text
+(twice), 48 headings counted as 47, and a right change whose test lacks the
+word the checker looks for. They recur at the same seeds, so the two pairs of
+drafter runs are not independent. Inkling 2 Mini's list on this machine took
+17.9 and 35.1 model seconds and 5.81 steps
+([record](agent.md#inkling-2-mini-and-the-shells-git-safety-2026-11-29)).
+
+A drafter cannot change what the target's rows say, but a verify row can round
+differently from a step. The sampled text with and without the drafter was the
+same in three of three pairs in every cell but three at 4,096 tokens (two of
+three).
+
+## Sparse prefill (2026-12-16)
+
+The sections from here to [Rejected](#rejected-2026-12-16) are one round of
+speed work. M4 Pro, 48 GB, AC power, nothing else running; `ReleaseSafe`,
+Metal, F16 cache, the arrays of `tests/fixtures/run-2026-12-15-qwen4`.
+Each change is two binaries run in alternation; the table gives medians and,
+in brackets, the smallest and largest change of a pair. A change is kept
+when its median gains 2 % at one context and no context loses more than 1 %,
+or when it gains 1 to 2 % in every pair with little spread. The same binary
+against itself at 512 tokens (3 pairs) reads +0.08 % prefill and +0.18 %
+decode. `make test-metal` holds every rewritten kernel to the bits of the
+one it replaces: this model's router is often a near-tie away from another
+expert, so a change that rounds differently changes the text.
+
+The first change is four together, against `1ddd8f8`:
+
+- a chunk that ends past 5,120 cache rows attends 16 rows a dispatch through
+  each row's own list, instead of masking a pass over every causal key;
+- a step's `Q8_0` projections of one input run in one dispatch, and the
+  convolution and its SiLU in another;
+- DeltaNet's token products are computed once a value head
+  ([below](#deltanet-in-a-chunk-2026-12-16));
+- 32 threads touch the engram rows a chunk needs before it is gathered.
+
+| Prompt | Pairs | Prefill tok/s | Change | Decode tok/s | Change |
+| ---: | ---: | --- | --- | --- | --- |
+| 512 | 3 | 542.42 → 575.90 | +6.17 % | 47.77 → 48.25 | +1.01 % |
+| 4,096 | 3 | 567.84 → 605.41 | +6.62 % | 45.59 → 46.25 | +1.44 % |
+| 16,384 | 3 | 453.15 → 534.87 | +18.03 % (12.61 to 18.03) | 45.24 → 45.74 | +1.11 % |
+| 32,639 | 3 | 365.95 → 532.22 | +45.4 % | 44.69 → 45.27 | +1.3 % (−1.5 to 1.5) |
+| 65,407 | 3 | 264.42 → 518.86 | +96.2 % | 44.00 → 44.39 | +0.9 % |
+
+Kept. Prefill no longer falls with depth past the selection budget as the
+masked body's did. The four were not priced apart.
+
+## DeltaNet in a chunk (2026-12-16)
+
+The chunk kernel computed a sub-chunk's token products in each of a value
+head's four row groups. Two dispatches replace it: one writes the products,
+the other reads them, solves, and applies. Then the forward substitution was
+turned right-looking, so a solved row updates the later ones in vector
+operations: prefill at 512 over 5 pairs 575.63 → 593.42 tok/s, +3.09 % (3.06
+to 3.21). Kept; bit for bit the one-dispatch kernel.
+
+## Small projections in a chunk (2026-12-16)
+
+A hyper-connection's 260-row `Q8_0` projection of a 512-token chunk makes 40
+tiles of 64 × 64, too few for the GPU's cores. At 128 such tiles or fewer the
+plan takes a 32 × 32 tile of the same arithmetic: prefill at 512 over 5 pairs
+593.58 → 603.79 tok/s, +1.72 % (1.60 to 1.84). A prototype at 4,096 read
++0.86 % (−0.88 to 2.66, 2 pairs). Kept; bit for bit the larger tile.
+
+## Drafting overhead (2026-12-16)
+
+**Verify rows with a step's bits.** A step ran its `Q8_0` projections merged;
+a batch of 2 or more rows ran each through the tiles, and rounded otherwise.
+`matvecSegmentsRows` runs 2 to 4 rows in one dispatch with the bits of the
+one-row kernels. Milliseconds a batch at 512 tokens, taped, two runs of 192
+batches:
+
+| Rows | Tiles | Merged |
+| ---: | --- | --- |
+| 2 | 28.60, 28.68 | 25.06, 25.14 |
+| 3 | 31.84, 31.85 | 28.85, 28.79 |
+| 4 | 35.04, 35.09 | 33.80, 33.83 |
+| 5 | 37.97, 38.04 | 39.08, 39.08 |
+
+Kept up to four rows. It also settles most sampled text: with the drafter on
+and off, the same seed gave the same tokens in none or one of three pairs a
+cell before, and in three of three in each cell at 512 and on the code prompt
+after.
+
+**The block's commit** ran the batch's first token again, which the proposal
+had already run from the same input; it now starts at the second row (1.0 →
+0.7 ms a round). **The tape's replay** records its dispatches in a pass that
+does not order them, since each advances a state no other touches (1.04 →
+0.89 ms). Both kept.
+
+## Rejected (2026-12-16)
+
+Each passed `make test-metal` and was measured as above.
+
+| Change | Prompt | Pairs | Prefill | Decode |
+| --- | ---: | ---: | --- | --- |
+| One concurrent pass a forward, with barriers where buffers overlap | 512 | 3 | +0.43 % (0.38 to 0.53) | −1.63 % (−1.71 to −1.59) |
+| Expert hidden rows kept in expert order, with an F16 input to the down projection | 512 | 5 | +0.34 % (0.32 to 0.39) | not touched |
+| the same | 4,096 | 3 | −0.11 % (−4.65 to 0.31) | not touched |
+| One dispatch for a chunk's token embeddings | 512 | 5 | +0.09 % (0.05 to 0.21) | not touched |
+
+A profile gave the embeddings 1.6 % of prefill. It times every dispatch
+alone, so it charges small ones for time they share; only the pairs decide.
+
+## The prompt with the drafter on (2026-12-16)
+
+With a drafter loaded, `engine.commitPrompt` fed the prompt in the engine's
+256-row chunks, not the 1,024 the plan asks for, and the block ran whole over
+every prompt row though only its cache rows are read. Both are fixed; the first
+was nearly all of the cost, and Inkling 2, which also asks for 1,024, had it
+too (not measured here). Prefill tok/s with the drafter on, three runs each in
+alternation, the Mac in light use:
+
+| Prompt | Before | After | Drafter off, same runs |
+| ---: | --- | --- | --- |
+| 512 | 451.4, 446.4, 457.3 | 524.1, 545.4, 554.4 | 511.9 to 538.0 |
+| 4,096 | 467.3, 409.5, 428.9 | 526.8, 533.9, 554.6 | 523.1 to 616.8 |
+
+## Memory and a cold table (2026-12-16)
+
+**Memory** of a 65,536-token session after a 65,407-token prompt, the sum of
+what the GPU holds, in GB of 10⁹ bytes (`nuclis_mem_usage.py`, `bench`):
+
+| | Shard 1 | Session | Metal buffers and driver | Sum |
+| --- | ---: | ---: | ---: | ---: |
+| no drafter | 24.72 | 1.83 | 1.01 | 27.56 |
+| drafter | 24.72 | 2.07 | 1.12 | 27.91 |
+
+Nothing was swapped out in either run. The first drafter run summed to 28.11;
+the masked body's score scratch went from 256 to 64 MiB, since that body stops
+at 5,120 rows. Prefill at 4,096 over 5 pairs: the median change is +0.2 % (−3.9
+to 6.6, the Mac in use).
+
+**A cold engram table.** Each cold run reads a fresh copy-on-write clone of
+shard 2, none of whose pages are in the page cache (`mincore` reads 0 bytes
+before and 65.7 MB after); the warm run reads the same clone again. It is not a
+purge: shard 1 stays warm. Prefill at 4,096, four pairs, cold then warm: 568.09
+and 571.01, 565.30 and 569.04, 564.04 and 566.76, 561.60 and 565.04 tok/s, so
+0.5 to 0.7 % slower.
+
+## Where it stands (2026-12-16)
+
+Acceptance (`nuclis-2026-12-16-qwen4.json`, `-64k.json`, at `0c67d72`, no
+drafter), tok/s:
+
+| Prompt | Context | Runs | Prefill | Decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 32,768 | 3 | 603.79 | 48.26 |
+| 4,096 | 32,768 | 3 | 625.48 | 46.35 |
+| 16,384 | 32,768 | 3 | 571.96 | 45.85 |
+| 32,639 | 32,768 | 3 | 526.74 | 45.28 |
+| 32,639 | 65,536 | 1 | 563.77 | 45.31 |
+| 65,407 | 65,536 | 1 | 509.39 | 44.93 |
+
+Against the goals set before the work; with the drafter means its default, and
+its prefill is the table above's:
+
+| Measure | Floor | Target | Stretch | No drafter | With the drafter |
+| --- | --- | --- | --- | --- | --- |
+| Decode at 512, tok/s | 45 | 55 | 65 | 48.3, floor | 62.3 greedy, 56.0 sampled, target |
+| Decode at 65,407 | 35 | 45 | 55 | 44.9, floor | 58.0, 55.5, stretch |
+| Prefill at 512 | 460 | 600 | 700 | 603.8, target | 524 to 554, floor |
+| Prefill at 65,407 | 283 | 350 | 500 | 509.4, stretch | 460.0 (one run), target |
+| Drafter on code, greedy | | 1.3× | 1.5× | | 1.271×, missed |
+| Drafter on code, sampled | > 1.0× | > 1.1× | 1.3× | | 1.357×, stretch |
+| GPU memory at 65,536 | ≤ 28 GB | | | 27.56, met | 27.91, met |
+| Cold prefill at 4,096 | recorded | ≤ 15 % slower | ≤ 5 % | 0.7 %, stretch | |
+| Agent list | 34/36 | 36/36, under Inkling 2's time | and fewer steps | 36/36 `low`, stretch; 35/36 `high`, floor | 34/36, floor |
+
+Plain decode at 512 misses its target, and at 65,407 by 0.1 tok/s.

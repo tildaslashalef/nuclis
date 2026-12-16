@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-16",
+  "label": "warm",
+  "purged_before_first_run": false,
+  "started_at": "2026-12-16T05:11:38+00:00",
+  "finished_at": "2026-12-16T05:18:10+00:00",
+  "methodology": "See README.md#acceptance-runs. Each run feeds the run's token array (tests/fixtures) through `bench --prompt-tokens`; every sample is greedy with a fixed output budget and starts from an empty session; warmups are excluded from the means; peak resident memory is /usr/bin/time -l over the whole bench process (weights are memory-mapped, so it counts resident model pages).",
+  "nuclis_version": "nuclis 0.17.0-dev.33+0c67d72.dirty",
+  "git_revision": "0c67d72b706b1dc7fd4ee1f8c885f1d5ea150930",
+  "git_dirty": true,
+  "build_mode": "safe",
+  "zig_version": "0.17.1",
+  "hardware": {
+    "cpu": "Apple M4 Pro",
+    "memory_bytes": 51539607552,
+    "cpu_cores": 12,
+    "gpu": "Graphics/Displays:\n\n    Apple M4 Pro:\n\n      Chipset Model: Apple M4 Pro\n      Type: GPU\n      Bus: Built-In\n      Total Number of Cores: 16\n      Vendor: Apple (0x106b)\n      Metal Support: Metal 4\n      Displays:\n        Studio Display:\n          Display Type: Retina LCD\n          Resolution: 5120 x 2880 Retina\n          Display Serial Number: CPYT6CY65X\n          Display Firmware Version: Version 26.4 (Build 23E246)\n          Main Display: Yes\n          Mirror: Off\n          Online: Yes\n          Automatically Adjust Brightness: Yes\n          Display Asleep: Yes"
+  },
+  "os": "ProductName:\t\tmacOS\nProductVersion:\t\t27.2.1\nBuildVersion:\t\t26B131",
+  "power": "Now drawing from 'AC Power'\n -InternalBattery-0 (id=22675555)\t100%; charged; 0:00 remaining present: true",
+  "model_path": "/Users/alef/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "model_sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+  "backend": "metal",
+  "kv_precision": "f16",
+  "context": 65536,
+  "output_tokens": 128,
+  "warmup_runs": 1,
+  "repetitions": 1,
+  "boundary_repetitions": 1,
+  "prompts": [
+    {
+      "prompt_tokens": 32639,
+      "corpus_tokens": 32609,
+      "text_file": ".zig-cache/prompts/reference/prompt-32639.txt",
+      "text_sha256": "3048099d52ad499bd55708ea183c4ca1f01507889e2849fbd610a47aa1b67d3a",
+      "text_bytes": 75072,
+      "text_tokens": 32639,
+      "text_ids_equal_reference": true,
+      "reference_fixture": "tests/fixtures/run-2026-12-15-qwen4/prompt-32639.json",
+      "reference_fixture_sha256": "73b7a1e5d782e211a4f594deee430c15b313b2a13d752e56f670eec48e267a72"
+    },
+    {
+      "prompt_tokens": 65407,
+      "corpus_tokens": 65377,
+      "text_file": ".zig-cache/prompts/reference/prompt-65407.txt",
+      "text_sha256": "2fcbe3e0f54f9e6aeb59c8fcc5e8d4a767903a3df0450388694ce1a19ea4d9fd",
+      "text_bytes": 150295,
+      "text_tokens": 65407,
+      "text_ids_equal_reference": true,
+      "reference_fixture": "tests/fixtures/run-2026-12-15-qwen4/prompt-65407.json",
+      "reference_fixture_sha256": "9de585d060935bc474204625ced7daafb13acddb720a2f502d1af63e7055c675"
+    }
+  ],
+  "summary": [
+    {
+      "prompt_tokens": 32639,
+      "samples": 1,
+      "prefill_tokens_per_second": {
+        "mean": 563.774859636674,
+        "sample_stdev": null
+      },
+      "decode_tokens_per_second": {
+        "mean": 45.305644772120935,
+        "sample_stdev": null
+      },
+      "first_token_milliseconds": {
+        "mean": 57893.67875,
+        "sample_stdev": null
+      },
+      "session_bytes": 1827782656,
+      "peak_resident_bytes": 3401809920
+    },
+    {
+      "prompt_tokens": 65407,
+      "samples": 1,
+      "prefill_tokens_per_second": {
+        "mean": 509.3891443398157,
+        "sample_stdev": null
+      },
+      "decode_tokens_per_second": {
+        "mean": 44.93017448989166,
+        "sample_stdev": null
+      },
+      "first_token_milliseconds": {
+        "mean": 128402.815667,
+        "sample_stdev": null
+      },
+      "session_bytes": 1827782656,
+      "peak_resident_bytes": 3463921664
+    }
+  ],
+  "family": "qwen4",
+  "run": "run-2026-12-15-qwen4",
+  "previous": null,
+  "reference": null,
+  "runs": [
+    {
+      "prompt_tokens": 32639,
+      "command": [
+        "./zig-out/bin/nuclis",
+        "bench",
+        "--model",
+        "/Users/alef/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "--backend",
+        "metal",
+        "--prompt-tokens",
+        "/Users/alef/Code/nuclis/tests/fixtures/run-2026-12-15-qwen4/prompt-32639.json",
+        "--max-tokens",
+        "128",
+        "--ctx-size",
+        "65536",
+        "--kv",
+        "f16",
+        "--repeat",
+        "1",
+        "--warmup",
+        "1",
+        "--json"
+      ],
+      "peak_resident_bytes": 3401809920,
+      "peak_footprint_bytes": 3119180888,
+      "memory_before": {
+        "timestamp": "2026-12-16T05:11:38+00:00",
+        "swap": "total = 2048.00M  used = 1047.44M  free = 1000.56M  (encrypted)"
+      },
+      "memory_after": {
+        "timestamp": "2026-12-16T05:13:40+00:00",
+        "swap": "total = 2048.00M  used = 1047.44M  free = 1000.56M  (encrypted)"
+      },
+      "report": {
+        "schema_version": 1,
+        "backend": "metal",
+        "model_path": "/Users/alef/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "config": "/Users/alef/.nuclis/nuclis.json",
+        "prompt_source": "tokens",
+        "build_mode": "safe",
+        "context": 65536,
+        "kv_precision": "f16",
+        "session_bytes": 1827782656,
+        "max_tokens": 128,
+        "sampling": "greedy",
+        "sampling_options": {
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1
+        },
+        "seed": 0,
+        "warmup_runs": 1,
+        "measured_runs": 1,
+        "load_milliseconds": 287.841667,
+        "samples": [
+          {
+            "warmup": true,
+            "prompt_tokens": 32639,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 57838.547667,
+            "first_token_milliseconds": 57838.548084,
+            "decode_milliseconds": 2792.528958,
+            "prefill_tokens_per_second": 564.3122332171266,
+            "decode_tokens_per_second": 45.478489895752766,
+            "gpu_busy_milliseconds": 60187.37220834009,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 32639,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 57893.677666,
+            "first_token_milliseconds": 57893.67875,
+            "decode_milliseconds": 2803.182708,
+            "prefill_tokens_per_second": 563.774859636674,
+            "decode_tokens_per_second": 45.305644772120935,
+            "gpu_busy_milliseconds": 60425.583749776706,
+            "speculative": false
+          }
+        ],
+        "mean_prefill_tokens_per_second": 563.774859636674,
+        "mean_decode_tokens_per_second": 45.305644772120935,
+        "mean_first_token_milliseconds": 57893.67875
+      }
+    },
+    {
+      "prompt_tokens": 65407,
+      "command": [
+        "./zig-out/bin/nuclis",
+        "bench",
+        "--model",
+        "/Users/alef/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "--backend",
+        "metal",
+        "--prompt-tokens",
+        "/Users/alef/Code/nuclis/tests/fixtures/run-2026-12-15-qwen4/prompt-65407.json",
+        "--max-tokens",
+        "128",
+        "--ctx-size",
+        "65536",
+        "--kv",
+        "f16",
+        "--repeat",
+        "1",
+        "--warmup",
+        "1",
+        "--json"
+      ],
+      "peak_resident_bytes": 3463921664,
+      "peak_footprint_bytes": 3124423840,
+      "memory_before": {
+        "timestamp": "2026-12-16T05:13:40+00:00",
+        "swap": "total = 2048.00M  used = 1047.44M  free = 1000.56M  (encrypted)"
+      },
+      "memory_after": {
+        "timestamp": "2026-12-16T05:18:00+00:00",
+        "swap": "total = 2048.00M  used = 1047.44M  free = 1000.56M  (encrypted)"
+      },
+      "report": {
+        "schema_version": 1,
+        "backend": "metal",
+        "model_path": "/Users/alef/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "config": "/Users/alef/.nuclis/nuclis.json",
+        "prompt_source": "tokens",
+        "build_mode": "safe",
+        "context": 65536,
+        "kv_precision": "f16",
+        "session_bytes": 1827782656,
+        "max_tokens": 128,
+        "sampling": "greedy",
+        "sampling_options": {
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1
+        },
+        "seed": 0,
+        "warmup_runs": 1,
+        "measured_runs": 1,
+        "load_milliseconds": 299.310125,
+        "samples": [
+          {
+            "warmup": true,
+            "prompt_tokens": 65407,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 125974.108125,
+            "first_token_milliseconds": 125974.108875,
+            "decode_milliseconds": 2902.933209,
+            "prefill_tokens_per_second": 519.209867595163,
+            "decode_tokens_per_second": 43.74885360994883,
+            "gpu_busy_milliseconds": 128217.27379166987,
+            "speculative": false
+          },
+          {
+            "warmup": false,
+            "prompt_tokens": 65407,
+            "generated_tokens": 128,
+            "stop_reason": "token_budget",
+            "prefill_milliseconds": 128402.814875,
+            "first_token_milliseconds": 128402.815667,
+            "decode_milliseconds": 2826.608208,
+            "prefill_tokens_per_second": 509.3891443398157,
+            "decode_tokens_per_second": 44.93017448989166,
+            "gpu_busy_milliseconds": 130780.86187376175,
+            "speculative": false
+          }
+        ],
+        "mean_prefill_tokens_per_second": 509.3891443398157,
+        "mean_decode_tokens_per_second": 44.93017448989166,
+        "mean_first_token_milliseconds": 128402.815667
+      }
+    }
+  ]
+}

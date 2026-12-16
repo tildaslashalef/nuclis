@@ -108,8 +108,7 @@ runs, doubled spaces, CRLF, tabs, emoji, the chat markers inside text.
 ids and byte offsets. Note whether the family needs BOS: nuclis's encoder
 never adds it, so a family that needs it writes `<bos>` as text (raw
 prompts and the profile alike). A new vocabulary needs its tokens typed:
-anything but `normal` and `byte` is structure the stream decoder keeps out
-of the text.
+anything but `normal` and `byte` is structure the stream decoder keeps out of the text.
 
 The artifact check (`inference/vocabulary-check.zig`) selects its
 expectations through the profile the template digest names, so the
@@ -494,7 +493,8 @@ reading, or feeds made-up feature rows as Qwen4's `image` row does.
 | Model stops on `<bos>` or never on `<eos>` | the engine's stop rule was Qwen's (`eos or bos`) | `stop_tokens` on the profile, resolved at load |
 | Thinking never folds in the chat | the split marker was the literal `</think>` | `reasoning` markers on the profile |
 | Gemma sampled with Qwen's presence penalty | the configuration guessed the profile from a bare path | the engine's profile corrects the sampler after load |
-| Prefill at 32K under half the reference's | global layers' long chunks on the online attention body | the plan routes them to `attentionChunkMaterialized` (§ 5) |
+| Prefill at 32K under half the reference's, or a quarter of it sliding attention | a layer kind's long chunks left on the online attention body | the plan routes every kind to `attentionChunkMaterialized`, which takes a `window` (§ 5) |
 | Session of 7.4 GB at 32K on a model with 1,024-row windows | sliding layers allocated for the whole capacity | `.window` on the layer's `Layout.attention` (§ 5) |
-| Prefill's per-token cost a quarter sliding attention | windowed layers left on the online body when the global ones moved | the materialized body takes a `window`; every layer kind routed (§ 5) |
+| A wrong norm passed its fixture | the fixture was made with the code's own reading of it | `nextn.hnorm` pinned again from the upstream module, and checked by log loss |
+| The agent no faster with a drafter that speeds decode by a quarter | with a drafter the prompt ran in the engine's 256-row chunks, not the plan's | `engine.commitPrompt` takes the plan's chunk; measure prefill with the drafter on too |
 | A verify with nothing drafted costs more than a decode step | a one-row chunk through the matmul tile | the plan's projection takes the decode matvec at one row (§ 5) |

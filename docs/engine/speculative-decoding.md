@@ -6,12 +6,13 @@ six draft sources, the verify batch, the loop, and the switch. The
 requirements: [spec § 5.6](../spec.md#56-speculative-decoding); how each
 piece was built and measured: [the record](../benchmarks/record/speculative-decoding.md).
 
-Every catalogue entry with a draft source but Qwen4's is measured, and its defaults
+Every catalogue entry with a draft source is measured, and its defaults
 follow the record
 ([re-priced verdicts, 2026-10-01](../benchmarks/record/speculative-decoding.md#the-re-priced-verdicts-2026-10-01),
 [the DFlash2 drafter, 2026-10-21](../benchmarks/record/speculative-decoding.md#the-qwen-dflash2-drafter-2026-10-21),
 [the 26B-A4B's experts, 2026-11-18](../benchmarks/record/gemma4.md#what-the-experts-cost-2026-11-18),
-[the two chat models, 2026-11-20](../benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20)):
+[the two chat models, 2026-11-20](../benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20),
+[Qwen4's block, 2026-12-16](../benchmarks/record/qwen4.md#the-drafters-verdict-2026-12-16)):
 
 | Entry | Default | Draft source |
 | --- | --- | --- |
@@ -21,7 +22,7 @@ follow the record
 | Gemma 4 12B QAT (archived) | on at draft 5 | its assistant head |
 | Muse Glimmer | on at draft 6 | its DFlash drafter |
 | Inkling 2 Mini | on at draft 3, to 32,768 | its DSpark drafter |
-| Qwen4 35B-A3B | off; not measured yet | its `nextn` block |
+| Qwen4 35B-A3B | on at draft 2 | its `nextn` block |
 
 ## The draft contract
 
@@ -122,7 +123,9 @@ target's four residual streams. It pairs the token at `p` with the target's
 8,192-float residual at `p − 1`, before the output head's read, so a commit
 row is 8,192 floats; a chained draft pairs with that row plus the block's
 residuals since. Its index keys and KV cache follow the target's regions in
-the session ([the card](../models/qwen4.md#drafter)).
+the session ([the card](../models/qwen4.md#drafter)). With no draft file to
+carry it, the verdict is stated on the entry's first main file
+(`catalog.Artifact.drafter`).
 
 ### Gemma 4's assistant heads
 
@@ -274,7 +277,7 @@ specialized encodings to the multi-row matvec and larger ones to the tile.
 
 `runLoop` takes `Speculative{ enabled, draft_length }`. When a drafter is
 loaded and the switch is on, it commits the prompt to the drafter through
-`engine.commitPrompt` in `prefill_chunk` chunks, then each step:
+`engine.commitPrompt` in the plan's own prompt chunks, then each step:
 
 1. proposes `k = min(draft_length, max_proposals, capacity − position − 1,
    budget_left)` drafts, cut by `Speculative.stop` (`draft.Stop`: the draft

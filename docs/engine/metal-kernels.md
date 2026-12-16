@@ -24,6 +24,7 @@ Thread counts are the numbers `Backend` passes to `dispatch`.
 | `nu_matvec_segments` plain / pair | 128 | 16 rows of one segment / 8 gate+up pairs | 4 rows | `simd_sum`; pairs share 16 floats | 64 B (pair mode) |
 | `nu_matvec_experts` | 128 | 16 rows of one slot's expert (the segment bodies) | 4 rows | `simd_sum` | none |
 | `nu_matvec_experts_q{4,5,6}_k_8` | 128 | 64 rows of one slot's expert | 16 rows: each 8-lane sub-group owns 4 and walks every 256-value block | `simd_shuffle_xor` across 8 lanes per row | none |
+| `nu_matvec_segments_rows_{2,3,4}` plain / pair | 128 | 8 rows of one Q8_0 segment / 4 gate+up pairs, for every input row | 2 rows, each input row summed as the one-row kernel sums it | `simd_sum`; pairs share 8 floats an input row | 32 B an input row (pair mode) |
 | `nu_route` | 256 | one row of ≤ 256 router logits | 32 logits; k rounds of "best untaken" | `simd_max`, `simd_sum`, `simd_shuffle_down`, 8-way threadgroup pick | 8 + 8 + 64 entries |
 | `nu_matmul_*` (specialized) | 128 | 64-row × 64-token output tile (32×32 for chunks of ≤ 32 tokens) | a 32×32 quarter as 4×4 `simdgroup_float8x8` (2×2 in the small tile) | matrix loads and MACs | 8 KB half weight tile + 8 KB half activation tile (small tile: 4 KB, activations from device), `threadgroup_barrier` |
 | `nu_matmul_*_8` | 128 | 16-row × 8-token output tile (two token tiles for 9..16) | 16 rows × 8 tokens over one K slice: two 8×8 accumulators sharing one B load, four groups split K | matrix loads and MACs | 8 KB half tile (16 rows × 64 k per group), `simdgroup_barrier` only |
@@ -212,7 +213,7 @@ chunk length (`specializedMatmul`, `specializedMatmulFrag`,
 | 2 to 8, no specialized tile, ≤ `small_matrix_rows` (1,024) rows | the generic multi-row matvec | F32 |
 | ≤ `small_chunk_tokens` (24) | `nu_matmul_*_f2`, the register-fragment 16×8 tile | half weights, F32 activations |
 | ≤ 32 | `nu_matmul_*_32`, 32×32, activations from device (Q8_0: the generic tile) | half weights, F32 activations |
-| above | `nu_matmul_*`, 64×64, both operands staged | half, F32 accumulation |
+| above | `nu_matmul_*`, 64×64, both operands staged (`nu_matmul_q8_0_32`, 32×32, when the caller asks) | half, F32 accumulation |
 | any, no specialized tile | `nu_matmul`, 32×32 | F32 |
 
 The specialized tiles decode a segment with the vector loads and
@@ -253,9 +254,8 @@ kernels, and the cache layouts they read, are in
 
 - `nu_delta`: one SIMD group per (value head, value coordinate): decayed
   prediction, error, in-place update, scaled output. Q/K heads broadcast
-  modulo the Q/K head count (the tiled order), or with `DeltaShape.grouped`
-  value head `h` reads Q/K head `h / (vheads / qheads)` (the order Drama 3's
-  GGUF keeps; `nu_delta_chunk` takes the same flag).
+  modulo the Q/K head count (tiled), or with `DeltaShape.grouped` head `h`
+  reads `h / (vheads / qheads)` (Drama 3's order; also in `nu_delta_chunk`).
 - `nu_convolution`: one thread per channel, history shifted in place;
   `nu_convolution_rows` and `nu_convolution_history` are the chunk forms,
   bit-identical to the sequential kernel by construction.
