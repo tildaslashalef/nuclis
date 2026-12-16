@@ -1,0 +1,37 @@
+{
+ "schema_version": 1,
+ "tool": "nuclis eval",
+ "executor": "metal",
+ "kv": "f16",
+ "revision": "1ddd8f800cdf",
+ "model_file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+ "model_bytes": 36239364384,
+ "model_sha256": "ac1f1f4a16bc4fe6b6b03f92ed81187427c0ccfcd9ee730e3a5d6b4d2e8ccd01",
+ "text_file": "wiki.test.raw",
+ "text_sha256": "173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08",
+ "ctx": 4096,
+ "chunks": 8,
+ "flags": [
+  "--backend",
+  "metal",
+  "--kv",
+  "f16",
+  "--ctx-size",
+  "4096",
+  "--chunks",
+  "8"
+ ],
+ "ppl": 6.5361,
+ "ppl_error": 0.12966,
+ "chunk_ppl": [
+  7.9064,
+  7.3137,
+  5.8298,
+  5.65,
+  5.9448,
+  6.1063,
+  6.3309,
+  6.5361
+ ],
+ "date": "2026-12-16"
+}

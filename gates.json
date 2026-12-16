@@ -4143,6 +4143,60 @@
     "kind": "exit"
    },
    "evidence": "docs/engine/speculative-decoding.md#qwen4s-prediction-block"
+  },
+  {
+   "name": "qwen4-perplexity",
+   "family": "qwen4",
+   "tier": "verify",
+   "model": "qwen4",
+   "data": [
+    "wikitext-2"
+   ],
+   "command": [
+    "{nuclis}",
+    "eval",
+    "--backend",
+    "metal",
+    "--model",
+    "{model}",
+    "--file",
+    ".reference/eval/wikitext-2-raw/wiki.test.raw",
+    "--reference",
+    "tests/fixtures/perplexity/qwen4-35b-a3b-wikitext2-c512x8.json",
+    "--chunks",
+    "2"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/qwen4.md#numbers"
+  },
+  {
+   "name": "qwen4-perplexity-long",
+   "family": "qwen4",
+   "tier": "verify-long",
+   "model": "qwen4",
+   "data": [
+    "wikitext-2"
+   ],
+   "command": [
+    "{nuclis}",
+    "eval",
+    "--backend",
+    "metal",
+    "--model",
+    "{model}",
+    "--file",
+    ".reference/eval/wikitext-2-raw/wiki.test.raw",
+    "--reference",
+    "tests/fixtures/perplexity/qwen4-35b-a3b-wikitext2-c4096x8.json",
+    "--chunks",
+    "2"
+   ],
+   "comparator": {
+    "kind": "exit"
+   },
+   "evidence": "docs/models/qwen4.md#numbers"
   }
  ]
 }

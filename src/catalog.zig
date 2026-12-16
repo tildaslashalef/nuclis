@@ -94,7 +94,8 @@ pub const File = struct {
     /// Plain git files pulled beside this file (configuration, tokenizer):
     /// the Hub gives their blob ids, not SHA-256, so they are names here.
     support: []const []const u8 = &.{},
-    /// A draft file's measured verdict.
+    /// A draft file's measured verdict; on the first main file, that of the
+    /// prediction block the file itself holds.
     verdict: ?Verdict = null,
 };
 
@@ -199,9 +200,17 @@ pub const Artifact = struct {
         return if (variant != null) null else first;
     }
 
-    /// The default draft's verdict: off when there is no drafter.
+    /// The file the drafter comes from: the draft file of `variant` (the
+    /// default when null), else the main file when it holds one with a
+    /// verdict.
+    pub fn drafter(self: *const Artifact, variant: ?[]const u8) ?*const File {
+        if (self.draft(variant)) |d| return d;
+        return if (variant == null and self.files.len > 0 and self.files[0].verdict != null) &self.files[0] else null;
+    }
+
+    /// The default drafter's verdict: off when there is none.
     pub fn verdict(self: *const Artifact) Verdict {
-        return if (self.draft(null)) |d| d.verdict orelse .{ .speculative = false, .draft_length = 4 } else .{ .speculative = false, .draft_length = 4 };
+        return if (self.drafter(null)) |d| d.verdict.? else .{ .speculative = false, .draft_length = 4 };
     }
 
     pub fn origin(self: *const Artifact, f: *const File) []const u8 {
@@ -402,7 +411,10 @@ pub const artifacts = [_]Artifact{
         .quantization = "UD-Q4_K_XL",
         .defaults = .{ .profile = .qwen4 },
         .files = &.{
-            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", .size = 24_719_106_144, .sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8" },
+            // The prediction block in the file, at any depth to 65,407: geometric
+            // mean 1.27x greedy and 1.30x sampled, no pair below 1.10x
+            // (docs/benchmarks/record/qwen4.md § The drafter's verdict (2026-12-16)).
+            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", .size = 24_719_106_144, .sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8", .verdict = .{ .speculative = true, .draft_length = 2, .stop = .{ .p_min = 0, .chain_min = 0.3 } } },
             .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", .size = 11_520_258_240, .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
             .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 902_822_144, .sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e", .used_for = "image input" },
         },
@@ -648,6 +660,7 @@ comptime {
             if (f.repo != null and (f.revision == null or !isHex(f.revision.?, 40))) @compileError(a.name ++ ": " ++ f.path ++ " names a repository without its 40-hex commit");
             if ((f.remote != null) != (f.repo != null)) @compileError(a.name ++ ": " ++ f.path ++ " names a repository without its remote name, or the reverse");
             if (f.role == .draft and f.verdict == null) @compileError(a.name ++ ": " ++ f.path ++ " is a draft without its verdict");
+            if (f.role != .draft and f.verdict != null and (j != 0 or drafts > 0)) @compileError(a.name ++ ": " ++ f.path ++ " has a verdict but is no drafter");
             if (f.role == .draft and drafts > 1 and f.variant == null) @compileError(a.name ++ ": several drafts, each needs a variant");
             // At most one file per role, except drafts told apart by variant and contiguous main shards.
             for (a.files[j + 1 ..]) |g| if (g.role == f.role and f.role != .draft and f.role != .main) @compileError(a.name ++ ": two files of one role");

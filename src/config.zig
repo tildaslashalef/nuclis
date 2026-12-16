@@ -989,13 +989,15 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
     const artifact = artifactOf(name, entry);
     const variant = flags.draft orelse e.generation.draft;
     const choice: ?*const catalog.File = if (artifact) |a| if (variant) |v| a.draft(v) else if (e.draft == null) a.draft(null) else null else null;
+    // The same, or the main file that holds its own prediction block.
+    const source: ?*const catalog.File = choice orelse if (artifact) |a| if (variant == null and e.draft == null) a.drafter(null) else null else null;
     // An entry's verdict is the default variant's, copied when it was
     // written; a variant asked for on the command line brings its own.
     const asked: ?catalog.Verdict = if (flags.draft != null) if (choice) |c| c.verdict else null else null;
     // The depth cap is never copied into an entry: the draft file in use
     // brings its verdict's, found by the entry's draft path when no variant
     // chose it.
-    const draft_file: ?*const catalog.File = choice orelse draftFileOf(e);
+    const draft_file: ?*const catalog.File = source orelse draftFileOf(e);
     const depth_set = flags.draft_max_depth orelse e.generation.draft_max_depth orelse cfg.generation.draft_max_depth;
     var r: Resolved = .{
         .model = name,
@@ -1013,8 +1015,8 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
             .agent => e.agent.think orelse cfg.agent.think,
             .bench => .off,
         },
-        .speculative = flags.speculative orelse if (asked) |v| v.speculative else e.generation.speculative orelse if (choice) |c| c.verdict.?.speculative else cfg.generation.speculative,
-        .draft_length = flags.draft_length orelse if (asked) |v| v.draft_length else e.generation.draft_length orelse if (choice) |c| c.verdict.?.draft_length else cfg.generation.draft_length,
+        .speculative = flags.speculative orelse if (asked) |v| v.speculative else e.generation.speculative orelse if (source) |c| c.verdict.?.speculative else cfg.generation.speculative,
+        .draft_length = flags.draft_length orelse if (asked) |v| v.draft_length else e.generation.draft_length orelse if (source) |c| c.verdict.?.draft_length else cfg.generation.draft_length,
         .draft_max_depth = if (depth_set) |n| (if (n == 0) null else n) else if (draft_file) |f| (if (f.verdict) |v| v.max_depth else null) else null,
         .draft_stop = if (draft_file) |f| (if (f.verdict) |v| v.stop orelse inference.engine.draft_stop else inference.engine.draft_stop) else inference.engine.draft_stop,
         .draft = variant,
@@ -2458,6 +2460,24 @@ test "a draft variant selects its file and its measured verdict" {
     try std.testing.expectEqualStrings("MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", (try resolve(&loaded, "qwen3.8-27b", .{}, .generate).draftFile()).?);
     try std.testing.expectError(error.NoSuchDraft, resolve(&loaded, "qwen3.8-27b", .{ .draft = "eagle" }, .generate).draftFile());
     try std.testing.expectError(error.NoSuchDraft, resolve(&loaded, "/x.gguf", .{ .draft = "mtp" }, .generate).draftFile());
+}
+
+test "a prediction block in the main file brings its verdict, with no draft file" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var loaded = try fromText(alloc,
+        \\{ "schema_version": 1, "models": { "off": { "repo": "unsloth/Qwen4-35B-A3B-GGUF", "file": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "generation": { "speculative": false } } } }
+    , "t.json", &diag);
+    defer loaded.deinit();
+    const verdict = catalog.find("qwen4-35b-a3b").?.verdict();
+    const r = resolve(&loaded, "qwen4-35b-a3b", .{}, .generate);
+    try std.testing.expect(r.speculative and r.draft_choice == null and (try r.draftFile()) == null);
+    try std.testing.expectEqual(verdict.draft_length, r.draft_length);
+    try std.testing.expectEqual(verdict.stop.?, r.draft_stop);
+    try std.testing.expect(!resolve(&loaded, "qwen4-35b-a3b", .{ .speculative = false }, .generate).speculative);
+    const entry = resolve(&loaded, "off", .{}, .generate);
+    try std.testing.expect(!entry.speculative);
+    try std.testing.expectEqual(verdict.stop.?, entry.draft_stop);
 }
 
 test "a draft variant on the command line brings its verdict over the entry's copy" {

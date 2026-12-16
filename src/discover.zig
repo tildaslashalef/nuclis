@@ -230,7 +230,7 @@ fn refreshEntry(arena: Allocator, name: []const u8, e: config.ModelEntry, a: *co
     const default_draft = a.draft(null);
     if (fresh.draft) |p| if (installedAs(row, .draft, default_draft.?.variant)) try note(arena, refreshed, name, "draft", e.draft, p);
     if (a.kind == .generation) {
-        const chosen: ?*const catalog.File = if (e.generation.draft) |v| a.draft(v) else default_draft;
+        const chosen: ?*const catalog.File = a.drafter(e.generation.draft);
         const verdict: catalog.Verdict = if (chosen) |f| f.verdict orelse .{ .speculative = false, .draft_length = 4 } else .{ .speculative = false, .draft_length = 4 };
         try note(arena, refreshed, name, "generation.speculative", e.generation.speculative, verdict.speculative);
         try note(arena, refreshed, name, "generation.draft_length", e.generation.draft_length, verdict.draft_length);
