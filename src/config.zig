@@ -2049,7 +2049,7 @@ test "resolve applies defaults < file < flags per command and records the source
     , "t.json", &diag);
     defer loaded.deinit();
     const gen = resolve(&loaded, null, .{ .ctx_size = 1024, .sampling = .{ .top_k = 10 } }, .generate);
-    try std.testing.expectEqualStrings("qwen3.8-27b", gen.model);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", gen.model);
     try std.testing.expect(gen.entry == null);
     try std.testing.expectEqual(.default, gen.source("engine.model"));
     try std.testing.expectEqual(.cpu, gen.backend);
@@ -2103,8 +2103,8 @@ test "resolve applies defaults < file < flags per command and records the source
     try std.testing.expectEqual(@as(usize, 65536), plain.ctx_size);
     try std.testing.expectEqual(@as(usize, 8192), plain.max_tokens);
     try std.testing.expectEqual(.off, plain.think);
-    try std.testing.expectEqual(.qwen38, plain.profile);
-    try std.testing.expectEqual(inference.profiles.Profile.qwen38.samplingDefaults(plain.think), plain.samplingOptions());
+    try std.testing.expectEqual(.qwen4, plain.profile);
+    try std.testing.expectEqual(inference.profiles.Profile.qwen4.samplingDefaults(plain.think), plain.samplingOptions());
     try std.testing.expectEqual(.low, resolve(&none, null, .{}, .agent).think);
     try std.testing.expect(plain.config_file == null);
     try std.testing.expectEqual(.profile, plain.source("generation.sampling.temperature"));
@@ -2228,7 +2228,7 @@ test "set edits one key of the file's own text, validates it, and reports the pr
     var first = try set(alloc, null, "t.json", "engine.model", "gemma-4-12b", &diag);
     defer first.deinit(alloc);
     try std.testing.expect(first.previous != null);
-    try std.testing.expectEqualStrings("\"qwen3.8-27b\"", first.previous.?);
+    try std.testing.expectEqualStrings("\"qwen4-35b-a3b\"", first.previous.?);
     try std.testing.expect(std.mem.indexOf(u8, first.text, "\"model\": \"gemma-4-12b\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first.text, "\"models\": {}") != null);
     // A value is JSON when it parses as JSON, a string otherwise; a stated

@@ -1,13 +1,13 @@
 <!-- kind: card -->
-# Qwen3.8-27B: the flagship
+# Qwen3.8-27B
 
 Qwen3.8-27B is the family nuclis was built around, the one its kernels are
-tuned for, and its default chat model, drafting with DFlash2 by default:
+first tuned for; a chat `extra`, drafting with DFlash2 by default:
 catalogue entry `qwen3.8-27b`, file
 `unsloth/Qwen3.8-27B-GGUF` `Qwen3.8-27B-UD-Q4_K_M.gguf` (16.6 GB, Unsloth's re-made file of
 2026-11-11), adapter
 `qwen35` ([inference/src/models/qwen35.zig](../../inference/src/models/qwen35.zig)).
-Its speed is in the README's [Results](../../README.md#results) and
+Its speed is in [its record](../benchmarks/record/qwen3.8.md) and
 [history.md](../benchmarks/history.md).
 
 ## Architecture

@@ -4303,7 +4303,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expect(std.mem.indexOf(u8, text, "1bce504dfecd") == null);
     out.clearRetainingCapacity();
     try listing.render(arena, &out.writer, .{ .long = true }, false, .plain);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nqwen3.8-27b chat · UD-Q4_K_M · 12 B  ✗ mismatch  engine.model, registered as big\n  the flagship: the agent's coder, with its DFlash2 and MTP drafters\n  ROLE           SIZE  COMMIT        SHA256        STATUS        PATH\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nqwen3.8-27b chat · UD-Q4_K_M · 12 B  ✗ mismatch  engine.model, registered as big\n  where nuclis started: a dense 27B coder with DFlash2 and MTP drafters\n  ROLE           SIZE  COMMIT        SHA256        STATUS        PATH\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  main            4 B  ce331efc48d5  1bce504dfecd  ✓ verified    unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  draft dflash2   4 B  --            --            ▲ unverified  unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  Runs with  speculative on (draft dflash2, length 7), think low, thinking budget 2048, profile qwen38\n") != null);
@@ -4314,7 +4314,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expectEqual(@as(i64, 8), parsed.value.object.get("schema_version").?.integer);
     const rows = parsed.value.object.get("installed").?.array.items;
     try std.testing.expectEqualStrings("qwen3.8-27b", rows[1].object.get("name").?.string);
-    try std.testing.expectEqualStrings("default", rows[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("extra", rows[1].object.get("role").?.string);
     try std.testing.expectEqualStrings("verified", rows[1].object.get("support").?.string);
     try std.testing.expect(rows[1].object.get("legacy") == null);
     // `configured` is engine.model naming it; `role` is the catalogue's.
@@ -4329,12 +4329,12 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try ls(alloc, io, root, .{}, null, .{ .available = true }, false, &out.writer, .plain);
     const view = out.written();
     try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 12 entries, pinned and verified by name\n\nNAME   "));
-    try std.testing.expect(std.mem.indexOf(u8, view, "\nqwen3.8-27b                 chat           default  UD-Q4_K_M   16.56 GB  ✓ installed\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "\nqwen3.8-27b                 chat           extra    UD-Q4_K_M   16.56 GB  ✓ installed\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nlaya                        decision       default  F16         842.6 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nclef-flash                  decision       extra    Q4_K_M      ") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "gemma-4-12b-qat") == null);
-    const order = [_][]const u8{ "\nqwen3.8-27b ", "\ngemma-4-e4b-qat ", "\ninkling-2-mini ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nvoicetut-tts ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
+    const order = [_][]const u8{ "\nqwen4-35b-a3b ", "\ngemma-4-e4b-qat ", "\ninkling-2-mini ", "\nqwen3.8-27b ", "\nqwen3-tts-1.7b-customvoice ", "\nvoicetut-tts ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
     try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 9 archived entries hidden: nuclis model ls --available --all\n") != null);
     // With --all the archived rows join their kind after its default, marked.
@@ -4347,7 +4347,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try ls(alloc, io, root, .{}, null, .{ .available = true, .all = true, .long = true }, false, &out.writer, .plain);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "gemma-4-12b-qat") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  default\n  the flagship: the agent's coder, with its DFlash2 and MTP drafters\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  extra\n  where nuclis started: a dense 27B coder with DFlash2 and MTP drafters\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "  – not pulled  extra · archived\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "; fine-tuned from k2-fsa/OmniVoice\n") != null);
     out.clearRetainingCapacity();

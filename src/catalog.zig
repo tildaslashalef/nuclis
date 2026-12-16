@@ -266,8 +266,7 @@ pub const artifacts = [_]Artifact{
         .name = "qwen3.8-27b",
         .title = "Qwen3.8 27B",
         .kind = .generation,
-        .role = .default,
-        .summary = "the flagship: the agent's coder, with its DFlash2 and MTP drafters",
+        .summary = "where nuclis started: a dense 27B coder with DFlash2 and MTP drafters",
         .repo = "unsloth/Qwen3.8-27B-GGUF",
         .revision = "ce331efc48d5722b4b8041f72793e530eae18d9b",
         .architecture = "qwen35",
@@ -404,7 +403,8 @@ pub const artifacts = [_]Artifact{
         .name = "qwen4-35b-a3b",
         .title = "Qwen4 35B-A3B",
         .kind = .generation,
-        .summary = "Qwen's hybrid mixture of experts, 3B of 35B active, with an n-gram memory",
+        .role = .default,
+        .summary = "the flagship: a hybrid mixture of experts, 3B of 35B active, that drafts for itself",
         .repo = "unsloth/Qwen4-35B-A3B-GGUF",
         .revision = "85a51187d937d87d799be9a10fa30732ee31432c",
         .architecture = "qwen4exp",
@@ -1007,14 +1007,14 @@ pub fn status(alloc: Allocator, io: std.Io, path: []const u8, sha256: []const u8
 
 test "the picks: one default per kind, the extras, and the archived entries" {
     const picks = [_]struct { ModelKind, []const u8 }{
-        .{ .generation, "qwen3.8-27b" },
+        .{ .generation, "qwen4-35b-a3b" },
         .{ .decision, "laya" },
         .{ .embedding, "embeddinggemma-2" },
         .{ .speech, "qwen3-tts-1.7b-customvoice" },
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "qwen4-35b-a3b", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "qwen3.8-27b", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }

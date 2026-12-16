@@ -559,3 +559,18 @@ its prefill is the table above's:
 | Agent list | 34/36 | 36/36, under Inkling 2's time | and fewer steps | 36/36 `low`, stretch; 35/36 `high`, floor | 34/36, floor |
 
 Plain decode at 512 misses its target, and at 65,407 by 0.1 tok/s.
+
+## The default drafter's pairs (2026-12-16)
+
+The rates behind [the verdict](#the-drafters-verdict-2026-12-16)'s greedy
+column at 2 drafts and a stop of 0.3, from the same runs: the mean of three
+pairs, tok/s, and the median of the pairs' ratios.
+
+| Prompt | Drafter off | Drafter on | Ratio |
+| ---: | ---: | ---: | ---: |
+| 512 | 48.10 | 62.29 | 1.295 |
+| 4,096 | 46.35 | 57.18 | 1.240 |
+| 16,384 | 45.95 | 58.21 | 1.271 |
+| 32,639 | 45.30 | 56.63 | 1.247 |
+| 65,407 | 44.76 | 58.02 | 1.303 |
+| code | 48.21 | 61.26 | 1.271 |

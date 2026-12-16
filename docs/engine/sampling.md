@@ -22,7 +22,7 @@ zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/nuclis generate --raw --prompt 'Hello,' --max-tokens 2 --ctx-size 8 --json
 ```
 
-The default model is the catalogue entry `qwen3.8-27b` under `~/.nuclis/models/unsloth/Qwen3.8-27B-GGUF/`; `--model` and
+The default model is the catalogue entry `qwen4-35b-a3b` under `~/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/`; `--model` and
 `NUCLIS_HOME` work as for inspection. Keep the file unchanged while mapped.
 The backend, context, output budget, reasoning effort, and sampling
 overrides come from `~/.nuclis/nuclis.json` when it exists

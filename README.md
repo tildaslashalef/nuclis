@@ -17,13 +17,12 @@ On an Apple M4 Pro with 48 GB of unified memory, the headline model is
 blocks run as 48 applications, NVFP4 experts) — decoding up to **44.95
 tokens/s** plain (`31.76` at a 64K prompt) and **60.30 tokens/s** on greedy
 code with its DSpark drafter, now on by default (agent file writes at **46.40
-tokens/s**, 90 % of drafts kept), while passing 34 of 36 agent runs in half Qwen's time. Beside it sit **Qwen3.8-27B** — where nuclis started, a dense
-27B hybrid of 16 attention and 48 Gated DeltaNet layers that writes code at
-**25.69 tokens/s** in `nuclis agent` with its DFlash2 drafter (84 % of drafts
-accepted over 18,345 tokens,
-[2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20))
-— and **Gemma 4 E4B QAT**, the compact 4.2 GB model that hits 53 tokens/s and
-hears audio natively.
+tokens/s**, 90 % of drafts kept), while passing 34 of 36 agent runs. Beside it
+sit **Qwen4 35B-A3B**, the default chat model — a hybrid mixture of experts, 3B
+of 35B active, decoding at **48.26 tokens/s** plain (`44.93` at a 64K prompt)
+and **62.29** with its built-in drafter, and reading prompts at up to **625
+tokens/s** ([2026-12-16](docs/benchmarks/record/qwen4.md#where-it-stands-2026-12-16)) —
+and **Gemma 4 E4B QAT**, the compact 4.2 GB model that hits 53 and hears audio.
 
 ![nuclis agent with Inkling 2 Mini finding and fixing a failing test, then adding one](docs/media/agent.gif)
 
@@ -46,13 +45,13 @@ From source: macOS on Apple Silicon, Zig 0.17.1, and the Command Line Tools.
 
 ```sh
 make metal                                          # release build, Metal backend
-./zig-out/bin/nuclis model pull qwen3.8-27b --all   # pinned commit, SHA-256 verified, with its drafter
+./zig-out/bin/nuclis model pull qwen4-35b-a3b --all # 37 GB, pinned commit, SHA-256 verified
 ./zig-out/bin/nuclis config init                    # ~/.nuclis/nuclis.json, from what is installed
 ./zig-out/bin/nuclis agent                          # the chat, with tools, in this directory
 ```
 
-`nuclis model pull --catalogue` fetches each kind's default below (about 29
-GB), `--extra` the rest (about 33 GB more).
+`nuclis model pull --catalogue` fetches each kind's default below (about 45
+GB), `--extra` the rest (about 59 GB more).
 [Releases](https://github.com/tildaslashalef/nuclis/releases) ship the macOS
 binary and an x86-64 Linux build that runs on the CPU only, for the small
 models ([getting-started.md](docs/guide/getting-started.md)). `nuclis --help`
@@ -70,11 +69,11 @@ measured.
 
 | Name | What it is | Size |
 | --- | --- | --- |
-| `qwen3.8-27b` (default) | the flagship: the agent's coder, with its DFlash2 and MTP drafters | 16.6 GB |
+| `qwen4-35b-a3b` (default) | the flagship: a hybrid mixture of experts, 3B of 35B active, that drafts for itself | 36.2 GB |
+| `qwen3.8-27b` | where nuclis started: a dense 27B coder with DFlash2 and MTP drafters | 16.6 GB |
 | `gemma-4-e4b-qat` | the small, efficient brain: hears audio, runs on the Linux CPU build | 4.2 GB |
 | `medgemma-2-e4b` | Google's medical E4B: clinical text, medical images, and audio; fine-tuned from `google/medgemma-2-E4B-it` | 5.1 GB |
 | `inkling-2-mini` | Thinking Machines' looped mixture of experts: 24 stored blocks run as 48 | 17.6 GB |
-| `qwen4-35b-a3b` | Qwen's hybrid mixture of experts, 3B of 35B active, with an n-gram memory | 36.2 GB |
 
 **Decision**
 
@@ -115,38 +114,40 @@ judges a file before the download.
 Apple M4 Pro, 48 GiB, macOS 27.2.1, ReleaseSafe, Metal, F16 cache; every
 number is measured against nuclis's own previous record
 ([docs/benchmarks](docs/benchmarks/README.md)). On the agent's eighteen tasks
-Inkling 2 Mini passes 34 of 36 runs in half Qwen's time a run
-([2026-11-27](docs/benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)),
-Qwen3.8-27B 18 of 18, and Gemma 4 E4B QAT 46 of 54
-([2026-11-18](docs/benchmarks/record/agent.md#where-an-agent-turn-goes-2026-11-18)).
-Tokens per second by prompt length, no drafter, 128 greedy tokens
-([2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28);
-Qwen and Gemma [2026-11-19](docs/benchmarks/record/gemma4.md#sliding-layers-on-the-materialized-body-2026-11-19)):
+Qwen4 35B-A3B passes 34 of 36 runs with its drafter and 36 of 36 without it, at
+low effort ([2026-12-16](docs/benchmarks/record/qwen4.md#the-drafters-verdict-2026-12-16)),
+Inkling 2 Mini 34 of 36 ([2026-11-27](docs/benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)),
+and Gemma 4 E4B QAT 46 of 54 ([2026-11-18](docs/benchmarks/record/agent.md#where-an-agent-turn-goes-2026-11-18)).
+Tokens per second by prompt length, no drafter, 128 greedy tokens ([2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28);
+Qwen4 [2026-12-16](docs/benchmarks/record/qwen4.md#where-it-stands-2026-12-16);
+Gemma [2026-11-19](docs/benchmarks/record/gemma4.md#sliding-layers-on-the-materialized-body-2026-11-19)):
 
 | Decode | 512 | 4,096 | 16,384 | 32,639 | 65,407 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Inkling 2 Mini | 44.95 | 43.07 | 40.08 | 36.79 | 31.76 |
-| Qwen3.8-27B | 11.16 | 9.23 | 9.02 | 9.17 | 8.41 |
+| Qwen4 35B-A3B | 48.26 | 46.35 | 45.85 | 45.31 | 44.93 |
 | Gemma 4 E4B QAT | 53.19 | 50.13 | 47.22 | 41.90 | 33.03 |
 
 | Prefill | 512 | 4,096 | 16,384 | 32,639 | 65,407 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Inkling 2 Mini | 442.57 | 459.41 | 427.71 | 384.18 | 298.90 |
-| Qwen3.8-27B | 93.16 | 84.02 | 77.48 | 73.17 | 61.19 |
+| Qwen4 35B-A3B | 603.79 | 625.48 | 571.96 | 563.77 | 509.39 |
 | Gemma 4 E4B QAT | 585.95 | 551.42 | 500.96 | 437.29 | 337.20 |
 
 **Speculative decoding**, off → on: greedy, each model's default draft length,
-the median of matched pairs (Inkling
-[2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28),
+the median of matched pairs (Inkling [2026-11-28](docs/benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28),
 [2026-11-29](docs/benchmarks/record/inkling2.md#drafting-at-32639-2026-11-29);
-Qwen and Gemma [2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20)).
+Qwen4 [2026-12-16](docs/benchmarks/record/qwen4.md#the-default-drafters-pairs-2026-12-16);
+Gemma [2026-11-20](docs/benchmarks/record/benchmarks.md#the-two-chat-models-with-their-drafters-2026-11-20)).
 In agent sessions Inkling writes files at 46.40 tokens/s with 90 % of drafts kept
 ([2026-11-29](docs/benchmarks/record/inkling2.md#drafting-in-agent-sessions-2026-11-29)).
+Qwen4 drafts at 65,407 too, 58.02 greedy (1.30×) and 55.47 sampled (1.20×), and
+on code, 61.26 (1.27×); with the drafter on it prefills 512 tokens at 524 to 554.
 
 | Model | Draft | 512 | 32,639 |
 | --- | ---: | ---: | ---: |
 | Inkling 2 Mini | 3 | 44.71 → 51.35 (1.15×) | 36.56 → 35.25 (0.96×) |
-| Qwen3.8-27B | 7 | 11.52 → 18.70 (1.63×) | 10.53 → 13.50 (1.29×) |
+| Qwen4 35B-A3B | 2 | 48.10 → 62.29 (1.29×) | 45.30 → 56.63 (1.25×) |
 | Gemma 4 E4B QAT | 6 | 53.08 → 88.53 (1.67×) | 41.56 → 47.77 (1.15×) |
 
 ## Beyond chat

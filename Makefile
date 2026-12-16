@@ -18,7 +18,7 @@ ZIG      ?= zig
 # `zig build` reads the global cache location from the environment only.
 export ZIG_GLOBAL_CACHE_DIR ?= $(CURDIR)/.zig-cache/global
 OPT      ?= ReleaseSafe
-MODEL    ?= $(HOME)/.nuclis/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf
+MODEL    ?= $(HOME)/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 BACKEND  ?= metal
 VARIANT  ?= baseline
 PROMPT   ?= Write a Zig function that reverses a string.

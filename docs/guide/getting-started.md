@@ -10,8 +10,8 @@ and know where it keeps things. What each command does is in `nuclis
 nuclis runs on macOS on Apple silicon, and as a CPU-only build on x86-64
 Linux (AVX2, glibc 2.35 or newer), where it serves the small models such as
 EmbeddingGemma 2; images, audio, and the GPU need the macOS build. The
-default model, Qwen3.8-27B, is a 16.6 GB file (20.9 GB with its drafters
-and vision companion) and runs in 48 GB of memory; the small chat model,
+default model, Qwen4 35B-A3B, is 36.2 GB in two files (37.1 GB with its
+vision companion; its drafter is in the file) and runs in 48 GB of memory; the small chat model,
 Gemma 4 E4B, is 4.2 GB, and the other kinds need less
 ([models/catalogue.md](../models/catalogue.md)).
 
@@ -43,9 +43,9 @@ make install                  # optional: ~/.local/bin (PREFIX= elsewhere)
 ## A first run
 
 ```sh
-nuclis model pull qwen3.8-27b --all  # pinned commit, SHA-256 verified, with its companions
-nuclis config init                   # ~/.nuclis/nuclis.json, every model installed
-nuclis agent                         # the chat, with tools, in this directory
+nuclis model pull qwen4-35b-a3b --all  # pinned commit, SHA-256 verified, with its companion
+nuclis config init                     # ~/.nuclis/nuclis.json, every model installed
+nuclis agent                           # the chat, with tools, in this directory
 ```
 
 `nuclis generate`, `bench`, `eval`, `decide`, `embed`, and `serve` cover
@@ -113,13 +113,13 @@ lists the ones not installed):
 <!-- gen:catalogue -->
 | Name | Kind | Role | Support | Encoding | Main file |
 | --- | --- | --- | --- | --- | --- |
-| `qwen3.8-27b` | generation | default | verified | UD-Q4_K_M | 16.56 GB |
+| `qwen3.8-27b` | generation | extra | verified | UD-Q4_K_M | 16.56 GB |
 | `gemma-4-12b-qat` | generation | extra | archived | Q4_0 (QAT) | 6.72 GB |
 | `gemma-4-26b-a4b` | generation | extra | archived | Q4_0 (QAT) | 14.25 GB |
 | `gemma-4-e4b-qat` | generation | extra | verified | Q4_0 (QAT) | 4.22 GB |
 | `medgemma-2-e4b` | generation | extra | verified | UD-Q4_K_XL | 5.13 GB |
 | `inkling-2-mini` | generation | extra | verified | UD-Q4_K_XL | 17.63 GB |
-| `qwen4-35b-a3b` | generation | extra | verified | UD-Q4_K_XL | 36.24 GB |
+| `qwen4-35b-a3b` | generation | default | verified | UD-Q4_K_XL | 36.24 GB |
 | `muse-glimmer-30b` | generation | extra | archived | UD-Q4_K_XL | 15.88 GB |
 | `laya` | decision | default | verified | F16 | 842.6 MB |
 | `laya-multilingual` | decision | extra | archived | F16 | 643.8 MB |
@@ -153,8 +153,8 @@ nuclis model pull qwen3.8-27b                     # the model alone
 nuclis model pull qwen3.8-27b --all               # with its default draft and vision companions
 nuclis model pull qwen3.8-27b --with draft=mtp   # or pick them: mmproj, draft[=variant]
 nuclis model pull qwen3.8-27b --all --variants    # every draft variant too
-nuclis model pull --catalogue                     # each kind's default with --all, about 29 GB
-nuclis model pull --catalogue --extra             # and every extra not archived, about 33 GB more
+nuclis model pull --catalogue                     # each kind's default with --all, about 45 GB
+nuclis model pull --catalogue --extra             # and every extra not archived, about 59 GB more
 nuclis model ls                                   # what is here
 ```
 

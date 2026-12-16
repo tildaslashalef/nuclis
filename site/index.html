@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nuclis: a local inference engine for Apple Silicon, right first, then fast</title>
-  <meta name="description" content="nuclis runs open-weight models locally on Apple Silicon: a Zig and Metal inference engine with Inkling 2 Mini, Qwen3.8-27B, Gemma 4 E4B, speech, and a coding agent.">
+  <meta name="description" content="nuclis runs open-weight models locally on Apple Silicon: a Zig and Metal inference engine with Inkling 2 Mini, Qwen4 35B-A3B, Gemma 4 E4B, speech, and a coding agent.">
   <link rel="canonical" href="https://engine.nuclis.dev/">
   <meta name="theme-color" content="#F7FAFA">
   <meta name="color-scheme" content="light">
@@ -13,14 +13,14 @@
   <meta property="og:site_name" content="nuclis">
   <meta property="og:url" content="https://engine.nuclis.dev/">
   <meta property="og:title" content="nuclis: right first, then fast">
-  <meta property="og:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen3.8-27B, Gemma 4 E4B, embeddings, speech, and a coding agent offline.">
+  <meta property="og:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen4 35B-A3B, Gemma 4 E4B, embeddings, speech, and a coding agent offline.">
   <meta property="og:image" content="https://engine.nuclis.dev/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="nuclis: right first, then fast. The nuclis mark beside 64 layers of Qwen3.8.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="nuclis: right first, then fast">
-  <meta name="twitter:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen3.8-27B, Gemma 4 E4B, embeddings, speech, and a coding agent offline.">
+  <meta name="twitter:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen4 35B-A3B, Gemma 4 E4B, embeddings, speech, and a coding agent offline.">
   <meta name="twitter:image" content="https://engine.nuclis.dev/og.png">
 
   <link rel="icon" href="/icons/nuclis.svg" type="image/svg+xml">
@@ -34,7 +34,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "nuclis",
-    "description": "A local inference engine for open-weight models on Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen3.8-27B, and Gemma 4 E4B alongside a bounded coding agent with opt-in Holocron web tools, typed decision models, multimodal embeddings, speech in and out, and an OpenAI-compatible API.",
+    "description": "A local inference engine for open-weight models on Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen4 35B-A3B, and Gemma 4 E4B alongside a bounded coding agent with opt-in Holocron web tools, typed decision models, multimodal embeddings, speech in and out, and an OpenAI-compatible API.",
     "url": "https://engine.nuclis.dev/",
     "image": "https://engine.nuclis.dev/og.png",
     "applicationCategory": "DeveloperApplication",
@@ -99,7 +99,7 @@
   <div class="wrap">
     <h1>Right first. <span>Then fast.</span></h1>
     <div class="hero-sub">
-      <p class="lede">nuclis is a local inference engine for Apple Silicon, written from scratch in Zig and Metal. Its headline model, Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes up to 45 tokens a second plain and 60 on code with its DSpark drafter — now on by default, writing an agent's files at 46 a second with 90% of its guesses landing — running beside Qwen3.8-27B and Gemma 4 E4B with a coding agent on top. Every kernel is proven against nuclis's own CPU reference before it is tuned.</p>
+      <p class="lede">nuclis is a local inference engine for Apple Silicon, written from scratch in Zig and Metal. Its headline model, Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes up to 45 tokens a second plain and 60 on code with its DSpark drafter — now on by default, writing an agent's files at 46 a second with 90% of its guesses landing — running beside Qwen4 35B-A3B and Gemma 4 E4B with a coding agent on top. Every kernel is proven against nuclis's own CPU reference before it is tuned.</p>
       <div class="hero-cta">
         <div class="hero-actions">
           <a class="btn btn-primary" href="https://github.com/tildaslashalef/nuclis/releases/latest" data-release-asset>
@@ -182,7 +182,7 @@
 <section class="sec" id="numbers">
   <div class="wrap">
     <h2>Honest numbers, one machine.</h2>
-    <p class="sec-lede">An M4 Pro with 48 GB, measured on 2026-11-19, 2026-11-20, and 2026-11-28. Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes 32 to 45 tokens a second from a 64K prompt down to 512, prefills up to 459 a second, and passes 34 of 36 agent runs in half Qwen's time. Qwen3.8-27B is the dense 27B coder (8 to 11 alone, 18/18 on the agent list); Gemma 4 E4B is the compact 4.2 GB model (33 to 53 a second). Every record is measured against nuclis's own previous one, never against another engine.</p>
+    <p class="sec-lede">An M4 Pro with 48 GB, measured between 2026-11-19 and 2026-12-16. Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes 32 to 45 tokens a second from a 64K prompt down to 512, prefills up to 459 a second, and passes 34 of 36 agent runs. Qwen4 35B-A3B is the default chat model (45 to 48 a second alone, prompts at up to 625, 34 of 36 agent runs with its drafter); Gemma 4 E4B is the compact 4.2 GB model (33 to 53 a second). Every record is measured against nuclis's own previous one, never against another engine.</p>
 
     <div class="chart-card">
       <div class="chart-head">
@@ -226,7 +226,7 @@
           <span><i class="dot dot-n"></i>on</span>
         </div>
         <div class="chart" id="chart-spec"></div>
-        <p class="chart-note">In an agent session building a web app, Qwen3.8-27B's DFlash2 drafter landed 84% of its guesses: 18,345 tokens at 25.69 a second. Inkling 2 Mini's DSpark drafter, now on by default, landed 90% of its guesses writing a Bun web app's files: 9,093 tokens at 46.40 a second. On greedy code it reaches 60.30 tok/s (1.34&times;).</p>
+        <p class="chart-note">Qwen4 35B-A3B's drafter is a block of its own file: 62.29 tokens a second at a 512-token prompt, 58.02 at 65,407. Inkling 2 Mini's DSpark drafter, now on by default, landed 90% of its guesses writing a Bun web app's files: 9,093 tokens at 46.40 a second. On greedy code it reaches 60.30 tok/s (1.34&times;).</p>
       </div>
     </div>
   </div>
@@ -243,9 +243,9 @@
         <footer><code>inkling-2-mini</code><span>17.6 GB</span></footer>
       </article>
       <article>
-        <h3>Qwen3.8 27B</h3>
-        <p>Where nuclis started, and the default coder: dense 27B with three DeltaNet layers per attention layer, 18/18 on the agent list, and a DFlash2 drafter.</p>
-        <footer><code>qwen3.8-27b</code><span>16.6 GB</span></footer>
+        <h3>Qwen4 35B-A3B</h3>
+        <p>The default chat model: Qwen's hybrid mixture of experts, 3B of 35B parameters active, 48 tok/s decode, 625 tok/s prefill, and a drafter inside its own file.</p>
+        <footer><code>qwen4-35b-a3b</code><span>36.2 GB</span></footer>
       </article>
       <article>
         <h3>Gemma 4 E4B QAT</h3>
@@ -303,7 +303,7 @@
       <li><code>models</code><span>what is open, what could be</span></li>
       <li><code>health</code><span>is it up</span></li>
     </ul>
-    <pre class="snip"><code><span class="c">$</span> nuclis serve --model qwen3.8-27b
+    <pre class="snip"><code><span class="c">$</span> nuclis serve --model qwen4-35b-a3b
 <span class="c"># then point any OpenAI-compatible client at</span>
 http://127.0.0.1:9000/v1</code></pre>
   </div>
@@ -380,12 +380,12 @@ tar xzf <span data-release-name>nuclis-vX.Y.Z-aarch64-macos</span>.tar.gz
 cd <span data-release-name>nuclis-vX.Y.Z-aarch64-macos</span>
 xattr -d com.apple.quarantine nuclis
 <span class="c"># fetch a model, then put it to work</span>
-./nuclis model pull qwen3.8-27b --all
+./nuclis model pull qwen4-35b-a3b --all
 ./nuclis config init
 ./nuclis agent</code></pre>
 <pre id="cmd-src" role="tabpanel" aria-labelledby="tab-src" hidden><code>git clone https://github.com/tildaslashalef/nuclis
 cd nuclis &amp;&amp; make metal
-./zig-out/bin/nuclis model pull qwen3.8-27b --all
+./zig-out/bin/nuclis model pull qwen4-35b-a3b --all
 ./zig-out/bin/nuclis config init
 ./zig-out/bin/nuclis agent</code></pre>
       </div>
@@ -430,12 +430,12 @@ cd nuclis &amp;&amp; make metal
 {
   "speculative": [
     { "model": "Inkling 2 Mini", "draft": 3, "512": [44.71, 51.35], "32639": [36.56, 35.25], "ratio": { "512": "1.15", "32639": "0.96" } },
-    { "model": "Qwen3.8-27B", "draft": 7, "512": [11.52, 18.70], "32639": [10.53, 13.50], "ratio": { "512": "1.63", "32639": "1.29" } },
+    { "model": "Qwen4 35B-A3B", "draft": 2, "512": [48.10, 62.29], "32639": [45.30, 56.63], "ratio": { "512": "1.29", "32639": "1.25" } },
     { "model": "Gemma 4 E4B QAT", "draft": 6, "512": [53.08, 88.53], "32639": [41.56, 47.77], "ratio": { "512": "1.67", "32639": "1.15" } }
   ],
   "today": [
     { "model": "Inkling 2 Mini", "decode": { "512": 44.95, "4096": 43.07, "16384": 40.08, "32639": 36.79, "65407": 31.76 }, "prefill": { "512": 442.57, "4096": 459.41, "16384": 427.71, "32639": 384.18, "65407": 298.90 } },
-    { "model": "Qwen3.8-27B", "decode": { "512": 11.16, "4096": 9.23, "16384": 9.02, "32639": 9.17, "65407": 8.41 }, "prefill": { "512": 93.16, "4096": 84.02, "16384": 77.48, "32639": 73.17, "65407": 61.19 } },
+    { "model": "Qwen4 35B-A3B", "decode": { "512": 48.26, "4096": 46.35, "16384": 45.85, "32639": 45.31, "65407": 44.93 }, "prefill": { "512": 603.79, "4096": 625.48, "16384": 571.96, "32639": 563.77, "65407": 509.39 } },
     { "model": "Gemma 4 E4B QAT", "decode": { "512": 53.19, "4096": 50.13, "16384": 47.22, "32639": 41.90, "65407": 33.03 }, "prefill": { "512": 585.95, "4096": 551.42, "16384": 500.96, "32639": 437.29, "65407": 337.20 } }
   ]
 }

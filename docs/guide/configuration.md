@@ -43,7 +43,7 @@ holds its entry ([the registry](#naming-your-models-the-registry)):
 {
   "schema_version": 1,
   "engine": {
-    "model": "qwen3.8-27b",
+    "model": "qwen4-35b-a3b",
     "backend": "metal",
     "ctx_size": 65536,
     "kv_precision": "f16"
@@ -162,7 +162,7 @@ kind ([models/catalogue.md § The catalogue](../models/catalogue.md#the-catalogu
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `model` | `qwen3.8-27b`, the chat default (`config init` writes the first installed chat model when that one is absent) | a registry entry, an index name, or a path (under `~/.nuclis/models` unless absolute), tried in that order; flag `--model` |
+| `model` | `qwen4-35b-a3b`, the chat default (`config init` writes the first installed chat model when that one is absent) | a registry entry, an index name, or a path (under `~/.nuclis/models` unless absolute), tried in that order; flag `--model` |
 | `backend` | `metal` (`cpu` in a build without Metal) | where the model runs |
 | `ctx_size` | `65536` | the context window in tokens, from 1 to the build's ceiling (131,072 in a release build; `nuclis --help` prints it). 65,536 is the supported ceiling; 131,072 is accepted, unmeasured by the gates, and needs a more powerful machine. A length past the model file's own context length is refused |
 | `kv_precision` | `f16` | the attention cache on the GPU: `f16` halves its memory and the bytes read per token; `q8_0` (blocks of 32 eight-bit codes and an F16 scale) about halves them again, for long contexts; `f32` otherwise. The CPU always keeps F32. Flag `--kv` |

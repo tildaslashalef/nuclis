@@ -261,8 +261,8 @@ and lands beside the artifact's other files.
   `speech.model`, `transcribe.model`) defaults to its kind's `default`,
   read from the table at compile time (`catalog.defaultFor`), so the role
   and the configuration cannot disagree. `engine.model` is therefore
-  `qwen3.8-27b`, the flagship, which codes at about 25 tokens/s with its
-  drafter on this machine; `config init` names the first installed chat
+  `qwen4-35b-a3b`, the flagship, which decodes at 55 to 66 tokens/s with
+  its drafter on this machine; `config init` names the first installed chat
   model instead when that one is absent.
 
 `nuclis model pull <name> [--with mmproj,draft | --all]` fetches through
@@ -273,13 +273,13 @@ sidecars, never by hashing, so a listing is instant.
 <!-- gen:catalogue -->
 | Name | Kind | Role | Support | Encoding | Main file |
 | --- | --- | --- | --- | --- | --- |
-| `qwen3.8-27b` | generation | default | verified | UD-Q4_K_M | 16.56 GB |
+| `qwen3.8-27b` | generation | extra | verified | UD-Q4_K_M | 16.56 GB |
 | `gemma-4-12b-qat` | generation | extra | archived | Q4_0 (QAT) | 6.72 GB |
 | `gemma-4-26b-a4b` | generation | extra | archived | Q4_0 (QAT) | 14.25 GB |
 | `gemma-4-e4b-qat` | generation | extra | verified | Q4_0 (QAT) | 4.22 GB |
 | `medgemma-2-e4b` | generation | extra | verified | UD-Q4_K_XL | 5.13 GB |
 | `inkling-2-mini` | generation | extra | verified | UD-Q4_K_XL | 17.63 GB |
-| `qwen4-35b-a3b` | generation | extra | verified | UD-Q4_K_XL | 36.24 GB |
+| `qwen4-35b-a3b` | generation | default | verified | UD-Q4_K_XL | 36.24 GB |
 | `muse-glimmer-30b` | generation | extra | archived | UD-Q4_K_XL | 15.88 GB |
 | `laya` | decision | default | verified | F16 | 842.6 MB |
 | `laya-multilingual` | decision | extra | archived | F16 | 643.8 MB |

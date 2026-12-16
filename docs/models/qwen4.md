@@ -3,7 +3,7 @@
 
 Qwen's hybrid sparse-attention mixture of experts (`general.architecture = qwen4exp`), a new family (`nuclis model inspect --against qwen3.8-27b` reports another architecture): 40 text layers plus one embedded MTP head (block 40), four-stream hyper-connections (Gated Residual) in place of layer norms, Qwen Sparse Attention (QSA) with a 4-token-block lightning indexer, a single-layer hashed n-gram engram (PLE) in a second GGUF shard, Gated DeltaNet with fused packing and a sigmoid output gate, and 256 routed experts (top 8) with a shared expert. Pinned two-shard GGUF (`unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q4_K_XL`, 36.24 GB across 2 shards) and BF16 vision projector (`mmproj-BF16.gguf`, 902.8 MB): commits and digests in [the catalogue record](../benchmarks/record/catalogue.md#pinned-commits-and-digests-2026-09-11), directory inventories in [qwen4.json](../../inference/src/models/fixtures/qwen4.json) and [qwen4-mmproj.json](../../inference/src/vision/fixtures/qwen4-mmproj.json).
 
-Catalogue entry `qwen4-35b-a3b`, a chat `extra`; its perplexity references and speed are in [§ Numbers](#numbers).
+Catalogue entry `qwen4-35b-a3b`, the default chat model; its perplexity references and speed are in [§ Numbers](#numbers).
 
 ## Architecture
 

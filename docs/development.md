@@ -90,8 +90,8 @@ Facts every unit depends on.
   shaders at runtime from the Command Line Tools; Xcode-only tools are reached
   per process (see [../AGENTS.md § Local toolchain](../AGENTS.md#local-toolchain); `make trace` holds the full `xctrace` invocation).
 - Model `~/.nuclis/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf`
-  (catalogue name `qwen3.8-27b`, the default `engine.model` and the
-  Makefile's `MODEL`), SHA-256
+  (catalogue name `qwen3.8-27b`; the default `engine.model` and the
+  Makefile's `MODEL` are `qwen4-35b-a3b`), SHA-256
   `1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529`,
   from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
   at commit `ce331efc48d5722b4b8041f72793e530eae18d9b` (Unsloth's re-made
