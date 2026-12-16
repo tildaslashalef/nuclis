@@ -241,6 +241,9 @@ pub const Plan = struct {
     /// stand-ins without a draft.
     draft_h: Buffer,
     draft_pending_h: Buffer,
+    /// The token and position of the last proposal's first row while its
+    /// input, `draft_pending_h`, and its cache row stand: `commit`'s first.
+    draft_seed: ?struct { token: u32, position: usize } = null,
     /// The batch being recorded leaves the recurrent state as it is and
     /// writes the tape.
     taping: bool,
@@ -730,7 +733,8 @@ pub const Plan = struct {
         if (kept > 0) {
             errdefer self.state.fail();
             const b = self.backend;
-            try b.begin();
+            // Each dispatch advances one state from its own tape.
+            try b.beginIndependent();
             errdefer b.discard();
             var shape = tape_shape;
             shape.count = kept;
@@ -792,6 +796,7 @@ pub const Plan = struct {
         if (token >= model.vocabulary) return error.InvalidTokenId;
         if (position >= self.state.capacity) return error.InvalidShape;
         if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
+        self.draft_seed = null;
         self.syncRope(position, 1);
         const b = self.backend;
         const r = &self.readout;
@@ -851,9 +856,15 @@ pub const Plan = struct {
         @memcpy(d.trunk.floats()[0..residual], self.draft_pending_h.floats()[0..residual]);
         var next = token;
         var chain: f64 = 1;
+        // Later rows leave the first one's cache row as it was.
+        var seeded = false;
+        defer if (seeded) {
+            self.draft_seed = .{ .token = token, .position = self.state.position };
+        };
         for (out, 0..) |*choice, i| {
             var pmax: f32 = 0;
             try self.draftForward(next, self.state.position + i, choice, if (stop.active()) &pmax else null, null);
+            seeded = true;
             if (stop.active()) if (stop.cut(&chain, i, pmax)) |count| return count;
             next = choice.*;
         }
@@ -874,6 +885,11 @@ pub const Plan = struct {
         const pending = self.draft_pending_h.floats()[0..residual];
         const b = self.backend;
         var base: usize = 0;
+        if (self.draft_seed) |seed| if (seed.token == tokens[0] and seed.position == start) {
+            @memcpy(pending, h_rows[0..residual]);
+            base = 1;
+        };
+        self.draft_seed = null;
         while (base < tokens.len) {
             const count = @min(d.rows, tokens.len - base);
             const trunk = d.trunk.floats()[0 .. count * residual];
@@ -905,10 +921,12 @@ pub const Plan = struct {
     }
     fn resetDraft(host: *anyopaque) void {
         const self: *Plan = @ptrCast(@alignCast(host));
+        self.draft_seed = null;
         @memset(self.draft_pending_h.floats(), 0);
     }
     fn carriedDraft(host: *anyopaque) []f32 {
         const self: *Plan = @ptrCast(@alignCast(host));
+        self.draft_seed = null; // the caller may write the row
         return self.draft_pending_h.floats()[0..residual];
     }
     fn draftBytes(host: *anyopaque) usize {

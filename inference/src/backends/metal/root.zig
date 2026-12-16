@@ -34,7 +34,7 @@ extern fn nu_metal_buffer_create(*anyopaque, usize, *u32) c_int;
 extern fn nu_metal_buffer_wrap(*anyopaque, [*]const u8, usize, *u32, *usize) c_int;
 extern fn nu_metal_buffer_contents(*anyopaque, u32) ?[*]u8;
 extern fn nu_metal_buffer_release(*anyopaque, u32) c_int;
-extern fn nu_metal_begin(*anyopaque) c_int;
+extern fn nu_metal_begin(*anyopaque, concurrent: c_int) c_int;
 extern fn nu_metal_dispatch(*anyopaque, u32, [*]const Binding, u32, ?*const anyopaque, usize, u32, u32, u32, u32) c_int;
 extern fn nu_metal_commit(*anyopaque, ?*const fn (?*anyopaque) callconv(.c) void, ?*anyopaque) c_int;
 extern fn nu_metal_discard(*anyopaque) c_int;
@@ -241,10 +241,19 @@ pub const Backend = struct {
         if (enabled) _ = nu_metal_buffer_release(self.handle, entry.value.id);
     }
 
+    /// Starts recording; each dispatch sees the writes of those before it.
     pub fn begin(self: *Backend) !void {
+        return self.beginPass(false);
+    }
+    /// `begin` for dispatches of which none reads or writes what another
+    /// writes: they may overlap, in any order.
+    pub fn beginIndependent(self: *Backend) !void {
+        return self.beginPass(true);
+    }
+    fn beginPass(self: *Backend, independent: bool) !void {
         if (!enabled) return error.MetalNotEnabled;
         if (self.recording) return error.MetalAlreadyRecording;
-        if (nu_metal_begin(self.handle) != 0) return error.MetalExecutionFailed;
+        if (nu_metal_begin(self.handle, @intFromBool(independent)) != 0) return error.MetalExecutionFailed;
         self.recording = true;
     }
     /// Submits and waits. After it returns, all recorded writes are visible.

@@ -227,15 +227,17 @@ int nu_metal_buffer_release(void * opaque, uint32_t index) {
 
 // Opens a command buffer with one serial compute pass: dispatches execute in
 // order and each one's writes are visible to the next. Separate encoders in
-// one command buffer (profile mode) keep the same ordering guarantee.
-int nu_metal_begin(void * opaque) {
+// one command buffer (profile mode) keep the same ordering guarantee. With
+// `concurrent` the pass orders nothing: the caller's dispatches must not
+// read or write what another of them writes.
+int nu_metal_begin(void * opaque, int concurrent) {
     @autoreleasepool {
         NuMetal * m = opaque;
         if (m->command || m->encoder) return 1;
         m->command = [[m->queue commandBuffer] retain];
         if (!m->command) return 1;
         if (!m->samples) {
-            m->encoder = [[m->command computeCommandEncoder] retain];
+            m->encoder = [[m->command computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial] retain];
             if (!m->encoder) { [m->command release]; m->command = nil; return 1; }
         }
         m->last_pipeline = UINT32_MAX;
