@@ -55,13 +55,13 @@ kernel void nu_hyper_mix(device const float * mix [[buffer(0)]],
                          device float * output [[buffer(2)]],
                          constant HyperMixParams & p [[buffer(7)]],
                          uint id [[thread_position_in_grid]]) {
-    if (id >= p.width * p.rows) return;
-    const uint row = id / p.width, i = id % p.width;
+    if (id >= p.width / 4u * p.rows) return;
+    const uint row = id / (p.width / 4u), i = id % (p.width / 4u) * 4u;
     device const float * m = mix + ulong(row) * p.stride + i;
     device const float * h = normalized + ulong(row) * p.stride + i;
-    float sum = 0.0f;
-    for (uint c = 0; c < p.streams; ++c) sum += nu_sigmoid(m[c * p.width]) * h[c * p.width];
-    output[ulong(row) * p.out_stride + i] = sum * p.inv_streams;
+    float4 sum = 0.0f;
+    for (uint c = 0; c < p.streams; ++c) sum += nu_sigmoid(nu_load4_t(m + c * p.width)) * nu_load4_t(h + c * p.width);
+    *(device packed_float4 *)(output + ulong(row) * p.out_stride + i) = sum * p.inv_streams;
 }
 
 // The write: residual[row][c·width + i] += alpha[row·streams + c] · output[row][i].
@@ -71,11 +71,14 @@ kernel void nu_hyper_write(device float * residual [[buffer(0)]],
                            device const float * alpha [[buffer(2)]],
                            constant HyperWriteParams & p [[buffer(7)]],
                            uint id [[thread_position_in_grid]]) {
-    if (id >= p.width * p.rows) return;
-    const uint row = id / p.width, i = id % p.width;
-    const float y = output[ulong(row) * p.out_stride + i];
+    if (id >= p.width / 4u * p.rows) return;
+    const uint row = id / (p.width / 4u), i = id % (p.width / 4u) * 4u;
+    const float4 y = nu_load4_t(output + ulong(row) * p.out_stride + i);
     device float * h = residual + ulong(row) * p.stride + i;
-    for (uint c = 0; c < p.streams; ++c) h[c * p.width] += alpha[row * p.streams + c] * y;
+    for (uint c = 0; c < p.streams; ++c) {
+        device packed_float4 * at = (device packed_float4 *)(h + c * p.width);
+        *at = float4(*at) + alpha[row * p.streams + c] * y;
+    }
 }
 
 // The embedding replicated into every stream: residual[row][c·width + i] = x[row][i].

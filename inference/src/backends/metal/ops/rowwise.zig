@@ -238,7 +238,7 @@ pub fn copy(self: *Backend, dst: Buffer, src: Buffer, count: usize) !void {
 }
 pub fn siluMul(self: *Backend, gate: Buffer, up: Buffer, count: usize) !void {
     if (count == 0 or gate.len < count * 4 or up.len < count * 4) return error.InvalidShape;
-    try self.dispatch(.silu_mul, &.{ gate, up }, CountParams{ .count = @intCast(count) }, perElement(count), 256, .{});
+    try self.dispatch(.silu_mul, &.{ gate, up }, CountParams{ .count = @intCast(count) }, perElement(@divCeil(count, 16)), 256, .{});
 }
 pub const DflashConvParams = extern struct { rows: u32, width: u32, half_index: u32, group: u32, groups: u32, taps_stride: u32 };
 /// DFlash2's two-tap dynamic convolution over `rows` rows of `width`

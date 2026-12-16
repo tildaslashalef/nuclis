@@ -29,12 +29,19 @@ pub const DeltaChunkParams = extern struct { qheads: u32, vheads: u32, keys: u32
 /// as `nu_delta`'s input (q, k, then v per head), `decay_log`/`beta` rows
 /// `[token][gate_stride]`, `output` rows `[token][out_stride]` at
 /// `head * values`. State `[head][value][key]` is updated in place.
-/// `grouped` as in `DeltaShape`.
-pub const DeltaChunkShape = struct { qheads: usize, vheads: usize, keys: usize, values: usize, count: usize, in_stride: usize, gate_stride: usize, out_stride: usize, scale: f32, grouped: bool = false };
+/// `grouped` as in `DeltaShape`. `gram` (`deltaGramFloats` floats the
+/// dispatches own) runs the two-dispatch form, the same bits sooner.
+pub const DeltaChunkShape = struct { qheads: usize, vheads: usize, keys: usize, values: usize, count: usize, in_stride: usize, gate_stride: usize, out_stride: usize, scale: f32, grouped: bool = false, gram: ?Buffer = null };
 /// Rows the `qkv` buffer must hold for `count` tokens (the kernel walks
 /// 32-token sub-chunks; rows past `count` are masked, never read).
 pub fn deltaChunkRows(count: usize) usize {
     return @divCeil(count, 32) * 32;
+}
+/// Floats of one (value head, sub-chunk) entry: `NU_DELTA_GRAM`.
+const delta_gram_entry = 2144;
+/// Floats of scratch `DeltaChunkShape.gram` needs for `count` tokens.
+pub fn deltaGramFloats(vheads: usize, count: usize) usize {
+    return vheads * @divCeil(count, 32) * delta_gram_entry;
 }
 /// Chunkwise DeltaNet: one dispatch per layer for a prefill chunk,
 /// threadgroup per (value head, 32 value rows), 32-token sub-chunks.
@@ -49,7 +56,13 @@ pub fn deltaChunk(self: *Backend, state: Buffer, qkv: Buffer, decay_log: Buffer,
     if (state.len < s.vheads * s.values * s.keys * 4) return error.InvalidShape;
     if (qkv.len < rows * s.in_stride * 4 or decay_log.len < s.count * s.gate_stride * 4 or beta.len < s.count * s.gate_stride * 4 or output.len < s.count * s.out_stride * 4) return error.InvalidShape;
     const p: DeltaChunkParams = .{ .qheads = @intCast(s.qheads), .vheads = @intCast(s.vheads), .keys = @intCast(s.keys), .values = @intCast(s.values), .count = @intCast(s.count), .in_stride = @intCast(s.in_stride), .gate_stride = @intCast(s.gate_stride), .out_stride = @intCast(s.out_stride), .scale = s.scale, .group = if (s.grouped) @intCast(s.vheads / s.qheads) else 0 };
-    try self.dispatch(.delta_chunk, &.{ state, qkv, decay_log, beta, output }, p, @intCast(s.vheads * (s.values / 32)), 128, .{});
+    const groups: u32 = @intCast(s.vheads * (s.values / 32));
+    if (s.gram) |gram| {
+        if (gram.len < deltaGramFloats(s.vheads, s.count) * 4 or gram.offset % 4 != 0) return error.InvalidShape;
+        try self.dispatch2(.delta_chunk_gram, &.{ qkv, decay_log, beta, gram }, p, @intCast(s.vheads), @intCast(@divCeil(s.count, 32)), 128);
+        return self.dispatch(.delta_chunk_split, &.{ state, qkv, gram, output }, p, groups, 128, .{});
+    }
+    try self.dispatch(.delta_chunk, &.{ state, qkv, decay_log, beta, output }, p, groups, 128, .{});
 }
 /// A verify batch's rows for `deltaRows` and the tape `deltaReplay` reads:
 /// `count` rows written, `capacity` the rows the tape holds. The other
@@ -88,21 +101,35 @@ pub fn deltaReplay(self: *Backend, state: Buffer, tape: Buffer, s: DeltaRowsShap
     const p: DeltaReplayParams = .{ .qheads = @intCast(s.qheads), .vheads = @intCast(s.vheads), .keys = @intCast(s.keys), .values = @intCast(s.values), .count = @intCast(s.count), .key_stride = t.key_stride, .corr_offset = t.corr_offset, .group = t.group };
     try self.dispatch(.delta_replay, &.{ state, tape }, p, @intCast(s.vheads * s.values), 32, .{});
 }
-pub const ConvParams = extern struct { channels: u32, taps: u32 };
+pub const ConvParams = extern struct { channels: u32, taps: u32, silu: u32 = 0 };
 pub fn convolution(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, output: Buffer, channels: usize, taps: usize) !void {
-    if (channels == 0 or taps < 2 or taps > 32 or history.len < channels * (taps - 1) * 4 or input.len < channels * 4 or weights.len < channels * taps * 4 or output.len < channels * 4) return error.InvalidShape;
-    try self.dispatch(.convolution, &.{ history, input, weights, output }, ConvParams{ .channels = @intCast(channels), .taps = @intCast(taps) }, perElement(channels), 256, .{});
+    return convolutionStep(self, history, input, weights, output, channels, taps, false);
 }
-pub const ConvRowsParams = extern struct { channels: u32, taps: u32, rows: u32, stride: u32 };
+/// `convolution` and `silu` of its output in one dispatch, the same bits.
+pub fn convolutionSilu(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, output: Buffer, channels: usize, taps: usize) !void {
+    return convolutionStep(self, history, input, weights, output, channels, taps, true);
+}
+fn convolutionStep(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, output: Buffer, channels: usize, taps: usize, activate: bool) !void {
+    if (channels == 0 or taps < 2 or taps > 32 or history.len < channels * (taps - 1) * 4 or input.len < channels * 4 or weights.len < channels * taps * 4 or output.len < channels * 4) return error.InvalidShape;
+    try self.dispatch(.convolution, &.{ history, input, weights, output }, ConvParams{ .channels = @intCast(channels), .taps = @intCast(taps), .silu = @intFromBool(activate) }, perElement(channels), 256, .{});
+}
+pub const ConvRowsParams = extern struct { channels: u32, taps: u32, rows: u32, stride: u32, silu: u32 = 0 };
 /// Causal convolution over `rows` token rows (stride `stride`) reading the
 /// pre-chunk inputs from `history`; bit-identical to `rows` sequential
 /// `convolution` calls. Does not touch `history`: call
 /// `convolutionHistory` afterwards.
 pub fn convolutionRows(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, output: Buffer, channels: usize, taps: usize, rows: usize, stride: usize) !void {
+    return convolutionChunk(self, history, input, weights, output, channels, taps, rows, stride, false);
+}
+/// `convolutionRows` and `silu` of its output in one dispatch, the same bits.
+pub fn convolutionRowsSilu(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, output: Buffer, channels: usize, taps: usize, rows: usize, stride: usize) !void {
+    return convolutionChunk(self, history, input, weights, output, channels, taps, rows, stride, true);
+}
+fn convolutionChunk(self: *Backend, history: Buffer, input: Buffer, weights: Buffer, output: Buffer, channels: usize, taps: usize, rows: usize, stride: usize, activate: bool) !void {
     if (channels == 0 or taps < 2 or taps > 32 or rows == 0 or stride < channels) return error.InvalidShape;
     if (history.len < channels * (taps - 1) * 4 or input.len < ((rows - 1) * stride + channels) * 4 or weights.len < channels * taps * 4 or output.len < ((rows - 1) * stride + channels) * 4) return error.InvalidShape;
-    const p: ConvRowsParams = .{ .channels = @intCast(channels), .taps = @intCast(taps), .rows = @intCast(rows), .stride = @intCast(stride) };
-    try self.dispatch(.convolution_rows, &.{ history, input, weights, output }, p, perElement(rows * channels), 256, .{});
+    const p: ConvRowsParams = .{ .channels = @intCast(channels), .taps = @intCast(taps), .rows = @intCast(rows), .stride = @intCast(stride), .silu = @intFromBool(activate) };
+    try self.dispatch2(.convolution_rows, &.{ history, input, weights, output }, p, perElement(channels), @intCast(@divCeil(rows, 16)), 256);
 }
 /// Shifts the last `taps - 1` inputs of the chunk into `history`.
 pub fn convolutionHistory(self: *Backend, history: Buffer, input: Buffer, channels: usize, taps: usize, rows: usize, stride: usize) !void {

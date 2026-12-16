@@ -44,24 +44,24 @@ pub fn hyperGates(self: *Backend, down: Buffer, alpha: ?Buffer, rank: usize, str
 pub const HyperMixParams = extern struct { width: u32, streams: u32, rows: u32, stride: u32, out_stride: u32, inv_streams: f32 };
 /// The read's layer input over `rows` rows: `output[row][i] = Σ_c
 /// σ(mix[row][c·width + i]) · normalized[row][c·width + i] / streams`;
-/// `mix` and `normalized` share `stride`.
+/// `mix` and `normalized` share `stride`, and `width` is a multiple of 4.
 pub fn hyperMix(self: *Backend, mix: Buffer, normalized: Buffer, output: Buffer, streams: usize, width: usize, rows: usize, stride: usize, out_stride: usize) !void {
     const n = streams * width;
-    if (streams == 0 or streams > max_streams or width == 0 or rows == 0 or stride < n or out_stride < width) return error.InvalidShape;
+    if (streams == 0 or streams > max_streams or width == 0 or width % 4 != 0 or rows == 0 or stride < n or out_stride < width) return error.InvalidShape;
     if (!rowsFit(mix, rows, stride, n) or !rowsFit(normalized, rows, stride, n) or !rowsFit(output, rows, out_stride, width)) return error.InvalidShape;
     const p: HyperMixParams = .{ .width = @intCast(width), .streams = @intCast(streams), .rows = @intCast(rows), .stride = @intCast(stride), .out_stride = @intCast(out_stride), .inv_streams = 1.0 / @as(f32, @floatFromInt(streams)) };
-    try self.dispatch(.hyper_mix, &.{ mix, normalized, output }, p, perElement(width * rows), 256, .{});
+    try self.dispatch(.hyper_mix, &.{ mix, normalized, output }, p, perElement(width / 4 * rows), 256, .{});
 }
 
 pub const HyperWriteParams = extern struct { width: u32, streams: u32, rows: u32, stride: u32, out_stride: u32 };
 /// `cpu.hyper.write` over `rows` rows: `residual[row][c·width + i] +=
-/// alpha[row·streams + c] · output[row][i]`.
+/// alpha[row·streams + c] · output[row][i]`; `width` is a multiple of 4.
 pub fn hyperWrite(self: *Backend, residual: Buffer, output: Buffer, alpha: Buffer, streams: usize, width: usize, rows: usize, stride: usize, out_stride: usize) !void {
     const n = streams * width;
-    if (streams == 0 or streams > max_streams or width == 0 or rows == 0 or stride < n or out_stride < width) return error.InvalidShape;
+    if (streams == 0 or streams > max_streams or width == 0 or width % 4 != 0 or rows == 0 or stride < n or out_stride < width) return error.InvalidShape;
     if (!rowsFit(residual, rows, stride, n) or !rowsFit(output, rows, out_stride, width) or alpha.len < rows * streams * 4) return error.InvalidShape;
     const p: HyperWriteParams = .{ .width = @intCast(width), .streams = @intCast(streams), .rows = @intCast(rows), .stride = @intCast(stride), .out_stride = @intCast(out_stride) };
-    try self.dispatch(.hyper_write, &.{ residual, output, alpha }, p, perElement(width * rows), 256, .{});
+    try self.dispatch(.hyper_write, &.{ residual, output, alpha }, p, perElement(width / 4 * rows), 256, .{});
 }
 
 pub const HyperExpandParams = extern struct { width: u32, streams: u32, rows: u32, stride: u32, in_stride: u32 };

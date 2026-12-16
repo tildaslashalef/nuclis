@@ -103,8 +103,9 @@ kernel void nu_delta_replay(device float * state [[buffer(0)]],
     for (uint i = 0; i < n; ++i) state[row*p.keys + lane + 32*i] = s[i];
 }
 
-// Depthwise causal convolution with in-place history shift; one thread per channel.
-struct ConvParams { uint channels; uint taps; };
+// Depthwise causal convolution with in-place history shift, then silu(out)
+// with `silu`; one thread per channel.
+struct ConvParams { uint channels; uint taps; uint silu; };
 kernel void nu_convolution(device float * history [[buffer(0)]],
                            device const float * input [[buffer(1)]],
                            device const float * weights [[buffer(2)]],
@@ -115,7 +116,7 @@ kernel void nu_convolution(device float * history [[buffer(0)]],
     uint taps = p.taps;
     float sum = input[channel] * weights[channel*taps + taps-1];
     for (uint tap = 0; tap+1 < taps; ++tap) sum += history[channel*(taps-1)+tap] * weights[channel*taps+tap];
-    output[channel] = sum;
+    output[channel] = p.silu != 0u ? nu_silu(sum) : sum;
     for (uint tap = 0; tap+2 < taps; ++tap) history[channel*(taps-1)+tap] = history[channel*(taps-1)+tap+1];
     if (taps > 1) history[channel*(taps-1)+taps-2] = input[channel];
 }
@@ -124,9 +125,12 @@ kernel void nu_convolution(device float * history [[buffer(0)]],
 // out[t][c] = Σ_tap w[c][tap] · in(t − (taps−1) + tap), where inputs before the
 // chunk come from `history` (oldest first). The summation order matches
 // nu_convolution exactly (current input first, then the older taps), so a
-// chunk equals the sequential steps bit for bit. `nu_convolution_history`
-// then shifts the last taps−1 inputs into the history, one thread per channel.
-struct ConvRowsParams { uint channels; uint taps; uint rows; uint stride; };
+// chunk equals the sequential steps bit for bit. A thread owns one channel
+// over 16 rows: with 4 taps it keeps the weights and the last three inputs
+// in registers. With `silu` the output is silu(out).
+// `nu_convolution_history` then shifts the last taps−1 inputs into the
+// history, one thread per channel.
+struct ConvRowsParams { uint channels; uint taps; uint rows; uint stride; uint silu; };
 inline float nu_conv_input(device const float * history, device const float * input, uint c, int s, uint taps, uint stride) {
     return s < 0 ? history[c * (taps - 1) + uint(int(taps - 1) + s)] : input[ulong(uint(s)) * stride + c];
 }
@@ -135,12 +139,33 @@ kernel void nu_convolution_rows(device const float * history [[buffer(0)]],
                                 device const float * weights [[buffer(2)]],
                                 device float * output [[buffer(3)]],
                                 constant ConvRowsParams & p [[buffer(7)]],
-                                uint index [[thread_position_in_grid]]) {
-    if (index >= p.rows * p.channels) return;
-    uint t = index / p.channels, c = index % p.channels, taps = p.taps;
-    float sum = input[ulong(t) * p.stride + c] * weights[c * taps + taps - 1];
-    for (uint tap = 0; tap + 1 < taps; ++tap) sum += nu_conv_input(history, input, c, int(t) - int(taps - 1) + int(tap), taps, p.stride) * weights[c * taps + tap];
-    output[ulong(t) * p.stride + c] = sum;
+                                uint2 gid [[threadgroup_position_in_grid]],
+                                uint2 local [[thread_position_in_threadgroup]]) {
+    const uint c = gid.x * 256u + local.x, taps = p.taps;
+    if (c >= p.channels) return;
+    const uint t0 = gid.y * 16u, t_end = min(t0 + 16u, p.rows);
+    device const float * wc = weights + ulong(c) * taps;
+    if (taps == 4u) {
+        const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+        float h0 = nu_conv_input(history, input, c, int(t0) - 3, 4u, p.stride);
+        float h1 = nu_conv_input(history, input, c, int(t0) - 2, 4u, p.stride);
+        float h2 = nu_conv_input(history, input, c, int(t0) - 1, 4u, p.stride);
+        for (uint t = t0; t < t_end; ++t) {
+            const float x = input[ulong(t) * p.stride + c];
+            float sum = x * w3;
+            sum += h0 * w0;
+            sum += h1 * w1;
+            sum += h2 * w2;
+            output[ulong(t) * p.stride + c] = p.silu != 0u ? nu_silu(sum) : sum;
+            h0 = h1; h1 = h2; h2 = x;
+        }
+        return;
+    }
+    for (uint t = t0; t < t_end; ++t) {
+        float sum = input[ulong(t) * p.stride + c] * wc[taps - 1];
+        for (uint tap = 0; tap + 1 < taps; ++tap) sum += nu_conv_input(history, input, c, int(t) - int(taps - 1) + int(tap), taps, p.stride) * wc[tap];
+        output[ulong(t) * p.stride + c] = p.silu != 0u ? nu_silu(sum) : sum;
+    }
 }
 kernel void nu_convolution_history(device float * history [[buffer(0)]],
                                    device const float * input [[buffer(1)]],

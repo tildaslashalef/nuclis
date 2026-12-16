@@ -101,9 +101,57 @@ const Draft = struct {
 const budget = model.top_k / model.compress_ratio;
 const ratio = model.compress_ratio;
 const index_query_width = model.indexer_heads * index_width;
+/// A chunk ending past this many cache rows attends over each row's own
+/// selection, 16 rows a dispatch; up to it the masked dense strips are
+/// cheaper (docs/benchmarks/record/qwen4.md § Sparse prefill).
+const masked_max_rows = 5120;
+/// The 64×64 tiles up to which a Q8_0 projection of a chunk takes the 32×32
+/// tile, which computes the same bits: fewer leave GPU cores idle.
+const few_tiles = 128;
 /// The most bytes of block scores one dispatch group writes: a chunk's rows
 /// are scored and selected in groups that fit.
 const score_scratch_bytes: usize = 64 << 20;
+
+/// Threads touching the engram rows a prompt chunk will gather, so that a
+/// table not in the page cache is read many rows at a time: a fault takes
+/// one, and the gather alone takes them in turn. Nothing is written and
+/// `engramRows` decodes the same rows with or without it, so a thread that
+/// does not start costs only time. `join` must run before the table's view
+/// or the tokens go away.
+const Warm = struct {
+    const readers = 32;
+    /// Fewer tokens are gathered directly: a step's 16 rows.
+    const min_tokens = 16;
+    const Job = struct { table: cpu.Matrix, hash: cpu.engram.Hash, tokens: []const u32, history: cpu.engram.History };
+    threads: [readers]?std.Thread = @splat(null),
+
+    fn start(self: *Warm, job: Job) void {
+        self.join();
+        if (job.tokens.len < min_tokens or job.table.rows == 0) return;
+        for (&self.threads, 0..) |*t, i| t.* = std.Thread.spawn(.{ .stack_size = 64 << 10 }, touch, .{ job, i }) catch null;
+    }
+    fn touch(job: Job, reader: usize) void {
+        const row_bytes = job.table.bytes.len / job.table.rows;
+        var history = job.history;
+        var seen: u8 = 0;
+        for (job.tokens, 0..) |token, t| {
+            if (t % readers == reader) for (cpu.engram.rows(job.hash, token, history)) |r| {
+                if (r >= job.table.rows) continue; // `gather` refuses it
+                const start_of: usize = @intCast(r);
+                seen +%= job.table.bytes[start_of * row_bytes];
+                seen +%= job.table.bytes[(start_of + 1) * row_bytes - 1];
+            };
+            history = cpu.engram.advance(job.hash, history, token);
+        }
+        std.mem.doNotOptimizeAway(seen);
+    }
+    fn join(self: *Warm) void {
+        for (&self.threads) |*t| if (t.*) |thread| {
+            thread.join();
+            t.* = null;
+        };
+    }
+};
 
 pub const Plan = struct {
     alloc: std.mem.Allocator,
@@ -139,6 +187,8 @@ pub const Plan = struct {
     gates: Buffer, // value heads
     convolved: Buffer, // qkv
     mixed_out: Buffer, // max(query, inner)
+    /// `deltaChunk`'s token products for one layer's chunk.
+    delta_gram: Buffer,
     qg: Buffer, // 2 · query
     q: Buffer, // query
     k: Buffer, // kv
@@ -291,6 +341,7 @@ pub const Plan = struct {
             .{ "engram_conv_in", residual },    .{ "head", hidden },
         };
         inline for (widths) |entry| @field(self, entry[0]) = try created.create(n * entry[1] * 4);
+        self.delta_gram = try created.create(metal.Backend.deltaGramFloats(vh, self.chunk) * 4);
         self.strips = try created.create(metal.Backend.attentionStripScratch(model.heads, self.chunk, rows));
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hs) * 4);
         self.expert_lists = try created.create(metal.Backend.expertListsLayout(n * k_used, model.experts).words * 4);
@@ -416,9 +467,33 @@ pub const Plan = struct {
     fn project(self: *Plan, w: Weight, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
         const b = self.backend;
         if (count == 1) return b.matvec(w.buffer, w.matrix, input, output);
-        if (w.matrix.columns % 64 == 0 and w.matrix.rows % 8 == 0)
+        if (w.matrix.columns % 64 == 0 and w.matrix.rows % 8 == 0) {
+            const stride = w.matrix.bytes.len / w.matrix.rows;
+            if (!b.generic_only and metal.Backend.specializedTile(w.matrix.encoding, w.buffer.offset, stride, count) == .matmul_q8_0 and
+                @divCeil(w.matrix.rows, 64) * @divCeil(count, 64) <= few_tiles)
+                return b.matmulKernel(.matmul_q8_0_32, w.buffer, w.matrix, input, in_stride, output, out_stride, count);
             return b.matmul(w.buffer, w.matrix, input, in_stride, output, out_stride, count);
+        }
         for (0..count) |t| try b.matvec(w.buffer, w.matrix, input.slice(t * in_stride * 4, w.matrix.columns * 4), output.slice(t * out_stride * 4, w.matrix.rows * 4));
+    }
+    const Projection = struct { weight: Weight, output: Buffer };
+    /// Projections of the layer's input, each into rows as wide as its
+    /// matrix: one merged pass for a step where the backend takes it, else
+    /// one dispatch each. `silu_mul_pair` leaves silu(first) · second in the
+    /// first's output.
+    fn projections(self: *Plan, parts: []const Projection, mode: metal.Backend.SegmentMode, count: usize) !void {
+        const b = self.backend;
+        if (count == 1) merged: {
+            var segments: [4]metal.Backend.Segment = undefined;
+            for (parts, segments[0..parts.len]) |part, *s| s.* = .{ .weights = part.weight.buffer, .matrix = part.weight.matrix, .output = if (mode == .plain) part.output else parts[0].output };
+            b.matvecSegments(segments[0..parts.len], self.input, mode) catch |err| switch (err) {
+                error.InvalidShape, error.MergeDeclined => break :merged,
+                else => return err,
+            };
+            return;
+        }
+        for (parts) |part| try self.project(part.weight, self.input, hidden, part.output, part.weight.matrix.rows, count);
+        if (mode == .silu_mul_pair) try b.siluMul(parts[0].output, parts[1].output, count * parts[0].weight.matrix.rows);
     }
     fn mm(self: *Plan, tensor: *const Tensor, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, count: usize) !void {
         return self.project(try self.weight(tensor), input, in_stride, output, out_stride, count);
@@ -494,10 +569,19 @@ pub const Plan = struct {
         if (penalties) |p| try self.readout.syncPenalties(p);
         try self.settle();
         try model.addSpans(&self.state, spans);
+        // The first chunk's table rows are read before it, each later one's
+        // while the GPU runs the chunk before.
+        var warm: Warm = .{};
+        defer warm.join();
+        var ids = runtime.loadHistory(self.state.layers[runtime.engram_slot].recurrent.matrix);
+        try self.warmEngram(&warm, tokens[0..@min(self.chunk, tokens.len)], ids);
         var offset: usize = 0;
         while (offset < tokens.len) {
             const count = @min(self.chunk, tokens.len - offset);
             const last = offset + count == tokens.len;
+            warm.join();
+            for (tokens[offset..][0..count]) |t| ids = cpu.engram.advance(self.binding.hash, ids, t);
+            try self.warmEngram(&warm, tokens[offset + count ..][0..@min(self.chunk, tokens.len - offset - count)], ids);
             try self.state.beginChunk(count);
             errdefer self.state.fail();
             try self.run(tokens[offset..][0..count], .{ .spans = spans, .features = features, .first = offset }, .prefill, if (last) logits else null, if (last) greedy else null, if (last) topk else null, if (last) penalties else null, observer);
@@ -848,6 +932,10 @@ pub const Plan = struct {
     /// Hashes each row's token with its segment's prior ids and decodes the
     /// 16 table rows into `engram_rows`, advancing the ids in the session.
     /// The table is read in place on the CPU, never wrapped.
+    /// Starts reading the table rows of `tokens`, which follow `history`.
+    fn warmEngram(self: *Plan, warm: *Warm, tokens: []const u32, history: cpu.engram.History) !void {
+        warm.start(.{ .table = try self.view.matrix(self.binding.engram_table), .hash = self.binding.hash, .tokens = tokens, .history = history });
+    }
     fn engramRows(self: *Plan, tokens: []const u32) !void {
         const slot = self.state.layers[runtime.engram_slot].recurrent;
         var history = runtime.loadHistory(slot.matrix);
@@ -961,10 +1049,12 @@ pub const Plan = struct {
         const b = self.backend;
         const k = c.mixer.delta_net;
         const state = self.state.layers[il].recurrent;
-        try self.project(try self.weightRows(d.qkv_gate, 0, qkv), self.input, hidden, self.mixed, qkv, count);
-        try self.project(try self.weightRows(d.qkv_gate, qkv, inner), self.input, hidden, self.z, inner, count);
-        try self.project(try self.weightRows(d.beta_alpha, 0, vh), self.input, hidden, self.beta, vh, count);
-        try self.project(try self.weightRows(d.beta_alpha, vh, vh), self.input, hidden, self.gates, vh, count);
+        try self.projections(&.{
+            .{ .weight = try self.weightRows(d.qkv_gate, 0, qkv), .output = self.mixed },
+            .{ .weight = try self.weightRows(d.qkv_gate, qkv, inner), .output = self.z },
+            .{ .weight = try self.weightRows(d.beta_alpha, 0, vh), .output = self.beta },
+            .{ .weight = try self.weightRows(d.beta_alpha, vh, vh), .output = self.gates },
+        }, .plain, count);
         const history = self.stateFloats(state.history);
         const matrix = self.stateFloats(state.matrix);
         const scale = 1.0 / @sqrt(@as(f32, model.ssm_state));
@@ -973,25 +1063,22 @@ pub const Plan = struct {
             const tape = self.tapeOf(il);
             var shape = tape_shape;
             shape.count = count;
-            try b.convolutionRows(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv, count, qkv);
+            try b.convolutionRowsSilu(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv, count, qkv);
             try b.copy(tape.mixed, self.mixed, count * qkv);
-            try b.silu(self.convolved, count * qkv);
             try b.l2NormRows(self.convolved, count, 2 * model.ssm_groups, width, width, qkv, 1e-6);
             try b.deltaGatesRows(self.gates, self.beta, k.a, k.dt_bias, vh, count);
             try b.deltaRows(matrix, self.convolved, self.gates, self.beta, self.mixed_out, tape.delta, shape);
         } else if (count == 1) {
-            try b.convolution(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv);
-            try b.silu(self.convolved, qkv);
+            try b.convolutionSilu(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv);
             try b.l2Norm(self.convolved, 2 * model.ssm_groups, width, width, 1e-6);
             try b.deltaGates(self.gates, self.beta, k.a, k.dt_bias, vh);
             try b.delta(matrix, self.convolved, self.gates, self.beta, self.mixed_out, .{ .qheads = model.ssm_groups, .vheads = vh, .keys = width, .values = width, .scale = scale });
         } else {
-            try b.convolutionRows(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv, count, qkv);
+            try b.convolutionRowsSilu(history, self.mixed, k.conv, self.convolved, qkv, model.ssm_conv, count, qkv);
             try b.convolutionHistory(history, self.mixed, qkv, model.ssm_conv, count, qkv);
-            try b.silu(self.convolved, count * qkv);
             try b.l2NormRows(self.convolved, count, 2 * model.ssm_groups, width, width, qkv, 1e-6);
             try b.deltaGatesRows(self.gates, self.beta, k.a, k.dt_bias, vh, count);
-            try b.deltaChunk(matrix, self.convolved, self.gates, self.beta, self.mixed_out, .{ .qheads = model.ssm_groups, .vheads = vh, .keys = width, .values = width, .count = count, .in_stride = qkv, .gate_stride = vh, .out_stride = inner, .scale = scale });
+            try b.deltaChunk(matrix, self.convolved, self.gates, self.beta, self.mixed_out, .{ .qheads = model.ssm_groups, .vheads = vh, .keys = width, .values = width, .count = count, .in_stride = qkv, .gate_stride = vh, .out_stride = inner, .scale = scale, .gram = self.delta_gram });
         }
         try b.rmsNorm(self.mixed_out, k.norm, self.mixed_out, .{ .rows = count * vh, .width = width, .in_stride = width, .out_stride = width, .eps = model.rms_epsilon });
         try b.sigmoidGate(self.mixed_out, self.z, count * vh, width, width, 0);
@@ -1012,9 +1099,11 @@ pub const Plan = struct {
         const qw = model.query_width;
         const kw = model.kv_width;
         const dims = model.rope_dimensions;
-        try self.mm(s.query_gate, self.input, hidden, self.qg, 2 * qw, count);
-        try self.mm(s.key, self.input, hidden, self.k, kw, count);
-        try self.mm(s.value, self.input, hidden, self.v, kw, count);
+        try self.projections(&.{
+            .{ .weight = try self.weight(s.query_gate), .output = self.qg },
+            .{ .weight = try self.weight(s.key), .output = self.k },
+            .{ .weight = try self.weight(s.value), .output = self.v },
+        }, .plain, count);
         if (count == 1) {
             try b.rmsNormRope(self.qg, k.query_norm, self.rope_table, self.q, .{ .rows = heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
             try b.rmsNormRope(self.k, k.key_norm, self.rope_table, self.k, .{ .rows = kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
@@ -1048,6 +1137,19 @@ pub const Plan = struct {
             var few = shape;
             if (sparse) few.index = .{ .blocks = self.lists, .block = ratio, .budget = budget };
             try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, few);
+        } else if (sparse and total > masked_max_rows) {
+            // Each row reads its own selection, so the cost stops growing
+            // with depth. The last slice is padded as the whole chunk is.
+            const most = metal.Backend.verify_max_rows;
+            var first: usize = 0;
+            while (first < count) : (first += most) {
+                var part = shape;
+                part.position = position + first;
+                part.count = @min(most, count - first);
+                part.index = .{ .blocks = self.lists.slice(first * budget * 4, part.count * budget * 4), .block = ratio, .budget = budget };
+                const rows = metal.Backend.attentionChunkRows(part.count);
+                try b.attentionVerify(keys, values, self.q.slice(first * qw * 4, rows * qw * 4), self.partials, self.mixed_out.slice(first * qw * 4, rows * qw * 4), part);
+            }
         } else {
             var chunk = shape;
             if (sparse) {
@@ -1113,9 +1215,10 @@ pub const Plan = struct {
             try b.matmulExperts(down.buffer, down.tensor, self.expert_lists, count, k_used, self.expert_gate, ff, 1, self.expert_out, hidden);
         }
         try b.combineExperts(self.expert_out, self.route_weights, indices, null, self.output, .{ .columns = hidden, .slots = k_used, .rows = count, .experts = model.experts, .in_stride = hidden, .out_stride = hidden });
-        try self.mm(e.shared_gate, self.input, hidden, self.shared_gate, ff, count);
-        try self.mm(e.shared_up, self.input, hidden, self.shared_up, ff, count);
-        try b.siluMul(self.shared_gate, self.shared_up, count * ff);
+        try self.projections(&.{
+            .{ .weight = try self.weight(e.shared_gate), .output = self.shared_gate },
+            .{ .weight = try self.weight(e.shared_up), .output = self.shared_up },
+        }, .silu_mul_pair, count);
         try self.mm(e.shared_down, self.shared_gate, ff, self.shared_out, hidden, count);
         try b.sharedExpertAdd(self.output, self.shared_out, c.shared_router, self.input, hidden, count, hidden, hidden);
     }

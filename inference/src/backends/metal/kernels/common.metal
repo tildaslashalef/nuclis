@@ -4,7 +4,9 @@
 // wider than one SIMD group serves well, a 256-thread threadgroup.
 
 inline float nu_silu(float x) { return x / (1.0f + exp(-x)); }
+inline float4 nu_silu(float4 x) { return x / (1.0f + exp(-x)); }
 inline float nu_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+inline float4 nu_sigmoid(float4 x) { return 1.0f / (1.0f + exp(-x)); }
 inline float nu_softplus(float x) { return max(x, 0.0f) + log(1.0f + exp(-abs(x))); }
 // tanh saturating exactly: Metal's tanh goes through exp and returns NaN
 // past about ±44 (exp overflow), where the true value is ±1 to F32

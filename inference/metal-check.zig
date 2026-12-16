@@ -6266,9 +6266,19 @@ pub fn main(init: std.process.Init) !void {
         const start = try alloc.dupe(f32, state.floats());
         defer alloc.free(start);
         const scale: f32 = 1.0 / @sqrt(@as(f32, 128));
+        // The two-dispatch form must give the one-dispatch form's bits.
+        const split_state = try b.create(state.len);
+        @memcpy(split_state.floats(), start);
+        const split_out = try b.create(out.len);
+        const gram = try b.create(Backend.deltaGramFloats(48, count) * 4);
+        try b.begin();
+        try b.deltaChunk(split_state, qkv, decays, betas, split_out, .{ .qheads = 16, .vheads = 48, .keys = 128, .values = 128, .count = count, .in_stride = in_stride, .gate_stride = 48, .out_stride = 6144, .scale = scale, .gram = gram });
+        try b.commit();
         try b.begin();
         try b.deltaChunk(state, qkv, decays, betas, out, .{ .qheads = 16, .vheads = 48, .keys = 128, .values = 128, .count = count, .in_stride = in_stride, .gate_stride = 48, .out_stride = 6144, .scale = scale });
         try b.commit();
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(out.floats()), std.mem.sliceAsBytes(split_out.floats())) or
+            !std.mem.eql(u8, std.mem.sliceAsBytes(state.floats()), std.mem.sliceAsBytes(split_state.floats()))) return error.DeltaChunkSplitMismatch;
         // Per head: gather contiguous rows for the CPU references.
         const q = try alloc.alloc(f32, count * 128);
         defer alloc.free(q);
@@ -6884,6 +6894,70 @@ pub fn main(init: std.process.Init) !void {
                 const want = if (s < 0) history_init[c * 3 + @as(usize, @intCast(3 + s))] else conv_in.floats()[@as(usize, @intCast(s)) * 9 + c];
                 if (history_chunk.floats()[c * 3 + j] != want) return error.ConvolutionHistoryPrefixMismatch;
             };
+        }
+        // Past one 16-row group, at 4 taps and at 3: the rows with and
+        // without the fused SiLU against the steps, and `siluMul` over a
+        // count with a tail against one value at a time.
+        for ([_]usize{ 4, 3 }) |taps| {
+            const many: usize = 37;
+            const held = channels * (taps - 1);
+            const before = try b.create(held * 4);
+            const stepped = try b.create(held * 4);
+            const stepped_silu = try b.create(held * 4);
+            for (before.floats(), stepped.floats(), stepped_silu.floats()) |*x, *y, *z| {
+                x.* = random.floatNorm(f32);
+                y.* = x.*;
+                z.* = x.*;
+            }
+            const w = try b.create(channels * taps * 4);
+            for (w.floats()) |*x| x.* = random.floatNorm(f32);
+            const in = try b.create(many * channels * 4);
+            for (in.floats()) |*x| x.* = random.floatNorm(f32);
+            var out: [5]Buffer = undefined;
+            for (&out) |*o| o.* = try b.create(many * channels * 4);
+            try b.begin();
+            for (0..many) |t| {
+                const at = t * channels * 4;
+                try b.convolution(stepped, in.slice(at, channels * 4), w, out[0].slice(at, channels * 4), channels, taps);
+                try b.convolutionSilu(stepped_silu, in.slice(at, channels * 4), w, out[1].slice(at, channels * 4), channels, taps);
+            }
+            try b.convolutionRows(before, in, w, out[2], channels, taps, many, channels);
+            try b.convolutionRowsSilu(before, in, w, out[3], channels, taps, many, channels);
+            try b.copy(out[4], out[0], many * channels);
+            try b.silu(out[0], many * channels);
+            try b.commit();
+            if (!std.mem.eql(f32, out[4].floats(), out[2].floats())) return error.ConvolutionRowsMismatch;
+            if (!std.mem.eql(f32, out[0].floats(), out[1].floats()) or !std.mem.eql(f32, out[0].floats(), out[3].floats())) return error.ConvolutionSiluMismatch;
+            try b.begin();
+            try b.copy(out[1], out[4], many * channels);
+            for (0..many * channels) |i| try b.siluMul(out[1].slice(i * 4, 4), in.slice(i * 4, 4), 1);
+            try b.siluMul(out[4], in, many * channels);
+            try b.commit();
+            if (!std.mem.eql(f32, out[1].floats(), out[4].floats())) return error.SiluMulMismatch;
+        }
+        // Q8_0's 32×32 half tile is the 64×64 one's bits, at a row count and
+        // token counts that are whole numbers of neither.
+        {
+            const mm_rows = 264;
+            const columns = 512;
+            const bytes = try alloc.alloc(u8, mm_rows * columns / 32 * 34);
+            defer alloc.free(bytes);
+            random.bytes(bytes);
+            var at: usize = 0;
+            while (at < bytes.len) : (at += 34) std.mem.writeInt(u16, bytes[at..][0..2], @bitCast(@as(f16, 0.01)), .little);
+            const weights = try uploadBytes(b, bytes);
+            const matrix: inference.cpu.Matrix = .{ .columns = columns, .rows = mm_rows, .encoding = 8, .bytes = bytes };
+            const in = try b.create(128 * columns * 4);
+            for (in.floats()) |*x| x.* = random.floatNorm(f32);
+            const large = try b.create(128 * mm_rows * 4);
+            const small = try b.create(128 * mm_rows * 4);
+            for ([_]usize{ 37, 64, 101 }) |tokens| {
+                try b.begin();
+                try b.matmulKernel(.matmul_q8_0, weights, matrix, in, columns, large, mm_rows, tokens);
+                try b.matmulKernel(.matmul_q8_0_32, weights, matrix, in, columns, small, mm_rows, tokens);
+                try b.commit();
+                if (!std.mem.eql(f32, large.floats()[0 .. tokens * mm_rows], small.floats()[0 .. tokens * mm_rows])) return error.SmallTileMismatch;
+            }
         }
         // L2 norm: 2 heads of width 4 at stride 8 within rows of stride 20.
         const l2_seq = try b.create(rows * 20 * 4);

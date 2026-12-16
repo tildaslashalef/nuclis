@@ -168,6 +168,7 @@ const shipped = enum(u32) {
     matmul_q4_0,
     matmul_q4_0_32,
     matmul_q8_0,
+    matmul_q8_0_32,
     matvec_experts,
     matvec_experts_nvfp4,
     matvec_experts_nvfp4_8,
@@ -514,6 +515,8 @@ const shipped = enum(u32) {
     sparse_scores,
     sparse_select,
     sparse_mask,
+    delta_chunk_gram,
+    delta_chunk_split,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

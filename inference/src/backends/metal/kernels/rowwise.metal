@@ -373,8 +373,16 @@ kernel void nu_add(device float * x [[buffer(0)]], device const float * y [[buff
     if (i < p.count) x[i] += y[i];
 }
 kernel void nu_silu_mul(device float * gate [[buffer(0)]], device const float * up [[buffer(1)]],
-                        constant CountParams & p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
-    if (i < p.count) gate[i] = nu_silu(gate[i]) * up[i];
+                        constant CountParams & p [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    // A thread takes 16 values, whole vectors where they all exist.
+    const uint at = id * 16u;
+    if (at + 16u <= p.count) {
+        device packed_float4 * g = (device packed_float4 *)(gate + at);
+        device const packed_float4 * u = (device const packed_float4 *)(up + at);
+        for (uint c = 0; c < 4u; ++c) g[c] = nu_silu(float4(g[c])) * float4(u[c]);
+        return;
+    }
+    for (uint i = at; i < p.count; ++i) gate[i] = nu_silu(gate[i]) * up[i];
 }
 // DFlash2's two-tap dynamic convolution over a block's rows (`dflash2.convolve`):
 // out[t][c] = Σ_{tap ≤ min(t, 1)} (base[half][tap][c] + taps[t][half][tap][c / group]) · in[t − tap][c].
