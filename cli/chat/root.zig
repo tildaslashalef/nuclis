@@ -2,10 +2,10 @@
 //! conversation streamed into the terminal's scrollback, folding thinking,
 //! and a statistics bar with the same timing definitions as `bench`.
 //!
-//! `src/agent/` is the composition layer: it owns the engine, the
+//! `cli/chat/` is the composition layer: it owns the engine, the
 //! conversation, the session log, and the tool loop, and drives the
-//! engine-free terminal surface in `src/tui/`. The boundary is one-way —
-//! `src/tui/` never imports `inference` — which lets the surface be tested
+//! engine-free terminal surface in `tui.zig`. The boundary is one-way —
+//! `tui.zig` never imports `inference` — which lets the surface be tested
 //! without a model and the engine without a terminal. The design is in
 //! docs/spec.md § The agent.
 //!
@@ -26,10 +26,10 @@ const config = @import("app").config;
 const catalog = @import("app").catalog;
 const version = @import("build_options").version;
 const paths = @import("app").paths;
-const model = @import("../model.zig");
+const model = @import("../model/root.zig");
 const interrupt = @import("app").interrupt;
 const web = @import("app").web;
-const tui = @import("../tui/root.zig");
+const tui = @import("tui.zig");
 const agent_pkg = @import("agent");
 const prompt_history = agent_pkg.history;
 pub const session_log = agent_pkg.session;
@@ -43,7 +43,7 @@ const ahead_mod = agent_pkg.ahead;
 const clip_mod = agent_pkg.clip;
 
 /// The headless resume module with the terminal's listing and replay, under
-/// the one name `src/cli.zig` and this file use.
+/// the one name `cli/cli.zig` and this file use.
 pub const resume_mod = struct {
     const headless = agent_pkg.resume_mod;
     pub const latest = headless.latest;

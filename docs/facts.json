@@ -736,8 +736,8 @@
     {
       "variable": "NUCLIS_HOME",
       "read_in": [
-        "src/cli.zig",
-        "src/completion.zig",
+        "cli/cli.zig",
+        "cli/completion.zig",
         "agent/print.zig",
         "huggingface/src/root.zig"
       ]

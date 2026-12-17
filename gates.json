@@ -158,7 +158,11 @@
     "docs-facts-check"
    ],
    "paths": [
-    "src/**/*.zig",
+    "cli/**/*.zig",
+    "term/**/*.zig",
+    "app/**/*.zig",
+    "agent/**/*.zig",
+    "server/**/*.zig",
     "inference/src/**/*.zig",
     "huggingface/src/**/*.zig",
     "docs/facts.json",

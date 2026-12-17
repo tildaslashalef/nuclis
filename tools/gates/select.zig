@@ -285,7 +285,7 @@ test "checks and requirements follow paths" {
     const two = try requirements(a, m.requires, &.{ "inference/src/backends/cpu/vector.zig", "docs/x.md", "inference/src/backends/cpu/other.zig" });
     try testing.expectEqual(@as(usize, 2), two[0].files.len);
     try testing.expectEqualStrings("inference/src/backends/cpu/other.zig", two[0].files[1]);
-    try testing.expectEqual(@as(usize, 0), (try requirements(a, m.requires, &.{"src/tui/editor.zig"})).len);
+    try testing.expectEqual(@as(usize, 0), (try requirements(a, m.requires, &.{"cli/chat/tui.zig"})).len);
 }
 
 fn stub(name: []const u8, model: []const u8) Gate {

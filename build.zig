@@ -1,5 +1,5 @@
 const std = @import("std");
-const version_tag = @import("src/version_tag.zig");
+const version_tag = @import("cli/version_tag.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -113,10 +113,10 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "nuclis",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = b.path("cli/main.zig"),
             .target = target,
             .optimize = optimize,
-            // `src/` calls `std.c`; Linux links no libc unless asked.
+            // `cli/` calls `std.c`; Linux links no libc unless asked.
             .link_libc = true,
             .imports = &.{
                 .{ .name = "inference", .module = inference_mod },
@@ -268,7 +268,7 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The version `--version` reports: derived from the nearest annotated release
-/// tag via `git describe` (`src/version_tag.zig`) — the plain tag on a clean
+/// tag via `git describe` (`cli/version_tag.zig`) — the plain tag on a clean
 /// checkout of it, otherwise the next minor as a prerelease with commit count
 /// and hash (`0.16.0-dev.5+48e8e1e[.dirty]`). `-Dversion` overrides it for a
 /// source archive built outside Git.

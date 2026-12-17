@@ -1,9 +1,9 @@
-//! `src/tui/` — the terminal surface of `nuclis agent`, as a module of the
-//! executable rather than a package (docs/spec.md § Decisions). The rule that
-//! defines it: **this module imports nothing from `inference`**. It knows
+//! `cli/chat/tui.zig` — the terminal surface of `nuclis agent`, as a module of
+//! the executable rather than a package (docs/spec.md § Decisions). The rule
+//! that defines it: **this module imports nothing from `inference`**. It knows
 //! about rows, cells, keys, colours, and escape sequences; it knows nothing
-//! about tokens, sessions, models, or prompts. `src/agent/` owns those and
-//! drives the surface.
+//! about tokens, sessions, models, or prompts. `cli/chat/root.zig` owns those
+//! and drives the surface.
 //!
 //! What lives here:
 //!
@@ -38,7 +38,7 @@
 //! package and are re-exported here; `event` and `diff` are the `agent`
 //! package's, which emits them.
 //!
-//! Zig note. A `root.zig` that only re-exports is the module's public face:
+//! Zig note. A file that only re-exports is the module's public face:
 //! importers say `tui.view.lines(...)` instead of reaching into a file path,
 //! and the `test` block below pulls every file's tests into `zig build test`
 //! (Zig only compiles what is referenced, so an unreferenced file's tests

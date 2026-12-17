@@ -214,7 +214,7 @@ fn listFiles(arena: Allocator, io: Io, root: []const u8, out: *std.ArrayList([]c
 /// Every file the tree may hold, sorted.
 fn universeOnDisk(arena: Allocator, io: Io) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ "inference", "tests/fixtures", "scripts/gate", "src", "huggingface" }) |root| {
+    for ([_][]const u8{ "inference", "tests/fixtures", "scripts/gate" } ++ tree_module.application_roots) |root| {
         try listFiles(arena, io, root, &out);
     }
     for ([_][]const u8{ "build.zig", "build.zig.zon" }) |path| {

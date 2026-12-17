@@ -170,7 +170,7 @@ pub const Config = struct {
     models: Models = .{},
 
     pub const Engine = struct {
-        /// A registry entry name, a catalogue name (`src/catalog.zig`), or a
+        /// A registry entry name, a catalogue name (`catalog.zig`), or a
         /// path relative to `<root>/models` unless absolute, in that order
         /// (`paths.modelPath`). Defaults to the catalogue's chat default.
         model: []const u8 = catalog.defaultFor(.generation).name,

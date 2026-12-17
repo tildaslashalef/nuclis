@@ -14,7 +14,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "src",
+        "cli",
         "inference",
         "huggingface",
         "term",

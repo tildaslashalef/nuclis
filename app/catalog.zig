@@ -652,7 +652,7 @@ pub fn findDigest(sha256: []const u8, size: u64) ?FileMatch {
 }
 
 /// The index as data, for the readers that import none of nuclis: the gate
-/// runner and the bench scripts read `src/catalog.json`, which `make index`
+/// runner and the bench scripts read `app/catalog.json`, which `make index`
 /// writes with this and a test holds equal to the table.
 pub fn writeJson(out: *std.Io.Writer) std.Io.Writer.Error!void {
     const JsonFile = struct { role: FileRole, variant: ?[]const u8, local: []const u8, size: u64, sha256: []const u8, verdict: ?Verdict };
@@ -674,7 +674,7 @@ pub fn writeJson(out: *std.Io.Writer) std.Io.Writer.Error!void {
     var w: std.json.Stringify = .{ .writer = out, .options = .{ .whitespace = .indent_1 } };
     try w.beginObject();
     try w.objectField("$comment");
-    try w.write("Generated from src/catalog.zig by `make index`; do not edit. docs/models/catalogue.md § The catalogue.");
+    try w.write("Generated from app/catalog.zig by `make index`; do not edit. docs/models/catalogue.md § The catalogue.");
     try w.objectField("schema_version");
     try w.write(2);
     try w.objectField("artifacts");
@@ -1040,4 +1040,14 @@ test "a sharded artifact exposes all main shards and sums their sizes" {
     try std.testing.expectEqual(@as(usize, 2), sharded.mainFiles().len);
     try std.testing.expectEqual(@as(u64, 35_000), sharded.mainSize());
     try std.testing.expectEqual(@as(u64, 35_000), sharded.totalSize());
+}
+
+test "app/catalog.json is the table (make index rewrites it)" {
+    var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buffer.deinit();
+    try writeJson(&buffer.writer);
+    std.testing.expectEqualStrings(@embedFile("catalog.json"), buffer.written()) catch |err| {
+        std.debug.print("app/catalog.json is stale: run `make index`\n", .{});
+        return err;
+    };
 }

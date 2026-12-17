@@ -119,8 +119,8 @@ pub fn resolveRef(
     const path = catalog.resolveEntry(arena, index, env, name, "main") catch |err| {
         const problem = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.NoCatalog => "there is no src/catalog.json to resolve it",
-            error.UnknownEntry => try arena.print("{s} is not an entry of src/catalog.json", .{name}),
+            error.NoCatalog => "there is no app/catalog.json to resolve it",
+            error.UnknownEntry => try arena.print("{s} is not an entry of app/catalog.json", .{name}),
             error.UnknownFile => try arena.print("{s} has no main file", .{name}),
             error.NoModelsRoot => "neither NUCLIS_HOME nor HOME is set",
         };
@@ -928,7 +928,7 @@ test "models resolve through the index and the data root; an absent one is named
     try testing.expect(!unknown.present);
     try testing.expect(std.mem.indexOf(u8, unknown.problem.?, "not an entry") != null);
     const no_index = try resolveRef(a, testing.io, ".", &env, null, &refs[0]);
-    try testing.expect(std.mem.indexOf(u8, no_index.problem.?, "no src/catalog.json") != null);
+    try testing.expect(std.mem.indexOf(u8, no_index.problem.?, "no app/catalog.json") != null);
     const gone: Models = .{ .model = models.model, .draft_model = absent };
     try testing.expectEqualStrings("absent", gone.missing().?.alias);
 

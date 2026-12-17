@@ -1,5 +1,5 @@
 {
- "$comment": "Generated from src/catalog.zig by `make index`; do not edit. docs/models/catalogue.md § The catalogue.",
+ "$comment": "Generated from app/catalog.zig by `make index`; do not edit. docs/models/catalogue.md § The catalogue.",
  "schema_version": 2,
  "artifacts": [
   {

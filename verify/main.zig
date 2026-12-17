@@ -41,7 +41,7 @@ const usage =
     \\  --strict            a skipped gate fails the run
     \\  --help              this text
     \\
-    \\models: an index entry resolves through src/catalog.json, and a path
+    \\models: an index entry resolves through app/catalog.json, and a path
     \\  spelled ~/.nuclis/... under the data root ($NUCLIS_HOME when absolute,
     \\  else ~/.nuclis); a gate whose model is not on disk is skipped. Trace and
     \\  perplexity gates run zig-out/bin/verify-harness, the rest

@@ -17,8 +17,8 @@ const engine = app.engine;
 const config = app.config;
 const config_cli = @import("config_cli.zig");
 const cache_cli = @import("cache_cli.zig");
-const agent = @import("agent/root.zig");
-const model = @import("model.zig");
+const agent = @import("chat/root.zig");
+const model = @import("model/root.zig");
 const kit = @import("term").ui;
 const catalog = app.catalog;
 const help_text = @import("help.zig");
@@ -151,7 +151,7 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
         return .{ .command = .help, .help_topic = topic };
     }
     if (std.mem.eql(u8, args[0], "__complete")) return .{ .command = .complete, .words = args[1..] };
-    // `__index`: the index as JSON, for `make index` (src/catalog.json).
+    // `__index`: the index as JSON, for `make index` (app/catalog.json).
     if (args.len == 1 and std.mem.eql(u8, args[0], "__index")) return .{ .command = .index };
     const command: @FieldType(Options, "command") = if (std.mem.eql(u8, args[0], "inspect"))
         .inspect
@@ -1901,6 +1901,8 @@ test {
     _ = inspection;
     _ = @import("inspect_extras.zig");
     _ = validation;
+    _ = help_text;
+    _ = tokenize;
     _ = bench;
     _ = generate;
     _ = eval;

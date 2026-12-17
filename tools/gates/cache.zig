@@ -486,7 +486,7 @@ test "the application reaches only gates that run the binary; the build files an
     const binary_base = try keyOf(&scene, binary, "m");
     const check_base = try keyOf(&scene, check, "m");
 
-    try scene.scan(try edited(a, "src/main.zig", "pub fn main() void {}\nconst changed = 1;\n"));
+    try scene.scan(try edited(a, "cli/main.zig", "pub fn main() void {}\nconst changed = 1;\n"));
     try testing.expect(!std.mem.eql(u8, &binary_base, &try keyOf(&scene, binary, "m")));
     try testing.expectEqualStrings(&check_base, &try keyOf(&scene, check, "m"));
 

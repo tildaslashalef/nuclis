@@ -65,8 +65,8 @@ test "double star spans directories, single star stays in a component" {
 
 test "a leading double-star-slash also matches at the root" {
     try expect(matches("**/*.zig", "build.zig"));
-    try expect(matches("**/*.zig", "src/tui/editor.zig"));
-    try expect(!matches("**/*.zig", "src/tui/editor.md"));
+    try expect(matches("**/*.zig", "cli/chat/tui.zig"));
+    try expect(!matches("**/*.zig", "cli/chat/tui.md"));
     try expect(matches("**/fixtures/**", "inference/src/models/fixtures/a.json"));
     try expect(matches("tests/fixtures/embeddinggemma-*/**", "tests/fixtures/embeddinggemma-inputs/a.wav"));
 }

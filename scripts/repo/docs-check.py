@@ -640,7 +640,7 @@ def rules(files):
         load_json("docs/facts.json", {}),
         load_json("gates.json", {}),
         load_json("workloads.json", {}),
-        load_json("src/catalog.json", {}),
+        load_json("app/catalog.json", {}),
     )
     index = (ROOT / "docs/README.md").read_text() if (ROOT / "docs/README.md").exists() else ""
     listed = {resolve("docs/README.md", t) for _, _, t, _ in links(index)}

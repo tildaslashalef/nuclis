@@ -1,6 +1,6 @@
 """Reads what the bench scripts share with the gate manifest: model paths, builds, and the workloads.
 
-A `gates.json` model names an index artifact (`src/catalog.json`, written by
+A `gates.json` model names an index artifact (`app/catalog.json`, written by
 `make index`) and a file of it, resolved here the way tools/gates/index.zig
 resolves it; `workloads.json` is shapes × models, expanded by `workloads()`
 into the named workloads every script reads.
@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "gates.json"
-INDEX = ROOT / "src" / "catalog.json"
+INDEX = ROOT / "app" / "catalog.json"
 WORKLOADS = ROOT / "workloads.json"
 MODELS_ROOT = "~/.nuclis/models/"
 # The attention cache precisions `nuclis bench --kv` takes.

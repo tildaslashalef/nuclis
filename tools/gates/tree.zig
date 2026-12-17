@@ -11,7 +11,7 @@
 //!
 //! Outside the engine, the tree keeps the context a remembered pass also
 //! depends on: the build files, which every gate's build reads, and the
-//! application (`src/`, `huggingface/`), which only a `{nuclis}` binary
+//! application (`application_roots`), which only a `{nuclis}` binary
 //! contains. Context is never an engine change, so `select` ignores it.
 const std = @import("std");
 const glob = @import("glob.zig");
@@ -36,13 +36,18 @@ pub fn isSource(path: []const u8) bool {
 /// What a context file reaches: every gate, or the gates that run the binary.
 pub const Scope = enum { build, application };
 
+/// The packages above the engine that the `nuclis` binary compiles in.
+pub const application_roots = [_][]const u8{ "cli", "term", "app", "agent", "server", "huggingface" };
+
 /// The scope of a path outside the engine, or null for an engine path.
 pub fn contextScope(path: []const u8) ?Scope {
     const build_files = [_][]const u8{ "build.zig", "build.zig.zon", "inference/build.zig.zon" };
     for (build_files) |name| {
         if (std.mem.eql(u8, path, name)) return .build;
     }
-    if (std.mem.startsWith(u8, path, "src/") or std.mem.startsWith(u8, path, "huggingface/")) return .application;
+    for (application_roots) |root| {
+        if (std.mem.startsWith(u8, path, root) and path.len > root.len and path[root.len] == '/') return .application;
+    }
     return null;
 }
 
@@ -235,7 +240,7 @@ pub fn build(arena: Allocator, gpa: Allocator, m: *const Manifest, universe: []c
         while (stack.pop()) |path| {
             if (glob.matchesAny(m.aggregators, path)) continue;
             if ((try visited.getOrPut(arena, path)).found_existing) continue;
-            // A seed outside the sources (`src/`, a build file) is `lint`'s to report.
+            // A seed outside the sources (the application, a build file) is `lint`'s to report.
             const file = &files.items[seen.get(path) orelse continue];
             file.families |= bit;
             try stack.appendSlice(arena, file.edges);
@@ -330,7 +335,7 @@ pub const sample_repository: Memory = .{ .files = &.{
     .{ "tests/fixtures/unused/y.f32", "abcd" },
     .{ "scripts/gate/check.py", "import helper\n" },
     .{ "scripts/gate/helper.py", "x = 1\n" },
-    .{ "src/main.zig", "pub fn main() void {}\n" },
+    .{ "cli/main.zig", "pub fn main() void {}\n" },
     .{ "build.zig", "const std = @import(\"std\");\n" },
 } };
 
@@ -402,19 +407,28 @@ test "lint names a dead seed, a dead aggregator, and an unreached kernel" {
     try testing.expect(std.mem.indexOf(u8, retired[0], "tests/fixtures/unused/y.f32: a fixture of the retired") != null);
 }
 
-test "a seed under src/ is a lint problem, not a crash" {
+test "a seed under cli/ is a lint problem, not a crash" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const a = state.allocator();
     var m = try sampleManifest(a);
-    const families = [_]manifest.Family{.{ .name = "a", .seeds = &.{ "inference/src/models/a*.zig", "src/main.zig" } }};
+    const families = [_]manifest.Family{.{ .name = "a", .seeds = &.{ "inference/src/models/a*.zig", "cli/main.zig" } }};
     m.families = &families;
     const universe = try sample_repository.universe(a);
     const tree = try build(a, testing.allocator, &m, universe, sample_repository);
-    try testing.expect(tree.get("src/main.zig") == null);
+    try testing.expect(tree.get("cli/main.zig") == null);
     const problems = try lint(a, &m, &tree, universe);
     try testing.expectEqual(@as(usize, 1), problems.len);
-    try testing.expect(std.mem.indexOf(u8, problems[0], "src/main.zig, an application or build file") != null);
+    try testing.expect(std.mem.indexOf(u8, problems[0], "cli/main.zig, an application or build file") != null);
+}
+
+test "every application package is context for the binary, and a lookalike name is not" {
+    for ([_][]const u8{ "cli/main.zig", "term/ui.zig", "app/catalog.json", "agent/loop.zig", "server/http.zig", "huggingface/src/root.zig" }) |path|
+        try testing.expectEqual(Scope.application, contextScope(path).?);
+    try testing.expectEqual(Scope.build, contextScope("build.zig").?);
+    try testing.expect(contextScope("inference/src/root.zig") == null);
+    try testing.expect(contextScope("client/x.zig") == null);
+    try testing.expect(contextScope("cli") == null);
 }
 
 test "a removed file answers by its seeds" {
@@ -427,6 +441,6 @@ test "a removed file answers by its seeds" {
     try testing.expectEqual(@as(u64, 2), tree.familiesOf(&m, "inference/src/models/b_gone.zig"));
     try testing.expectEqual(@as(u64, 0), tree.familiesOf(&m, "inference/src/gone.zig"));
     try testing.expect(isInput(&tree, &m, "inference/src/gone.zig"));
-    try testing.expect(!isInput(&tree, &m, "src/main.zig"));
+    try testing.expect(!isInput(&tree, &m, "cli/main.zig"));
     try testing.expect(!isInput(&tree, &m, "docs/x.md"));
 }

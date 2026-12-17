@@ -15,7 +15,7 @@ const std = @import("std");
 const fuzzy = @import("term").fuzzy;
 const inference = @import("inference");
 const catalog = @import("app").catalog;
-const status = @import("../tui/status.zig");
+const status = @import("status.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -298,7 +298,7 @@ pub fn fuzzyPaths(alloc: Allocator, io: std.Io, dir: std.Io.Dir, query: []const 
     return out;
 }
 
-/// The surface's fuzzy matcher (`tui/fuzzy.zig`), shared with the pickers.
+/// The surface's fuzzy matcher (`term.fuzzy`), shared with the pickers.
 pub const fuzzyScore = fuzzy.score;
 
 // ----- tests -----

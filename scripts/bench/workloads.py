@@ -58,16 +58,16 @@ def index_problems(index):
     problems = []
     version = index.get("schema_version")
     if type(version) is not int or version != INDEX_SCHEMA:
-        problems.append(f"src/catalog.json: schema_version must be {INDEX_SCHEMA}; run make index")
+        problems.append(f"app/catalog.json: schema_version must be {INDEX_SCHEMA}; run make index")
     artifacts = index.get("artifacts")
     if not isinstance(artifacts, list):
-        return problems + ['src/catalog.json: no "artifacts" list']
+        return problems + ['app/catalog.json: no "artifacts" list']
     for i, a in enumerate(artifacts):
         name = a.get("name") or f"artifacts[{i}]"
         if a.get("role") not in ROLES:
-            problems.append(f"src/catalog.json: {name} has no known role (default or extra)")
+            problems.append(f"app/catalog.json: {name} has no known role (default or extra)")
         if a.get("support") not in SUPPORTS:
-            problems.append(f"src/catalog.json: {name} has no known support (verified, preview, or archived)")
+            problems.append(f"app/catalog.json: {name} has no known support (verified, preview, or archived)")
     return problems
 
 

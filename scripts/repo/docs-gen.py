@@ -3,7 +3,7 @@
 
 A block is the text between `<!-- gen:NAME -->` and `<!-- /gen -->` (or
 `<!-- gen:NAME:ARG -->` for one command, kind, or family). Blocks render from
-`docs/facts.json` and the committed manifests (`src/catalog.json`,
+`docs/facts.json` and the committed manifests (`app/catalog.json`,
 `gates.json`, `workloads.json`), so checking them needs no build.
 `docs/facts.json` is collected from the source tables (encodings, profiles,
 limits, `NUCLIS_*` variables) and the built binary's help pages.
@@ -61,7 +61,7 @@ LIMITS = [
     ("decision questions per call", "inference/src/kinds/decision.zig", "max_questions"),
     ("decision states per call", "inference/src/kinds/decision.zig", "max_states"),
 ]
-ENV_SOURCES = ("src", "term", "app", "agent", "server", "inference", "huggingface")
+ENV_SOURCES = ("cli", "term", "app", "agent", "server", "inference", "huggingface")
 ENV = re.compile(r'"(NUCLIS_[A-Z_]+)"')
 LAYOUT = re.compile(r'(\d+) => \.\{ \.name = "(\w+)", \.elements_per_block = (\d+), \.bytes_per_block = (\d+) \}')
 TEMPLATE = re.compile(r'pub const template_sha256 = "([0-9a-f]{64})";')
@@ -363,7 +363,7 @@ def markdown_files():
 
 def load():
     facts = json.loads((ROOT / FACTS).read_text())
-    manifests = tuple(json.loads((ROOT / p).read_text()) for p in ("src/catalog.json", "gates.json", "workloads.json"))
+    manifests = tuple(json.loads((ROOT / p).read_text()) for p in ("app/catalog.json", "gates.json", "workloads.json"))
     return facts, manifests
 
 

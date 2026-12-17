@@ -38,7 +38,7 @@ LINUX_OPT    ?= Debug
 LINUX_PREFIX ?= .zig-cache/linux
 METAL    := -Dmetal=true -Doptimize=$(OPT)
 # Every Zig source tree, named so `fmt` never walks into .worktrees/.
-ZIG_SOURCES := build.zig build.zig.zon src/ inference/ huggingface/ tools/ term/ app/ agent/ server/ verify/ fixtures/
+ZIG_SOURCES := build.zig build.zig.zon cli/ inference/ huggingface/ tools/ term/ app/ agent/ server/ verify/ fixtures/
 # The Python scripts' tools, pinned and fetched by uv (pyproject.toml).
 RUFF    := uvx ruff@0.14.11
 PYRIGHT := uvx basedpyright@1.40.1
@@ -88,8 +88,8 @@ check: fmt-check lint-py input-safety kernel-hashes-check arch-check test gates-
 
 # The application packages reach inference through its public root only; the
 # root build.zig already refuses any import outside the layering.
-arch-check: ## No family, audio, or vision internals of inference named in src/, term/, app/, agent/, or server/
-	@if grep -rEn --include='*.zig' 'inference\.(models|audio|vision|families)\.' src term app agent server; then \
+arch-check: ## No family, audio, or vision internals of inference named in cli/, term/, app/, agent/, or server/
+	@if grep -rEn --include='*.zig' 'inference\.(models|audio|vision|families)\.' cli term app agent server; then \
 	  echo "arch-check: reach these through inference's public root" >&2; exit 1; \
 	fi
 
@@ -151,7 +151,7 @@ endif
 
 # ---- generated files ---------------------------------------------------------
 
-gen: index docs-gen ## Rewrite src/catalog.json, docs/facts.json, and every generated block in the documents
+gen: index docs-gen ## Rewrite app/catalog.json, docs/facts.json, and every generated block in the documents
 
 # ---- releases ----------------------------------------------------------------
 
@@ -339,8 +339,8 @@ speech-corpus: ## Fetch the speech corpus into the main checkout's .reference/sp
 	$(call link_reference,speech)
 	python3 scripts/fixtures/speech-corpus.py fetch
 
-index: build ## Write src/catalog.json, the index as data for the gate runner and the bench scripts
-	$(BIN) __index > src/catalog.json
+index: build ## Write app/catalog.json, the index as data for the gate runner and the bench scripts
+	$(BIN) __index > app/catalog.json
 
 # The facts the generated blocks render from, collected with a Debug build in
 # its own prefix so ./zig-out keeps this machine's binary.

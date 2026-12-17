@@ -1,5 +1,5 @@
-//! The index as data: `src/catalog.json`, which `make index` writes from
-//! `src/catalog.zig` (the runner imports none of nuclis). `resolve` turns
+//! The index as data: `app/catalog.json`, which `make index` writes from
+//! `app/catalog.zig` (the runner imports none of nuclis). `resolve` turns
 //! each `gates.json` model that names an artifact into the path, projector,
 //! and entry the rest of the runner reads; `coverage` names every non-archived
 //! artifact no gate checks; `validate` fails closed on an index whose schema,
@@ -9,7 +9,7 @@ const json = std.json;
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
 
-pub const path = "src/catalog.json";
+pub const path = "app/catalog.json";
 /// The index schema this runner reads; any other is refused.
 pub const schema_version = 2;
 const roles = [_][]const u8{ "default", "extra" };

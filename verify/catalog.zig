@@ -1,5 +1,5 @@
-//! The index as data, for the manifest runner: `src/catalog.json`, which
-//! `make index` writes from `src/catalog.zig`. It turns a manifest model,
+//! The index as data, for the manifest runner: `app/catalog.json`, which
+//! `make index` writes from `app/catalog.zig`. It turns a manifest model,
 //! named by index entry or by path, into the file on disk that a gate reads.
 //! Files live under the models root: `$NUCLIS_HOME/models` when that is an
 //! absolute path, else `$HOME/.nuclis/models`. A manifest path spelled
@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 
 /// Repository-relative.
-pub const path = "src/catalog.json";
+pub const path = "app/catalog.json";
 /// The index schema this reader knows; any other is refused.
 pub const schema_version = 2;
 const max_index_bytes = 4 << 20;
@@ -37,7 +37,7 @@ pub const Catalog = struct {
         return .{ .index = index };
     }
 
-    /// `root/src/catalog.json`, or null when the tree has none.
+    /// `root/app/catalog.json`, or null when the tree has none.
     pub fn load(arena: Allocator, io: std.Io, root: []const u8) !?Catalog {
         const full = try std.fs.path.join(arena, &.{ root, path });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(max_index_bytes)) catch |err| switch (err) {
@@ -250,7 +250,7 @@ test "the index loads from the tree, and a tree without one has none" {
     const a = state.allocator();
     const root = try a.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
     try testing.expect(try Catalog.load(a, testing.io, root) == null);
-    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.createDirPath(testing.io, "app");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = sample });
     const c = (try Catalog.load(a, testing.io, root)).?;
     try testing.expect(c.artifact("inkling-2-mini") != null);

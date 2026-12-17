@@ -12,7 +12,7 @@ const engine = @import("app").engine;
 const config = @import("app").config;
 const interrupt = @import("app").interrupt;
 const kit = @import("term").ui;
-const model = @import("model.zig");
+const model = @import("model/root.zig");
 const build_options = @import("build_options");
 
 /// What only this command reads from the command line; the model, backend,

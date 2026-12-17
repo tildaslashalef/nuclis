@@ -3,10 +3,10 @@
 //!
 //! Loading, listing, and rebuilding the conversation are the headless
 //! `agent.resume_mod`'s; this file only draws what it returns, so it is the
-//! part that imports `term` and `src/tui/`.
+//! part that imports `term` and `tui.zig`.
 const std = @import("std");
 const agent = @import("agent");
-const tui = @import("../tui/root.zig");
+const tui = @import("tui.zig");
 const kit = @import("term").ui;
 
 const resume_mod = agent.resume_mod;
