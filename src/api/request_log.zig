@@ -8,7 +8,7 @@
 //! mutex guards the list, every record's fields, and the file.
 const std = @import("std");
 const errors = @import("errors.zig");
-const printable = @import("../text.zig").printable;
+const printable = @import("term").text.printable;
 
 pub const schema = 1;
 pub const max_fields = 24;

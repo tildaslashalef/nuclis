@@ -14,8 +14,8 @@
 //! cells are cut at the column, since a wrapped bar would break the cursor
 //! arithmetic in `screen.zig`. The row is padded to exactly `width` cells.
 const std = @import("std");
-const theme = @import("theme.zig");
-const view = @import("view.zig");
+const theme = @import("term").theme;
+const view = @import("term").view;
 const event_mod = @import("event.zig");
 const Event = event_mod.Event;
 

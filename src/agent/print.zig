@@ -21,18 +21,18 @@
 //! unless it was asked to (docs/spec.md § Print mode).
 const std = @import("std");
 const inference = @import("inference");
-const engine = @import("../engine.zig");
+const engine = @import("app").engine;
 const generate = @import("../generate.zig");
-const config = @import("../config.zig");
-const interrupt = @import("../interrupt.zig");
+const config = @import("app").config;
+const interrupt = @import("app").interrupt;
 const model = @import("../model.zig");
-const paths = @import("../paths.zig");
+const paths = @import("app").paths;
 const tui = @import("../tui/root.zig");
 const session_log = @import("session.zig");
 const loop = @import("loop.zig");
 const record_entry = @import("record.zig");
 const tools = @import("tools/root.zig");
-const web = @import("../web/root.zig");
+const web = @import("app").web;
 const resume_mod = @import("resume.zig");
 const view = tui.view;
 

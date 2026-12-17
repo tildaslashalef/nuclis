@@ -8,12 +8,12 @@
 //! path. docs/guide/api-embeddings.md § Embeddings.
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("../../config.zig");
-const catalog = @import("../../catalog.zig");
+const config = @import("app").config;
+const catalog = @import("app").catalog;
 const model_files = @import("../../model.zig");
-const wire = @import("../../embedding/request.zig");
-const response = @import("../../embedding/response.zig");
-const names = @import("../../embedding/catalog.zig");
+const wire = @import("app").embedding.request;
+const response = @import("app").embedding.response;
+const names = @import("app").embedding.catalog;
 const http = @import("../http.zig");
 const request_log = @import("../request_log.zig");
 const errors = @import("../errors.zig");
@@ -23,7 +23,7 @@ const router_mod = @import("../router.zig");
 const pool_mod = @import("pool.zig");
 const batcher_mod = @import("batcher.zig");
 const slot_mod = @import("../slot.zig");
-const timing = @import("../../timing.zig");
+const timing = @import("app").timing;
 
 const embed = inference.embed;
 const ApiError = errors.ApiError;

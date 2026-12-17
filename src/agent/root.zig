@@ -20,15 +20,15 @@
 //! resets and replays otherwise. Recurrent state is never rewound by hand.
 const std = @import("std");
 const inference = @import("inference");
-const engine = @import("../engine.zig");
+const engine = @import("app").engine;
 const generate = @import("../generate.zig");
-const config = @import("../config.zig");
-const catalog = @import("../catalog.zig");
+const config = @import("app").config;
+const catalog = @import("app").catalog;
 const version = @import("build_options").version;
-const paths = @import("../paths.zig");
+const paths = @import("app").paths;
 const model = @import("../model.zig");
-const interrupt = @import("../interrupt.zig");
-const web = @import("../web/root.zig");
+const interrupt = @import("app").interrupt;
+const web = @import("app").web;
 const tui = @import("../tui/root.zig");
 const prompt_history = @import("history.zig");
 pub const session_log = @import("session.zig");
@@ -37,7 +37,7 @@ pub const resume_mod = @import("resume.zig");
 pub const print_mode = @import("print.zig");
 pub const tools = @import("tools/root.zig");
 pub const loop = @import("loop.zig");
-const completer_mod = @import("../completer.zig");
+const completer_mod = @import("app").completer;
 const ahead_mod = @import("ahead.zig");
 const clip_mod = @import("clip.zig");
 const Open = completer_mod.Open;
@@ -2660,7 +2660,10 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     // below orders the normal restore after the live region is erased.
     defer term.deinit();
     terminal.restoreOnTermination();
-    const th = theme.Theme.detectNamed(environ, settings.theme);
+    // The configuration names a theme; the palette is the terminal's, matched by tag.
+    const th = theme.Theme.detectNamed(environ, switch (settings.theme) {
+        inline else => |theme_tag| @field(theme.Name, @tagName(theme_tag)),
+    });
     var scr: screen.Screen = .{ .out = out, .th = th, .caps = screen.Caps.detect(environ), .size = term.size() };
     var tr: transcript.Transcript = .{ .alloc = alloc, .expanded = !settings.fold_thinking };
     defer tr.deinit();
@@ -3036,4 +3039,14 @@ test {
     _ = clip_mod;
     _ = record_entry;
     _ = peek;
+}
+
+test "the configuration's theme names are the terminal's" {
+    const app_names = @typeInfo(@import("app").theme.Name).@"enum".field_names;
+    const term_names = @typeInfo(theme.Name).@"enum".field_names;
+    try std.testing.expectEqual(app_names.len, term_names.len);
+    inline for (app_names) |n| _ = @field(theme.Name, n);
+    try std.testing.expectEqual(@import("app").theme.default_name, switch (theme.default_name) {
+        inline else => |t| @field(@import("app").theme.Name, @tagName(t)),
+    });
 }

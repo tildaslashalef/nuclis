@@ -2,10 +2,12 @@
 //! render it before freeing the parsed directory.
 const std = @import("std");
 const inference = @import("inference");
-const kit = @import("ui.zig");
-const compare = @import("inventory.zig");
-const layouts = @import("layout.zig");
-const memories = @import("memory.zig");
+const kit = @import("term").ui;
+const app = @import("app");
+const compare = app.inventory;
+const layouts = app.layout;
+const memories = app.memory;
+const extras_view = @import("inspect_extras.zig");
 
 pub const EncodingCount = struct {
     id: u32,
@@ -140,15 +142,15 @@ pub const Detail = struct {
 fn extras(arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, layout: ?layouts.Layout, memory: ?memories.Memory, against: ?compare.Against) !void {
     if (layout) |l| {
         try out.writeByte('\n');
-        try layouts.render(l, arena, out, ui);
+        try extras_view.renderLayout(l, arena, out, ui);
     }
     if (memory) |m| {
         try out.writeByte('\n');
-        try memories.render(m, arena, out, ui);
+        try extras_view.renderMemory(m, arena, out, ui);
     }
     if (against) |x| {
         try out.writeByte('\n');
-        try compare.render(x.diff, arena, out, ui, x.label);
+        try extras_view.renderDiff(x.diff, arena, out, ui, x.label);
     }
 }
 

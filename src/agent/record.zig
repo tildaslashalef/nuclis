@@ -4,7 +4,7 @@
 const std = @import("std");
 const loop = @import("loop.zig");
 const session = @import("session.zig");
-const editor = @import("../tui/editor.zig");
+const editor = @import("term").editor;
 
 /// Room for what an entry formats or gathers: a call id, a turn's images
 /// and clips (at most the editor's bounds), and the clips' hex digests.

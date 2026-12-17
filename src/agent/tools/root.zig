@@ -19,7 +19,7 @@ const edit_file = @import("edit_file.zig");
 const web_search = @import("web_search.zig");
 const web_fetch = @import("web_fetch.zig");
 const web_context = @import("web_context.zig");
-const web = @import("../../web/root.zig");
+const web = @import("app").web;
 
 pub const Allocator = std.mem.Allocator;
 

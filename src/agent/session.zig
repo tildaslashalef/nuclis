@@ -25,9 +25,9 @@
 //! returns everything behind a `Loaded` the caller deinits.
 const std = @import("std");
 const inference = @import("inference");
-const paths = @import("../paths.zig");
+const paths = @import("app").paths;
 const model = @import("../model.zig");
-const repeat = @import("../text.zig").repeat;
+const repeat = @import("term").text.repeat;
 
 const Profile = inference.profiles;
 const Allocator = std.mem.Allocator;

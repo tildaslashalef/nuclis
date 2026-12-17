@@ -2,8 +2,8 @@
 //! Offered only when the workspace has a search service.
 const std = @import("std");
 const root = @import("root.zig");
-const web = @import("../../web/root.zig");
-const interrupt = @import("../../interrupt.zig");
+const web = @import("app").web;
+const interrupt = @import("app").interrupt;
 
 pub const tool: root.Tool = .{
     .name = web.tools.search.name,

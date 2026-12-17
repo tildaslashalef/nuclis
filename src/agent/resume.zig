@@ -9,15 +9,15 @@
 //! the caller keeps the load alive until the restore call returns.
 const std = @import("std");
 const inference = @import("inference");
-const paths = @import("../paths.zig");
-const catalog = @import("../catalog.zig");
+const paths = @import("app").paths;
+const catalog = @import("app").catalog;
 const tui = @import("../tui/root.zig");
 const session = @import("session.zig");
-const cache = @import("../completer/cache.zig");
+const cache = @import("app").completer.cache;
 const tools = @import("tools/root.zig");
 const loop = @import("loop.zig");
 const handoff = @import("handoff.zig");
-const kit = @import("../ui.zig");
+const kit = @import("term").ui;
 
 const Allocator = std.mem.Allocator;
 const Profile = inference.profiles;

@@ -12,11 +12,11 @@
 //! docs/models/nemotron-asr.md.
 const std = @import("std");
 const inference = @import("inference");
-const kit = @import("ui.zig");
-const config = @import("config.zig");
-const timing = @import("timing.zig");
-const transcript = @import("audio/transcript.zig");
-const audio_catalog = @import("audio/catalog.zig");
+const kit = @import("term").ui;
+const config = @import("app").config;
+const timing = @import("app").timing;
+const transcript = @import("app").audio.transcript;
+const audio_catalog = @import("app").audio.catalog;
 
 const audio = inference.media.audio;
 const asr = inference.transcription.stream;

@@ -9,7 +9,6 @@
 //! Pure: no I/O, every string in the caller's arena.
 const std = @import("std");
 const compare = @import("inventory.zig");
-const kit = @import("ui.zig");
 
 pub const Entry = struct {
     /// The suffix after the block number (`attn_q.weight`), or the whole
@@ -257,31 +256,6 @@ fn dimsText(arena: std.mem.Allocator, shape: []const u64, names: Names) ![]const
     return text.items;
 }
 
-pub fn render(l: Layout, arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui) !void {
-    try kit.blocks.detail(out, ui, &.{.{ .fields = &.{
-        .{ .key = "Blocks", .value = try std.fmt.allocPrint(arena, "{d} · {d} template{s}", .{ l.block_count, l.templates.len, if (l.templates.len == 1) "" else "s" }) },
-        .{ .key = "Schedule", .value = if (l.schedule.len > 0) l.schedule else kit.values.missing, .role = .id },
-    } }});
-    for (l.templates) |t| {
-        try out.print("\n{s}{s}{s}  {s}blocks {s}{s}\n", .{ ui.on(.id), t.letter, ui.off(.id), ui.on(.muted), t.blocks, ui.off(.muted) });
-        try renderEntries(arena, out, ui, t.entries);
-    }
-    if (l.outside.len > 0) {
-        try out.print("\n{s}outside blocks{s}\n", .{ ui.on(.muted), ui.off(.muted) });
-        try renderEntries(arena, out, ui, l.outside);
-    }
-}
-
-fn renderEntries(arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, list: []const Entry) !void {
-    const rows = try arena.alloc([]const kit.table.Cell, list.len);
-    for (list, rows) |e, *row| row.* = try arena.dupe(kit.table.Cell, &.{
-        .{ .text = if (e.count > 1) try std.fmt.allocPrint(arena, "{s} × {d}", .{ try kit.text.clean(arena, e.name), e.count }) else try kit.text.clean(arena, e.name), .role = .id },
-        .{ .text = try kit.text.clean(arena, e.dims) },
-        .{ .text = e.encodings, .role = .muted },
-    });
-    try kit.table.render(out, ui, arena, 0, &.{ .{ .title = "TENSOR" }, .{ .title = "SHAPE" }, .{ .title = "ENCODING", .drop = 1 } }, rows);
-}
-
 const testing = std.testing;
 
 test "the schedule is written as its repeats" {
@@ -328,9 +302,4 @@ test "layouts of files nuclis runs, from their fixtures" {
     const gemma = try layout(a, try Fixture.load(a, inference.chat.test_inventory.gemma4_e4b));
     try testing.expect(gemma.templates.len >= 2);
     try testing.expect(std.mem.indexOf(u8, gemma.schedule, "×") != null);
-
-    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer buffer.deinit();
-    try render(qwen, a, &buffer.writer, .plain);
-    try testing.expect(std.mem.indexOf(u8, buffer.written(), "outside blocks") != null);
 }

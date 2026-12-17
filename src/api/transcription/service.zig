@@ -4,8 +4,8 @@
 //! acquires it on the GPU worker. docs/guide/api.md § Memory.
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("../../config.zig");
-const audio_catalog = @import("../../audio/catalog.zig");
+const config = @import("app").config;
+const audio_catalog = @import("app").audio.catalog;
 const gpu = @import("../gpu.zig");
 const models = @import("../models.zig");
 const router_mod = @import("../router.zig");

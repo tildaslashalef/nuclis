@@ -2,8 +2,8 @@
 //! deep to colour, which glyph set, and the terminal's width (null off a
 //! terminal: no limit, nothing truncated).
 const std = @import("std");
-const theme = @import("../tui/theme.zig");
-const tui_style = @import("../tui/style.zig");
+const theme = @import("../theme.zig");
+const tui_style = @import("../style.zig");
 const style = @import("style.zig");
 
 const Ui = @This();

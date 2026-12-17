@@ -6,12 +6,12 @@
 //! (`embedding/response.zig`). docs/models/embeddinggemma.md.
 const std = @import("std");
 const inference = @import("inference");
-const kit = @import("ui.zig");
-const config = @import("config.zig");
-const bounded = @import("input.zig");
-const wire = @import("embedding/request.zig");
-const response = @import("embedding/response.zig");
-const timing = @import("timing.zig");
+const kit = @import("term").ui;
+const config = @import("app").config;
+const bounded = @import("app").input;
+const wire = @import("app").embedding.request;
+const response = @import("app").embedding.response;
+const timing = @import("app").timing;
 
 const embed = inference.embed;
 
@@ -160,7 +160,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, path: []const u8, mmproj: ?[]cons
     const request = try buildRequest(arena, io, o, diag);
     var identity = identity_in;
     // A file nuclis did not pull has no recorded digest; its space needs one.
-    if (identity.sha256.len == 0) identity.sha256 = try @import("embedding/catalog.zig").digest(arena, io, path);
+    if (identity.sha256.len == 0) identity.sha256 = try @import("app").embedding.catalog.digest(arena, io, path);
 
     var timings: response.Timings = .{};
     var started = std.Io.Clock.awake.now(io);

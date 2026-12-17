@@ -1,9 +1,9 @@
 //! Display width and fitting to a column, in grapheme clusters
-//! (`tui/graphemes.zig`), so a cut never splits an emoji or a combining
+//! (`graphemes.zig`), so a cut never splits an emoji or a combining
 //! mark. Strings from files, the Hub, or a model pass through `clean`
 //! before they reach a terminal.
 const std = @import("std");
-const graphemes = @import("../tui/graphemes.zig");
+const graphemes = @import("../graphemes.zig");
 
 pub const Align = enum { left, right };
 

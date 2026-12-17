@@ -12,7 +12,7 @@ const inference = @import("inference");
 const batch = @import("../batch.zig");
 const errors = @import("../errors.zig");
 const pool_mod = @import("pool.zig");
-const timing = @import("../../timing.zig");
+const timing = @import("app").timing;
 
 const embed = inference.embed;
 const ApiError = errors.ApiError;

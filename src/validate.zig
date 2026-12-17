@@ -2,7 +2,7 @@
 //! even after every required tensor has a valid name, shape, and storage layout.
 const std = @import("std");
 const Summary = @import("inference").models.Summary;
-const kit = @import("ui.zig");
+const kit = @import("term").ui;
 
 pub fn render(arena: std.mem.Allocator, path: []const u8, summary: Summary, out: *std.Io.Writer, json: bool, ui: kit.Ui) !void {
     if (json) {

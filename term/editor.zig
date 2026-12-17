@@ -23,7 +23,7 @@
 //! than mutating shared UI state, so a test drives it with keys and asserts
 //! on `layout`. See docs/spec.md § Editor for the contract.
 const std = @import("std");
-const repeat = @import("../text.zig").repeat;
+const repeat = @import("text.zig").repeat;
 const theme = @import("theme.zig");
 const screen = @import("screen.zig");
 const keys = @import("keys.zig");

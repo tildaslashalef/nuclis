@@ -59,21 +59,28 @@ pub fn build(b: *std.Build) void {
     // nothing of ours; app inference; agent app and inference; server app,
     // inference, and term. Only the executable imports everything. Each may
     // also import `fixtures` for its tests.
+    const build_options_mod = build_options.createModule();
     const term_mod = b.createModule(.{
         .root_source_file = b.path("term/root.zig"),
         .target = target,
         .optimize = optimize,
+        // `terminal.zig` calls `std.c`; Linux links no libc unless asked.
+        .link_libc = true,
         .imports = &.{
             .{ .name = "fixtures", .module = fixtures_mod },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
     const app_mod = b.createModule(.{
         .root_source_file = b.path("app/root.zig"),
         .target = target,
         .optimize = optimize,
+        // `memory.zig` calls `std.c`; Linux links no libc unless asked.
+        .link_libc = true,
         .imports = &.{
             .{ .name = "inference", .module = inference_mod },
             .{ .name = "fixtures", .module = fixtures_mod },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
     const agent_mod = b.createModule(.{
@@ -115,7 +122,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "agent", .module = agent_mod },
                 .{ .name = "server", .module = server_mod },
                 .{ .name = "fixtures", .module = fixtures_mod },
-                .{ .name = "build_options", .module = build_options.createModule() },
+                .{ .name = "build_options", .module = build_options_mod },
             },
         }),
     });
@@ -133,13 +140,13 @@ pub fn build(b: *std.Build) void {
     const hf_tests = &huggingface.builder.top_level_steps.get("test").?.step;
     test_step.dependOn(hf_tests);
     b.step("test-hf", "Offline tests of the huggingface package only").dependOn(hf_tests);
-    // One fuzz test, `test "fuzz <target>: …"`, from either package that
+    // One fuzz test, `test "fuzz <target>: …"`, from any package that
     // holds them; `--fuzz` runs it under the fuzzer (`make fuzz`,
     // docs/guide/code.md § Hostile input).
     const fuzz_target = b.option([]const u8, "fuzz-target", "The fuzz test to build, by target name (make fuzz)") orelse "";
     const fuzz_step = b.step("fuzz", "One fuzz test over its corpus, or under the fuzzer with --fuzz (-Dfuzz-target=NAME)");
     const fuzz_filters: []const []const u8 = &.{b.fmt("fuzz {s}:", .{fuzz_target})};
-    for ([_]*std.Build.Module{ exe.root_module, inference_mod }) |module| {
+    for ([_]*std.Build.Module{ exe.root_module, inference_mod, term_mod }) |module| {
         fuzz_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = fuzz_filters })).step);
     }
     // Compile errors only: artifacts nothing installs or runs, so the build

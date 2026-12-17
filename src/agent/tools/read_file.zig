@@ -9,7 +9,7 @@
 //! A file that is not valid UTF-8 is a typed error result.
 const std = @import("std");
 const root = @import("root.zig");
-const values = @import("../../ui/values.zig");
+const values = @import("term").ui.values;
 
 pub const tool: root.Tool = .{
     .name = "read_file",

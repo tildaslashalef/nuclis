@@ -2,8 +2,8 @@
 //! opened from its GGUF. Opened, used, and closed by the GPU worker only. docs/guide/api-transcription.md.
 const std = @import("std");
 const inference = @import("inference");
-const audio_catalog = @import("../../audio/catalog.zig");
-const config = @import("../../config.zig");
+const audio_catalog = @import("app").audio.catalog;
+const config = @import("app").config;
 const slot_mod = @import("../slot.zig");
 
 const asr = inference.transcription.stream;

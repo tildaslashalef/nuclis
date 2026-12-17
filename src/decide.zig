@@ -7,12 +7,12 @@
 //! docs/models/laya.md.
 const std = @import("std");
 const inference = @import("inference");
-const kit = @import("ui.zig");
-const config = @import("config.zig");
-const input = @import("input.zig");
-const wire = @import("decision/request.zig");
-const response = @import("decision/response.zig");
-const timing = @import("timing.zig");
+const kit = @import("term").ui;
+const config = @import("app").config;
+const input = @import("app").input;
+const wire = @import("app").decision.request;
+const response = @import("app").decision.response;
+const timing = @import("app").timing;
 
 const profile = inference.profiles.laya;
 const Decider = inference.decide.Decider;

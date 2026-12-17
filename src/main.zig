@@ -1,10 +1,10 @@
 const std = @import("std");
 const cli = @import("cli.zig");
-const style = @import("tui/style.zig");
-const terminal = @import("tui/terminal.zig");
+const style = @import("term").style;
+const terminal = @import("term").terminal;
 const request_log = @import("api/request_log.zig");
-const kit = @import("ui.zig");
-const errors = @import("errors.zig");
+const kit = @import("term").ui;
+const errors = @import("app").errors;
 
 /// A panic puts a leased terminal back and, under `serve`, writes the
 /// request log's last line before the default report: the shell is usable

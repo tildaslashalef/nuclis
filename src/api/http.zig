@@ -11,7 +11,7 @@
 //! every request but the quiet path's gets an id (`x-request-id`), the
 //! client's `x-client-request-id` echoed, and a start and an end line.
 const std = @import("std");
-const repeat = @import("../text.zig").repeat;
+const repeat = @import("term").text.repeat;
 const deadline = @import("deadline.zig");
 const errors = @import("errors.zig");
 const log_mod = @import("log.zig");
@@ -254,7 +254,7 @@ fn serveOne(arena: std.mem.Allocator, io: std.Io, server: *std.http.Server, hand
         exchange.book = b;
         parsed.fields = .{ .record = record, .book = b, .io = io };
     };
-    if (@import("../panic_hook.zig").enabled and std.mem.eql(u8, parsed.path, "/v1/debug/panic")) @import("../panic_hook.zig").at("serve");
+    if (@import("term").panic_hook.enabled and std.mem.eql(u8, parsed.path, "/v1/debug/panic")) @import("term").panic_hook.at("serve");
     if (request.head.method == .GET or request.head.method == .HEAD) {
         var headers = request.iterateHeaders();
         parsed.websocket = websocket.readHandshake(arena, &headers) catch return exchange.fail(.init(.internal_server_error, "internal", "out of memory"));

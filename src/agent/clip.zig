@@ -5,7 +5,7 @@
 //! again: a compressed format's header gives the decoder's estimate.
 const std = @import("std");
 const inference = @import("inference");
-const catalog = @import("../catalog.zig");
+const catalog = @import("app").catalog;
 
 const audio = inference.media.audio;
 

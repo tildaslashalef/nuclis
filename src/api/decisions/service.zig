@@ -7,13 +7,13 @@
 //! never touches a socket or a model directly.
 //! docs/guide/api-decisions.md § Decisions.
 const std = @import("std");
-const repeat = @import("../../text.zig").repeat;
+const repeat = @import("term").text.repeat;
 const inference = @import("inference");
-const config = @import("../../config.zig");
-const wire = @import("../../decision/request.zig");
-const response = @import("../../decision/response.zig");
-const catalog = @import("../../decision/catalog.zig");
-const catalog_table = @import("../../catalog.zig");
+const config = @import("app").config;
+const wire = @import("app").decision.request;
+const response = @import("app").decision.response;
+const catalog = @import("app").decision.catalog;
+const catalog_table = @import("app").catalog;
 const http = @import("../http.zig");
 const request_log = @import("../request_log.zig");
 const errors = @import("../errors.zig");
@@ -267,7 +267,7 @@ const Fixture = struct {
         self.gpa = gpa;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        try @import("../../decision/tiny.zig").write(gpa, io, self.tmp.dir);
+        try @import("app").decision.tiny.write(gpa, io, self.tmp.dir);
         self.directory = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         self.entries = .{.{ .name = "tiny", .entry = .{ .kind = .decision, .path = self.directory } }};
         self.executor = .init(max_queued);

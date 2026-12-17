@@ -12,7 +12,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const inference = @import("inference");
 const compare = @import("inventory.zig");
-const kit = @import("ui.zig");
 
 const Precision = inference.session.Precision;
 
@@ -155,48 +154,6 @@ pub fn machineMemory() ?u64 {
         return value;
     }
     return null;
-}
-
-pub fn render(m: Memory, arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui) !void {
-    const v = kit.values;
-    var fields: std.ArrayList(kit.blocks.Field) = .empty;
-    try fields.append(arena, .{ .key = "Weights", .value = if (m.shards > 1)
-        try std.fmt.allocPrint(arena, "{f} (sum of all {d} shards; family-agnostic)", .{ v.size(m.weights), m.shards })
-    else
-        try std.fmt.allocPrint(arena, "{f}", .{v.size(m.weights)}) });
-    try fields.append(arena, .{ .key = "Cache", .value = if (m.cache_blocks == 0)
-        "no block has its own K and V projections"
-    else
-        try std.fmt.allocPrint(arena, "{d} blocks with their own K and V · {f} values a token", .{ m.cache_blocks, v.grouped(m.values_per_token) }) });
-    if (m.recurrent_blocks > 0) try fields.append(arena, .{ .key = "Recurrent", .value = try std.fmt.allocPrint(arena, "{d} blocks: constant state per sequence, not counted", .{m.recurrent_blocks}), .role = .muted });
-    if (m.sliding_window) |w| try fields.append(arena, .{ .key = "Window", .value = try std.fmt.allocPrint(arena, "{f} tokens declared, not applied: the cache is an upper bound", .{v.grouped(w)}), .role = .muted });
-    if (m.machine) |bytes| try fields.append(arena, .{ .key = "Machine", .value = try std.fmt.allocPrint(arena, "{f} of memory ({d} GiB)", .{ v.size(bytes), bytes >> 30 }) });
-    try kit.blocks.detail(out, ui, &.{.{ .fields = fields.items }});
-    try out.writeByte('\n');
-    const rows = try arena.alloc([]const kit.table.Cell, m.rows.len);
-    for (m.rows, rows) |r, *row| row.* = try arena.dupe(kit.table.Cell, &.{
-        .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.grouped(r.context)}), .role = .id },
-        .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.size(r.cache_f16)}) },
-        .{ .text = try total(arena, r.total_f16, m.machine) },
-        .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.size(r.cache_q8_0)}) },
-        .{ .text = try total(arena, r.total_q8_0, m.machine) },
-    });
-    try kit.table.render(out, ui, arena, 0, &.{
-        .{ .title = "CONTEXT", .alignment = .right },
-        .{ .title = "CACHE F16", .alignment = .right },
-        .{ .title = "TOTAL F16", .alignment = .right },
-        .{ .title = "CACHE Q8_0", .alignment = .right, .drop = 1 },
-        .{ .title = "TOTAL Q8_0", .alignment = .right, .drop = 1 },
-    }, rows);
-    if (m.shards > 1)
-        try out.print("{s}estimate from the tensors: family-agnostic weight total sums all {d} shards' tensors (some families keep a shard off-GPU), plus K/V; activations and scratch buffers not included{s}\n", .{ ui.on(.muted), m.shards, ui.off(.muted) })
-    else
-        try out.print("{s}estimate from the tensors: weights plus K/V; activations and scratch buffers not included{s}\n", .{ ui.on(.muted), ui.off(.muted) });
-}
-
-fn total(arena: std.mem.Allocator, bytes: u64, machine: ?u64) ![]const u8 {
-    const m = machine orelse return std.fmt.allocPrint(arena, "{f}", .{kit.values.size(bytes)});
-    return std.fmt.allocPrint(arena, "{f} ({d}%)", .{ kit.values.size(bytes), bytes * 100 / @max(m, 1) });
 }
 
 const testing = std.testing;

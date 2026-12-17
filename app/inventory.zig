@@ -9,7 +9,6 @@
 //! caller's arena.
 const std = @import("std");
 const inference = @import("inference");
-const kit = @import("ui.zig");
 
 pub const Key = struct { name: []const u8, value: []const u8 };
 pub const Tensor = struct { name: []const u8, shape: []const u64, encoding: []const u8 };
@@ -328,15 +327,6 @@ fn member(sorted: []const u32, x: u32) bool {
     }.order) != null;
 }
 
-/// A value as a table shows it: at most 48 characters, then its length.
-fn short(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    const limit = 48;
-    if (text.len <= limit) return kit.text.clean(arena, text);
-    var end: usize = limit;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    return std.fmt.allocPrint(arena, "{s}… ({d} bytes)", .{ try kit.text.clean(arena, text[0..end]), text.len });
-}
-
 pub fn shapeText(arena: std.mem.Allocator, shape: []const u64) ![]const u8 {
     var text: std.ArrayList(u8) = .empty;
     for (shape, 0..) |d, i| try text.print(arena, "{s}{d}", .{ if (i > 0) " × " else "", d });
@@ -346,69 +336,6 @@ pub fn shapeText(arena: std.mem.Allocator, shape: []const u64) ![]const u8 {
 
 /// The most rows each section of the rendered diff lists.
 pub const shown_rows = 32;
-
-/// The kind, then each non-empty section as a table, `label` naming the
-/// reference. Text from files is cleaned.
-pub fn render(d: Diff, arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, label: []const u8) !void {
-    const arch = struct {
-        fn text(a: ?[]const u8) []const u8 {
-            return a orelse "none";
-        }
-    }.text;
-    try kit.blocks.detail(out, ui, &.{.{ .fields = &.{
-        .{ .key = "Against", .value = try kit.text.clean(arena, label), .role = .id },
-        .{ .key = "Architecture", .value = try kit.text.clean(arena, try std.fmt.allocPrint(arena, "{s} here · {s} there", .{ arch(d.here), arch(d.there) })) },
-        .{ .key = "Kind", .value = d.kind.sentence() },
-    } }});
-    try names(arena, out, ui, "KEY ONLY HERE", d.keys_here);
-    try names(arena, out, ui, "KEY ONLY THERE", d.keys_there);
-    try names(arena, out, ui, "TENSOR ONLY HERE", d.tensors_here);
-    try names(arena, out, ui, "TENSOR ONLY THERE", d.tensors_there);
-    if (d.values.len > 0) {
-        const rows = try arena.alloc([]const kit.table.Cell, @min(d.values.len, shown_rows));
-        for (d.values[0..rows.len], rows) |v, *row| row.* = try arena.dupe(kit.table.Cell, &.{
-            .{ .text = try kit.text.clean(arena, v.key), .role = .id },
-            .{ .text = try short(arena, v.here) },
-            .{ .text = try short(arena, v.there) },
-        });
-        try out.writeByte('\n');
-        try kit.table.render(out, ui, arena, 0, &.{ .{ .title = "VALUE" }, .{ .title = "HERE" }, .{ .title = "THERE" } }, rows);
-        try more(out, ui, d.values.len);
-    }
-    try changes(arena, out, ui, "SHAPE OR BLOCKS", d.shapes);
-    try changes(arena, out, ui, "ENCODING", d.encodings);
-    if (d.general_differences > 0) try out.print("\n{s}{d} general.* and quantize.* keys differ (names, sources, quantization); not listed{s}\n", .{ ui.on(.muted), d.general_differences, ui.off(.muted) });
-}
-
-fn names(arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, title: []const u8, list: []const Named) !void {
-    if (list.len == 0) return;
-    const rows = try arena.alloc([]const kit.table.Cell, @min(list.len, shown_rows));
-    for (list[0..rows.len], rows) |n, *row| row.* = try arena.dupe(kit.table.Cell, &.{
-        .{ .text = try kit.text.clean(arena, n.name), .role = .id },
-        .{ .text = if (n.blocks.len > 0) try std.fmt.allocPrint(arena, "blocks {s}", .{n.blocks}) else "" },
-    });
-    try out.writeByte('\n');
-    try kit.table.render(out, ui, arena, 0, &.{ .{ .title = title }, .{ .title = "WHERE" } }, rows);
-    try more(out, ui, list.len);
-}
-
-fn changes(arena: std.mem.Allocator, out: *std.Io.Writer, ui: kit.Ui, title: []const u8, list: []const TensorChange) !void {
-    if (list.len == 0) return;
-    const rows = try arena.alloc([]const kit.table.Cell, @min(list.len, shown_rows));
-    for (list[0..rows.len], rows) |c, *row| row.* = try arena.dupe(kit.table.Cell, &.{
-        .{ .text = try kit.text.clean(arena, c.name), .role = .id },
-        .{ .text = if (c.blocks.len > 0) try std.fmt.allocPrint(arena, "blocks {s}", .{c.blocks}) else "" },
-        .{ .text = c.here },
-        .{ .text = c.there },
-    });
-    try out.writeByte('\n');
-    try kit.table.render(out, ui, arena, 0, &.{ .{ .title = title }, .{ .title = "WHERE" }, .{ .title = "HERE" }, .{ .title = "THERE" } }, rows);
-    try more(out, ui, list.len);
-}
-
-fn more(out: *std.Io.Writer, ui: kit.Ui, total: usize) !void {
-    if (total > shown_rows) try out.print("{s}… {d} more (--json lists every one){s}\n", .{ ui.on(.muted), total - shown_rows, ui.off(.muted) });
-}
 
 const testing = std.testing;
 
@@ -442,8 +369,6 @@ test "names fold their block numbers and their architecture prefix" {
     try testing.expectEqualStrings("48 of 0–62: i mod 4 ∈ {0, 1, 2}", try ranges(a, &pattern));
     try testing.expectEqualStrings("6 of 3–23: i mod 4 ∈ {3}", try ranges(a, &.{ 3, 7, 11, 15, 19, 23 }));
     try testing.expectEqualStrings("0, 2, 5, 9, … (6 of 0–20)", try ranges(a, &.{ 0, 2, 5, 9, 14, 20 }));
-    try testing.expectEqualStrings("abc", try short(a, "abc"));
-    try testing.expect(std.mem.endsWith(u8, try short(a, &@as([100]u8, @splat('x'))), "(100 bytes)"));
 }
 
 test "the inspected file against a model nuclis runs: configuration, family, same model" {
@@ -478,11 +403,6 @@ test "the inspected file against a model nuclis runs: configuration, family, sam
     try testing.expectEqual(Kind.new_family, family.kind);
     // Shared `<arch>.` keys meet across the two architectures.
     try testing.expect(!contains(family.keys_here, "<arch>.block_count"));
-
-    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer buffer.deinit();
-    try render(gemma, a, &buffer.writer, .plain, "gemma-4-e4b-qat");
-    try testing.expect(std.mem.indexOf(u8, buffer.written(), "TENSOR ONLY THERE") != null);
 }
 
 fn contains(list: []const Named, name: []const u8) bool {

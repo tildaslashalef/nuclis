@@ -36,12 +36,12 @@ BLOCK = re.compile(r"(?<!`)<!-- gen:([\w-]+)(?::([\w.-]+))? -->(.*?)<!-- /gen --
 LIMITS = [
     ("context ceiling (tokens)", "inference/build.zig", "default_max_context"),
     ("supported context (tokens)", "inference/src/core/runtime/session.zig", "supported_context"),
-    ("output budget (tokens)", "src/config.zig", "max_output_tokens"),
+    ("output budget (tokens)", "app/config.zig", "max_output_tokens"),
     ("draft length", "inference/src/engine/speculative.zig", "max_draft_length"),
     ("prefill chunk (tokens)", "inference/src/engine/open.zig", "prefill_chunk"),
-    ("config file (bytes)", "src/config.zig", "max_file_bytes"),
-    ("agent steps per turn (`agent.max_steps`)", "src/config.zig", "default_max_steps"),
-    ("agent steps per turn, most", "src/config.zig", "max_steps"),
+    ("config file (bytes)", "app/config.zig", "max_file_bytes"),
+    ("agent steps per turn (`agent.max_steps`)", "app/config.zig", "default_max_steps"),
+    ("agent steps per turn, most", "app/config.zig", "max_steps"),
     ("agent turns per session", "src/agent/loop.zig", "max_turns"),
     ("agent instructions file (bytes)", "src/agent/system_prompt.zig", "max_instructions_bytes"),
     ("read_file lines per call", "src/agent/tools/read_file.zig", "max_lines"),
@@ -61,7 +61,7 @@ LIMITS = [
     ("decision questions per call", "inference/src/kinds/decision.zig", "max_questions"),
     ("decision states per call", "inference/src/kinds/decision.zig", "max_states"),
 ]
-ENV_SOURCES = ("src", "inference", "huggingface")
+ENV_SOURCES = ("src", "term", "app", "inference", "huggingface")
 ENV = re.compile(r'"(NUCLIS_[A-Z_]+)"')
 LAYOUT = re.compile(r'(\d+) => \.\{ \.name = "(\w+)", \.elements_per_block = (\d+), \.bytes_per_block = (\d+) \}')
 TEMPLATE = re.compile(r'pub const template_sha256 = "([0-9a-f]{64})";')

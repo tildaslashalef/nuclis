@@ -185,7 +185,7 @@ test "the pool opens once, keeps two, and closes the least recently used" {
         try tmp.dir.createDirPath(io, name);
         var sub = try tmp.dir.openDir(io, name, .{});
         defer sub.close(io);
-        try @import("../../decision/tiny.zig").write(gpa, io, sub);
+        try @import("app").decision.tiny.write(gpa, io, sub);
     }
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -217,7 +217,7 @@ test "the budget closes a model to make room and refuses while a pinned one hold
         try tmp.dir.createDirPath(io, name);
         var sub = try tmp.dir.openDir(io, name, .{});
         defer sub.close(io);
-        try @import("../../decision/tiny.zig").write(gpa, io, sub);
+        try @import("app").decision.tiny.write(gpa, io, sub);
     }
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);

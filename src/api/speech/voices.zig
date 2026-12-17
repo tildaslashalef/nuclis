@@ -9,8 +9,8 @@ const http = @import("../http.zig");
 const errors = @import("../errors.zig");
 const multipart = @import("../multipart.zig");
 const router_mod = @import("../router.zig");
-const paths = @import("../../paths.zig");
-const voices = @import("../../voices.zig");
+const paths = @import("app").paths;
+const voices = @import("app").audio.voices;
 
 const ApiError = errors.ApiError;
 const path = router_mod.prefix ++ "/audio/voices";
@@ -108,7 +108,7 @@ fn json(arena: std.mem.Allocator, status: std.http.Status, value: anytype) http.
 
 /// A store error as the client reads it.
 fn storeError(arena: std.mem.Allocator, err: anyerror, name: []const u8) http.Response {
-    var diag: @import("../../config.zig").Diagnostic = .{};
+    var diag: @import("app").config.Diagnostic = .{};
     voices.explain(err, name, "audio_sample", &diag);
     const message = if (diag.len > 0) diag.message() else @errorName(err);
     return switch (err) {
@@ -153,7 +153,7 @@ fn testForm(arena: std.mem.Allocator, fields: []const [2][]const u8, clip: ?[]co
 }
 
 fn tone(arena: std.mem.Allocator, seconds: f64) ![]u8 {
-    const speak = @import("../../speak.zig");
+    const speak = @import("app").audio.wav;
     const n: usize = @intFromFloat(seconds * voices.sample_rate);
     const out = try arena.alloc(u8, 44 + 2 * n);
     out[0..44].* = try speak.wavHeader(n, voices.sample_rate);

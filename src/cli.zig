@@ -2,32 +2,36 @@
 //! this module supplies file paths, an allocator, Io, and an output writer.
 const std = @import("std");
 const inference = @import("inference");
-const paths = @import("paths.zig");
+const app = @import("app");
+const paths = app.paths;
 const inspection = @import("inspect.zig");
-const compare = @import("inventory.zig");
+const compare = app.inventory;
 const validation = @import("validate.zig");
 const generate = @import("generate.zig");
 const bench = @import("bench.zig");
-const discover = @import("discover.zig");
+const discover = app.discover;
+const discover_cli = @import("discover_cli.zig");
 const tokenize = @import("tokenize.zig");
 const eval = @import("eval.zig");
-const engine = @import("engine.zig");
-const config = @import("config.zig");
+const engine = app.engine;
+const config = app.config;
+const config_cli = @import("config_cli.zig");
+const cache_cli = @import("cache_cli.zig");
 const agent = @import("agent/root.zig");
 const model = @import("model.zig");
-const kit = @import("ui.zig");
-const catalog = @import("catalog.zig");
+const kit = @import("term").ui;
+const catalog = app.catalog;
 const help_text = @import("help.zig");
-const errors = @import("errors.zig");
+const errors = app.errors;
 const completion = @import("completion.zig");
 const decide = @import("decide.zig");
-const decision_catalog = @import("decision/catalog.zig");
+const decision_catalog = app.decision.catalog;
 const embed = @import("embed.zig");
 const speak = @import("speak.zig");
-const voices = @import("voices.zig");
-const embedding_catalog = @import("embedding/catalog.zig");
+const voice_cli = @import("voice_cli.zig");
+const embedding_catalog = app.embedding.catalog;
 const transcribe = @import("transcribe.zig");
-const audio_catalog = @import("audio/catalog.zig");
+const audio_catalog = app.audio.catalog;
 const api = @import("api/root.zig");
 
 // Derived from the Git release tags in build.zig through build_options;
@@ -853,7 +857,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         var speak_step = kit.Step.init(io, environ);
         return speak.run(alloc, io, root, &loaded, options.words, out, ui, &speak_step, diag);
     }
-    if (options.command == .voice) return voices.run(alloc, io, root, options.words, out, ui, diag);
+    if (options.command == .voice) return voice_cli.run(alloc, io, root, options.words, out, ui, diag);
     if (options.command == .serve) return runServe(alloc, io, root, config_path, options.words, out, ui, diag);
     if (options.command == .agent and options.agent_action == .ls) {
         const dir = root orelse return error.MissingHome;
@@ -887,9 +891,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                 } else |_| {
                     diag.len = 0;
                 };
-                return agent.loop.cache.ls(alloc, io, dir, budget, options.json, out, ui);
+                return cache_cli.ls(alloc, io, dir, budget, options.json, out, ui);
             },
-            .clear => agent.loop.cache.clear(alloc, io, dir, out, ui),
+            .clear => cache_cli.clear(alloc, io, dir, out, ui),
         };
     }
     if (options.command == .config) {
@@ -928,7 +932,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                         _ = try config.init(io, .cwd(), file, config.initial(entries, model_name));
                         report.written = true;
                     }
-                    if (options.json) try report.render(arena, out, true, ui) else try report.renderInit(arena, out, ui, model_name);
+                    if (options.json) try discover_cli.render(report, arena, out, true, ui) else try discover_cli.renderInit(report, arena, out, ui, model_name);
                 } else {
                     const prune: []const []const u8 = if (options.prune) blk: {
                         const names = try arena.alloc([]const u8, report.gone.len);
@@ -944,7 +948,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                         try config.write(io, .cwd(), file, text);
                         report.written = true;
                     }
-                    try report.render(arena, out, options.json, ui);
+                    try discover_cli.render(report, arena, out, options.json, ui);
                 }
             },
             .show => {
@@ -953,7 +957,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                 oldMtpNotice(loaded.config.models);
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
                 defer arena_state.deinit();
-                try config.show(arena_state.allocator(), &loaded, out, options.json, ui);
+                try config_cli.show(arena_state.allocator(), &loaded, out, options.json, ui);
             },
             .set => {
                 const current = try config.readText(alloc, io, .cwd(), file, diag);
@@ -1890,39 +1894,25 @@ test "model ls runs against NUCLIS_HOME and needs no configuration file" {
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "/models/a/b/g.gguf") != null);
 }
 
+// The `app` package's tests run in its own compilation unit (`build.zig`).
 test {
-    _ = paths;
-    _ = config;
     _ = agent;
     _ = model;
-    _ = @import("catalog.zig");
     _ = inspection;
+    _ = @import("inspect_extras.zig");
     _ = validation;
-    _ = engine;
     _ = bench;
     _ = generate;
     _ = eval;
-    _ = discover;
-    _ = @import("interrupt.zig");
-    _ = @import("inventory.zig");
-    _ = @import("layout.zig");
-    _ = @import("memory.zig");
-    _ = @import("timing.zig");
-    _ = @import("web/root.zig");
+    _ = discover_cli;
+    _ = config_cli;
+    _ = cache_cli;
+    _ = voice_cli;
     _ = completion;
     _ = decide;
-    _ = decision_catalog;
     _ = embed;
     _ = speak;
-    _ = @import("voices.zig");
-    _ = audio_catalog;
-    _ = embedding_catalog;
     _ = transcribe;
-    _ = @import("audio/transcript.zig");
-    _ = @import("embedding/request.zig");
-    _ = @import("embedding/response.zig");
-    _ = @import("decision/request.zig");
-    _ = @import("decision/tiny.zig");
     _ = @import("api/http.zig");
     _ = @import("api/router.zig");
     _ = @import("api/errors.zig");

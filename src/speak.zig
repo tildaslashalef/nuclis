@@ -8,11 +8,13 @@
 //! time to the first audio. docs/models/qwen3-tts.md.
 const std = @import("std");
 const inference = @import("inference");
-const kit = @import("ui.zig");
-const config = @import("config.zig");
-const audio_catalog = @import("audio/catalog.zig");
-const paths = @import("paths.zig");
-const voices = @import("voices.zig");
+const kit = @import("term").ui;
+const app = @import("app");
+const config = app.config;
+const audio_catalog = app.audio.catalog;
+const paths = app.paths;
+const voices = app.audio.voices;
+const wav = app.audio.wav;
 
 const speech = inference.speech;
 
@@ -140,31 +142,8 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, diag: *conf
     return o;
 }
 
-/// A 44-byte RIFF/WAVE header for `samples` 16-bit mono samples at `rate`.
-pub fn wavHeader(samples: usize, rate: u32) ![44]u8 {
-    const data: u32 = std.math.cast(u32, samples * 2) orelse return error.AudioTooLong;
-    if (data > std.math.maxInt(u32) - 36) return error.AudioTooLong;
-    var h: [44]u8 = undefined;
-    @memcpy(h[0..4], "RIFF");
-    std.mem.writeInt(u32, h[4..8], 36 + data, .little);
-    @memcpy(h[8..16], "WAVEfmt ");
-    std.mem.writeInt(u32, h[16..20], 16, .little);
-    std.mem.writeInt(u16, h[20..22], 1, .little); // PCM
-    std.mem.writeInt(u16, h[22..24], 1, .little); // mono
-    std.mem.writeInt(u32, h[24..28], rate, .little);
-    std.mem.writeInt(u32, h[28..32], rate * 2, .little);
-    std.mem.writeInt(u16, h[32..34], 2, .little);
-    std.mem.writeInt(u16, h[34..36], 16, .little);
-    @memcpy(h[36..40], "data");
-    std.mem.writeInt(u32, h[40..44], data, .little);
-    return h;
-}
-
-/// A sample in [−1, 1] as 16-bit PCM, rounded to nearest.
-pub fn pcm16(x: f32) i16 {
-    const clamped = std.math.clamp(x, -1, 1);
-    return @intFromFloat(@round(clamped * 32767));
-}
+pub const wavHeader = wav.wavHeader;
+pub const pcm16 = wav.pcm16;
 
 /// `nuclis speak <words…>`: parses `words`, synthesizes, writes the WAV,
 /// reports. `--model` (else `speech.model`) is a speech registry entry, a
@@ -405,15 +384,4 @@ test "speak's arguments: the text joined, the output required, the chunk bounded
         try std.testing.expectError(error.DuplicateOption, parseArgs(arena, &.{ "Hi", "-o", "a.wav", flag, flag }, &diag));
     }
     try std.testing.expectError(error.InvalidOptionValue, parseArgs(arena, &.{ "Hi", "--backend", "gpu" }, &diag));
-}
-
-test "the WAV header and the 16-bit samples" {
-    const h = try wavHeader(3, sample_rate);
-    try std.testing.expectEqualStrings("RIFF", h[0..4]);
-    try std.testing.expectEqual(@as(u32, 36 + 6), std.mem.readInt(u32, h[4..8], .little));
-    try std.testing.expectEqual(@as(u32, 48000), std.mem.readInt(u32, h[28..32], .little));
-    try std.testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, h[40..44], .little));
-    try std.testing.expectEqual(@as(i16, 32767), pcm16(1.5));
-    try std.testing.expectEqual(@as(i16, -32767), pcm16(-1));
-    try std.testing.expectEqual(@as(i16, 0), pcm16(0));
 }

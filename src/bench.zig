@@ -3,12 +3,12 @@
 //! Rates that cannot be measured are absent, never fabricated.
 const std = @import("std");
 const inference = @import("inference");
-const engine = @import("engine.zig");
+const engine = @import("app").engine;
 const generate = @import("generate.zig");
-const expert_counts = @import("expert_counts.zig");
-const config = @import("config.zig");
-const kit = @import("ui.zig");
-const interrupt = @import("interrupt.zig");
+const expert_counts = @import("app").expert_counts;
+const config = @import("app").config;
+const kit = @import("term").ui;
+const interrupt = @import("app").interrupt;
 const prefix_cache = inference.prefix_cache;
 
 /// What only this command reads from the command line. The model, backend,

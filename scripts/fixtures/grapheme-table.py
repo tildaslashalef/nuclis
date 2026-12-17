@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/tui/graphemes_table.zig from a pinned Unicode Character Database.
+"""Generate term/graphemes_table.zig from a pinned Unicode Character Database.
 
 The table is the terminal's grapheme-breaking and width data: UAX #29 properties
 (Grapheme_Cluster_Break, Indic_Conjunct_Break), UAX #11 East Asian Width, and the
@@ -56,7 +56,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--ucd-dir", type=Path, default=ROOT / ".reference/ucd" / VERSION, help="where the UCD files are cached/downloaded"
 )
-parser.add_argument("--output", type=Path, default=ROOT / "src/tui/graphemes_table.zig")
+parser.add_argument("--output", type=Path, default=ROOT / "term/graphemes_table.zig")
 parser.add_argument("--offline", action="store_true", help="fail instead of downloading")
 args = parser.parse_args()
 

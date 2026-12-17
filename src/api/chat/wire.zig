@@ -5,10 +5,10 @@
 //! What a field means and why some are refused: docs/guide/api-chat.md § Chat Completions.
 const std = @import("std");
 const inference = @import("inference");
-const data_url = @import("../../data_url.zig");
-const embedding_request = @import("../../embedding/request.zig");
+const data_url = @import("app").data_url;
+const embedding_request = @import("app").embedding.request;
 const errors = @import("../errors.zig");
-const web = @import("../../web/root.zig");
+const web = @import("app").web;
 
 const Allocator = std.mem.Allocator;
 const Profile = inference.profiles;

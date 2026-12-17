@@ -52,11 +52,11 @@ inputs; none implements assistant prefill.
   (character classes, by way of llama.cpp's `unicode-data.cpp` at the
   revision above); `inference/src/tokenizer/nfc_table.zig`,
   `inference/src/tokenizer/case_table.zig`,
-  `inference/src/tokenizer/fold_table.zig`, and `src/tui/graphemes_table.zig`,
+  `inference/src/tokenizer/fold_table.zig`, and `term/graphemes_table.zig`,
   generated from UCD 17.0.0 by `scripts/fixtures/tokenizer-nfc.py`,
   `scripts/fixtures/tokenizer-case.py`, `scripts/fixtures/tokenizer-fold.py`,
   and `scripts/fixtures/grapheme-table.py`;
-  and `src/tui/fixtures/GraphemeBreakTest.txt`, the conformance file. The
+  and `term/fixtures/GraphemeBreakTest.txt`, the conformance file. The
   pre-tokenizers, NFC, case folding, and grapheme rules over that data are written
   independently.
 
@@ -64,7 +64,7 @@ inputs; none implements assistant prefill.
 
 - **Gruvbox dark palette** (MIT, Copyright (c) 2026 Pavel Pertsev,
   [licence](https://github.com/morhetz/gruvbox/blob/master/LICENSE.md)): the
-  colour values in `src/tui/theme.zig` and the `--t-*` colours of
+  colour values in `term/theme.zig` and the `--t-*` colours of
   `site/style.css`.
 - **Fonts** ([SIL OFL 1.1](https://openfontlicense.org/open-font-license-official-text/),
   no Reserved Font Name), from [google/fonts `9710da1`](https://github.com/google/fonts/tree/9710da1eacb3be272583c3224dcb70f9da6eadbb/ofl),

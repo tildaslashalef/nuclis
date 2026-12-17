@@ -34,49 +34,40 @@
 //! type over an allocator, which is what makes the golden tests possible
 //! without a TTY — including the tests that pin the escape stream itself.
 //!
+//! All but `event`, `transcript`, `status`, and `diff` live in the `term`
+//! package and are re-exported here.
+//!
 //! Zig note. A `root.zig` that only re-exports is the module's public face:
 //! importers say `tui.view.lines(...)` instead of reaching into a file path,
 //! and the `test` block below pulls every file's tests into `zig build test`
 //! (Zig only compiles what is referenced, so an unreferenced file's tests
 //! would silently never run).
-pub const terminal = @import("terminal.zig");
-pub const screen = @import("screen.zig");
-pub const editor = @import("editor.zig");
+const term = @import("term");
+
+pub const terminal = term.terminal;
+pub const screen = term.screen;
+pub const editor = term.editor;
 pub const transcript = @import("transcript.zig");
 pub const status = @import("status.zig");
-pub const choice = @import("choice.zig");
-pub const picker = @import("picker.zig");
-pub const fuzzy = @import("fuzzy.zig");
+pub const choice = term.choice;
+pub const picker = term.picker;
+pub const fuzzy = term.fuzzy;
 pub const event = @import("event.zig");
-pub const keys = @import("keys.zig");
-pub const view = @import("view.zig");
-pub const graphemes = @import("graphemes.zig");
-pub const markdown = @import("markdown.zig");
-pub const highlight = @import("highlight.zig");
+pub const keys = term.keys;
+pub const view = term.view;
+pub const graphemes = term.graphemes;
+pub const markdown = term.markdown;
+pub const highlight = term.highlight;
 pub const diff = @import("diff.zig");
-pub const graphics = @import("graphics.zig");
-pub const theme = @import("theme.zig");
-pub const style = @import("style.zig");
-pub const banner = @import("banner.zig");
+pub const graphics = term.graphics;
+pub const theme = term.theme;
+pub const style = term.style;
+pub const banner = term.banner;
 
+// The `term` package runs its own tests; only the files still here are listed.
 test {
-    _ = terminal;
-    _ = screen;
-    _ = editor;
     _ = transcript;
     _ = status;
-    _ = choice;
-    _ = picker;
-    _ = fuzzy;
     _ = event;
-    _ = keys;
-    _ = view;
-    _ = graphemes;
-    _ = markdown;
-    _ = highlight;
     _ = diff;
-    _ = graphics;
-    _ = theme;
-    _ = style;
-    _ = banner;
 }

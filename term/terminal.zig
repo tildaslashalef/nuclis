@@ -78,7 +78,7 @@ pub const Terminal = struct {
         raw.cc[@backingInt(std.posix.V.TIME)] = 0;
         var term: Terminal = .{ .io = io, .saved = saved, .raw = raw, .out = out };
         try term.acquire();
-        @import("../panic_hook.zig").at("terminal");
+        @import("panic_hook.zig").at("terminal");
         return term;
     }
     /// Idempotent: a `defer` right after `init` covers every failure, and an

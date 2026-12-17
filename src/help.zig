@@ -12,8 +12,8 @@
 //! holds). Pages are written through `Page`, which buffers a section so it
 //! can align it; colour comes from `kit.Ui`, nothing in a pipe.
 const std = @import("std");
-const kit = @import("ui.zig");
-const config_schema = @import("config.zig");
+const kit = @import("term").ui;
+const config_schema = @import("app").config;
 /// The context ceiling of this build (`-Dmax-context`).
 const max_ctx = std.fmt.comptimePrint("{d}", .{config_schema.max_context});
 /// What `--backend` defaults to: the CPU in a build without Metal.

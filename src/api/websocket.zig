@@ -6,7 +6,7 @@
 //! connection over after the `101`. docs/guide/api-transcription.md § Live transcription.
 const std = @import("std");
 const errors = @import("errors.zig");
-const repeat = @import("../text.zig").repeat;
+const repeat = @import("term").text.repeat;
 
 pub const Opcode = enum(u4) { continuation = 0, text = 1, binary = 2, close = 8, ping = 9, pong = 10, _ };
 

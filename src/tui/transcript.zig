@@ -21,10 +21,10 @@
 //! short-lived caller arena. `Block` is a tagged union, so the renderer's
 //! switch is exhaustive.
 const std = @import("std");
-const screen = @import("screen.zig");
-const theme = @import("theme.zig");
-const markdown = @import("markdown.zig");
-const view = @import("view.zig");
+const screen = @import("term").screen;
+const theme = @import("term").theme;
+const markdown = @import("term").markdown;
+const view = @import("term").view;
 const diff = @import("diff.zig");
 const Event = @import("event.zig").Event;
 const event_mod = @import("event.zig");

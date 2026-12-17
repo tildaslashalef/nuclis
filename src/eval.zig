@@ -8,10 +8,10 @@
 //! § The reference file).
 const std = @import("std");
 const inference = @import("inference");
-const engine = @import("engine.zig");
-const config = @import("config.zig");
-const interrupt = @import("interrupt.zig");
-const kit = @import("ui.zig");
+const engine = @import("app").engine;
+const config = @import("app").config;
+const interrupt = @import("app").interrupt;
+const kit = @import("term").ui;
 const model = @import("model.zig");
 const build_options = @import("build_options");
 

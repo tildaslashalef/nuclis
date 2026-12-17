@@ -14,8 +14,7 @@ const std = @import("std");
 const inference = @import("inference");
 const config = @import("config.zig");
 const catalog = @import("catalog.zig");
-const model = @import("model.zig");
-const kit = @import("ui.zig");
+const registry_mod = @import("registry.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Candidate = struct {
@@ -57,7 +56,7 @@ pub const Report = struct {
     default_installed: bool = false,
     registered: []const Candidate,
     /// Registry entries whose file is not on disk.
-    gone: []const model.MissingEntry,
+    gone: []const registry_mod.MissingEntry,
     skipped: []const Skipped,
     /// `config sync`: entry keys set to what the index now says.
     refreshed: []const Refresh = &.{},
@@ -65,114 +64,6 @@ pub const Report = struct {
     /// defaults (the registry's entries excepted).
     added: []const []const u8 = &.{},
     behind: []const Behind = &.{},
-
-    /// `config sync`: the file, what changed or would, and a closing line.
-    pub fn render(self: Report, arena: Allocator, out: *std.Io.Writer, json: bool, ui: kit.Ui) !void {
-        if (json) {
-            try std.json.Stringify.value(self, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, out);
-            return out.writeByte('\n');
-        }
-        try kit.blocks.header(out, ui, try kit.text.clean(arena, self.config_file), if (self.dry_run) "dry run" else "");
-        try self.renderRows(arena, out, ui);
-        const n = kit.values.count(self.registered.len, "model");
-        if (self.registered.len == 0 and (self.refreshed.len > 0 or self.added.len > 0)) {
-            try kit.blocks.result(out, ui, if (self.dry_run) .not_checked else .ok, if (self.dry_run) "would update from the catalogue" else "updated from the catalogue", if (self.dry_run) "nothing written" else "nothing new to register");
-        } else if (self.registered.len == 0) {
-            try kit.blocks.result(out, ui, .not_checked, "nothing to register", try std.fmt.allocPrint(arena, "under {s}", .{try kit.text.clean(arena, self.models_dir)}));
-        } else if (self.dry_run) {
-            try kit.blocks.result(out, ui, .not_checked, try std.fmt.allocPrint(arena, "would register {f}", .{n}), "nothing written");
-        } else try kit.blocks.result(out, ui, .ok, try std.fmt.allocPrint(arena, "registered {f}", .{n}), "");
-    }
-
-    /// `config init`: the file and what it registers, the model it runs,
-    /// and the next command.
-    pub fn renderInit(self: Report, arena: Allocator, out: *std.Io.Writer, ui: kit.Ui, model_name: []const u8) !void {
-        try kit.blocks.header(out, ui, try kit.text.clean(arena, self.config_file), if (self.dry_run) "dry run" else "");
-        try self.renderRows(arena, out, ui);
-        const detail = try std.fmt.allocPrint(arena, "engine.model {s} · {f}", .{ model_name, kit.values.countIrregular(self.registered.len, "entry", "entries") });
-        const name = std.fs.path.basename(self.config_file);
-        if (self.dry_run) return kit.blocks.result(out, ui, .not_checked, try std.fmt.allocPrint(arena, "would write {s}", .{name}), detail);
-        try kit.blocks.result(out, ui, .ok, try std.fmt.allocPrint(arena, "wrote {s}", .{name}), detail);
-        if (!self.default_installed and self.registered.len == 0) {
-            try kit.blocks.hint(out, ui, "next: ", try std.fmt.allocPrint(arena, "nuclis model pull {s} --all", .{model_name}), " fetches it, then `nuclis config sync` registers it");
-        } else try kit.blocks.hint(out, ui, "next: ", "nuclis agent", "");
-    }
-
-    /// Each part of the report as a titled table, the notices as `▲`
-    /// lines; every part ends with a blank line.
-    pub fn renderRows(self: Report, arena: Allocator, out: *std.Io.Writer, ui: kit.Ui) !void {
-        const T = kit.table;
-        const clean = kit.text.clean;
-        if (self.registered.len > 0) {
-            try section(out, ui, if (self.dry_run) "Would register" else "Registered");
-            const rows = try arena.alloc([]const T.Cell, self.registered.len);
-            for (self.registered, rows) |c, *row| {
-                var notes: std.ArrayList([]const u8) = .empty;
-                if (c.artifact != null) try notes.append(arena, "from the catalogue");
-                if (c.adapter) |a| try notes.append(arena, try std.fmt.allocPrint(arena, "{s} adapter", .{a}));
-                if (c.entry.profile) |p| try notes.append(arena, try std.fmt.allocPrint(arena, "profile {s}{s}", .{ @tagName(p), if (c.profile_forced) " (forced: the template is not a pinned one)" else "" }));
-                if (c.entry.mmproj != null) try notes.append(arena, "mmproj");
-                if (c.entry.draft != null) try notes.append(arena, "draft");
-                if (c.entry.generation.speculative) |on| try notes.append(arena, if (on) "speculative on" else "speculative off");
-                row.* = try arena.dupe(T.Cell, &.{
-                    .{ .text = try clean(arena, c.name), .role = .id },
-                    .{ .text = catalog.groupName(c.kind) },
-                    .{ .text = try clean(arena, c.path) },
-                    .{ .text = try clean(arena, try std.mem.join(arena, ", ", notes.items)), .role = .muted },
-                });
-            }
-            try T.render(out, ui, arena, 2, &.{ .{ .title = "NAME", .truncate = false }, .{ .title = "KIND" }, .{ .title = "PATH" }, .{ .title = "NOTE", .drop = 1 } }, rows);
-            try out.writeByte('\n');
-        }
-        if (self.gone.len > 0) {
-            try section(out, ui, if (!self.pruned) "Entries whose file is gone" else if (self.dry_run) "Would remove (the file is gone)" else "Removed (the file is gone)");
-            const rows = try arena.alloc([]const T.Cell, self.gone.len);
-            for (self.gone, rows) |g, *row| row.* = try arena.dupe(T.Cell, &.{ .{ .text = try clean(arena, g.name), .role = .id }, .{ .text = try clean(arena, g.path) } });
-            try T.render(out, ui, arena, 2, &.{ .{ .title = "NAME", .truncate = false }, .{ .title = "PATH" } }, rows);
-            if (!self.pruned) try kit.blocks.hint(out, ui, "", "nuclis config sync --prune", " removes them");
-            try out.writeByte('\n');
-        }
-        if (self.refreshed.len > 0) {
-            try section(out, ui, if (self.dry_run) "Would refresh from the catalogue" else "Refreshed from the catalogue");
-            const rows = try arena.alloc([]const T.Cell, self.refreshed.len);
-            for (self.refreshed, rows) |r, *row| row.* = try arena.dupe(T.Cell, &.{
-                .{ .text = try clean(arena, r.name), .role = .id },
-                .{ .text = r.key },
-                .{ .text = try clean(arena, r.from), .role = .muted },
-                .{ .text = ui.glyphs.arrow, .role = .muted },
-                .{ .text = try clean(arena, r.to), .role = .changed },
-            });
-            try T.render(out, ui, arena, 2, &.{ .{ .title = "NAME", .truncate = false }, .{ .title = "KEY" }, .{ .title = "FROM" }, .{ .title = "" }, .{ .title = "TO" } }, rows);
-            try out.writeByte('\n');
-        }
-        if (self.added.len > 0) {
-            try section(out, ui, if (self.dry_run) "Would add at their defaults" else "Added at their defaults");
-            for (self.added) |k| try out.print("  {s}{s}{s}\n", .{ ui.on(.id), k, ui.off(.id) });
-            try out.writeByte('\n');
-        }
-        if (self.skipped.len > 0) {
-            try section(out, ui, "Skipped");
-            const rows = try arena.alloc([]const T.Cell, self.skipped.len);
-            for (self.skipped, rows) |sk, *row| row.* = try arena.dupe(T.Cell, &.{ .{ .text = try clean(arena, sk.path) }, .{ .text = try clean(arena, sk.reason), .role = .muted } });
-            try T.render(out, ui, arena, 2, &.{ .{ .title = "PATH" }, .{ .title = "REASON", .min = 16 } }, rows);
-            try out.writeByte('\n');
-        }
-        var notices = false;
-        for (self.behind) |b| {
-            try kit.blocks.result(out, ui, .warning, try clean(arena, b.name), try std.fmt.allocPrint(arena, "pins revision {s}, the catalogue {s}; not changed (the files on disk are the entry's)", .{ b.revision[0..@min(b.revision.len, 12)], b.index[0..@min(b.index.len, 12)] }));
-            notices = true;
-        }
-        if (self.model_absent) |m| {
-            try kit.blocks.result(out, ui, .warning, try std.fmt.allocPrint(arena, "engine.model {s} is not installed", .{try clean(arena, m)}), "");
-            try kit.blocks.hint(out, ui, "", try std.fmt.allocPrint(arena, "nuclis model pull {s}", .{try clean(arena, m)}), " fetches it, or `nuclis config set engine.model <name>`");
-            notices = true;
-        }
-        if (notices) try out.writeByte('\n');
-    }
-
-    fn section(out: *std.Io.Writer, ui: kit.Ui, title: []const u8) !void {
-        try out.print("{s}{s}{s}\n", .{ ui.on(.title), title, ui.off(.title) });
-    }
 };
 
 /// The installed models judged one by one: every decision lands in the
@@ -180,7 +71,7 @@ pub const Report = struct {
 /// registry entry without a file as `gone`.
 /// `engine_model`, when given, is reported when nothing installed answers to it.
 pub fn plan(arena: Allocator, gpa: Allocator, io: std.Io, root: []const u8, registry: config.Models, engine_model: ?[]const u8) !Report {
-    const listing = try model.list(arena, io, root, registry, null);
+    const listing = try registry_mod.list(arena, io, root, registry, null);
     var registered: std.ArrayList(Candidate) = .empty;
     var skipped: std.ArrayList(Skipped) = .empty;
     var taken: std.ArrayList([]const u8) = .empty;
@@ -222,7 +113,7 @@ pub fn plan(arena: Allocator, gpa: Allocator, io: std.Io, root: []const u8, regi
 /// The keys `e` states that the index now says otherwise. A null key
 /// already follows the index and is left alone; a companion moves only to
 /// a file on disk; a draft verdict follows the variant the entry chose.
-fn refreshEntry(arena: Allocator, name: []const u8, e: config.ModelEntry, a: *const catalog.Artifact, row: model.Installed, refreshed: *std.ArrayList(Refresh), behind: *std.ArrayList(Behind)) !void {
+fn refreshEntry(arena: Allocator, name: []const u8, e: config.ModelEntry, a: *const catalog.Artifact, row: registry_mod.Installed, refreshed: *std.ArrayList(Refresh), behind: *std.ArrayList(Behind)) !void {
     if (a.support == .archived) return;
     const fresh = config.registryEntry(a);
     if (e.revision) |r| if (!std.mem.eql(u8, r, a.revision)) try behind.append(arena, .{ .name = name, .revision = r, .index = a.revision });
@@ -239,7 +130,7 @@ fn refreshEntry(arena: Allocator, name: []const u8, e: config.ModelEntry, a: *co
     if (a.defaults.thinking_budget) |b| try note(arena, refreshed, name, "agent.thinking_budget", e.agent.thinking_budget, b);
 }
 
-fn installedAs(row: model.Installed, role: catalog.FileRole, variant: ?[]const u8) bool {
+fn installedAs(row: registry_mod.Installed, role: catalog.FileRole, variant: ?[]const u8) bool {
     for (row.files) |f| if (f.role == role) {
         if (variant == null or (f.variant != null and std.mem.eql(u8, f.variant.?, variant.?))) return true;
     };
@@ -276,7 +167,7 @@ fn isNonFirstShard(gpa: Allocator, io: std.Io, path: []const u8) bool {
     return no != null and no.? > 0; // checked: `no != null`, the same line
 }
 
-fn judgeRow(arena: Allocator, gpa: Allocator, io: std.Io, models: []const u8, row: model.Installed, skipped: *std.ArrayList(Skipped)) !?Candidate {
+fn judgeRow(arena: Allocator, gpa: Allocator, io: std.Io, models: []const u8, row: registry_mod.Installed, skipped: *std.ArrayList(Skipped)) !?Candidate {
     const main = row.files[0];
     const absolute = try std.fs.path.join(arena, &.{ models, main.path });
     if (isNonFirstShard(gpa, io, absolute)) return null;
@@ -329,10 +220,10 @@ fn judgeRow(arena: Allocator, gpa: Allocator, io: std.Io, models: []const u8, ro
     return .{ .name = "", .path = main.path, .kind = .generation, .architecture = architecture, .adapter = @tagName(adapter), .profile_forced = pinned == null, .entry = entry };
 }
 
-fn sidecarOf(arena: Allocator, io: std.Io, models: []const u8, path: []const u8) ?model.Sidecar {
+fn sidecarOf(arena: Allocator, io: std.Io, models: []const u8, path: []const u8) ?registry_mod.Sidecar {
     const absolute = std.fs.path.join(arena, &.{ models, path }) catch return null;
-    const sidecar = model.sidecarPath(arena, absolute) catch return null;
-    return model.readSidecar(arena, io, .cwd(), sidecar) catch null;
+    const sidecar = registry_mod.sidecarPath(arena, absolute) catch return null;
+    return registry_mod.readSidecar(arena, io, .cwd(), sidecar) catch null;
 }
 
 /// `file` relative to the directory of `main` (both relative to the models
@@ -487,47 +378,6 @@ test "the default model: the default when installed, else the first installed ch
     try testing.expectEqualStrings("inkling-2-mini", defaultModel(&.{speech}, false));
 }
 
-test "a report renders both ways from the same rows" {
-    const report: Report = .{
-        .models_dir = "/m",
-        .config_file = "/c.json",
-        .registered = &.{.{ .name = "fine", .path = "o/r/f.gguf", .kind = .generation, .architecture = "gemma4", .adapter = "gemma4", .profile_forced = true, .entry = .{ .repo = "o/r", .file = "f.gguf", .revision = "abc", .mmproj = "mmproj.gguf", .profile = .gemma4, .generation = .{ .speculative = false, .draft_length = 4 } } }},
-        .gone = &.{.{ .name = "old", .path = "o/gone/x.gguf" }},
-        .skipped = &.{.{ .path = "o/r/mmproj.gguf", .reason = "a mmproj companion" }},
-    };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try report.render(arena, &out.writer, false, .plain);
-    try testing.expectEqualStrings(
-        \\◆ /c.json
-        \\
-        \\Registered
-        \\  NAME  KIND  PATH        NOTE
-        \\  fine  chat  o/r/f.gguf  gemma4 adapter, profile gemma4 (forced: the template is not a pinned one), mmproj, speculative off
-        \\
-        \\Entries whose file is gone
-        \\  NAME  PATH
-        \\  old   o/gone/x.gguf
-        \\→ nuclis config sync --prune removes them
-        \\
-        \\Skipped
-        \\  PATH             REASON
-        \\  o/r/mmproj.gguf  a mmproj companion
-        \\
-        \\✓ registered 1 model
-        \\
-    , out.written());
-    out.clearRetainingCapacity();
-    try report.render(arena, &out.writer, true, .plain);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
-    defer parsed.deinit();
-    try testing.expectEqualStrings("fine", parsed.value.object.get("registered").?.array.items[0].object.get("name").?.string);
-    try testing.expectEqualStrings("old", parsed.value.object.get("gone").?.array.items[0].object.get("name").?.string);
-}
-
 test "a plan registers installed chat artifacts and judges the rest" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -543,7 +393,7 @@ test "a plan registers installed chat artifacts and judges the rest" {
         const local = try std.fs.path.join(arena, &.{ "models", a.repo, a.main().path });
         try tmp.dir.createDirPath(io, std.fs.path.dirname(local).?);
         try tmp.dir.writeFile(io, .{ .sub_path = local, .data = "GGUF" });
-        try model.writeSidecar(arena, io, tmp.dir, try model.sidecarPath(arena, local), .{ .repo = a.repo, .file = a.main().path, .revision = a.revision, .sha256 = a.main().sha256, .size = a.main().size, .role = .main, .downloaded_at = "2026-11-12T00:00:00Z", .nuclis_version = "test" });
+        try registry_mod.writeSidecar(arena, io, tmp.dir, try registry_mod.sidecarPath(arena, local), .{ .repo = a.repo, .file = a.main().path, .revision = a.revision, .sha256 = a.main().sha256, .size = a.main().size, .role = .main, .downloaded_at = "2026-11-12T00:00:00Z", .nuclis_version = "test" });
     }
     try tmp.dir.createDirPath(io, "models/acme/Thing-GGUF");
     try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/Thing-GGUF/Thing-Q4_K_M.gguf", .data = "not a gguf" });
@@ -585,7 +435,7 @@ test "sync refreshes what an index entry states and the index now says otherwise
     const local = try std.fs.path.join(arena, &.{ "models", a.repo, a.main().path });
     try tmp.dir.createDirPath(io, std.fs.path.dirname(local).?);
     try tmp.dir.writeFile(io, .{ .sub_path = local, .data = "GGUF" });
-    try model.writeSidecar(arena, io, tmp.dir, try model.sidecarPath(arena, local), .{ .repo = a.repo, .file = a.main().path, .revision = a.revision, .sha256 = a.main().sha256, .size = a.main().size, .role = .main, .downloaded_at = "2026-11-12T00:00:00Z", .nuclis_version = "test" });
+    try registry_mod.writeSidecar(arena, io, tmp.dir, try registry_mod.sidecarPath(arena, local), .{ .repo = a.repo, .file = a.main().path, .revision = a.revision, .sha256 = a.main().sha256, .size = a.main().size, .role = .main, .downloaded_at = "2026-11-12T00:00:00Z", .nuclis_version = "test" });
     // Stale stated values, a key left null, an old pin, and a draft file that is not on disk.
     var entry = config.registryEntry(a);
     entry.revision = "0123456789abcdef";

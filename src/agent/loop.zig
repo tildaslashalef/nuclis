@@ -26,16 +26,16 @@
 //!   for display and `Record`s for the session file.
 const std = @import("std");
 const inference = @import("inference");
-const engine = @import("../engine.zig");
+const engine = @import("app").engine;
 const tui = @import("../tui/root.zig");
 const tools = @import("tools/root.zig");
 const handoff_mod = @import("handoff.zig");
 const peek_mod = @import("peek.zig");
-const values = @import("../ui/values.zig");
-const web = @import("../web/root.zig");
-const interrupt = @import("../interrupt.zig");
-const config = @import("../config.zig");
-const completer = @import("../completer.zig");
+const values = @import("term").ui.values;
+const web = @import("app").web;
+const interrupt = @import("app").interrupt;
+const config = @import("app").config;
+const completer = @import("app").completer;
 pub const cache = completer.cache;
 pub const Completer = completer.Completer;
 pub const Model = completer.Model;

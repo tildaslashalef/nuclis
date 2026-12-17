@@ -27,7 +27,7 @@
 //! and the language is a caption row above them, so selecting a block in the
 //! terminal copies the code and nothing else, and a reflow wraps nothing.
 const std = @import("std");
-const repeat = @import("../text.zig").repeat;
+const repeat = @import("text.zig").repeat;
 const builtin = @import("builtin");
 const theme_mod = @import("theme.zig");
 const view = @import("view.zig");
@@ -1461,7 +1461,7 @@ test "every prefix of every fixture renders: no error, no control byte, bounded 
 }
 
 test "fuzz markdown: any text renders at any width with no control byte and no row past the edge" {
-    const fuzz = @import("inference").fuzz;
+    const fuzz = @import("fuzz.zig");
     const Case = struct {
         /// The first byte picks the width (1 to 64), the colour level, and
         /// the glyph set; the rest is the document.

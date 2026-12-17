@@ -15,13 +15,13 @@
 //! user's prompt line, never an error message.
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("config.zig");
-const catalog = @import("catalog.zig");
-const paths = @import("paths.zig");
+const config = @import("app").config;
+const catalog = @import("app").catalog;
+const paths = @import("app").paths;
 const model = @import("model.zig");
-const engine = @import("engine.zig");
+const engine = @import("app").engine;
 const resume_mod = @import("agent/resume.zig");
-const voices = @import("voices.zig");
+const voices = @import("app").audio.voices;
 const Allocator = std.mem.Allocator;
 
 /// What a flag's value or a positional argument is, and so where its
@@ -322,7 +322,7 @@ pub const commands = [_]Command{
         .{ .name = "--image", .value = .file, .repeat = true, .summary = "an image as one input" },
         .{ .name = "--image-tokens", .value = .{ .choice = &.{ "70", "140", "280", "560", "1120" } }, .summary = "soft tokens per image" },
         .{ .name = "--audio", .value = .file, .repeat = true, .summary = "a clip as one input" },
-        .{ .name = "--task", .value = .{ .choice = names(@import("embedding/request.zig").Task) }, .summary = "the prefix for a use" },
+        .{ .name = "--task", .value = .{ .choice = names(@import("app").embedding.request.Task) }, .summary = "the prefix for a use" },
         .{ .name = "--title", .value = .text, .summary = "a document's title" },
         .{ .name = "--dimensions", .value = .{ .choice = &.{ "768", "512", "256", "128" } }, .summary = "the vector's width" },
         .{ .name = "--truncate", .summary = "cut a long input instead of refusing it" },

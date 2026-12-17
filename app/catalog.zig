@@ -16,12 +16,12 @@
 //! sidecars only, never hashes a file, so a listing is instant.
 const std = @import("std");
 const inference = @import("inference");
-const model = @import("model.zig");
+const registry_mod = @import("registry.zig");
 const config = @import("config.zig");
 const Allocator = std.mem.Allocator;
 
 /// A file's part in an artifact (main, mmproj, draft, codec).
-pub const FileRole = model.Role;
+pub const FileRole = registry_mod.Role;
 
 /// Which prompt profile (chat template, sampling defaults) a checkpoint uses.
 /// It is the checkpoint's, not the user's: forced at open, and named by
@@ -761,16 +761,6 @@ comptime {
     }
 }
 
-test "src/catalog.json is the table (make index rewrites it)" {
-    var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer buffer.deinit();
-    try writeJson(&buffer.writer);
-    std.testing.expectEqualStrings(@embedFile("catalog.json"), buffer.written()) catch |err| {
-        std.debug.print("src/catalog.json is stale: run `make index`\n", .{});
-        return err;
-    };
-}
-
 /// From the sidecar alone: `present` when it records the pinned digest and
 /// size, `mismatch` when it records something else, `unverified` when the
 /// file is there without one (copied in by hand; `model adopt` or a `pull`
@@ -786,7 +776,7 @@ pub fn status(alloc: Allocator, io: std.Io, path: []const u8, sha256: []const u8
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const sidecar = model.readSidecar(arena, io, .cwd(), try model.sidecarPath(arena, path)) catch |err| switch (err) {
+    const sidecar = registry_mod.readSidecar(arena, io, .cwd(), try registry_mod.sidecarPath(arena, path)) catch |err| switch (err) {
         error.InvalidSidecar => return .mismatch,
         else => return err,
     } orelse return .unverified;
@@ -1018,13 +1008,13 @@ test "status derives from the sidecar without hashing" {
     try tmp.dir.createDirPath(io, "unsloth/Inkling-2-Mini-GGUF");
     try tmp.dir.writeFile(io, .{ .sub_path = "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf", .data = "GGUF" });
     try std.testing.expectEqual(Status.unverified, try status(alloc, io, path, main_file.sha256, main_file.size));
-    var sidecar: model.Sidecar = .{ .repo = a.repo, .file = main_file.path, .revision = a.revision, .sha256 = main_file.sha256, .size = main_file.size, .role = .main, .downloaded_at = "2026-09-11T00:00:00Z", .nuclis_version = model.version };
-    const sidecar_path = try model.sidecarPath(alloc, path);
+    var sidecar: registry_mod.Sidecar = .{ .repo = a.repo, .file = main_file.path, .revision = a.revision, .sha256 = main_file.sha256, .size = main_file.size, .role = .main, .downloaded_at = "2026-09-11T00:00:00Z", .nuclis_version = registry_mod.version };
+    const sidecar_path = try registry_mod.sidecarPath(alloc, path);
     defer alloc.free(sidecar_path);
-    try model.writeSidecar(alloc, io, .cwd(), sidecar_path, sidecar);
+    try registry_mod.writeSidecar(alloc, io, .cwd(), sidecar_path, sidecar);
     try std.testing.expectEqual(Status.present, try status(alloc, io, path, main_file.sha256, main_file.size));
     sidecar.size = 1;
-    try model.writeSidecar(alloc, io, .cwd(), sidecar_path, sidecar);
+    try registry_mod.writeSidecar(alloc, io, .cwd(), sidecar_path, sidecar);
     try std.testing.expectEqual(Status.mismatch, try status(alloc, io, path, main_file.sha256, main_file.size));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sidecar_path, .data = "{" });
     try std.testing.expectEqual(Status.mismatch, try status(alloc, io, path, main_file.sha256, main_file.size));

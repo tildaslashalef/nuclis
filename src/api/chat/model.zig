@@ -8,11 +8,11 @@
 //! while it runs; between requests the budget may close it for another.
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("../../config.zig");
-const catalog = @import("../../catalog.zig");
-const paths = @import("../../paths.zig");
-const engine = @import("../../engine.zig");
-const completer_mod = @import("../../completer.zig");
+const config = @import("app").config;
+const catalog = @import("app").catalog;
+const paths = @import("app").paths;
+const engine = @import("app").engine;
+const completer_mod = @import("app").completer;
 const wire = @import("wire.zig");
 const memory = @import("../memory.zig");
 

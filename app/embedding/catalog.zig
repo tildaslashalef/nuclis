@@ -5,7 +5,7 @@
 const std = @import("std");
 const config = @import("../config.zig");
 const catalog = @import("../catalog.zig");
-const model = @import("../model.zig");
+const registry_mod = @import("../registry.zig");
 const response = @import("response.zig");
 
 /// Where a name's files are, before anything is checked on disk.
@@ -73,7 +73,7 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry:
         return error.ModelFileNotFound;
     };
     var identity: response.Identity = .{ .name = name, .sha256 = "" };
-    if (model.readSidecar(arena, io, .cwd(), try model.sidecarPath(arena, resolved.path)) catch null) |sidecar| {
+    if (registry_mod.readSidecar(arena, io, .cwd(), try registry_mod.sidecarPath(arena, resolved.path)) catch null) |sidecar| {
         identity.repo = sidecar.repo;
         identity.revision = sidecar.revision;
         if (sidecar.sha256.len == 64) identity.sha256 = sidecar.sha256;

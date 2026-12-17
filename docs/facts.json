@@ -596,7 +596,7 @@
     {
       "limit": "output budget (tokens)",
       "value": 16384,
-      "source": "src/config.zig `max_output_tokens`"
+      "source": "app/config.zig `max_output_tokens`"
     },
     {
       "limit": "draft length",
@@ -611,17 +611,17 @@
     {
       "limit": "config file (bytes)",
       "value": 65536,
-      "source": "src/config.zig `max_file_bytes`"
+      "source": "app/config.zig `max_file_bytes`"
     },
     {
       "limit": "agent steps per turn (`agent.max_steps`)",
       "value": 32,
-      "source": "src/config.zig `default_max_steps`"
+      "source": "app/config.zig `default_max_steps`"
     },
     {
       "limit": "agent steps per turn, most",
       "value": 128,
-      "source": "src/config.zig `max_steps`"
+      "source": "app/config.zig `max_steps`"
     },
     {
       "limit": "agent turns per session",
@@ -718,7 +718,7 @@
     {
       "variable": "NUCLIS_ASCII",
       "read_in": [
-        "src/tui/theme.zig"
+        "term/theme.zig"
       ]
     },
     {
@@ -745,25 +745,25 @@
     {
       "variable": "NUCLIS_NO_NOTIFY",
       "read_in": [
-        "src/tui/terminal.zig"
+        "term/terminal.zig"
       ]
     },
     {
       "variable": "NUCLIS_NO_PREVIEW",
       "read_in": [
-        "src/tui/graphics.zig"
+        "term/graphics.zig"
       ]
     },
     {
       "variable": "NUCLIS_NO_SCROLL_REGION",
       "read_in": [
-        "src/tui/screen.zig"
+        "term/screen.zig"
       ]
     },
     {
       "variable": "NUCLIS_PANIC_HOOK",
       "read_in": [
-        "src/panic_hook.zig"
+        "term/panic_hook.zig"
       ]
     }
   ]

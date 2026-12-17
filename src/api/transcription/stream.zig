@@ -11,10 +11,10 @@
 //! it. docs/guide/api-transcription.md § Live transcription.
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("../../config.zig");
-const catalog = @import("../../catalog.zig");
-const audio_catalog = @import("../../audio/catalog.zig");
-const transcript = @import("../../audio/transcript.zig");
+const config = @import("app").config;
+const catalog = @import("app").catalog;
+const audio_catalog = @import("app").audio.catalog;
+const transcript = @import("app").audio.transcript;
 const http = @import("../http.zig");
 const request_log = @import("../request_log.zig");
 const websocket = @import("../websocket.zig");

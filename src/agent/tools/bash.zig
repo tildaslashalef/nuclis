@@ -26,7 +26,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
-const interrupt = @import("../../interrupt.zig");
+const interrupt = @import("app").interrupt;
 
 pub const tool: root.Tool = .{
     .name = "bash",

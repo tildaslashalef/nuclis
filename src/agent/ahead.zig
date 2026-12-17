@@ -14,8 +14,8 @@
 //! state, which the chip shows; the turn then encodes again and reports it.
 const std = @import("std");
 const inference = @import("inference");
-const completer = @import("../completer.zig");
-const repeat = @import("../text.zig").repeat;
+const completer = @import("app").completer;
+const repeat = @import("term").text.repeat;
 const clip = @import("clip.zig");
 
 const Allocator = std.mem.Allocator;

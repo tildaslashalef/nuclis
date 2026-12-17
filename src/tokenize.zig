@@ -7,9 +7,9 @@
 //! boundary and verify a prompt's token count before any model run.
 const std = @import("std");
 const inference = @import("inference");
-const engine = @import("engine.zig");
+const engine = @import("app").engine;
 const generate = @import("generate.zig");
-const kit = @import("ui.zig");
+const kit = @import("term").ui;
 
 pub const Report = struct {
     schema_version: u32 = 1,

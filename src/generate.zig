@@ -5,12 +5,12 @@
 //! answer (`Split`); a raw prompt or a token array is text as decoded.
 const std = @import("std");
 const inference = @import("inference");
-const engine = @import("engine.zig");
-const expert_counts = @import("expert_counts.zig");
-const config = @import("config.zig");
-const interrupt = @import("interrupt.zig");
-const kit = @import("ui.zig");
-const tui_style = @import("tui/style.zig");
+const engine = @import("app").engine;
+const expert_counts = @import("app").expert_counts;
+const config = @import("app").config;
+const interrupt = @import("app").interrupt;
+const kit = @import("term").ui;
+const tui_style = @import("term").style;
 
 /// What only this command reads from the command line. The backend,
 /// context, output budget, reasoning effort, and sampling overrides arrive

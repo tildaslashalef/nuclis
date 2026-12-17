@@ -6,7 +6,7 @@
 //! docs/guide/api-transcription.md § Long recordings.
 const std = @import("std");
 const inference = @import("inference");
-const transcript = @import("../../audio/transcript.zig");
+const transcript = @import("app").audio.transcript;
 
 const audio = inference.media.audio;
 const cohere = inference.transcription.file;

@@ -8,15 +8,14 @@
 //! lacks is computed from the clip and written back (`ensure`), so one voice
 //! serves every cloning model. A voice appears whole (a directory renamed
 //! into place) and its record is replaced by rename. Bounds are host
-//! constants. `run` is `nuclis voice`. docs/guide/api.md § Voices.
+//! constants. `parseArgs` reads `nuclis voice`'s words; the command's
+//! output is the executable's. docs/guide/api.md § Voices.
 const std = @import("std");
 const inference = @import("inference");
-const catalog = @import("catalog.zig");
-const config = @import("config.zig");
-const model = @import("model.zig");
-const paths = @import("paths.zig");
-const speak = @import("speak.zig");
-const kit = @import("ui.zig");
+const catalog = @import("../catalog.zig");
+const config = @import("../config.zig");
+const registry_mod = @import("../registry.zig");
+const wav_format = @import("wav.zig");
 
 const Allocator = std.mem.Allocator;
 const audio = inference.media.audio;
@@ -376,8 +375,8 @@ fn readClip(alloc: Allocator, io: std.Io, dir: std.Io.Dir, record: Record) !audi
 /// A 24 kHz mono 16-bit WAV of `samples`.
 fn wavBytes(alloc: Allocator, samples: []const f32) ![]u8 {
     const wav = try alloc.alloc(u8, 44 + 2 * samples.len);
-    wav[0..44].* = try speak.wavHeader(samples.len, sample_rate);
-    for (samples, 0..) |x, i| std.mem.writeInt(i16, wav[44 + 2 * i ..][0..2], speak.pcm16(x), .little);
+    wav[0..44].* = try wav_format.wavHeader(samples.len, sample_rate);
+    for (samples, 0..) |x, i| std.mem.writeInt(i16, wav[44 + 2 * i ..][0..2], wav_format.pcm16(x), .little);
     return wav;
 }
 
@@ -469,9 +468,9 @@ pub fn modelKeys(alloc: Allocator, io: std.Io, dir: []const u8) !Keys {
     defer opened.close(io);
     var out: [2][]const u8 = undefined;
     for (&out, [_][]const u8{ "model.safetensors", "speech_tokenizer/model.safetensors" }) |*key, file| {
-        const sidecar_path = try model.sidecarPath(alloc, file);
+        const sidecar_path = try registry_mod.sidecarPath(alloc, file);
         defer alloc.free(sidecar_path);
-        if (model.readSidecar(alloc, io, opened, sidecar_path) catch null) |sidecar| {
+        if (registry_mod.readSidecar(alloc, io, opened, sidecar_path) catch null) |sidecar| {
             key.* = sidecar.sha256;
             continue;
         }
@@ -539,85 +538,6 @@ pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
     return .{ .command = command, .json = json };
 }
 
-/// `nuclis voice`: saves a clip under a name, lists the saved voices, or
-/// removes one. No model is opened: a voice is encoded on its first use.
-pub fn run(alloc: Allocator, io: std.Io, root: ?[]const u8, words: []const []const u8, out: *std.Io.Writer, ui: kit.Ui, diag: *config.Diagnostic) !void {
-    const options = try parseArgs(words, diag);
-    const home = root orelse return error.MissingHome;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const store: Store = .{ .io = io, .path = try paths.voicesPath(arena, home) };
-    switch (options.command) {
-        .add => |a| {
-            const bytes = std.Io.Dir.cwd().readFileAlloc(io, a.audio, arena, .limited(audio.max_bytes)) catch |err| {
-                diag.set("{s}: {s}", .{ a.audio, if (err == error.StreamTooLong) "larger than 64 MiB" else @errorName(err) });
-                return err;
-            };
-            const now = std.Io.Timestamp.now(io, .real).toSeconds();
-            const added = store.add(arena, a.name, bytes, a.text, now) catch |err| {
-                explain(err, a.name, a.audio, diag);
-                return err;
-            };
-            if (options.json) return writeJson(out, added);
-            try renderAdded(arena, out, ui, added);
-        },
-        .list => {
-            const listed = try store.list(arena);
-            if (options.json) return writeJson(out, listed);
-            try renderList(arena, out, ui, store.path, listed, std.Io.Timestamp.now(io, .real).toSeconds());
-        },
-        .rm => |name| {
-            store.remove(name) catch |err| {
-                explain(err, name, "", diag);
-                return err;
-            };
-            if (options.json) return out.print("{{\"removed\":\"{s}\"}}\n", .{name});
-            try kit.blocks.result(out, ui, .ok, try std.fmt.allocPrint(arena, "removed {s}", .{name}), "");
-        },
-    }
-}
-
-/// `voice add`: what was saved, and the command that first encodes it.
-fn renderAdded(arena: Allocator, out: *std.Io.Writer, ui: kit.Ui, added: anytype) !void {
-    const detail = if (added.reference_text) |t|
-        try std.fmt.allocPrint(arena, "{f} · transcript {s}", .{ kit.values.duration(added.seconds), try kit.text.clean(arena, t) })
-    else
-        try std.fmt.allocPrint(arena, "{f} · no transcript (the speaker embedding alone)", .{kit.values.duration(added.seconds)});
-    try kit.blocks.result(out, ui, .ok, try std.fmt.allocPrint(arena, "saved {s}", .{added.name}), detail);
-    try kit.blocks.hint(out, ui, "", try std.fmt.allocPrint(arena, "nuclis speak --model Qwen/Qwen3-TTS-12Hz-1.7B-Base --voice {s} \"…\" -o out.wav", .{added.name}), " encodes it on first use");
-}
-
-/// `voice list`: one row per saved voice, its age against `now`.
-fn renderList(arena: Allocator, out: *std.Io.Writer, ui: kit.Ui, dir: []const u8, listed: anytype, now: i64) !void {
-    const v = kit.values;
-    try kit.blocks.header(out, ui, "voices", try std.fmt.allocPrint(arena, "{s} · {f}", .{ try kit.text.clean(arena, dir), v.count(listed.len, "voice") }));
-    if (listed.len == 0) {
-        try kit.blocks.result(out, ui, .not_checked, "no saved voices", "");
-        return kit.blocks.hint(out, ui, "", "nuclis voice add <name> <audio> --text <transcript>", " saves one");
-    }
-    const columns = [_]kit.table.Column{
-        .{ .title = "NAME", .truncate = false },
-        .{ .title = "LENGTH", .alignment = .right },
-        .{ .title = "SAVED", .drop = 1 },
-        .{ .title = "TRANSCRIPT", .min = 12 },
-    };
-    const rows = try arena.alloc([]const kit.table.Cell, listed.len);
-    for (listed, rows) |voice, *row| row.* = try arena.dupe(kit.table.Cell, &.{
-        .{ .text = voice.name, .role = .id },
-        .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.duration(voice.seconds)}) },
-        .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.ago(now - voice.created_at)}) },
-        .{ .text = if (voice.reference_text) |t| try kit.text.clean(arena, t) else v.missing, .role = .muted },
-    });
-    try kit.table.render(out, ui, arena, 0, &columns, rows);
-}
-
-fn writeJson(out: *std.Io.Writer, value: anytype) !void {
-    var w: std.json.Stringify = .{ .writer = out, .options = .{ .whitespace = .indent_2 } };
-    try w.write(value);
-    try out.writeByte('\n');
-}
-
 /// The message for a store error about voice `name` (and clip `path`).
 pub fn explain(err: anyerror, name: []const u8, path: []const u8, diag: *config.Diagnostic) void {
     switch (err) {
@@ -663,10 +583,10 @@ test {
 fn testClip(alloc: Allocator, seconds: f64) ![]u8 {
     const n: usize = @intFromFloat(seconds * sample_rate);
     const out = try alloc.alloc(u8, 44 + 2 * n);
-    out[0..44].* = try speak.wavHeader(n, sample_rate);
+    out[0..44].* = try wav_format.wavHeader(n, sample_rate);
     for (0..n) |i| {
         const x: f32 = @floatCast(0.3 * @sin(2 * std.math.pi * 220 * @as(f64, @floatFromInt(i)) / sample_rate));
-        std.mem.writeInt(i16, out[44 + 2 * i ..][0..2], speak.pcm16(x), .little);
+        std.mem.writeInt(i16, out[44 + 2 * i ..][0..2], wav_format.pcm16(x), .little);
     }
     return out;
 }

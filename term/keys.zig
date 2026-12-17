@@ -257,7 +257,7 @@ test "cursor keys decode plain presses, modifiers stay unused" {
 }
 
 test "fuzz keys: any input decodes key by key, each consuming at least one byte it was given" {
-    const fuzz = @import("inference").fuzz;
+    const fuzz = @import("fuzz.zig");
     const terminal = @import("terminal.zig");
     const Case = struct {
         fn one(_: void, smith: *fuzz.Smith) !void {

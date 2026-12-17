@@ -6,7 +6,7 @@
 //! CRLF, `--`, the boundary, then `--` (the last) or optional spaces and
 //! CRLF; anything else after the boundary is content.
 const std = @import("std");
-const repeat = @import("../text.zig").repeat;
+const repeat = @import("term").text.repeat;
 
 pub const Limits = struct {
     parts: usize = 32,

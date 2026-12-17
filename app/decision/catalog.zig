@@ -6,7 +6,7 @@ const std = @import("std");
 const inference = @import("inference");
 const config = @import("../config.zig");
 const catalog = @import("../catalog.zig");
-const model = @import("../model.zig");
+const registry_mod = @import("../registry.zig");
 const response = @import("response.zig");
 
 const profile = inference.profiles.laya;
@@ -62,7 +62,7 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry:
         return error.ModelFileNotFound;
     };
     var identity: response.Identity = .{ .name = name };
-    if (model.readSidecar(arena, io, .cwd(), try model.sidecarPath(arena, weights)) catch null) |sidecar| {
+    if (registry_mod.readSidecar(arena, io, .cwd(), try registry_mod.sidecarPath(arena, weights)) catch null) |sidecar| {
         identity.repo = sidecar.repo;
         identity.revision = sidecar.revision;
     }

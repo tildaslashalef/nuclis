@@ -1,8 +1,8 @@
 //! The kit's roles, glyphs, and status words. Roles are painted through the
-//! agent's theme (`tui/theme.zig`, its `ui_*` styles), so colour depth,
+//! agent's theme (`theme.zig`, its `ui_*` styles), so colour depth,
 //! `NO_COLOR`, and the ASCII fallback follow one detection.
 const std = @import("std");
-const theme = @import("../tui/theme.zig");
+const theme = @import("../theme.zig");
 
 pub const Role = enum {
     /// The terminal's own foreground: no escape at all.

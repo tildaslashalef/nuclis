@@ -10,10 +10,10 @@
 //! becomes final. A client that leaves cancels between pieces. docs/guide/api-transcription.md § Transcription (files).
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("../../config.zig");
-const catalog = @import("../../catalog.zig");
-const audio_catalog = @import("../../audio/catalog.zig");
-const transcript = @import("../../audio/transcript.zig");
+const config = @import("app").config;
+const catalog = @import("app").catalog;
+const audio_catalog = @import("app").audio.catalog;
+const transcript = @import("app").audio.transcript;
 const http = @import("../http.zig");
 const request_log = @import("../request_log.zig");
 const errors = @import("../errors.zig");
@@ -1204,7 +1204,7 @@ test "the form: fields, defaults, granularities, and what is refused" {
         .{ .fields = &.{.{ "phrases", "[1]" }}, .param = "phrases" },
         .{ .fields = &.{.{ "prompt", "Names: Goethe." }}, .code = "unsupported_feature", .param = "prompt" },
         .{ .fields = &.{.{ "include[]", "logprobs" }}, .code = "unsupported_feature", .param = "include" },
-        .{ .fields = &.{.{ "model", "m" ++ @import("../../text.zig").repeat("mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm", 32) }}, .param = "model" },
+        .{ .fields = &.{.{ "model", "m" ++ @import("term").text.repeat("mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm", 32) }}, .param = "model" },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {any}\n", .{case.fields});

@@ -9,8 +9,8 @@
 //! docs/guide/api.md.
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("../config.zig");
-const kit = @import("../ui.zig");
+const config = @import("app").config;
+const kit = @import("term").ui;
 const http = @import("http.zig");
 const deadline = @import("deadline.zig");
 const errors = @import("errors.zig");
@@ -24,13 +24,13 @@ const embedding_batcher = @import("embeddings/batcher.zig");
 const speech = @import("speech/service.zig");
 const transcription = @import("transcription/service.zig");
 const memory = @import("memory.zig");
-const paths = @import("../paths.zig");
+const paths = @import("app").paths;
 const log_mod = @import("log.zig");
 const request_log = @import("request_log.zig");
 const batch = @import("batch.zig");
-const interrupt = @import("../interrupt.zig");
-const web = @import("../web/root.zig");
-const catalog = @import("../catalog.zig");
+const interrupt = @import("app").interrupt;
+const web = @import("app").web;
+const catalog = @import("app").catalog;
 
 /// Host constants; a client never chooses them.
 pub const limits = struct {

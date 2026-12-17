@@ -86,7 +86,7 @@ pub const Style = enum {
     frame_medium,
     frame_high,
     frame_xhigh,
-    /// The command-output kit's roles (`src/ui/style.zig`): titles and
+    /// The command-output kit's roles (`ui/style.zig`): titles and
     /// identifiers, muted text and borders, the three outcomes, a changed
     /// value, emphasis, and a high-impact word.
     ui_title,

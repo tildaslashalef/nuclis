@@ -13,7 +13,7 @@ const std = @import("std");
 const inference = @import("inference");
 const engine = @import("engine.zig");
 const config = @import("config.zig");
-const model_mod = @import("model.zig");
+const registry_mod = @import("registry.zig");
 pub const cache = @import("completer/cache.zig");
 
 const Allocator = std.mem.Allocator;
@@ -142,8 +142,8 @@ fn readDigest(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) !?[]
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const sidecar_path = model_mod.sidecarPath(a, model_path) catch return null;
-    const sidecar = model_mod.readSidecar(a, io, .cwd(), sidecar_path) catch return null;
+    const sidecar_path = registry_mod.sidecarPath(a, model_path) catch return null;
+    const sidecar = registry_mod.readSidecar(a, io, .cwd(), sidecar_path) catch return null;
     return if (sidecar) |record| try alloc.dupe(u8, record.sha256) else null;
 }
 

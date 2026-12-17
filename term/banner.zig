@@ -5,7 +5,7 @@
 //! from then on. The caller inserts the rows above the live region and owns
 //! the arena they are built in.
 const std = @import("std");
-const repeat = @import("../text.zig").repeat;
+const repeat = @import("text.zig").repeat;
 const screen = @import("screen.zig");
 const theme = @import("theme.zig");
 const view = @import("view.zig");

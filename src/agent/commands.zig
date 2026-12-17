@@ -12,9 +12,9 @@
 //! Parsing is pure and lives here; executing belongs to the agent. The table
 //! is also the help text and the completion list, so the three agree.
 const std = @import("std");
-const fuzzy = @import("../tui/fuzzy.zig");
+const fuzzy = @import("term").fuzzy;
 const inference = @import("inference");
-const catalog = @import("../catalog.zig");
+const catalog = @import("app").catalog;
 const status = @import("../tui/status.zig");
 
 const Allocator = std.mem.Allocator;

@@ -12,9 +12,9 @@
 //! cancels between chunks. docs/guide/api-speech.md § Speech.
 const std = @import("std");
 const inference = @import("inference");
-const config = @import("../../config.zig");
-const catalog = @import("../../catalog.zig");
-const audio_catalog = @import("../../audio/catalog.zig");
+const config = @import("app").config;
+const catalog = @import("app").catalog;
+const audio_catalog = @import("app").audio.catalog;
 const http = @import("../http.zig");
 const request_log = @import("../request_log.zig");
 const errors = @import("../errors.zig");
@@ -26,8 +26,8 @@ const slot_mod = @import("../slot.zig");
 const Pipe = @import("../pipe.zig").Pipe;
 const wire = @import("wire.zig");
 const voice_routes = @import("voices.zig");
-const voice_store = @import("../../voices.zig");
-const paths = @import("../../paths.zig");
+const voice_store = @import("app").audio.voices;
+const paths = @import("app").paths;
 
 const speech = inference.speech;
 const ApiError = errors.ApiError;

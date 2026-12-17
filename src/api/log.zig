@@ -4,9 +4,9 @@
 //! Connection tasks log concurrently; a line is formatted on the caller's
 //! stack and written whole under the lock, so lines never interleave.
 const std = @import("std");
-const kit = @import("../ui.zig");
-const printable = @import("../text.zig").printable;
-const values = @import("../ui/values.zig");
+const kit = @import("term").ui;
+const printable = @import("term").text.printable;
+const values = @import("term").ui.values;
 
 pub const Entry = struct {
     /// Null when the request never parsed (a refused connection, a bad head).
