@@ -134,7 +134,7 @@ pub const Service = struct {
         }
         // The catalogue's language models not on disk, so a client can offer the pull.
         for (&catalog.artifacts) |*entry| {
-            if (entry.kind != .generation or !entry.listed(false) or listing.find(entry.name) != null or loaded.config.models.find(entry.name) != null) continue;
+            if (entry.kind != .generation or !entry.listed(false) or listing.find(entry.name) != null or loaded.config.models.locator(entry.name) != null) continue;
             const about: About = .{ .name = entry.title, .architecture = entry.architecture, .quantization = entry.quantization, .size_bytes = entry.mainSize() };
             const details = try self.languageDetails(arena, io, entry.name, about, false);
             try out.append(arena, .{ .id = entry.name, .owned_by = "nuclis", .details = .{ .object = details.* } });
@@ -336,7 +336,8 @@ fn runnableModels(arena: std.mem.Allocator, listing: model_registry.Listing, reg
     }
     for (listing.installed) |row| {
         const name = row.artifact orelse continue;
-        if (row.kind != .generation or registry.find(name) != null) continue;
+        // An entry of overrides locates nothing and leaves the index row in place.
+        if (row.kind != .generation or registry.locator(name) != null) continue;
         if (row.files[0].role != .main or row.files[0].status == .mismatch) continue;
         try out.append(arena, .{ .name = name, .detail = try installedDetail(arena, row) });
     }
@@ -1057,7 +1058,7 @@ fn apiError(arena: std.mem.Allocator, status: std.http.Status, code: []const u8,
 
 /// The kind of a model that is not a language model, from the registry or the catalogue.
 fn kindOf(language: *const language_mod.Language, name: []const u8) catalog.ModelKind {
-    if (language.loaded.config.models.find(name)) |entry| return entry.kind orelse .generation;
+    if (language.loaded.config.models.locator(name)) |entry| return entry.kind orelse .generation;
     if (catalog.find(name)) |entry| return entry.kind;
     return .decision;
 }
@@ -1120,6 +1121,19 @@ test "a file the catalogue pins is found by its place in the models directory" {
     try std.testing.expect(pinned(arena, "/r", companion) == null);
     try std.testing.expect(pinned(arena, "/r", "/elsewhere/x.gguf") == null);
     try std.testing.expect(pinned(arena, "/r", "/r/models/owner/repo/unknown.gguf") == null);
+}
+
+test "an entry of overrides on an index name keeps the index row runnable" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]model_registry.InstalledFile{.{ .role = .main, .path = "o/r/m.gguf", .size = 1, .status = .present }};
+    const installed = [_]model_registry.Installed{.{ .name = "inkling-2-mini", .kind = .generation, .artifact = "inkling-2-mini", .quantization = "Q4_K", .runnable = true, .size = 1, .files = &files }};
+    const listing: model_registry.Listing = .{ .models_dir = "/r/models", .total_bytes = 1, .installed = &installed, .without_sidecar = &.{}, .available = 0, .outside_layout = 0 };
+    const sparse: config.Models = .{ .entries = &.{.{ .name = "inkling-2-mini", .entry = .{ .ctx_size = 4096 } }} };
+    const runnable = try runnableModels(arena, listing, sparse);
+    try std.testing.expectEqual(@as(usize, 1), runnable.len);
+    try std.testing.expectEqualStrings("inkling-2-mini", runnable[0].name);
 }
 
 test "a failed request's log line names its error, effort, and tokens" {

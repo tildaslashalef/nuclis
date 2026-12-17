@@ -21,7 +21,8 @@ pub const Resolved = struct {
 /// absolute or `./`, else under `<root>/models`). Another kind's name is
 /// `NotAnEmbeddingModel`.
 pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Models, name: []const u8, diag: *config.Diagnostic) !Resolved {
-    if (registry.find(name)) |entry| {
+    // An entry of overrides on a catalogue name locates nothing: the catalogue's file applies.
+    if (registry.locator(name)) |entry| {
         const kind = entry.kind orelse .generation;
         if (kind != .embedding) {
             diag.set("{s} is a registry entry of a {s} model, not an embedding model (an entry with \"kind\": \"embedding\")", .{ name, kindName(kind) });
@@ -125,6 +126,11 @@ test "names resolve: embedding entries, the catalogue, paths; other kinds refuse
     try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "multi", &diag));
     try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "qwen4-35b-a3b", &diag));
     try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "laya", &diag));
+    // An entry of overrides on a catalogue name resolves to the catalogue's file.
+    const sparse: config.Models = .{ .entries = &.{.{ .name = "embeddinggemma-2", .entry = .{ .ctx_size = 4096 } }} };
+    const overridden = try resolve(arena, "/r", sparse, "embeddinggemma-2", &diag);
+    try std.testing.expectEqualStrings(pinned.path, overridden.path);
+    try std.testing.expect(overridden.entry != null);
     try std.testing.expectError(error.MissingHome, resolve(arena, null, registry, "embeddinggemma-2", &diag));
 }
 

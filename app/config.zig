@@ -1,25 +1,21 @@
 //! Engine configuration: `<root>/nuclis.json`.
 //!
-//! One typed, sectioned file holds what would otherwise be repeated on every
-//! command line: the model, backend, context, output budget, reasoning
-//! effort, sampling overrides, the agent's thinking fold, and a `models`
-//! registry of named entries that locate a model and carry their own
-//! overrides. Five layers combine, in order: the built-in defaults
-//! (`Config{}`), the model's sampling profile, the file's global sections,
-//! the registry entry the model names, and the command-line `Flags`.
+//! The file is sparse: it holds only what the user changed, and a missing
+//! file and `{}` mean the same thing. `models.<name>` carries one model's
+//! overrides: on a catalogue name they need nothing else, and any other name
+//! also locates its file (`path`, or `repo` and `file`). Six layers combine,
+//! lowest first (`Source`): the built-in defaults (`Config{}`), the model's
+//! sampling profile, the catalogue's measured defaults for the model, the
+//! file's global sections, the model's entry, and the command-line `Flags`.
 //! `resolve` applies them and records which layer produced each value.
 //! `NUCLIS_HOME` only moves the root; there are no per-key environment
 //! overrides and no per-project files.
 //!
-//! Sampling overrides default to `null` — "the official profile of the
-//! reasoning mode" (`Profile.samplingDefaults`) — so the file never freezes a
-//! model's recommended settings into user state; `config show` prints the
-//! effective values and names `profile` as their source.
-//!
-//! `load` returns a `Loaded` that owns an arena for the file's strings;
-//! `Resolved` borrows from it and must not outlive it. Every function is pure
-//! over an injected `std.Io.Dir` and path, so tests run in temporary roots.
-//! `Config` is the schema, walked at compile time.
+//! `load` returns a `Loaded` that owns an arena for the file's strings and
+//! records which keys the file states; `Resolved` borrows from it and must
+//! not outlive it. Edits (`set`, `register`) rewrite the whole file in schema
+//! order with `writeSparse`, stated keys only. Every function is pure over an
+//! injected `std.Io.Dir` and path, so tests run in temporary roots.
 const std = @import("std");
 const inference = @import("inference");
 const catalog = @import("catalog.zig");
@@ -34,10 +30,9 @@ pub const Effort = inference.profiles.Effort;
 pub const Overrides = inference.sampling.Overrides;
 pub const Profile = catalog.Profile;
 
-/// The only schema this build reads and writes. Adding a key with a default
-/// does not bump it (a missing key takes the default); renaming or
-/// re-typing one does. The `models` registry was added to schema 1:
-/// a file without it loads with an empty registry.
+/// The only schema this build reads and writes; a file that omits it is
+/// this one. Adding a key with a default does not bump it (a missing key
+/// takes the default); renaming or re-typing one does.
 pub const schema_version: u32 = 1;
 /// Upper bound on the file; a configuration is a few hundred bytes.
 pub const max_file_bytes = 64 * 1024;
@@ -309,15 +304,14 @@ pub const default_thinking_budget: usize = 2048;
 pub const default_max_steps: usize = 32;
 pub const max_steps: usize = 128;
 
-/// One registry entry: where a model lives and what it overrides for that
-/// model only. `path` (relative to `<root>/models` unless absolute) or
-/// `repo` + `file` (the layout `model pull` writes, `<root>/models/<repo>/<file>`)
-/// locate it; `revision` pins the commit `model pull <name>` fetches;
-/// `mmproj` and `draft` name companion files relative to the main file's
-/// directory, for the consumers and for `model pull <name> --with`; `mtp`
-/// is read as `draft` for one minor release (`Models.old_mtp` names the
-/// entries that still say it).
-/// Every other key is `null` by default, meaning "the file's global value".
+/// One registry entry: what it overrides for one model and, outside the
+/// catalogue, where the model lives. `path` (relative to `<root>/models`
+/// unless absolute) or `repo` + `file` (the layout `model pull` writes,
+/// `<root>/models/<repo>/<file>`) locate it; `revision` pins the commit
+/// `model pull <name>` fetches; `mmproj` and `draft` name companion files
+/// relative to the main file's directory. An entry under a catalogue name
+/// may locate nothing: it is overrides on the catalogue's model. Every other
+/// key is `null` by default, meaning "the layers below decide".
 pub const ModelEntry = struct {
     /// Null is `generation`; `decision` entries are Laya checkpoints, which
     /// only `nuclis decide` opens (their `file` is the weights, their
@@ -355,6 +349,12 @@ pub const ModelEntry = struct {
         fold_thinking: ?bool = null,
         thinking_budget: ?usize = null,
     };
+
+    /// Whether the entry names its own file; false for overrides on a
+    /// catalogue model.
+    pub fn locates(self: *const ModelEntry) bool {
+        return self.path != null or (self.repo != null and self.file != null);
+    }
 };
 
 pub const NamedModel = struct { name: []const u8, entry: ModelEntry };
@@ -364,12 +364,18 @@ pub const NamedModel = struct { name: []const u8, entry: ModelEntry };
 /// contain `/` or end in `.gguf`, so a path is never taken for one.
 pub const Models = struct {
     entries: []const NamedModel = &.{},
-    /// Entries read with the old `mtp` key, for the notice that names them.
-    old_mtp: []const []const u8 = &.{},
 
+    /// The entry under `name`, locating a file or not.
     pub fn find(self: Models, name: []const u8) ?*const ModelEntry {
         for (self.entries) |*named| if (std.mem.eql(u8, named.name, name)) return &named.entry;
         return null;
+    }
+
+    /// The entry under `name` that locates its own file; null for none and
+    /// for overrides on a catalogue model, whose file is the catalogue's.
+    pub fn locator(self: Models, name: []const u8) ?*const ModelEntry {
+        const entry = self.find(name) orelse return null;
+        return if (entry.locates()) entry else null;
     }
 
     /// `std.json.Stringify` calls this instead of walking the struct, so
@@ -384,8 +390,11 @@ pub const Models = struct {
     }
 };
 
-/// Which layer produced a value, lowest first.
-pub const Source = enum { default, profile, file, model, flag };
+/// Which layer produced a value, lowest first: the built-in default, the
+/// model's sampling profile, the catalogue's measured defaults for the
+/// model, the file's global sections, the model's `models.<name>` entry, a
+/// command-line flag. A key the file states loads as `file`.
+pub const Source = enum { default, profile, catalogue, file, model, flag };
 
 fn isSection(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and T != Models;
@@ -520,20 +529,16 @@ pub fn fromText(alloc: Allocator, text: []const u8, path: []const u8, diag: *Dia
     };
     // The version is checked before the keys: a file from a newer schema
     // should say so, not fail on the first key this build does not know.
-    const version = root.get("schema_version") orelse {
-        diag.set("{s}: schema_version is required (this build writes {d})", .{ path, schema_version });
-        return error.UnsupportedConfigVersion;
-    };
-    switch (version) {
+    if (root.get("schema_version")) |version| switch (version) {
         .integer => |n| if (n != schema_version) {
-            diag.set("{s}: schema_version {d} is not supported by this build (it reads {d}); move the file aside, run `nuclis config init`, and copy your settings back", .{ path, n, schema_version });
+            diag.set("{s}: schema_version {d} is not supported by this build (it reads {d}); a newer nuclis wrote it", .{ path, n, schema_version });
             return error.UnsupportedConfigVersion;
         },
         else => {
             diag.set("{s}: schema_version must be the integer {d}", .{ path, schema_version });
             return error.UnsupportedConfigVersion;
         },
-    }
+    };
     try applySection(Config, &loaded.config, root, "", &loaded.origin, 0, arena, diag);
     try validate(&loaded.config, diag);
     return loaded;
@@ -605,7 +610,6 @@ fn printable(text: []const u8) bool {
 /// parsed like a section under `models.<name>.`.
 fn parseModels(map: std.json.ObjectMap, arena: Allocator, diag: *Diagnostic) !Models {
     const entries = try arena.alloc(NamedModel, map.count());
-    var old_mtp: std.ArrayList([]const u8) = try .initCapacity(arena, map.count());
     var it = map.iterator();
     var index: usize = 0;
     while (it.next()) |kv| : (index += 1) {
@@ -623,23 +627,11 @@ fn parseModels(map: std.json.ObjectMap, arena: Allocator, diag: *Diagnostic) !Mo
                 return error.InvalidConfigValue;
             },
         };
-        var entry_object = object;
-        if (object.get("mtp") != null) {
-            if (object.get("draft") != null) {
-                diag.set("models.{s}: mtp is the old name of draft; give only draft", .{name});
-                return error.InvalidConfigValue;
-            }
-            // A copy with the key renamed; the parsed tree stays as read.
-            entry_object = .empty;
-            var keys = object.iterator();
-            while (keys.next()) |kv2| try entry_object.put(arena, if (std.mem.eql(u8, kv2.key_ptr.*, "mtp")) "draft" else kv2.key_ptr.*, kv2.value_ptr.*);
-            old_mtp.appendAssumeCapacity(try arena.dupe(u8, name));
-        }
         var entry: ModelEntry = .{};
-        try applySection(ModelEntry, &entry, entry_object, prefix, null, null, arena, diag);
+        try applySection(ModelEntry, &entry, object, prefix, null, null, arena, diag);
         entries[index] = .{ .name = try arena.dupe(u8, name), .entry = entry };
     }
-    return .{ .entries = entries, .old_mtp = old_mtp.items };
+    return .{ .entries = entries };
 }
 
 /// What a key of type `T` accepts, for error messages.
@@ -738,8 +730,9 @@ fn validateSampling(overrides: Overrides, path: []const u8, diag: *Diagnostic) !
 }
 
 /// Range rules, the same the commands apply to flags, for the global
-/// sections and every registry entry; an entry must locate its model one
-/// way (`path`, or `repo` and `file`).
+/// sections and every registry entry. An entry outside the catalogue must
+/// locate its model one way (`path`, or `repo` and `file`); one under a
+/// catalogue name may only restate the catalogue's location.
 fn validate(cfg: *const Config, diag: *Diagnostic) !void {
     try validateRange(cfg.engine.ctx_size, "engine.ctx_size", max_context, diag);
     try validateRange(cfg.generation.max_tokens, "generation.max_tokens", max_output_tokens, diag);
@@ -762,17 +755,27 @@ fn validate(cfg: *const Config, diag: *Diagnostic) !void {
             diag.set("{s}: path excludes repo, file, and revision", .{prefix});
             return error.InvalidConfigValue;
         }
-        // An entry named as a catalogue entry shadows it (`paths.modelPath`
-        // tries the registry first), so it may only restate the catalogue's
-        // location; another file wants another name.
+        // An entry under a catalogue name is that model's overrides
+        // (`paths.modelPath` tries the registry first), so a location it
+        // states may only be the catalogue's; another file wants another name.
         if (catalog.find(named.name)) |c| {
-            const same = e.path == null and e.repo != null and e.file != null and std.mem.eql(u8, e.repo.?, c.repo) and std.mem.eql(u8, e.file.?, c.main().path);
-            if (!same) {
+            const repo_differs = if (e.repo) |repo| !std.mem.eql(u8, repo, c.repo) else false;
+            const file_differs = if (e.file) |file| !std.mem.eql(u8, file, c.main().path) else false;
+            if (e.path != null or repo_differs or file_differs) {
                 diag.set("{s}: {s} is a catalogue name pinned to {s}/{s}; an entry under it may not locate another file (choose another name)", .{ prefix, named.name, c.repo, c.main().path });
                 return error.InvalidConfigValue;
             }
-        }
-        if (e.path == null and (e.repo == null or e.file == null)) {
+            if (e.kind) |kind| if (kind != c.kind) {
+                diag.set("{s}.kind: {s} is a {s} model of the catalogue", .{ prefix, named.name, @tagName(c.kind) });
+                return error.InvalidConfigValue;
+            };
+            // Overrides alone run with the catalogue's own files: the
+            // consumers find companions through an entry that locates.
+            if (!e.locates() and (e.revision != null or e.mmproj != null or e.draft != null)) {
+                diag.set("{s}: revision, mmproj, and draft need repo and file; without them the catalogue's own files apply", .{prefix});
+                return error.InvalidConfigValue;
+            }
+        } else if (!e.locates()) {
             diag.set("{s}: needs path, or repo and file", .{prefix});
             return error.InvalidConfigValue;
         }
@@ -843,7 +846,10 @@ pub const Resolved = struct {
     /// `--model` or `engine.model`: a registry name, a catalogue name, or a
     /// path (`paths.modelPath` decides which).
     model: []const u8,
-    /// The registry entry `model` names, if any.
+    /// The registry entry `model` names when it locates its own file (its
+    /// companions, repository, and revision are then the entry's). Overrides
+    /// on a catalogue model are applied above but leave this null: that
+    /// model's files are the catalogue's.
     entry: ?*const ModelEntry,
     /// The sampling profile the model runs with (see `pinnedProfile`), or the
     /// forced one.
@@ -954,26 +960,48 @@ fn pinnedProfile(model: []const u8) ?Profile {
 }
 
 /// The index artifact `name` is, or the one whose main file the registry
-/// entry locates.
+/// entry locates; an entry that locates nothing is overrides on `name`.
 pub fn artifactOf(name: []const u8, entry: ?*const ModelEntry) ?*const catalog.Artifact {
-    if (entry) |e| {
+    if (entry) |e| if (e.locates()) {
         const repo = e.repo orelse return null;
         const m = catalog.findFile(repo, e.file orelse return null) orelse return null;
         return if (m.file.role == .main) m.artifact else null;
-    }
+    };
     return catalog.find(name);
 }
 
 /// The index draft file a registry entry's `draft` path names, if any.
-fn draftFileOf(e: ModelEntry) ?*const catalog.File {
-    const m = catalog.findFile(e.repo orelse return null, e.draft orelse return null) orelse return null;
+fn draftFileOf(e: ModelEntry, artifact: ?*const catalog.Artifact) ?*const catalog.File {
+    const repo = e.repo orelse if (artifact) |a| a.repo else return null;
+    const m = catalog.findFile(repo, e.draft orelse return null) orelse return null;
     return if (m.file.role == .draft) m.file else null;
 }
 
-/// Applies defaults < profile < file < entry < flags for one command. The
-/// entry is the registry's for `model` (`--model`, else `engine.model`).
-/// `bench` reads only the `engine` section and the entry's `ctx_size`: its
-/// budget and sampling are command-line only.
+/// One resolved value and the layer that produced it.
+fn Layered(comptime T: type) type {
+    return struct { value: T, source: Source };
+}
+
+/// The highest layer that states a value, else the built-in `default`.
+fn layer(comptime T: type, flag: ?T, model: ?T, file: ?T, catalogue: ?T, default: T) Layered(T) {
+    if (flag) |v| return .{ .value = v, .source = .flag };
+    if (model) |v| return .{ .value = v, .source = .model };
+    if (file) |v| return .{ .value = v, .source = .file };
+    if (catalogue) |v| return .{ .value = v, .source = .catalogue };
+    return .{ .value = default, .source = .default };
+}
+
+/// The global value at `path` when the file states it, else null.
+fn stated(loaded: *const Loaded, comptime path: []const u8, value: anytype) ?@TypeOf(value) {
+    return if (loaded.source(path) == .file) value else null;
+}
+
+/// Applies defaults < profile < catalogue < file < entry < flags for one
+/// command. The entry is the registry's for `model` (`--model`, else
+/// `engine.model`); the catalogue layer is the artifact's measured defaults
+/// (its drafter's verdict, the agent's effort and reasoning cap). `bench`
+/// reads only the `engine` section and the entry's `ctx_size`: its budget
+/// and sampling are command-line only.
 pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command: Command) Resolved {
     const cfg = loaded.config;
     const name = model orelse cfg.engine.model;
@@ -982,21 +1010,26 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
     const bench = command == .bench;
     // The index artifact the name or the entry's file is, and its drafter.
     const artifact = artifactOf(name, entry);
+    const defaults: catalog.Defaults = if (artifact) |a| a.defaults else .{};
     const variant = flags.draft orelse e.generation.draft;
     const choice: ?*const catalog.File = if (artifact) |a| if (variant) |v| a.draft(v) else if (e.draft == null) a.draft(null) else null else null;
     // The same, or the main file that holds its own prediction block.
     const source: ?*const catalog.File = choice orelse if (artifact) |a| if (variant == null and e.draft == null) a.drafter(null) else null else null;
-    // An entry's verdict is the default variant's, copied when it was
-    // written; a variant asked for on the command line brings its own.
+    const verdict: ?catalog.Verdict = if (source) |c| c.verdict else null;
+    // A variant asked for on the command line brings its own verdict, as a flag.
     const asked: ?catalog.Verdict = if (flags.draft != null) if (choice) |c| c.verdict else null else null;
-    // The depth cap is never copied into an entry: the draft file in use
-    // brings its verdict's, found by the entry's draft path when no variant
-    // chose it.
-    const draft_file: ?*const catalog.File = source orelse draftFileOf(e);
-    const depth_set = flags.draft_max_depth orelse e.generation.draft_max_depth orelse cfg.generation.draft_max_depth;
+    // The draft file in use brings its depth cap, found by the entry's
+    // draft path when no variant chose it.
+    const draft_file: ?*const catalog.File = source orelse draftFileOf(e, artifact);
+    const speculative = layer(bool, flags.speculative orelse if (asked) |v| v.speculative else null, e.generation.speculative, stated(loaded, "generation.speculative", cfg.generation.speculative), if (verdict) |v| v.speculative else null, cfg.generation.speculative);
+    const draft_length = layer(usize, flags.draft_length orelse if (asked) |v| v.draft_length else null, e.generation.draft_length, stated(loaded, "generation.draft_length", cfg.generation.draft_length), if (verdict) |v| v.draft_length else null, cfg.generation.draft_length);
+    // 0 never stops drafting by depth, at every layer.
+    const depth = layer(usize, flags.draft_max_depth, e.generation.draft_max_depth, if (loaded.source("generation.draft_max_depth") == .file) cfg.generation.draft_max_depth else null, if (draft_file) |f| if (f.verdict) |v| v.max_depth else null else null, 0);
+    const agent_think = layer(Effort, if (command == .agent) flags.think else null, e.agent.think, stated(loaded, "agent.think", cfg.agent.think), defaults.think, cfg.agent.think);
+    const thinking_budget = layer(usize, flags.thinking_budget, e.agent.thinking_budget, stated(loaded, "agent.thinking_budget", cfg.agent.thinking_budget), defaults.thinking_budget, cfg.agent.thinking_budget);
     var r: Resolved = .{
         .model = name,
-        .entry = entry,
+        .entry = if (entry) |p| if (p.locates()) p else null else null,
         .profile = flags.prompt_profile orelse e.profile orelse pinnedProfile(name) orelse catalog.defaultFor(.generation).defaults.profile.?,
         .forced_profile = flags.prompt_profile orelse e.profile orelse pinnedProfile(name),
         .backend = flags.backend orelse cfg.engine.backend,
@@ -1005,14 +1038,14 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         // rounds its rows only when the command line asks.
         .kv_precision = flags.kv orelse if ((flags.backend orelse cfg.engine.backend) == .cpu) .f32 else cfg.engine.kv_precision,
         .max_tokens = flags.max_tokens orelse if (bench) bench_max_tokens else e.generation.max_tokens orelse cfg.generation.max_tokens,
-        .think = flags.think orelse switch (command) {
-            .generate => e.generation.think orelse cfg.generation.think,
-            .agent => e.agent.think orelse cfg.agent.think,
-            .bench => .off,
+        .think = switch (command) {
+            .generate => flags.think orelse e.generation.think orelse cfg.generation.think,
+            .agent => agent_think.value,
+            .bench => flags.think orelse .off,
         },
-        .speculative = flags.speculative orelse if (asked) |v| v.speculative else e.generation.speculative orelse if (source) |c| c.verdict.?.speculative else cfg.generation.speculative,
-        .draft_length = flags.draft_length orelse if (asked) |v| v.draft_length else e.generation.draft_length orelse if (source) |c| c.verdict.?.draft_length else cfg.generation.draft_length,
-        .draft_max_depth = if (depth_set) |n| (if (n == 0) null else n) else if (draft_file) |f| (if (f.verdict) |v| v.max_depth else null) else null,
+        .speculative = speculative.value,
+        .draft_length = draft_length.value,
+        .draft_max_depth = if (depth.value == 0) null else depth.value,
         .draft_stop = if (draft_file) |f| (if (f.verdict) |v| v.stop orelse inference.engine.draft_stop else inference.engine.draft_stop) else inference.engine.draft_stop,
         .draft = variant,
         .draft_choice = choice,
@@ -1021,7 +1054,7 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         .fold_thinking = e.agent.fold_thinking orelse cfg.agent.fold_thinking,
         .theme = cfg.agent.theme,
         .instructions = cfg.agent.instructions,
-        .thinking_budget = flags.thinking_budget orelse e.agent.thinking_budget orelse cfg.agent.thinking_budget,
+        .thinking_budget = thinking_budget.value,
         .max_steps = flags.max_steps orelse cfg.agent.max_steps,
         .cache = cfg.cache,
         .web_url = if (cfg.agent.web) cfg.web.url else null,
@@ -1039,22 +1072,14 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
     if (flags.max_tokens != null) o[budget] = .flag else if (bench) o[budget] = .default else if (e.generation.max_tokens != null) o[budget] = .model;
     // The entry's efforts are not command-specific, the flag is.
     if (e.generation.think != null) o[comptime leafIndex(Config, "generation.think")] = .model;
-    if (e.agent.think != null) o[comptime leafIndex(Config, "agent.think")] = .model;
-    if (flags.think != null) o[if (command == .agent) comptime leafIndex(Config, "agent.think") else comptime leafIndex(Config, "generation.think")] = .flag;
+    if (flags.think != null and command != .agent) o[comptime leafIndex(Config, "generation.think")] = .flag;
+    o[comptime leafIndex(Config, "agent.think")] = agent_think.source;
     if (e.agent.fold_thinking != null) o[comptime leafIndex(Config, "agent.fold_thinking")] = .model;
-    const cap = comptime leafIndex(Config, "agent.thinking_budget");
-    if (flags.thinking_budget != null) o[cap] = .flag else if (e.agent.thinking_budget != null) o[cap] = .model;
+    o[comptime leafIndex(Config, "agent.thinking_budget")] = thinking_budget.source;
     if (flags.max_steps != null) o[comptime leafIndex(Config, "agent.max_steps")] = .flag;
-    if (choice != null) {
-        o[comptime leafIndex(Config, "generation.speculative")] = .model;
-        o[comptime leafIndex(Config, "generation.draft_length")] = .model;
-    }
-    if (e.generation.speculative != null) o[comptime leafIndex(Config, "generation.speculative")] = .model;
-    if (flags.speculative != null) o[comptime leafIndex(Config, "generation.speculative")] = .flag;
-    if (e.generation.draft_length != null) o[comptime leafIndex(Config, "generation.draft_length")] = .model;
-    if (flags.draft_length != null) o[comptime leafIndex(Config, "generation.draft_length")] = .flag;
-    const depth = comptime leafIndex(Config, "generation.draft_max_depth");
-    if (flags.draft_max_depth != null) o[depth] = .flag else if (e.generation.draft_max_depth != null) o[depth] = .model else if (cfg.generation.draft_max_depth == null and draft_file != null) o[depth] = .model;
+    o[comptime leafIndex(Config, "generation.speculative")] = speculative.source;
+    o[comptime leafIndex(Config, "generation.draft_length")] = draft_length.source;
+    o[comptime leafIndex(Config, "generation.draft_max_depth")] = depth.source;
     if (e.generation.image_max_tokens != null) o[comptime leafIndex(Config, "generation.image_max_tokens")] = .model;
     if (flags.image_max_tokens != null) o[comptime leafIndex(Config, "generation.image_max_tokens")] = .flag;
     inline for (@typeInfo(Overrides).@"struct".field_names) |field_name| {
@@ -1064,66 +1089,128 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
     return r;
 }
 
-pub const InitResult = enum { created, exists };
+// ----- writing the file: `config set`, `model pull --register` -----
 
-/// What `config init` writes: the defaults with `engine.model` set, and
-/// one registry entry per installed model that needs one (`entries`, from
-/// `discover.plan`); an index name resolves without an entry, so the
-/// entries only show the pinned files and measured defaults beside the
-/// global sections.
-pub fn initial(entries: []const NamedModel, model: []const u8) Config {
-    var cfg: Config = .{ .models = .{ .entries = entries } };
-    cfg.engine.model = model;
-    return cfg;
-}
-
-/// An index artifact as a registry entry: repository, main file, pinned
-/// commit, companion file names, and its measured defaults (the default
-/// draft's verdict, the agent's think settings); every other override left
-/// to the global sections.
-pub fn registryEntry(a: *const catalog.Artifact) ModelEntry {
-    const main = a.main();
-    const verdict = a.verdict();
-    return .{
-        .repo = a.repo,
-        .file = main.path,
-        .revision = a.revision,
-        .mmproj = if (a.companion(.mmproj)) |c| c.path else null,
-        .draft = if (a.draft(null)) |c| c.path else null,
-        .generation = if (a.kind == .generation) .{ .speculative = verdict.speculative, .draft_length = verdict.draft_length } else .{},
-        .agent = .{ .think = a.defaults.think, .thinking_budget = a.defaults.thinking_budget },
-    };
-}
-
-/// Writes `cfg` to `path` (creating its directories) unless a file is
-/// already there, which is left untouched.
-pub fn init(io: std.Io, dir: std.Io.Dir, path: []const u8, cfg: Config) !InitResult {
-    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
-    const file = dir.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
-        error.PathAlreadyExists => return .exists,
-        else => return err,
-    };
-    defer file.close(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &buffer);
-    try writeConfig(&writer.interface, cfg);
-    try writer.interface.flush();
-    return .created;
-}
-
-/// `cfg` as the file's text: every key spelled out, so the file shows the
-/// shape of what can be set.
-pub fn writeConfig(out: *std.Io.Writer, cfg: Config) !void {
-    try std.json.Stringify.value(cfg, .{ .whitespace = .indent_2 }, out);
+/// `cfg` as the file's text: `schema_version` first, then in schema order
+/// only the global keys `origin` marks `file` (a section only when it holds
+/// one), then the registry in name order, each entry with only its non-null
+/// keys. Ends in a newline.
+pub fn writeSparse(out: *std.Io.Writer, cfg: Config, origin: *const Origin) !void {
+    var s: std.json.Stringify = .{ .writer = out, .options = .{ .whitespace = .indent_2 } };
+    try s.beginObject();
+    try s.objectField("schema_version");
+    try s.write(schema_version);
+    try writeStated(Config, cfg, origin, 0, &s);
+    if (cfg.models.entries.len > 0) {
+        try s.objectField("models");
+        try s.beginObject();
+        // Names are unique: each round writes the least one after the last.
+        var last: ?[]const u8 = null;
+        for (cfg.models.entries) |_| {
+            var next: ?*const NamedModel = null;
+            for (cfg.models.entries) |*named| {
+                if (last) |l| if (!std.mem.lessThan(u8, l, named.name)) continue;
+                if (next == null or std.mem.lessThan(u8, named.name, next.?.name)) next = named; // checked: `next == null` is tested first
+            }
+            const named = next orelse break;
+            try s.objectField(named.name);
+            try s.beginObject();
+            try writeSet(ModelEntry, named.entry, &s);
+            try s.endObject();
+            last = named.name;
+        }
+        try s.endObject();
+    }
+    try s.endObject();
     try out.writeByte('\n');
 }
 
-/// The text an edit starts from when there is no file yet.
-pub fn writeInitial(out: *std.Io.Writer) !void {
-    try writeConfig(out, initial(&.{}, (Config.Engine{}).model));
+/// Whether `origin` marks a key of `T` (whose first slot is `base`) `file`.
+fn anyStated(comptime T: type, origin: *const Origin, comptime base: usize) bool {
+    for (origin[base .. base + comptime leafCount(T)]) |source| if (source == .file) return true;
+    return false;
 }
 
-// ----- editing the file: `config set`, `model pull --register` -----
+/// The keys of `T` that `origin` marks `file`, sections nested; the version
+/// and the registry are `writeSparse`'s own.
+fn writeStated(comptime T: type, value: T, origin: *const Origin, comptime base: usize, s: *std.json.Stringify) !void {
+    comptime var offset: usize = 0;
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, Field| {
+        const at = base + offset;
+        if (comptime Field == Models or (T == Config and std.mem.eql(u8, field_name, "schema_version"))) {
+            // Written by `writeSparse`.
+        } else if (comptime isSection(Field)) {
+            if (anyStated(Field, origin, at)) {
+                try s.objectField(field_name);
+                try s.beginObject();
+                try writeStated(Field, @field(value, field_name), origin, at, s);
+                try s.endObject();
+            }
+        } else if (origin[at] == .file) {
+            try s.objectField(field_name);
+            try writeLeaf(s, @field(value, field_name));
+        }
+        offset += comptime leafCount(Field);
+    }
+}
+
+/// Whether every key of a registry entry's section is null.
+fn unset(comptime T: type, value: T) bool {
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, Field| {
+        if (comptime isSection(Field)) {
+            if (!unset(Field, @field(value, field_name))) return false;
+        } else if (@field(value, field_name) != null) return false;
+    }
+    return true;
+}
+
+/// The non-null keys of a registry entry, a section only when it holds one.
+fn writeSet(comptime T: type, value: T, s: *std.json.Stringify) !void {
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, Field| {
+        const v = @field(value, field_name);
+        if (comptime isSection(Field)) {
+            if (!unset(Field, v)) {
+                try s.objectField(field_name);
+                try s.beginObject();
+                try writeSet(Field, v, s);
+                try s.endObject();
+            }
+        } else if (v) |set_value| {
+            try s.objectField(field_name);
+            try writeLeaf(s, set_value);
+        }
+    }
+}
+
+/// One key's value. A float is written at its own precision (`0.7`, not the
+/// `f64` widening of the `f32`), as the number text the loader reads back.
+fn writeLeaf(s: *std.json.Stringify, value: anytype) !void {
+    switch (@typeInfo(@TypeOf(value))) {
+        .optional => if (value) |v| try writeLeaf(s, v) else try s.write(@as(?u8, null)),
+        .float => {
+            try s.beginWriteRaw();
+            try s.writer.print("{d}", .{value});
+            s.endWriteRaw();
+        },
+        else => try s.write(value),
+    }
+}
+
+/// `cfg` written sparse and read back through the loader every command
+/// runs, so the text returned is one `load` accepts. Owned by `gpa`.
+fn serialize(gpa: Allocator, cfg: Config, origin: *const Origin, path: []const u8, diag: *Diagnostic) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try writeSparse(&out.writer, cfg, origin);
+    var check = try fromText(gpa, out.written(), path, diag);
+    check.deinit();
+    return out.toOwnedSlice();
+}
+
+/// The file's current text loaded for an edit; no text is an empty file.
+fn openText(gpa: Allocator, text: ?[]const u8, path: []const u8, diag: *Diagnostic) !Loaded {
+    return if (text) |t| fromText(gpa, t, path, diag) else .{ .arena = .init(gpa) };
+}
 
 /// Whether the dotted `path` names a key of `T` (a leaf, never a section or
 /// the registry), resolved at run time against the compile-time schema.
@@ -1194,93 +1281,6 @@ test "the key listing is the schema's leaves, the file's format and the registry
     try std.testing.expectEqualStrings("null", find(entry_keys, "profile").?.choices[find(entry_keys, "profile").?.choices.len - 1]);
 }
 
-/// The file's JSON tree, edited in place and written back as it was found
-/// (stated keys only, the file's own order) so an edit changes one thing.
-/// A missing file starts from what `init` writes. Everything lives in the
-/// arena; `text` is the result after `finish` validated it.
-const Document = struct {
-    arena: std.heap.ArenaAllocator,
-    root: std.json.Value,
-
-    fn open(gpa: Allocator, current: ?[]const u8, path: []const u8, diag: *Diagnostic) !Document {
-        var doc: Document = .{ .arena = .init(gpa), .root = .null };
-        errdefer doc.arena.deinit();
-        const arena = doc.arena.allocator();
-        const text = current orelse blk: {
-            var w: std.Io.Writer.Allocating = .init(arena);
-            try writeInitial(&w.writer);
-            break :blk w.written();
-        };
-        doc.root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| {
-            diag.set("{s}: not valid JSON ({s})", .{ path, @errorName(err) });
-            return error.InvalidConfigJson;
-        };
-        if (doc.root != .object) {
-            diag.set("{s}: the document must be a JSON object", .{path});
-            return error.InvalidConfigValue;
-        }
-        return doc;
-    }
-
-    fn deinit(self: *Document) void {
-        self.arena.deinit();
-    }
-
-    /// The object at `keys`, creating the missing levels (the caller has
-    /// checked they are schema sections). A level that is not an object
-    /// is reported by name.
-    fn objectAt(self: *Document, keys: []const []const u8, diag: *Diagnostic) !*std.json.ObjectMap {
-        const arena = self.arena.allocator();
-        var object = &self.root.object;
-        for (keys, 0..) |key, i| {
-            if (object.getPtr(key)) |child| {
-                if (child.* != .object) {
-                    diag.set("{s} must be an object", .{try joinKeys(arena, keys[0 .. i + 1])});
-                    return error.InvalidConfigValue;
-                }
-                object = &child.object;
-            } else {
-                try object.put(arena, try arena.dupe(u8, key), .{ .object = .empty });
-                object = &object.getPtr(key).?.object;
-            }
-        }
-        return object;
-    }
-
-    /// The value text as JSON when it parses as JSON (`0.7`, `null`,
-    /// `true`, `"quoted"`), else as a string: what a shell argument means.
-    fn literal(self: *Document, text: []const u8) !std.json.Value {
-        const arena = self.arena.allocator();
-        return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch .{ .string = try arena.dupe(u8, text) };
-    }
-
-    /// Serializes and validates through the same loader every command
-    /// runs, so the text returned is one `load` accepts. Owned by `gpa`.
-    /// The registry is written in name order, whichever edit added to it.
-    fn finish(self: *Document, gpa: Allocator, path: []const u8, diag: *Diagnostic) ![]u8 {
-        if (self.root.object.getPtr("models")) |models| if (models.* == .object) {
-            const Order = struct {
-                keys: []const []const u8,
-                pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
-                    return std.mem.lessThan(u8, ctx.keys[a], ctx.keys[b]);
-                }
-            };
-            models.object.sort(Order{ .keys = models.object.keys() });
-        };
-        const text = try std.json.Stringify.valueAlloc(gpa, self.root, .{ .whitespace = .indent_2 });
-        errdefer gpa.free(text);
-        var loaded = try fromText(gpa, text, path, diag);
-        loaded.deinit();
-        const with_newline = try gpa.realloc(text, text.len + 1);
-        with_newline[text.len] = '\n';
-        return with_newline;
-    }
-};
-
-fn joinKeys(arena: Allocator, keys: []const []const u8) ![]u8 {
-    return std.mem.join(arena, ".", keys);
-}
-
 /// The result of an edit: the new document and, for the report, the
 /// previous value of the key (`null` when the file did not state it).
 pub const Edit = struct {
@@ -1294,48 +1294,118 @@ pub const Edit = struct {
 };
 
 /// `config set <key> <value>` over the file's current text (`null`: no
-/// file yet). The key is a global key (`engine.model`) or a registry key
-/// (`models.<name>.profile`) of an entry that exists; `schema_version`
-/// and `models` itself are not settings. A value the schema refuses
-/// leaves nothing changed: the caller writes `Edit.text` only on success.
+/// file yet). The key is a global key (`engine.model`) or one model's
+/// (`models.<name>.ctx_size`): an existing entry's, or a catalogue name's,
+/// whose entry it creates. The value is JSON when it parses as JSON (`0.7`,
+/// `true`, `"quoted"`), else a string. `null` on an optional key clears it,
+/// so the file no longer states it, and an entry left with nothing set is
+/// removed. `schema_version` and `models` itself are not settings. A value
+/// the schema refuses leaves nothing changed: the caller writes `Edit.text`
+/// only on success.
 pub fn set(gpa: Allocator, current: ?[]const u8, path: []const u8, key: []const u8, value: []const u8, diag: *Diagnostic) !Edit {
-    var doc = try Document.open(gpa, current, path, diag);
-    defer doc.deinit();
-    const arena = doc.arena.allocator();
-    var parts: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, key, '.');
-    while (it.next()) |part| try parts.append(arena, part);
-    const keys = parts.items;
     if (std.mem.eql(u8, key, "schema_version")) {
         diag.set("schema_version is the file's format, not a setting", .{});
         return error.UnknownConfigKey;
     }
-    const entry_key = keys.len >= 1 and std.mem.eql(u8, keys[0], "models");
-    if (entry_key) {
-        if (keys.len < 3) {
-            diag.set("{s}: a registry key is models.<name>.<key> (`nuclis model pull --register <name>` creates an entry)", .{key});
+    var loaded = try openText(gpa, current, path, diag);
+    defer loaded.deinit();
+    const arena = loaded.arena.allocator();
+    const literal: std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, arena, value, .{}) catch .{ .string = try arena.dupe(u8, value) };
+    var previous: ?[]u8 = null;
+    errdefer if (previous) |p| gpa.free(p);
+    if (std.mem.startsWith(u8, key, "models.")) {
+        const after = key["models.".len..];
+        const dot = std.mem.indexOfScalar(u8, after, '.') orelse {
+            diag.set("{s}: a model's key is models.<name>.<key>", .{key});
             return error.UnknownConfigKey;
-        }
-        const rest = key[keys[0].len + keys[1].len + 2 ..];
-        if (!isKey(ModelEntry, rest)) {
+        };
+        const name = after[0..dot];
+        const rest = after[dot + 1 ..];
+        if (name.len == 0 or !isKey(ModelEntry, rest)) {
             diag.set("unknown key {s}", .{key});
             return error.UnknownConfigKey;
         }
-        const models = try doc.objectAt(&.{"models"}, diag);
-        if (models.get(keys[1]) == null) {
-            diag.set("no registry entry named {s} (`nuclis model pull <owner/repo> --file <name> --register {s}` creates one)", .{ keys[1], keys[1] });
-            return error.NoSuchEntry;
+        const entries = loaded.config.models.entries;
+        var list: std.ArrayList(NamedModel) = try .initCapacity(arena, entries.len + 1);
+        list.appendSliceAssumeCapacity(entries);
+        const index = for (list.items, 0..) |named, i| {
+            if (std.mem.eql(u8, named.name, name)) break i;
+        } else blk: {
+            if (catalog.find(name) == null) {
+                diag.set("no entry named {s}: a catalogue name takes overrides as it is; another model needs `nuclis model pull <owner/repo> --file <name> --register {s}`", .{ name, name });
+                return error.NoSuchEntry;
+            }
+            list.appendAssumeCapacity(.{ .name = try arena.dupe(u8, name), .entry = .{} });
+            break :blk list.items.len - 1;
+        };
+        const entry = &list.items[index].entry;
+        previous = try previousValue(ModelEntry, gpa, entry.*, rest, null);
+        try setKey(ModelEntry, entry, rest, literal, key, null, null, arena, diag);
+        if (unset(ModelEntry, entry.*)) _ = list.orderedRemove(index);
+        loaded.config.models = .{ .entries = list.items };
+    } else {
+        if (!isKey(Config, key)) {
+            diag.set("unknown key {s}", .{key});
+            return error.UnknownConfigKey;
         }
-    } else if (!isKey(Config, key)) {
-        diag.set("unknown key {s}", .{key});
-        return error.UnknownConfigKey;
+        previous = try previousValue(Config, gpa, loaded.config, key, &loaded.origin);
+        try setKey(Config, &loaded.config, key, literal, key, &loaded.origin, 0, arena, diag);
     }
-    const parent = try doc.objectAt(keys[0 .. keys.len - 1], diag);
-    const leaf = keys[keys.len - 1];
-    const previous: ?[]u8 = if (parent.get(leaf)) |old| try std.json.Stringify.valueAlloc(gpa, old, .{}) else null;
-    errdefer if (previous) |p| gpa.free(p);
-    try parent.put(arena, try arena.dupe(u8, leaf), try doc.literal(value));
-    return .{ .text = try doc.finish(gpa, path, diag), .previous = previous };
+    return .{ .text = try serialize(gpa, loaded.config, &loaded.origin, path, diag), .previous = previous };
+}
+
+/// Sets the key at dotted `rest` of `T` from a JSON value, read as the
+/// loader reads it; `full` names the key in a refusal. `origin` and `base`
+/// are `applySection`'s: the key becomes `file`, or `default` when a null
+/// clears it (a registry entry has no slots: `base == null`).
+fn setKey(comptime T: type, target: *T, rest: []const u8, value: std.json.Value, full: []const u8, origin: ?*Origin, comptime base: ?usize, arena: Allocator, diag: *Diagnostic) !void {
+    const dot = std.mem.indexOfScalar(u8, rest, '.');
+    const head = if (dot) |d| rest[0..d] else rest;
+    comptime var offset: usize = 0;
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, Field| {
+        if (comptime Field == Models) {
+            // Not a key: `set` edits entries one key at a time.
+        } else if (std.mem.eql(u8, field_name, head)) {
+            if (comptime isSection(Field)) {
+                if (dot) |d| return setKey(Field, &@field(target, field_name), rest[d + 1 ..], value, full, origin, if (base) |b| b + offset else null, arena, diag);
+            } else if (dot == null) {
+                @field(target, field_name) = try parseLeaf(Field, value, full, arena, diag);
+                if (base) |b| origin.?[b + offset] = if (value == .null) .default else .file;
+                return;
+            }
+        }
+        offset += comptime leafCount(Field);
+    }
+    diag.set("unknown key {s}", .{full});
+    return error.UnknownConfigKey;
+}
+
+/// The JSON text of the key at dotted `key` of `value` when it is stated:
+/// marked `file` in `origin` (a global key) or non-null (an entry's, no
+/// `origin`). Owned by `gpa`.
+fn previousValue(comptime T: type, gpa: Allocator, value: T, key: []const u8, origin: ?*const Origin) !?[]u8 {
+    var finder: struct {
+        gpa: Allocator,
+        key: []const u8,
+        origin: ?*const Origin,
+        found: ?[]u8 = null,
+
+        pub fn leaf(self: *@This(), comptime path: []const u8, v: anytype) !void {
+            if (!std.mem.eql(u8, path, self.key)) return;
+            if (self.origin) |o| {
+                if (o[comptime leafIndex(T, path)] != .file) return;
+            } else if (comptime @typeInfo(@TypeOf(v)) == .optional) {
+                if (v == null) return;
+            }
+            var out: std.Io.Writer.Allocating = .init(self.gpa);
+            errdefer out.deinit();
+            var s: std.json.Stringify = .{ .writer = &out.writer };
+            try writeLeaf(&s, v);
+            self.found = try out.toOwnedSlice();
+        }
+    } = .{ .gpa = gpa, .key = key, .origin = origin };
+    try walk(T, value, "", &finder);
+    return finder.found;
 }
 
 /// What `model pull --register` records: the pulled repository at its
@@ -1359,127 +1429,40 @@ pub const Registration = struct {
 /// repository, another main file, or a `path`) is refused.
 pub fn register(gpa: Allocator, current: ?[]const u8, path: []const u8, name: []const u8, reg: Registration, diag: *Diagnostic) ![]u8 {
     try registrable(name, reg.repo, reg.file, diag);
-    var doc = try Document.open(gpa, current, path, diag);
-    defer doc.deinit();
-    const arena = doc.arena.allocator();
-    const entry = try doc.objectAt(&.{ "models", name }, diag);
-    if (entry.get("path")) |p| if (p != .null) {
+    var loaded = try openText(gpa, current, path, diag);
+    defer loaded.deinit();
+    const arena = loaded.arena.allocator();
+    const entries = loaded.config.models.entries;
+    var list: std.ArrayList(NamedModel) = try .initCapacity(arena, entries.len + 1);
+    list.appendSliceAssumeCapacity(entries);
+    const index = for (list.items, 0..) |named, i| {
+        if (std.mem.eql(u8, named.name, name)) break i;
+    } else blk: {
+        list.appendAssumeCapacity(.{ .name = try arena.dupe(u8, name), .entry = .{} });
+        break :blk list.items.len - 1;
+    };
+    const entry = &list.items[index].entry;
+    if (entry.path != null) {
         diag.set("{s} names a local path; choose another name", .{name});
         return error.RegistryConflict;
-    };
-    if (entry.get("repo")) |r| if (r != .string or !std.mem.eql(u8, r.string, reg.repo)) {
+    }
+    if (entry.repo) |repo| if (!std.mem.eql(u8, repo, reg.repo)) {
         diag.set("{s} already names another repository; choose another name", .{name});
         return error.RegistryConflict;
     };
-    if (reg.file) |file| if (entry.get("file")) |f| if (f != .string or !std.mem.eql(u8, f.string, file)) {
+    if (reg.file) |file| if (entry.file) |f| if (!std.mem.eql(u8, f, file)) {
         diag.set("{s} already names another file of {s}; choose another name", .{ name, reg.repo });
         return error.RegistryConflict;
     };
-    try entry.put(arena, "repo", .{ .string = try arena.dupe(u8, reg.repo) });
-    if (reg.file) |file| try entry.put(arena, "file", .{ .string = try arena.dupe(u8, file) });
-    try entry.put(arena, "revision", .{ .string = try arena.dupe(u8, reg.revision) });
-    if (reg.mmproj) |file| try entry.put(arena, "mmproj", .{ .string = try arena.dupe(u8, file) });
-    if (reg.draft) |file| {
-        _ = entry.orderedRemove("mtp");
-        try entry.put(arena, "draft", .{ .string = try arena.dupe(u8, file) });
-    }
-    if (reg.profile) |profile| try entry.put(arena, "profile", .{ .string = @tagName(profile) });
-    if (reg.kind) |kind| try entry.put(arena, "kind", .{ .string = @tagName(kind) });
-    return doc.finish(gpa, path, diag);
-}
-
-/// One key of a registry entry set to a value (JSON text), as `config sync`
-/// refreshes what the index now says.
-pub const EntryEdit = struct { name: []const u8, key: []const u8, value: []const u8 };
-
-/// What `config sync` writes besides new entries: entries removed
-/// (`--prune`), keys of existing entries refreshed, and the schema's keys
-/// the file lacks added at their defaults.
-pub const SyncEdits = struct {
-    prune: []const []const u8 = &.{},
-    edits: []const EntryEdit = &.{},
-    fill: bool = false,
-};
-
-/// Writes `entries` into the registry of the file's current text (`null`:
-/// no file yet), each under a name nothing uses, then applies `sync`. Only
-/// the keys an entry states are written. The result is validated before
-/// it is returned, as every edit is.
-pub fn registerEntries(gpa: Allocator, current: ?[]const u8, path: []const u8, entries: []const NamedModel, sync: SyncEdits, diag: *Diagnostic) ![]u8 {
-    var doc = try Document.open(gpa, current, path, diag);
-    defer doc.deinit();
-    const arena = doc.arena.allocator();
-    const models = try doc.objectAt(&.{"models"}, diag);
-    for (sync.prune) |name| _ = models.orderedRemove(name);
-    for (sync.edits) |edit| {
-        var keys: std.ArrayList([]const u8) = .empty;
-        try keys.appendSlice(arena, &.{ "models", edit.name });
-        var it = std.mem.splitScalar(u8, edit.key, '.');
-        while (it.next()) |k| try keys.append(arena, k);
-        const leaf = keys.pop().?;
-        const object = try doc.objectAt(keys.items, diag);
-        try object.put(arena, try arena.dupe(u8, leaf), try std.json.parseFromSliceLeaky(std.json.Value, arena, edit.value, .{}));
-    }
-    if (sync.fill) {
-        var added: std.ArrayList([]const u8) = .empty;
-        try fillMissing(arena, &doc.root.object, try defaultsValue(arena), "", &added);
-    }
-    for (entries) |named| {
-        if (models.get(named.name) != null) {
-            diag.set("{s} is already a registry name", .{named.name});
-            return error.RegistryConflict;
-        }
-        const text = try std.json.Stringify.valueAlloc(arena, named.entry, .{ .emit_null_optional_fields = false });
-        var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
-        dropEmpty(&value);
-        try models.put(arena, try arena.dupe(u8, named.name), value);
-    }
-    return doc.finish(gpa, path, diag);
-}
-
-/// The keys of the schema `current` lacks, by dotted path, outside the
-/// registry: what `config sync` adds at their defaults.
-pub fn missingKeys(arena: Allocator, current: []const u8) ![]const []const u8 {
-    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, current, .{}) catch return &.{};
-    if (root != .object) return &.{};
-    var added: std.ArrayList([]const u8) = .empty;
-    try fillMissing(arena, &root.object, try defaultsValue(arena), "", &added);
-    return added.items;
-}
-
-/// A fresh file's document: every key at its default.
-fn defaultsValue(arena: Allocator) !std.json.ObjectMap {
-    var w: std.Io.Writer.Allocating = .init(arena);
-    try writeInitial(&w.writer);
-    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, w.written(), .{})).object;
-}
-
-/// Adds to `into` each key of `defaults` it lacks, descending into the
-/// sections both hold as objects; the registry is the user's and skipped.
-fn fillMissing(arena: Allocator, into: *std.json.ObjectMap, defaults: std.json.ObjectMap, prefix: []const u8, added: *std.ArrayList([]const u8)) !void {
-    var it = defaults.iterator();
-    while (it.next()) |kv| {
-        const key = kv.key_ptr.*;
-        if (prefix.len == 0 and std.mem.eql(u8, key, "models")) continue;
-        const dotted = if (prefix.len == 0) key else try std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, key });
-        if (into.getPtr(key)) |have| {
-            if (have.* == .object and kv.value_ptr.* == .object) try fillMissing(arena, &have.object, kv.value_ptr.object, dotted, added);
-        } else {
-            try into.put(arena, key, kv.value_ptr.*);
-            try added.append(arena, dotted);
-        }
-    }
-}
-
-/// Removes the empty objects a struct with every key unset serializes to.
-fn dropEmpty(value: *std.json.Value) void {
-    if (value.* != .object) return;
-    var i: usize = 0;
-    while (i < value.object.count()) {
-        const child = &value.object.values()[i];
-        dropEmpty(child);
-        if (child.* == .object and child.object.count() == 0) value.object.orderedRemoveAt(i) else i += 1;
-    }
+    entry.repo = try arena.dupe(u8, reg.repo);
+    if (reg.file) |file| entry.file = try arena.dupe(u8, file);
+    entry.revision = try arena.dupe(u8, reg.revision);
+    if (reg.mmproj) |file| entry.mmproj = try arena.dupe(u8, file);
+    if (reg.draft) |file| entry.draft = try arena.dupe(u8, file);
+    if (reg.profile) |profile| entry.profile = profile;
+    if (reg.kind) |kind| entry.kind = kind;
+    loaded.config.models = .{ .entries = list.items };
+    return serialize(gpa, loaded.config, &loaded.origin, path, diag);
 }
 
 /// Whether `name` may register `repo`/`file`: a catalogue name resolves
@@ -1586,7 +1569,7 @@ pub const Effective = struct {
     }
 };
 
-test "defaults round-trip through init and load, and a missing file never writes" {
+test "a missing file, {}, and a bare version are the defaults, and loading never writes" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1598,25 +1581,72 @@ test "defaults round-trip through init and load, and a missing file never writes
     try std.testing.expectEqualStrings("sub/nuclis.json", missing.path);
     try std.testing.expectEqualDeep(Config{}, missing.config);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "sub", .{}));
-    const entries = [_]NamedModel{.{ .name = "gemma-4-e4b-qat", .entry = registryEntry(catalog.find("gemma-4-e4b-qat").?) }};
-    const written = initial(&entries, "gemma-4-e4b-qat");
-    try std.testing.expectEqual(.created, try init(io, tmp.dir, "sub/nuclis.json", written));
-    try std.testing.expectEqual(.exists, try init(io, tmp.dir, "sub/nuclis.json", initial(&.{}, "x")));
-    var loaded = try load(alloc, io, tmp.dir, "sub/nuclis.json", &diag);
-    defer loaded.deinit();
-    try std.testing.expect(loaded.found);
-    // The written file is the defaults, the installed model as an entry, and the model it names.
-    try std.testing.expectEqualDeep(written, loaded.config);
-    const entry = loaded.config.models.find("gemma-4-e4b-qat").?;
-    try std.testing.expectEqualStrings("unsloth/gemma-4-E4B-it-qat-GGUF", entry.repo.?);
-    try std.testing.expectEqualStrings("mmproj-BF16.gguf", entry.mmproj.?);
-    try std.testing.expect(entry.ctx_size == null);
-    // Every key was present in the written file, so every source is `file`.
-    for (loaded.origin) |source| try std.testing.expectEqual(.file, source);
+    for ([_][]const u8{ "{}", "{ \"schema_version\": 1 }" }) |text| {
+        var empty = try fromText(alloc, text, "e.json", &diag);
+        defer empty.deinit();
+        try std.testing.expect(empty.found);
+        try std.testing.expectEqualDeep(missing.config, empty.config);
+        // The same effective values, from the same layers (the version aside).
+        const want = Effective.from(&missing);
+        var got = Effective.from(&empty);
+        got.origin[0] = want.origin[0];
+        try std.testing.expectEqualDeep(want, got);
+        for (empty.origin[1..]) |source| try std.testing.expectEqual(.default, source);
+    }
     var no_root = try load(alloc, io, tmp.dir, null, &diag);
     defer no_root.deinit();
     try std.testing.expect(!no_root.found);
     try std.testing.expectEqual(@as(usize, 0), no_root.path.len);
+}
+
+test "writeSparse writes the version, the stated keys in schema order, and the registry by name" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var none: Loaded = .{ .arena = .init(alloc) };
+    defer none.deinit();
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeSparse(&out.writer, none.config, &none.origin);
+    try std.testing.expectEqualStrings("{\n  \"schema_version\": 1\n}\n", out.written());
+    // A stated key equal to its default stays: the user said it.
+    var loaded = try fromText(alloc,
+        \\{ "agent": { "theme": "gruvbox-dark" }, "engine": { "ctx_size": 65536 },
+        \\  "generation": { "sampling": { "temperature": 0.7 } },
+        \\  "models": { "zeta": { "path": "/z.gguf" }, "inkling-2-mini": { "ctx_size": 16384, "generation": { "sampling": {} } } } }
+    , "t.json", &diag);
+    defer loaded.deinit();
+    out.clearRetainingCapacity();
+    try writeSparse(&out.writer, loaded.config, &loaded.origin);
+    try std.testing.expectEqualStrings(
+        \\{
+        \\  "schema_version": 1,
+        \\  "engine": {
+        \\    "ctx_size": 65536
+        \\  },
+        \\  "generation": {
+        \\    "sampling": {
+        \\      "temperature": 0.7
+        \\    }
+        \\  },
+        \\  "agent": {
+        \\    "theme": "gruvbox-dark"
+        \\  },
+        \\  "models": {
+        \\    "inkling-2-mini": {
+        \\      "ctx_size": 16384
+        \\    },
+        \\    "zeta": {
+        \\      "path": "/z.gguf"
+        \\    }
+        \\  }
+        \\}
+        \\
+    , out.written());
+    var again = try fromText(alloc, out.written(), "t.json", &diag);
+    defer again.deinit();
+    // The same keys stated, the version (now written) aside.
+    try std.testing.expectEqualSlices(Source, loaded.origin[1..], again.origin[1..]);
+    try std.testing.expectEqual(loaded.config.generation.sampling.temperature, again.config.generation.sampling.temperature);
 }
 
 test "file values override defaults per key and the source is recorded" {
@@ -1823,8 +1853,15 @@ test "unknown keys, wrong types, bad ranges, and wrong versions name the key" {
         .{ .text = "{ \"schema_version\": 1, \"models\": { \"g\": { \"path\": \"x\", \"repo\": \"a/b\" } } }", .err = error.InvalidConfigValue, .needle = "models.g: path excludes repo, file, and revision" },
         .{ .text = "{ \"schema_version\": 1, \"models\": { \"g\": { \"repo\": \"nope\", \"file\": \"x.gguf\" } } }", .err = error.InvalidConfigValue, .needle = "models.g.repo must be owner/repo" },
         .{ .text = "{ \"schema_version\": 1, \"models\": { \"g\": { \"path\": \"\" } } }", .err = error.InvalidConfigValue, .needle = "models.g.path must not be empty" },
-        .{ .text = "{ \"engine\": {} }", .err = error.UnsupportedConfigVersion, .needle = "schema_version is required" },
-        .{ .text = "{ \"schema_version\": 2 }", .err = error.UnsupportedConfigVersion, .needle = "schema_version 2 is not supported" },
+        // 0.x spellings are unknown keys like any other.
+        .{ .text = "{ \"models\": { \"g\": { \"path\": \"x\", \"mtp\": \"d.gguf\" } } }", .err = error.UnknownConfigKey, .needle = "unknown key models.g.mtp" },
+        // A catalogue name takes overrides; it may not move or retype the model.
+        .{ .text = "{ \"models\": { \"inkling-2-mini\": { \"repo\": \"a/b\" } } }", .err = error.InvalidConfigValue, .needle = "models.inkling-2-mini: inkling-2-mini is a catalogue name" },
+        .{ .text = "{ \"models\": { \"inkling-2-mini\": { \"file\": \"f.gguf\" } } }", .err = error.InvalidConfigValue, .needle = "may not locate another file" },
+        .{ .text = "{ \"models\": { \"inkling-2-mini\": { \"kind\": \"embedding\" } } }", .err = error.InvalidConfigValue, .needle = "models.inkling-2-mini.kind: inkling-2-mini is a generation model" },
+        .{ .text = "{ \"models\": { \"inkling-2-mini\": { \"mmproj\": \"m.gguf\" } } }", .err = error.InvalidConfigValue, .needle = "revision, mmproj, and draft need repo and file" },
+        .{ .text = "{ \"models\": { \"inkling-2-mini\": { \"ctx_size\": 0 } } }", .err = error.InvalidConfigValue, .needle = "models.inkling-2-mini.ctx_size must be 1.." },
+        .{ .text = "{ \"schema_version\": 2 }", .err = error.UnsupportedConfigVersion, .needle = "schema_version 2 is not supported by this build (it reads 1); a newer nuclis wrote it" },
         .{ .text = "{ \"schema_version\": \"1\" }", .err = error.UnsupportedConfigVersion, .needle = "must be the integer 1" },
         .{ .text = "[1]", .err = error.InvalidConfigValue, .needle = "must be a JSON object" },
         .{ .text = "{ nope", .err = error.InvalidConfigJson, .needle = "not valid JSON" },
@@ -1836,6 +1873,8 @@ test "unknown keys, wrong types, bad ranges, and wrong versions name the key" {
             std.debug.print("expected \"{s}\" in \"{s}\"\n", .{ case.needle, diag.message() });
             return error.TestUnexpectedResult;
         }
+        // No refusal sends the user to a retired command.
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "config init") == null);
     }
     var diag: Diagnostic = .{};
     var tmp = std.testing.tmpDir(.{});
@@ -1951,7 +1990,12 @@ test "resolve applies defaults < file < flags per command and records the source
     const unknown = resolve(&none, "/abs/m.gguf", .{}, .generate);
     try std.testing.expectEqual(.inkling2, unknown.profile);
     try std.testing.expect(unknown.forced_profile == null);
-    try std.testing.expectEqual(.low, resolve(&none, null, .{}, .agent).think);
+    // The default model's measured agent effort is the catalogue's.
+    const agent_plain = resolve(&none, null, .{}, .agent);
+    try std.testing.expectEqual(catalog.find("inkling-2-mini").?.defaults.think.?, agent_plain.think);
+    try std.testing.expectEqual(.catalogue, agent_plain.source("agent.think"));
+    try std.testing.expectEqual(.low, resolve(&none, "/abs/m.gguf", .{}, .agent).think);
+    try std.testing.expectEqual(.default, resolve(&none, "/abs/m.gguf", .{}, .agent).source("agent.think"));
     try std.testing.expect(plain.config_file == null);
     try std.testing.expectEqual(.profile, plain.source("generation.sampling.temperature"));
     try std.testing.expectEqual(.default, plain.source("engine.ctx_size"));
@@ -2033,9 +2077,10 @@ test "the image token cap: auto by default, an entry's count over it, the flag o
     var edit = try set(alloc, null, "t.json", "generation.image_max_tokens", "auto", &diag);
     defer edit.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, edit.text, "\"image_max_tokens\": \"auto\"") != null);
-    try std.testing.expectEqualStrings("\"auto\"", edit.previous.?);
-    const with_entry = try registerEntries(alloc, edit.text, "t.json", &.{.{ .name = "glimmer", .entry = .{ .path = "/g.gguf" } }}, .{}, &diag);
-    defer alloc.free(with_entry);
+    try std.testing.expect(edit.previous == null);
+    const with_entry =
+        \\{ "generation": { "image_max_tokens": "auto" }, "models": { "glimmer": { "path": "/g.gguf" } } }
+    ;
     var edit2 = try set(alloc, with_entry, "t.json", "models.glimmer.generation.image_max_tokens", "768", &diag);
     defer edit2.deinit(alloc);
     var reloaded = try fromText(alloc, edit2.text, "t.json", &diag);
@@ -2044,45 +2089,72 @@ test "the image token cap: auto by default, an entry's count over it, the flag o
     try std.testing.expectError(error.InvalidConfigValue, set(alloc, edit.text, "t.json", "generation.image_max_tokens", "0", &diag));
 }
 
-test "set edits one key of the file's own text, validates it, and reports the previous value" {
+test "set writes only what was set, validates it, and reports the previous value" {
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
-    // No file yet: the edit starts from what `init` writes.
+    // No file yet: the result holds the version and the one key.
     var first = try set(alloc, null, "t.json", "engine.model", "gemma-4-e4b-qat", &diag);
     defer first.deinit(alloc);
-    try std.testing.expect(first.previous != null);
-    try std.testing.expectEqualStrings("\"inkling-2-mini\"", first.previous.?);
-    try std.testing.expect(std.mem.indexOf(u8, first.text, "\"model\": \"gemma-4-e4b-qat\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first.text, "\"models\": {}") != null);
-    // A value is JSON when it parses as JSON, a string otherwise; a stated
-    // key is replaced in place and an unstated section is created.
+    try std.testing.expect(first.previous == null);
+    try std.testing.expectEqualStrings("{\n  \"schema_version\": 1,\n  \"engine\": {\n    \"model\": \"gemma-4-e4b-qat\"\n  }\n}\n", first.text);
+    // A value is JSON when it parses as JSON, a string otherwise; the keys
+    // the file stated stay, whatever their value.
     const text =
-        \\{ "schema_version": 1, "engine": { "ctx_size": 4096 },
+        \\{ "engine": { "ctx_size": 65536 },
         \\  "models": { "local": { "path": "/scratch/x.gguf" } } }
     ;
     var num = try set(alloc, text, "t.json", "generation.sampling.temperature", "0.7", &diag);
     defer num.deinit(alloc);
     try std.testing.expect(num.previous == null);
-    try std.testing.expect(std.mem.indexOf(u8, num.text, "\"temperature\": 0.7") != null);
-    try std.testing.expect(std.mem.indexOf(u8, num.text, "\"ctx_size\": 4096") != null);
+    try std.testing.expect(std.mem.indexOf(u8, num.text, "\"temperature\": 0.7\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, num.text, "\"ctx_size\": 65536") != null);
+    try std.testing.expect(std.mem.indexOf(u8, num.text, "\"local\": {\n      \"path\": \"/scratch/x.gguf\"\n    }") != null);
+    var top_k = try set(alloc, num.text, "t.json", "generation.sampling.top_k", "40", &diag);
+    defer top_k.deinit(alloc);
+    var reloaded = try fromText(alloc, top_k.text, "t.json", &diag);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(@as(?usize, 40), reloaded.config.generation.sampling.top_k);
+    try std.testing.expectEqual(.file, reloaded.source("generation.sampling.top_k"));
+    // null clears an override: the key, and its emptied sections, leave the file.
     var cleared = try set(alloc, num.text, "t.json", "generation.sampling.temperature", "null", &diag);
     defer cleared.deinit(alloc);
     try std.testing.expectEqualStrings("0.7", cleared.previous.?);
-    try std.testing.expect(std.mem.indexOf(u8, cleared.text, "\"temperature\": null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared.text, "temperature") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared.text, "generation") == null);
+    var depth = try set(alloc, null, "t.json", "generation.draft_max_depth", "null", &diag);
+    defer depth.deinit(alloc);
+    try std.testing.expectEqualStrings("{\n  \"schema_version\": 1\n}\n", depth.text);
     var entry = try set(alloc, text, "t.json", "models.local.profile", "gemma4", &diag);
     defer entry.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, entry.text, "\"profile\": \"gemma4\"") != null);
     var think = try set(alloc, text, "t.json", "models.local.agent.think", "medium", &diag);
     defer think.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, think.text, "\"think\": \"medium\"") != null);
+    try std.testing.expect(think.previous == null);
+    // A catalogue name's overrides need no entry first; clearing the last
+    // one removes the entry.
+    var catalogue = try set(alloc, null, "t.json", "models.inkling-2-mini.ctx_size", "16384", &diag);
+    defer catalogue.deinit(alloc);
+    try std.testing.expectEqualStrings("{\n  \"schema_version\": 1,\n  \"models\": {\n    \"inkling-2-mini\": {\n      \"ctx_size\": 16384\n    }\n  }\n}\n", catalogue.text);
+    var overridden = try fromText(alloc, catalogue.text, "t.json", &diag);
+    defer overridden.deinit();
+    try std.testing.expectEqual(@as(usize, 16384), resolve(&overridden, null, .{}, .generate).ctx_size);
+    var removed = try set(alloc, catalogue.text, "t.json", "models.inkling-2-mini.ctx_size", "null", &diag);
+    defer removed.deinit(alloc);
+    try std.testing.expectEqualStrings("16384", removed.previous.?);
+    try std.testing.expectEqualStrings("{\n  \"schema_version\": 1\n}\n", removed.text);
     // Refusals name the key; a rejected value produces no text at all.
     try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "engine.speed", "1", &diag));
     try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "engine", "1", &diag));
     try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "schema_version", "2", &diag));
     try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "models", "{}", &diag));
+    try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "models.local", "{}", &diag));
     try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "models.local.speed", "1", &diag));
+    try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "models.local.mtp", "d.gguf", &diag));
+    try std.testing.expectError(error.UnknownConfigKey, set(alloc, text, "t.json", "models.local.generation", "1", &diag));
     try std.testing.expectError(error.NoSuchEntry, set(alloc, text, "t.json", "models.other.profile", "gemma4", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--register other") != null);
+    try std.testing.expectError(error.InvalidConfigValue, set(alloc, null, "t.json", "models.inkling-2-mini.mmproj", "m.gguf", &diag));
     try std.testing.expectError(error.InvalidConfigValue, set(alloc, text, "t.json", "engine.ctx_size", std.fmt.comptimePrint("{d}", .{max_context + 1}), &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "engine.ctx_size") != null);
     try std.testing.expectError(error.InvalidConfigValue, set(alloc, text, "t.json", "engine.model", "null", &diag));
@@ -2145,50 +2217,115 @@ test "an entry named as a catalogue entry may not locate another file" {
     try std.testing.expectError(error.InvalidConfigValue, fromText(alloc,
         \\{ "schema_version": 1, "models": { "inkling-2-mini": { "path": "/x.gguf" } } }
     , "t.json", &diag));
-    // The catalogue's own location, as `init` writes it, is fine.
+    // The catalogue's own location restated is fine, and so are overrides alone.
     var ok = try fromText(alloc,
         \\{ "schema_version": 1, "models": { "inkling-2-mini": { "repo": "unsloth/Inkling-2-Mini-GGUF", "file": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "ctx_size": 4096 } } }
     , "t.json", &diag);
     ok.deinit();
+    var sparse = try fromText(alloc,
+        \\{ "models": { "inkling-2-mini": { "ctx_size": 16384, "generation": { "draft": "dspark" } } } }
+    , "t.json", &diag);
+    defer sparse.deinit();
+    try std.testing.expect(sparse.config.models.find("inkling-2-mini") != null);
+    try std.testing.expect(sparse.config.models.locator("inkling-2-mini") == null);
+    // The overrides apply; the model's files stay the catalogue's.
+    const r = resolve(&sparse, null, .{}, .generate);
+    try std.testing.expect(r.entry == null);
+    try std.testing.expectEqual(@as(usize, 16384), r.ctx_size);
+    try std.testing.expectEqual(.model, r.source("engine.ctx_size"));
+    try std.testing.expectEqual(.inkling2, r.forced_profile.?);
+    try std.testing.expectEqualStrings("dspark-Inkling-2-Mini-Q8_0.gguf", (try r.draftFile()).?);
+    try std.testing.expectEqual(.catalogue, Effective.from(&sparse).model_kind);
 }
 
-test "the written initial file parses back exactly and shows the entry shape" {
+test "precedence: the catalogue's measured defaults sit between the profile and the file" {
     const alloc = std.testing.allocator;
-    const entries = [_]NamedModel{
-        .{ .name = "inkling-2-mini", .entry = registryEntry(catalog.find("inkling-2-mini").?) },
-        .{ .name = "gemma-4-e4b-qat", .entry = registryEntry(catalog.find("gemma-4-e4b-qat").?) },
-    };
-    const written = initial(&entries, "gemma-4-e4b-qat");
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeConfig(&out.writer, written);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"schema_version\": 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"temperature\": null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"gemma-4-e4b-qat\": {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"revision\": \"8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265\"") != null);
-    // The default drafter's file, under the key that replaced `mtp`.
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"draft\": \"MTP/mtp-gemma-4-E4B-it-Q4_0.gguf\"") != null);
     var diag: Diagnostic = .{};
-    var loaded = try fromText(alloc, out.written(), "d.json", &diag);
+    const inkling = catalog.find("inkling-2-mini").?;
+    const verdict = inkling.verdict();
+    // No file: the catalogue's verdict and agent defaults, named as such.
+    var none: Loaded = .{ .arena = .init(alloc) };
+    defer none.deinit();
+    const view = Effective.from(&none);
+    try std.testing.expectEqual(verdict.speculative, view.generation.speculative);
+    try std.testing.expectEqual(verdict.draft_length, view.generation.draft_length);
+    try std.testing.expectEqual(inkling.defaults.think.?, view.agent.think);
+    try std.testing.expectEqual(inkling.defaults.thinking_budget.?, view.agent.thinking_budget);
+    inline for (.{ "generation.speculative", "generation.draft_length", "agent.think", "agent.thinking_budget" }) |key| {
+        try std.testing.expectEqual(Source.catalogue, view.origin[comptime leafIndex(Config, key)]);
+    }
+    try std.testing.expectEqual(Source.profile, view.origin[comptime leafIndex(Config, "generation.sampling.temperature")]);
+    try std.testing.expectEqual(Source.default, view.origin[comptime leafIndex(Config, "engine.ctx_size")]);
+    for (view.origin) |source| try std.testing.expect(source == .default or source == .profile or source == .catalogue);
+    // The file's global sections now override the catalogue.
+    var global = try fromText(alloc,
+        \\{ "generation": { "speculative": false, "draft_length": 2 }, "agent": { "think": "off", "thinking_budget": 0 } }
+    , "t.json", &diag);
+    defer global.deinit();
+    const gen = resolve(&global, null, .{}, .generate);
+    try std.testing.expect(!gen.speculative and gen.draft_length == 2);
+    try std.testing.expectEqual(.file, gen.source("generation.speculative"));
+    try std.testing.expectEqual(.file, gen.source("generation.draft_length"));
+    const agent = resolve(&global, null, .{}, .agent);
+    try std.testing.expectEqual(.off, agent.think);
+    try std.testing.expectEqual(.file, agent.source("agent.think"));
+    try std.testing.expectEqual(@as(usize, 0), agent.thinking_budget);
+    try std.testing.expectEqual(.file, agent.source("agent.thinking_budget"));
+    // The model's entry overrides the file, and a flag the entry.
+    var entry = try fromText(alloc,
+        \\{ "generation": { "speculative": false }, "agent": { "think": "off" },
+        \\  "models": { "inkling-2-mini": { "generation": { "speculative": true }, "agent": { "think": "high" } } } }
+    , "t.json", &diag);
+    defer entry.deinit();
+    const by_entry = resolve(&entry, null, .{}, .agent);
+    try std.testing.expect(by_entry.speculative);
+    try std.testing.expectEqual(.model, by_entry.source("generation.speculative"));
+    try std.testing.expectEqual(.high, by_entry.think);
+    try std.testing.expectEqual(.model, by_entry.source("agent.think"));
+    try std.testing.expectEqual(verdict.draft_length, by_entry.draft_length);
+    try std.testing.expectEqual(.catalogue, by_entry.source("generation.draft_length"));
+    const by_flag = resolve(&entry, null, .{ .speculative = false, .think = .low }, .agent);
+    try std.testing.expect(!by_flag.speculative and by_flag.think == .low);
+    try std.testing.expectEqual(.flag, by_flag.source("generation.speculative"));
+    try std.testing.expectEqual(.flag, by_flag.source("agent.think"));
+    // A model the catalogue has nothing for takes the file, then the defaults.
+    const other = resolve(&global, "/abs/m.gguf", .{}, .generate);
+    try std.testing.expect(!other.speculative);
+    try std.testing.expectEqual(.file, other.source("generation.speculative"));
+    const bare = resolve(&none, "/abs/m.gguf", .{}, .agent);
+    try std.testing.expectEqual(.default, bare.source("generation.speculative"));
+    try std.testing.expectEqual(.default, bare.source("agent.think"));
+}
+
+test "an entry restating a catalogue file resolves as the catalogue model does" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var loaded = try fromText(alloc,
+        \\{ "engine": { "model": "gemma-4-e4b-qat" },
+        \\  "models": { "gemma-4-e4b-qat": { "repo": "unsloth/gemma-4-E4B-it-qat-GGUF", "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf", "draft": "MTP/mtp-gemma-4-E4B-it-Q4_0.gguf" } } }
+    , "t.json", &diag);
     defer loaded.deinit();
-    try std.testing.expectEqualDeep(written, loaded.config);
-    // The entry resolves like the catalogue name it mirrors: same globals, same profile.
     const gen = resolve(&loaded, null, .{}, .generate);
     try std.testing.expect(gen.entry != null);
     try std.testing.expectEqual(.gemma4_e, gen.profile);
     try std.testing.expectEqual(@as(usize, 65536), gen.ctx_size);
-    // The entry carries the measured speculative verdict: the E4B's
-    // drafter pays at draft 6, Inkling's at 3.
-    try std.testing.expectEqual(true, gen.entry.?.generation.speculative.?);
-    try std.testing.expectEqual(@as(usize, 6), gen.entry.?.generation.draft_length.?);
-    try std.testing.expect(gen.speculative);
+    // The E4B's drafter pays at draft 6: its verdict comes from the
+    // catalogue, through the draft file the entry names.
+    try std.testing.expect(!gen.speculative);
+    try std.testing.expectEqual(.default, gen.source("generation.speculative"));
+    try std.testing.expectEqual(@as(?usize, 32768), gen.draft_max_depth);
+    try std.testing.expectEqual(.catalogue, gen.source("generation.draft_max_depth"));
     try std.testing.expectEqualStrings("MTP/mtp-gemma-4-E4B-it-Q4_0.gguf", (try gen.draftFile()).?);
-    const inkling = resolve(&loaded, "inkling-2-mini", .{}, .generate);
-    try std.testing.expectEqual(true, inkling.entry.?.generation.speculative.?);
-    try std.testing.expectEqual(@as(usize, 3), inkling.entry.?.generation.draft_length.?);
-    try std.testing.expect(inkling.speculative);
-    // A flag still wins over the entry's verdict.
-    try std.testing.expect(!resolve(&loaded, null, .{ .speculative = false }, .generate).speculative);
+    // Without its own draft path the default drafter's verdict applies.
+    var plain = try fromText(alloc,
+        \\{ "models": { "gemma-4-e4b-qat": { "repo": "unsloth/gemma-4-E4B-it-qat-GGUF", "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf" } } }
+    , "t.json", &diag);
+    defer plain.deinit();
+    const twin = resolve(&plain, "gemma-4-e4b-qat", .{}, .generate);
+    try std.testing.expect(twin.speculative and twin.draft_length == 6);
+    try std.testing.expectEqual(.catalogue, twin.source("generation.speculative"));
+    // A flag still wins over the catalogue's verdict.
+    try std.testing.expect(!resolve(&plain, "gemma-4-e4b-qat", .{ .speculative = false }, .generate).speculative);
 }
 
 test "a draft variant selects its file and its measured verdict" {
@@ -2254,7 +2391,7 @@ test "the depth cap: the draft file's verdict, overridden off or to a value at e
     defer loaded.deinit();
     const verdict = resolve(&loaded, "g", .{}, .generate);
     try std.testing.expectEqual(@as(?usize, 32768), verdict.draft_max_depth);
-    try std.testing.expectEqual(Source.model, verdict.origin[comptime leafIndex(Config, "generation.draft_max_depth")]);
+    try std.testing.expectEqual(Source.catalogue, verdict.origin[comptime leafIndex(Config, "generation.draft_max_depth")]);
     try std.testing.expectEqual(@as(?usize, 32768), resolve(&loaded, "gemma-4-e4b-qat", .{}, .generate).draft_max_depth);
     try std.testing.expectEqual(@as(?usize, null), resolve(&loaded, "off", .{}, .generate).draft_max_depth);
     try std.testing.expectEqual(@as(?usize, 49152), resolve(&loaded, "off", .{ .draft_max_depth = 49152 }, .generate).draft_max_depth);
@@ -2267,57 +2404,33 @@ test "the depth cap: the draft file's verdict, overridden off or to a value at e
         \\{ "schema_version": 1, "generation": { "draft_max_depth": 0 } }
     , "t.json", &diag);
     defer global.deinit();
-    try std.testing.expectEqual(@as(?usize, null), resolve(&global, "gemma-4-e4b-qat", .{}, .generate).draft_max_depth);
+    const global_off = resolve(&global, "gemma-4-e4b-qat", .{}, .generate);
+    try std.testing.expectEqual(@as(?usize, null), global_off.draft_max_depth);
+    try std.testing.expectEqual(Source.file, global_off.origin[comptime leafIndex(Config, "generation.draft_max_depth")]);
     try std.testing.expectError(error.InvalidConfigValue, fromText(alloc,
         \\{ "schema_version": 1, "generation": { "draft_max_depth": 99999999 } }
     , "t.json", &diag));
 }
 
-test "the old mtp key reads as draft and is named for the notice" {
+test "register keeps the file sparse and turns a catalogue model's overrides into its twin" {
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
-    var loaded = try fromText(alloc,
-        \\{ "schema_version": 1, "models": { "old": { "path": "o/r/m.gguf", "mtp": "MTP/d.gguf" } } }
-    , "t.json", &diag);
+    const text =
+        \\{ "agent": { "theme": "gruvbox-dark" }, "models": { "inkling-2-mini": { "ctx_size": 16384 } } }
+    ;
+    const inkling = catalog.find("inkling-2-mini").?;
+    const twin = try register(alloc, text, "t.json", "inkling-2-mini", .{ .repo = inkling.repo, .revision = inkling.revision, .file = inkling.main().path }, &diag);
+    defer alloc.free(twin);
+    var loaded = try fromText(alloc, twin, "t.json", &diag);
     defer loaded.deinit();
-    try std.testing.expectEqualStrings("MTP/d.gguf", loaded.config.models.find("old").?.draft.?);
-    try std.testing.expectEqual(@as(usize, 1), loaded.config.models.old_mtp.len);
-    try std.testing.expectEqualStrings("old", loaded.config.models.old_mtp[0]);
-    try std.testing.expectError(error.InvalidConfigValue, fromText(alloc,
-        \\{ "schema_version": 1, "models": { "old": { "path": "o/r/m.gguf", "mtp": "a.gguf", "draft": "b.gguf" } } }
-    , "t.json", &diag));
-}
-
-test "registered entries are written under free names with only their stated keys, and pruned" {
-    const alloc = std.testing.allocator;
-    var diag: Diagnostic = .{};
-    const text = try registerEntries(alloc, null, "/r/nuclis.json", &.{
-        .{ .name = "fine", .entry = .{ .repo = "o/r", .file = "f.gguf", .revision = "abc", .mmproj = "mmproj.gguf", .profile = .gemma4, .generation = .{ .speculative = false, .draft_length = 4 } } },
-        .{ .name = "loose", .entry = .{ .path = "o/x/l.gguf" } },
-    }, .{}, &diag);
-    defer alloc.free(text);
-    // Only what an entry states: no null keys, no empty sections.
-    try std.testing.expect(std.mem.indexOf(u8, text, "\"loose\": {\n      \"path\": \"o/x/l.gguf\"\n    }") != null);
-    var loaded = try fromText(alloc, text, "/r/nuclis.json", &diag);
-    defer loaded.deinit();
-    const fine = loaded.config.models.find("fine").?;
-    try std.testing.expectEqualStrings("o/r", fine.repo.?);
-    try std.testing.expectEqualStrings("mmproj.gguf", fine.mmproj.?);
-    try std.testing.expectEqual(Profile.gemma4, fine.profile.?);
-    try std.testing.expectEqual(false, fine.generation.speculative.?);
-    try std.testing.expect(fine.draft == null);
-    const loose = loaded.config.models.find("loose").?;
-    try std.testing.expectEqualStrings("o/x/l.gguf", loose.path.?);
-    try std.testing.expect(loose.profile == null and loose.generation.speculative == null);
-    // An existing entry is refused; the loader refuses an index name locating another file.
-    try std.testing.expectError(error.RegistryConflict, registerEntries(alloc, text, "/r/nuclis.json", &.{.{ .name = "fine", .entry = .{ .path = "p.gguf" } }}, .{}, &diag));
-    try std.testing.expectError(error.InvalidConfigValue, registerEntries(alloc, text, "/r/nuclis.json", &.{.{ .name = "qwen4-35b-a3b", .entry = .{ .path = "p.gguf" } }}, .{}, &diag));
-    // Pruning removes the named entries and keeps the rest.
-    const pruned = try registerEntries(alloc, text, "/r/nuclis.json", &.{}, .{ .prune = &.{ "loose", "absent" } }, &diag);
-    defer alloc.free(pruned);
-    var after = try fromText(alloc, pruned, "/r/nuclis.json", &diag);
-    defer after.deinit();
-    try std.testing.expect(after.config.models.find("loose") == null and after.config.models.find("fine") != null);
+    const entry = loaded.config.models.locator("inkling-2-mini").?;
+    try std.testing.expectEqual(@as(?usize, 16384), entry.ctx_size);
+    try std.testing.expectEqualStrings(inkling.revision, entry.revision.?);
+    // Only what the file said and what was registered: no defaults, no nulls.
+    try std.testing.expectEqual(.file, loaded.source("agent.theme"));
+    for (loaded.origin, 0..) |source, i| if (i != 0 and i != comptime leafIndex(Config, "agent.theme")) try std.testing.expectEqual(.default, source);
+    try std.testing.expect(std.mem.indexOf(u8, twin, "null") == null);
+    try std.testing.expect(std.mem.indexOf(u8, twin, "\"engine\"") == null);
 }
 
 test "the registry is written in name order: every edit" {
@@ -2328,35 +2441,11 @@ test "the registry is written in name order: every edit" {
     ;
     const registered = try register(alloc, text, "t.json", "alpha", .{ .repo = "a/b", .revision = "0000000000000000000000000000000000000000", .file = "a.gguf" }, &diag);
     defer alloc.free(registered);
-    const synced = try registerEntries(alloc, registered, "t.json", &.{ .{ .name = "omega", .entry = .{ .path = "/o.gguf" } }, .{ .name = "gamma", .entry = .{ .path = "/g.gguf" } } }, .{}, &diag);
-    defer alloc.free(synced);
-    var loaded = try fromText(alloc, synced, "t.json", &diag);
+    var edited = try set(alloc, registered, "t.json", "models.qwen4-35b-a3b.ctx_size", "4096", &diag);
+    defer edited.deinit(alloc);
+    var loaded = try fromText(alloc, edited.text, "t.json", &diag);
     defer loaded.deinit();
-    const want = [_][]const u8{ "alpha", "beta", "gamma", "omega", "zeta" };
+    const want = [_][]const u8{ "alpha", "beta", "qwen4-35b-a3b", "zeta" };
     try std.testing.expectEqual(want.len, loaded.config.models.entries.len);
     for (want, loaded.config.models.entries) |name, named| try std.testing.expectEqualStrings(name, named.name);
-}
-
-test "sync's edits: entry keys set, the schema's missing keys added at their defaults" {
-    const alloc = std.testing.allocator;
-    var diag: Diagnostic = .{};
-    const current = "{\"schema_version\": 1, \"generation\": {\"draft_length\": 5}, \"models\": {\"m\": {\"path\": \"o/r/m.gguf\", \"generation\": {\"speculative\": false}}}}";
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const missing = try missingKeys(arena_state.allocator(), current);
-    var has_depth = false;
-    for (missing) |k| {
-        try std.testing.expect(!std.mem.startsWith(u8, k, "models"));
-        try std.testing.expect(!std.mem.eql(u8, k, "generation.draft_length"));
-        if (std.mem.eql(u8, k, "generation.draft_max_depth")) has_depth = true;
-    }
-    try std.testing.expect(has_depth);
-    const text = try registerEntries(alloc, current, "t.json", &.{}, .{ .edits = &.{.{ .name = "m", .key = "generation.speculative", .value = "true" }}, .fill = true }, &diag);
-    defer alloc.free(text);
-    var loaded = try fromText(alloc, text, "t.json", &diag);
-    defer loaded.deinit();
-    try std.testing.expect(loaded.config.models.find("m").?.generation.speculative.?);
-    try std.testing.expectEqual(@as(usize, 5), loaded.config.generation.draft_length);
-    // Nothing is left to add.
-    try std.testing.expectEqual(@as(usize, 0), (try missingKeys(arena_state.allocator(), text)).len);
 }

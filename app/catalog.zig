@@ -114,8 +114,8 @@ pub const Defaults = struct {
 
 /// The per-kind facts that are real.
 pub const Traits = struct {
-    /// `<architecture>.block_count`, where the entry states it: `discover`
-    /// prefers the architecture's entry whose count is the file's.
+    /// `<architecture>.block_count`, where the entry states it: it tells
+    /// apart the architecture's entries whose files differ in depth.
     block_count: ?u64 = null,
     /// Its projector carries an audio encoder: the model hears clips.
     hears: bool = false,
@@ -157,7 +157,7 @@ pub const Artifact = struct {
         return all or self.support != .archived;
     }
 
-    /// `config init` and `config sync` may write it into the registry.
+    /// Verified: its files and measured defaults are the catalogue's own.
     pub fn written(self: *const Artifact) bool {
         return self.support == .verified;
     }
@@ -895,7 +895,7 @@ test "the index: kinds, the files, and the per-kind facts the old tables held" {
     try std.testing.expect(notice(&line, qwen) == null);
     const trial: Artifact = .{ .name = "trial", .title = "Trial", .kind = .generation, .support = .preview, .summary = "a trial", .reason = "its format is not merged upstream", .promote_when = "the format merges", .repo = "o/r", .revision = "", .files = &.{}, .architecture = "x", .quantization = "Q8_0" };
     try std.testing.expectEqualStrings("trial is a preview: its format is not merged upstream", notice(&line, &trial).?);
-    // Files outside the index run through discovery, not by name.
+    // Files outside the index run by path or a registry entry, not by name.
     try std.testing.expect(find("gemma-4-e4b") == null and find("qwen") == null and find("inkling/Inkling-2-Mini-UD-Q4_K_XL.gguf") == null);
     // The measured verdicts: every drafter pays.
     try std.testing.expect(qwen.verdict().speculative and qwen.verdict().draft_length == 2);

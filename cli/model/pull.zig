@@ -160,7 +160,7 @@ pub fn pull(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map,
     const arena = arena_state.allocator();
     const groups = try groupByOrigin(arena, a, try selectFiles(arena, a, options, diag));
     if (options.register != null and groups.len > 1) {
-        diag.set("{s} pulls from {d} repositories; register it with `nuclis config sync` after the pull", .{ a.name, groups.len });
+        diag.set("{s} pulls from {d} repositories, which one entry cannot record; it runs by its catalogue name with no entry", .{ a.name, groups.len });
         return error.ConflictingOptions;
     }
     if (!json or groups.len == 1) {
@@ -265,7 +265,8 @@ pub fn pullCatalogue(gpa: Allocator, io: std.Io, environ: *const std.process.Env
         diag.set("{d} of {d} entries did not pull: {s}; pull them by name to see why", .{ failed.items.len, entries.len, try std.mem.join(arena, ", ", failed.items) });
         return error.CatalogueIncomplete;
     }
-    if (!json) try kit.blocks.hint(out, ui, "next: ", "nuclis config init", " (or `nuclis config sync` beside an existing nuclis.json)");
+    // A catalogue model runs by its name: there is nothing to register.
+    if (!json) try kit.blocks.hint(out, ui, "ready: ", "nuclis agent", " runs the default; `nuclis config show` prints the settings");
 }
 
 /// One entry's per-repository JSON reports appended to `w`, comma-separated

@@ -63,7 +63,7 @@
     },
     {
       "command": "config",
-      "summary": "Write, show, or set a key of ~/.nuclis/nuclis.json"
+      "summary": "Show the settings, or set a key of ~/.nuclis/nuclis.json"
     },
     {
       "command": "completion",
@@ -429,16 +429,11 @@
     },
     "config": {
       "usage": [
-        "nuclis config init [--dry-run] [--json]",
-        "nuclis config sync [--prune] [--dry-run] [--json]",
         "nuclis config show [--json]",
         "nuclis config set <key> <value>"
       ],
       "flags": [
-        "--prune",
-        "--dry-run",
-        "--json",
-        "--discover"
+        "--json"
       ]
     },
     "completion": {
@@ -469,11 +464,11 @@
     "                   pin, transcription_bytes",
     "  web.*            url",
     "  cache.*          memory_bytes, disk_bytes",
-    "  models.<name>.*  Path, or repo + file + revision; mmproj, draft (a file; mtp",
-    "                   is its old name), profile, ctx_size, generation.*, agent.*",
-    "                   for that model only, and generation.draft: an index model's",
-    "                   draft variant (inkling-2-mini: dspark). Entries are created",
-    "                   by init, sync, and model pull --register, never by set.",
+    "  models.<name>.*  Overrides for one model: ctx_size, profile, generation.*,",
+    "                   agent.*; generation.draft picks a catalogue model's draft",
+    "                   variant (inkling-2-mini: dspark). A name outside the",
+    "                   catalogue also needs path, or repo + file (+ revision,",
+    "                   mmproj, draft), which model pull --register writes.",
     "  A null sampling key takes the profile's value. agent.instructions is auto",
     "  (AGENTS.md then CLAUDE.md), off, or a path."
   ],

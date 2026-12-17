@@ -191,10 +191,14 @@ def collect(binary):
     cli["help"] = {"usage": ["nuclis help [<command> [<action>]]"], "flags": []}
     config_page = help_sections(run_help(binary, "config", "--help"))
     with tempfile.TemporaryDirectory() as home:
-        subprocess.run(
-            [binary, "config", "init"], env={**os.environ, "NUCLIS_HOME": home}, capture_output=True, check=True
+        shown = subprocess.run(
+            [binary, "config", "show", "--json"],
+            env={**os.environ, "NUCLIS_HOME": home},
+            capture_output=True,
+            text=True,
+            check=True,
         )
-        config_init = (Path(home) / "nuclis.json").read_text()
+        config_init = json.dumps(json.loads(shown.stdout)["config"], indent=2) + "\n"
     return {
         "$comment": "Written by scripts/repo/docs-gen.py --facts; never by hand (docs/README.md § Generated blocks).",
         "commands": [{"command": c, "summary": s} for c, s in commands],

@@ -198,6 +198,38 @@ fn expectRow(text: []const u8, key: []const u8, value: []const u8, source: []con
     return error.TestUnexpectedResult;
 }
 
+test "show without a file names default, profile, or catalogue for every value" {
+    const alloc = std.testing.allocator;
+    var loaded: Loaded = .{ .arena = .init(alloc), .path = "/r/nuclis.json" };
+    defer loaded.deinit();
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try show(arena, &loaded, &out.writer, false, .plain);
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · not found; built-in defaults · inkling-2-mini (catalogue name, profile inkling2)\n"));
+    try expectRow(out.written(), "engine.model", "inkling-2-mini", "default");
+    try expectRow(out.written(), "engine.ctx_size", "65536", "default");
+    try expectRow(out.written(), "generation.speculative", "true", "catalogue");
+    try expectRow(out.written(), "agent.think", "medium", "catalogue");
+    try expectRow(out.written(), "agent.thinking_budget", "2048", "catalogue");
+    try expectRow(out.written(), "agent.max_steps", "32", "default");
+    out.clearRetainingCapacity();
+    try show(arena, &loaded, &out.writer, true, .plain);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.value.object.get("found").?.bool);
+    var sources = parsed.value.object.get("sources").?.object.iterator();
+    var count: usize = 0;
+    while (sources.next()) |kv| : (count += 1) {
+        const source = std.meta.stringToEnum(Source, kv.value_ptr.string).?;
+        try std.testing.expect(source == .default or source == .profile or source == .catalogue);
+    }
+    try std.testing.expectEqual(@as(usize, leaf_count), count);
+    try std.testing.expectEqualStrings("profile", parsed.value.object.get("sources").?.object.get("generation.sampling.top_p").?.string);
+}
+
 test "show prints the effective value of every key with its source in both forms" {
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};

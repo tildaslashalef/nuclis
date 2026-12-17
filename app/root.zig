@@ -13,7 +13,6 @@ pub const theme = @import("theme.zig");
 pub const catalog = @import("catalog.zig");
 pub const registry = @import("registry.zig");
 pub const paths = @import("paths.zig");
-pub const discover = @import("discover.zig");
 pub const completer = @import("completer.zig");
 pub const engine = @import("engine.zig");
 pub const interrupt = @import("interrupt.zig");
@@ -53,7 +52,6 @@ test {
     _ = catalog;
     _ = registry;
     _ = paths;
-    _ = discover;
     _ = completer;
     _ = completer.cache;
     _ = engine;

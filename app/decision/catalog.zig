@@ -17,7 +17,8 @@ const profile = inference.profiles.laya;
 /// model's name is refused. With `paths` false (the server), a name the
 /// registry and the catalogue do not know is `ModelNotFound`, never a path.
 pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Models, name: []const u8, paths: bool, diag: *config.Diagnostic) ![]const u8 {
-    if (registry.find(name)) |entry| {
+    // An entry of overrides on a catalogue name locates nothing: the catalogue's files apply.
+    if (registry.locator(name)) |entry| {
         if (entry.kind != .decision) {
             diag.set("{s} is a registry entry of a {s} model; `nuclis decide` opens a decision checkpoint (an entry with \"kind\": \"decision\")", .{ name, catalog.kindName(entry.kind orelse .generation) });
             return error.NotADecisionModel;
@@ -52,7 +53,7 @@ pub const Located = struct {
 /// pull that fetches them) and their provenance from the pull's sidecar.
 pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry: config.Models, name: []const u8, paths: bool, diag: *config.Diagnostic) !Located {
     const path = try resolve(arena, root, registry, name, paths, diag);
-    const entry = if (registry.find(name) == null) catalog.findKind(name, .decision) else null;
+    const entry = if (registry.locator(name) == null) catalog.findKind(name, .decision) else null;
     const weights = try std.fs.path.join(arena, &.{ path, if (entry) |e| std.fs.path.basename(e.main().path) else "model.safetensors" });
     std.Io.Dir.cwd().access(io, weights, .{}) catch {
         if (entry) |e|
@@ -88,11 +89,12 @@ pub const Listed = struct {
 pub fn list(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry: config.Models) ![]Listed {
     var out: std.ArrayList(Listed) = .empty;
     for (&catalog.artifacts) |*entry| {
-        if (entry.kind != .decision or registry.find(entry.name) != null) continue;
+        if (entry.kind != .decision or registry.locator(entry.name) != null) continue;
         try out.append(arena, try describe(arena, io, root, registry, entry.name, entry.repo, entry.revision));
     }
     for (registry.entries) |named| {
-        if (named.entry.kind != .decision) continue;
+        // An entry of overrides is the catalogue's row above.
+        if (named.entry.kind != .decision or !named.entry.locates()) continue;
         try out.append(arena, try describe(arena, io, root, registry, named.name, named.entry.repo, named.entry.revision));
     }
     return out.items;
@@ -171,4 +173,11 @@ test "the listing: catalogue then registry, nothing pulled under an empty root" 
     try std.testing.expectEqual(@as(usize, 2), shadowed.len);
     try std.testing.expectEqualStrings("tuned", shadowed[0].name);
     try std.testing.expectEqualStrings("/nowhere/laya", shadowed[1].directory.?);
+    // An entry of overrides on the catalogue's name keeps its one catalogue row.
+    const sparse: config.Models = .{ .entries = &.{.{ .name = "laya", .entry = .{ .kind = .decision, .ctx_size = 4096 } }} };
+    const overridden = try list(arena, std.testing.io, root, sparse);
+    try std.testing.expectEqual(@as(usize, 1), overridden.len);
+    try std.testing.expectEqualStrings("convaiinnovations/laya", overridden[0].repo.?);
+    var diag: config.Diagnostic = .{};
+    try std.testing.expectEqualStrings(try resolve(arena, root, .{}, "laya", false, &diag), overridden[0].directory.?);
 }

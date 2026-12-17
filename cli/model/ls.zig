@@ -97,7 +97,7 @@ const listing_view = struct {
             const rows = try arena.alloc([]const kit.table.Cell, self.missing.len);
             for (self.missing, rows) |m, *row| row.* = try arena.dupe(kit.table.Cell, &.{ .{ .text = try kit.text.clean(arena, m.name), .role = .id }, .{ .text = try kit.text.clean(arena, m.path), .role = .muted } });
             try kit.table.render(out, ui, arena, 2, &.{ .{ .title = "NAME", .truncate = false }, .{ .title = "PATH" } }, rows);
-            try kit.blocks.hint(out, ui, "", "nuclis config sync --prune", " removes them");
+            try kit.blocks.hint(out, ui, "", "nuclis model pull <name>", " fetches one again, or remove its entry from nuclis.json");
         }
         if (self.without_sidecar.len > 0 or self.available > 0 or self.outside_layout > 0) try out.writeByte('\n');
         if (self.without_sidecar.len > 0) {
@@ -311,7 +311,8 @@ pub fn runnableModels(arena: Allocator, listing: Listing, registry: config.Model
         if ((named.entry.kind orelse .generation) != .generation) continue;
         for (listing.missing) |m| if (std.mem.eql(u8, m.name, named.name)) continue :entries;
         const e = named.entry;
-        const location = e.path orelse if (e.repo != null and e.file != null) try std.fs.path.join(arena, &.{ e.repo.?, e.file.? }) else continue;
+        // Overrides on a catalogue model: the catalogue row below lists it.
+        const location = e.path orelse if (e.repo != null and e.file != null) try std.fs.path.join(arena, &.{ e.repo.?, e.file.? }) else continue; // checked: both non-null on this branch
         const detail = for (listing.installed) |row| {
             if ((row.artifact != null or row.architecture != null) and row.kind == .generation and std.mem.eql(u8, row.files[0].path, location)) break try installedDetail(arena, row);
         } else std.fs.path.basename(location);
@@ -319,7 +320,7 @@ pub fn runnableModels(arena: Allocator, listing: Listing, registry: config.Model
     }
     for (listing.installed) |row| {
         const name = row.artifact orelse continue;
-        if (row.kind != .generation or registry.find(name) != null) continue;
+        if (row.kind != .generation or registry.locator(name) != null) continue;
         if (row.files[0].role != .main or row.files[0].status == .mismatch) continue;
         try out.append(arena, .{ .name = name, .detail = try installedDetail(arena, row) });
     }
@@ -410,7 +411,7 @@ const Selection = struct {
 /// their sidecars from the models directory, keeping any file another
 /// present entry uses, then the directories the removal emptied. The
 /// registry is not edited. A same-named registry entry is the catalogue
-/// entry's twin (`config init` writes one per catalogue model), not a user.
+/// entry's own overrides (or a twin restating its location), not a user.
 pub fn rm(gpa: Allocator, io: std.Io, root: []const u8, registry: config.Models, options: PullOptions, json: bool, out: *std.Io.Writer, ui: kit.Ui, diag: *config.Diagnostic) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -574,9 +575,10 @@ fn catalogueFiles(arena: Allocator, io: std.Io, models: []const u8, name: []cons
 }
 
 /// A registry entry's files, located as `model ls` locates them: the main
-/// file, its support files when it is safetensors, and the `mmproj`/`mtp`
+/// file, its support files when it is safetensors, and the `mmproj`/`draft`
 /// it names (relative to the main file's directory) as `selection` takes
-/// them. Empty for an entry that locates no file.
+/// them. Empty for an entry that locates no file: overrides on a catalogue
+/// model, whose files are the catalogue's.
 fn registryFiles(arena: Allocator, io: std.Io, models: []const u8, name: []const u8, entry: *const config.ModelEntry, selection: Selection, diag: *config.Diagnostic) ![]const []const u8 {
     var has: std.EnumSet(Role) = .empty;
     if (entry.mmproj != null) has.insert(.mmproj);
@@ -878,7 +880,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expect(std.mem.indexOf(u8, text, "\nrepo            chat   Q4           12 B  draft                 ▲ not runnable  not in the catalogue\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\nacme/encoder    other  safetensors  10 B                        ▲ not runnable  not in the catalogue\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "mmproj-F16.gguf: its sidecar records other content than the index pins") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\nRegistry entries without a file\n  NAME  PATH\n  gone  unsloth/Gone-GGUF/gone.gguf\n→ nuclis config sync --prune removes them\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nRegistry entries without a file\n  NAME  PATH\n  gone  unsloth/Gone-GGUF/gone.gguf\n→ nuclis model pull <name> fetches one again, or remove its entry from nuclis.json\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 4 files without a sidecar\n→ nuclis model adopt <path> verifies one and writes it\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 2 model files outside the <owner>/<repo>/ layout, not listed\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "\n→ 8 more in the catalogue: nuclis model ls --available\n"));
@@ -1011,7 +1013,13 @@ test "rm keeps a file another entry uses, takes companions only when asked, and 
     try plant(arena, io, tmp.dir, main, inkling.repo, .main);
     try plant(arena, io, tmp.dir, mmproj, inkling.repo, .mmproj);
     try plant(arena, io, tmp.dir, draft, inkling.repo, .draft);
-    const twin: config.NamedModel = .{ .name = "inkling-2-mini", .entry = config.registryEntry(inkling) };
+    const twin: config.NamedModel = .{ .name = "inkling-2-mini", .entry = .{
+        .repo = inkling.repo,
+        .file = inkling.main().path,
+        .revision = inkling.revision,
+        .mmproj = inkling.companion(.mmproj).?.path,
+        .draft = inkling.draft(null).?.path,
+    } };
 
     // Another name for the same file keeps it; the twin does not.
     const shared = [_]config.NamedModel{ twin, .{ .name = "big", .entry = .{ .repo = inkling.repo, .file = inkling.main().path } } };

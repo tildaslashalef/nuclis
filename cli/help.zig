@@ -364,7 +364,7 @@ fn overview(p: *Page, version: []const u8) !void {
     try row(p, "voice", "saved voices for speak and the server");
     try row(p, "transcribe", "text from speech, by Nemotron ASR or Cohere Transcribe");
     try row(p, "serve", "the nuclis API over HTTP, models kept open");
-    try row(p, "config", "write, show, or set a key of ~/.nuclis/nuclis.json");
+    try row(p, "config", "show the settings, or set a key of ~/.nuclis/nuclis.json");
     try row(p, "completion", "the shell completion script for fish, bash, or zsh");
     try row(p, "help", "show help for a command");
 
@@ -375,7 +375,7 @@ fn overview(p: *Page, version: []const u8) !void {
 
     try heading(p, "Examples:");
     try example(p, "nuclis model pull --catalogue", "every default model with its companions");
-    try example(p, "nuclis config init", "the config file, from what is installed");
+    try example(p, "nuclis config show", "every setting, its value and its source");
     try example(p, "nuclis agent", "chat with the configured model");
 
     try heading(p, "Files:");
@@ -1085,7 +1085,7 @@ fn model(p: *Page) !void {
 
     try heading(p, "Examples:");
     try example(p, "nuclis model pull inkling-2-mini --all", "the default model, its projector and drafter");
-    try example(p, "nuclis model pull --catalogue", "the defaults, then nuclis config init");
+    try example(p, "nuclis model pull --catalogue", "the defaults, each ready by name");
     try code(p, "nuclis model pull unsloth/medgemma-2-E4B-it-GGUF \\");
     try example(p, "    --file medgemma-2-E4B-it-UD-Q4_K_XL.gguf --register medic", "any file of a repository, under a name");
     try code(p, "nuclis model pull convaiinnovations/laya --file model.safetensors");
@@ -1109,56 +1109,45 @@ fn model(p: *Page) !void {
 fn config(p: *Page) !void {
     try title(p, "nuclis config", "the file every command reads (~/.nuclis/nuclis.json)");
     try heading(p, "Usage:");
-    try code(p, "nuclis config init [--dry-run] [--json]");
-    try code(p, "nuclis config sync [--prune] [--dry-run] [--json]");
     try code(p, "nuclis config show [--json]");
     try code(p, "nuclis config set <key> <value>");
 
     try heading(p, "Commands:");
-    try row(p, "init", "write the file from what is installed: the defaults,");
-    try more(p, "an entry for each installed model that needs one, and");
-    try more(p, "engine.model the default (inkling-2-mini) or, when it");
-    try more(p, "is not installed, the first installed chat model; an");
-    try more(p, "existing file is kept");
-    try row(p, "sync", "add entries for installed models that have none, set");
-    try more(p, "index entries' measured defaults to the index's, add");
-    try more(p, "keys a newer nuclis introduced, and report the");
-    try more(p, "entries whose file is gone");
     try row(p, "show", "every key's effective value and where it came from:");
-    try more(p, "default, profile, file, model entry, or flag");
-    try row(p, "set", "change one key by its dotted name; the file is");
-    try more(p, "validated before it is written, and left as it was");
-    try more(p, "on a refused value");
+    try more(p, "default, profile, catalogue, file, model, or flag;");
+    try more(p, "the file need not exist");
+    try row(p, "set", "change one key by its dotted name; the file keeps");
+    try more(p, "only what was set, is validated before it is written,");
+    try more(p, "and is left as it was on a refused value");
 
     try heading(p, "Options:");
-    try row(p, "--prune", "sync: also remove the entries whose file is gone");
-    try row(p, "--dry-run", "print what init or sync would write; write nothing");
-    try row(p, "--json", "show, or the init or sync report, as JSON");
-    try row(p, "--discover", "init: the old spelling of what init now does");
+    try row(p, "--json", "show as JSON: the file as loaded, the effective");
+    try more(p, "values, and each one's source");
 
     try heading(p, "Keys:");
     try configKeys(p);
-    try row(p, "models.<name>.*", "path, or repo + file + revision; mmproj, draft (a");
-    try more(p, "file; mtp is its old name), profile, ctx_size,");
-    try more(p, "generation.*, agent.* for that model only, and");
-    try more(p, "generation.draft: an index model's draft variant");
-    try more(p, "(inkling-2-mini: dspark). Entries are created by");
-    try more(p, "init, sync, and model pull --register, never by set.");
+    try row(p, "models.<name>.*", "overrides for one model: ctx_size, profile,");
+    try more(p, "generation.*, agent.*; generation.draft picks a");
+    try more(p, "catalogue model's draft variant (inkling-2-mini:");
+    try more(p, "dspark). A name outside the catalogue also needs path,");
+    try more(p, "or repo + file (+ revision, mmproj, draft), which");
+    try more(p, "model pull --register writes.");
     try plain(p, "A null sampling key takes the profile's value. agent.instructions is");
     try plain(p, "auto (AGENTS.md then CLAUDE.md), off, or a path.");
 
     try heading(p, "Examples:");
-    try example(p, "nuclis config sync --dry-run", "what a sync would change");
-    try example(p, "nuclis config set engine.model inkling-2-mini", "the default model");
+    try example(p, "nuclis config show", "every value and its source, file or not");
+    try example(p, "nuclis config set engine.model gemma-4-e4b-qat", "the default model");
+    try example(p, "nuclis config set models.inkling-2-mini.ctx_size 16384", "one model's context");
     try example(p, "nuclis config set models.inkling-2-mini.generation.draft dspark", "the drafter for one model");
     try example(p, "nuclis config set generation.sampling.temperature 0.7", "a sampling override");
-    try example(p, "nuclis config set models.mine.profile gemma4", "force a profile on one entry");
-    try example(p, "nuclis config set generation.think null", "clear an override");
+    try example(p, "nuclis config set generation.sampling.temperature null", "clear an override");
 
     try heading(p, "Notes:");
-    try plain(p, "Precedence: defaults < the model's profile < the file < the model's");
-    try plain(p, "entry < flags. NUCLIS_HOME (an absolute path) moves ~/.nuclis. An unknown");
-    try plain(p, "key or an out-of-range value is an error naming the key.");
+    try plain(p, "Precedence: defaults < the model's profile < the catalogue's measured");
+    try plain(p, "defaults < the file < models.<name> < flags. A missing file and {} are");
+    try plain(p, "the same: built-in values. NUCLIS_HOME (an absolute path) moves");
+    try plain(p, "~/.nuclis. An unknown key or an out-of-range value is an error naming it.");
     try p.end();
 }
 

@@ -75,14 +75,18 @@ pub const exports_dir = "exports";
 pub fn modelPath(alloc: Allocator, explicit: ?[]const u8, configured: []const u8, root_dir: ?[]const u8, registry: config.Models) ![]u8 {
     const value = explicit orelse configured;
     if (value.len == 0) return error.EmptyModelPath;
-    if (registry.find(value)) |entry| {
+    // An entry that locates nothing is overrides on the catalogue model of
+    // the same name, which the next step finds.
+    if (registry.find(value)) |entry| located: {
         if (entry.path) |path| {
             if (std.fs.path.isAbsolute(path)) return alloc.dupe(u8, path);
             const dir = root_dir orelse return error.MissingHome;
             return std.fs.path.join(alloc, &.{ dir, "models", path });
         }
+        const repo = entry.repo orelse break :located;
+        const file = entry.file orelse break :located;
         const dir = root_dir orelse return error.MissingHome;
-        return std.fs.path.join(alloc, &.{ dir, "models", entry.repo.?, entry.file.? });
+        return std.fs.path.join(alloc, &.{ dir, "models", repo, file });
     }
     if (catalog.find(value)) |entry| {
         const dir = root_dir orelse return error.MissingHome;
@@ -260,4 +264,17 @@ test "registry entries resolve before the catalogue and before paths" {
     const fallthrough = try modelPath(alloc, "other.gguf", "x", "/tmp/nuclis", registry);
     defer alloc.free(fallthrough);
     try std.testing.expectEqualStrings("other.gguf", fallthrough);
+}
+
+test "an entry of overrides on a catalogue model resolves to the catalogue's file" {
+    const alloc = std.testing.allocator;
+    const entries = [_]config.NamedModel{.{ .name = "qwen4-35b-a3b", .entry = .{ .ctx_size = 16384 } }};
+    const registry: config.Models = .{ .entries = &entries };
+    const overridden = try modelPath(alloc, null, "qwen4-35b-a3b", "/tmp/nuclis", registry);
+    defer alloc.free(overridden);
+    const plain = try modelPath(alloc, null, "qwen4-35b-a3b", "/tmp/nuclis", .{});
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings(plain, overridden);
+    // The file is still found by its path, under the entry's name.
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", (try registryName(alloc, plain, "/tmp/nuclis", registry)) orelse "");
 }

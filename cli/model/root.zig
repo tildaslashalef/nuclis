@@ -157,8 +157,12 @@ pub fn fromRegistry(options: PullOptions, entry: *const config.ModelEntry, diag:
         diag.set("{s} names a local path ({s}); nothing to pull", .{ options.repo, path });
         return error.NotPullable;
     }
+    // Overrides on a catalogue model locate nothing: the name pulls as the
+    // catalogue's, unchanged.
+    const repo = entry.repo orelse return asCatalogue(options, diag);
+    const file = entry.file orelse return asCatalogue(options, diag);
     if (options.file != null or options.revision != null) {
-        diag.set("{s} is a registry entry and pins its file and revision; pull by repository id ({s}) to choose another", .{ options.repo, entry.repo.? });
+        diag.set("{s} is a registry entry and pins its file and revision; pull by repository id ({s}) to choose another", .{ options.repo, repo });
         return error.ConflictingOptions;
     }
     if (options.draft_variant != null) {
@@ -179,8 +183,8 @@ pub fn fromRegistry(options: PullOptions, entry: *const config.ModelEntry, diag:
     }
     var translated = options;
     translated.name = options.repo;
-    translated.repo = entry.repo.?;
-    translated.file = entry.file.?;
+    translated.repo = repo;
+    translated.file = file;
     translated.revision = entry.revision;
     translated.with = .empty;
     translated.all = false;
@@ -188,6 +192,14 @@ pub fn fromRegistry(options: PullOptions, entry: *const config.ModelEntry, diag:
     if (options.all or options.with.contains(.mmproj)) translated.mmproj = entry.mmproj;
     if (options.all or options.with.contains(.draft)) translated.draft = entry.draft;
     return translated;
+}
+
+/// An entry without a location is overrides on the catalogue model of the
+/// same name: pulled by that name. Any other is broken (`config` refuses it).
+fn asCatalogue(options: PullOptions, diag: *config.Diagnostic) error{NotPullable}!PullOptions {
+    if (catalog.find(options.repo) != null) return options;
+    diag.set("models.{s} locates no file: give it path, or repo and file", .{options.repo});
+    return error.NotPullable;
 }
 
 /// The role rule: the header wins when it speaks; a flag that contradicts it
@@ -365,5 +377,10 @@ test "registry entries translate into repository pulls with their companions" {
     try std.testing.expectError(error.ConflictingOptions, fromRegistry(.{ .repo = "gemma", .with = with, .draft_variant = "dspark" }, &.{ .repo = "a/b", .file = "f.gguf", .draft = "d.gguf" }, &diag));
     try std.testing.expectError(error.NotPullable, fromRegistry(.{ .repo = "local" }, &.{ .path = "/scratch/x.gguf" }, &diag));
     try std.testing.expectError(error.ConflictingOptions, fromRegistry(.{ .repo = "gemma", .file = "other.gguf" }, &gemma, &diag));
+    // Overrides on a catalogue model pull as the catalogue name, unchanged.
+    const sparse = try fromRegistry(.{ .repo = "inkling-2-mini", .all = true }, &.{ .ctx_size = 4096 }, &diag);
+    try std.testing.expectEqualStrings("inkling-2-mini", sparse.repo);
+    try std.testing.expect(sparse.all and sparse.name == null and sparse.file == null);
+    try std.testing.expectError(error.NotPullable, fromRegistry(.{ .repo = "nowhere" }, &.{ .ctx_size = 4096 }, &diag));
     try std.testing.expect(isRegistryName("gemma") and !isRegistryName("qwen4-35b-a3b") and !isRegistryName("embeddinggemma-2") and !isRegistryName("a/b") and !isRegistryName(""));
 }

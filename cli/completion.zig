@@ -370,17 +370,7 @@ pub const commands = [_]Command{
         .{ .name = "--no-web", .summary = "hosted web tools off, whatever the file says" },
         .{ .name = "--quiet", .summary = "no line per request" },
     } }} },
-    .{ .name = "config", .summary = "write, show, or set a key of the config file", .actions = &.{
-        .{ .name = "init", .summary = "write the file from what is installed", .flags = &.{
-            .{ .name = "--dry-run", .summary = "what it would write" },
-            .{ .name = "--discover", .summary = "the old spelling; init does it" },
-            json,
-        } },
-        .{ .name = "sync", .summary = "register what is installed and has no entry", .flags = &.{
-            .{ .name = "--prune", .summary = "also remove entries whose file is gone" },
-            .{ .name = "--dry-run", .summary = "what it would change" },
-            json,
-        } },
+    .{ .name = "config", .summary = "show the settings, or set a key of the config file", .actions = &.{
         .{ .name = "show", .summary = "every key's value and its source", .flags = &.{json} },
         .{ .name = "set", .summary = "change one key", .positionals = &.{ .config_key, .config_value } },
     } },
@@ -687,13 +677,12 @@ fn loadRegistry(arena: Allocator, io: std.Io, root: []const u8) config.Models {
 fn models(arena: Allocator, io: std.Io, root: []const u8, registry: config.Models) ![]const Candidate {
     var list: std.ArrayList(Candidate) = .empty;
     for (registry.entries) |named| {
-        const e = named.entry;
-        const where = if (e.path) |p| p else if (e.repo) |r| try arena.print("{s}/{s}", .{ r, e.file orelse "" }) else "";
+        const where = (try located(arena, named.entry)) orelse continue;
         try list.append(arena, .{ .text = named.name, .description = where });
     }
     const dir = try model.modelsDir(arena, root);
     for (&catalog.artifacts) |*e| {
-        if (e.kind != .generation or registry.find(e.name) != null) continue;
+        if (e.kind != .generation or registry.locator(e.name) != null) continue;
         const path = try catalog.localPath(arena, dir, e, e.main());
         const status = catalog.status(arena, io, path, e.main().sha256, e.main().size) catch .absent;
         try list.append(arena, .{ .text = e.name, .description = try arena.print("{s} · {s} · {s}", .{ e.architecture, e.quantization, @tagName(status) }) });
@@ -707,12 +696,12 @@ fn served(arena: Allocator, io: std.Io, root: []const u8, registry: config.Model
     var list: std.ArrayList(Candidate) = .empty;
     for (registry.entries) |named| {
         const e = named.entry;
-        const where = if (e.path) |p| p else if (e.repo) |r| try arena.print("{s}/{s}", .{ r, e.file orelse "" }) else "";
+        const where = (try located(arena, e)) orelse continue;
         try list.append(arena, .{ .text = named.name, .description = try arena.print("{s} · {s}", .{ servedKind(e.kind orelse .generation), where }) });
     }
     const dir = try model.modelsDir(arena, root);
     for ([_]catalog.ModelKind{ .decision, .generation, .embedding }) |kind| for (&catalog.artifacts) |*e| {
-        if (e.kind != kind or registry.find(e.name) != null) continue;
+        if (e.kind != kind or registry.locator(e.name) != null) continue;
         const path = try catalog.localPath(arena, dir, e, e.main());
         const status = catalog.status(arena, io, path, e.main().sha256, e.main().size) catch .absent;
         const description = switch (kind) {
@@ -735,14 +724,22 @@ fn onDisk(arena: Allocator, io: std.Io, root: []const u8, registry: config.Model
         try list.append(arena, .{ .text = name, .description = try arena.print("{s} · {s}", .{ servedKind(row.kind orelse .generation), row.files[0].path }) });
     }
     entries: for (registry.entries) |named| {
-        if (named.entry.path == null and (named.entry.repo == null or named.entry.file == null)) continue;
+        // Overrides on a catalogue model locate nothing of their own.
+        const where = (try located(arena, named.entry)) orelse continue;
         for (listing.missing) |m| if (std.mem.eql(u8, m.name, named.name)) continue :entries;
         for (list.items) |c| if (std.mem.eql(u8, c.text, named.name)) continue :entries;
         const e = named.entry;
-        const where = e.path orelse try arena.print("{s}/{s}", .{ e.repo.?, e.file.? });
         try list.append(arena, .{ .text = named.name, .description = try arena.print("{s} · {s}", .{ servedKind(e.kind orelse .generation), where }) });
     }
     return list.items;
+}
+
+/// Where a registry entry's file lives (`path`, or `repo/file`), or null
+/// for an entry of overrides on a catalogue model, which locates nothing.
+fn located(arena: Allocator, e: config.ModelEntry) !?[]const u8 {
+    if (e.path) |p| return p;
+    const repo = e.repo orelse return null;
+    return try arena.print("{s}/{s}", .{ repo, e.file orelse return null });
 }
 
 fn servedKind(kind: catalog.ModelKind) []const u8 {
@@ -878,7 +875,7 @@ test "commands, actions, flags, and fixed values complete from the table" {
     const a = arena_state.allocator();
     try expectTexts(a, &.{"ag"}, .{}, &.{"agent"});
     try expectTexts(a, &.{"--v"}, .{}, &.{"--version"});
-    try expectTexts(a, &.{ "config", "" }, .{}, &.{ "init", "sync", "show", "set" });
+    try expectTexts(a, &.{ "config", "" }, .{}, &.{ "show", "set" });
     try expectTexts(a, &.{ "model", "p" }, .{}, &.{"pull"});
     // An optional action comes with the default action's flags.
     try expectTexts(a, &.{ "agent", "l" }, .{}, &.{"ls"});

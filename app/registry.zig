@@ -351,7 +351,7 @@ fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8
         var diag: config.Diagnostic = .{};
         _ = audio_catalog.ofDocument(arena, &doc, path, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // No kind, so that `config sync` does not register it.
+            // No kind: `model ls` lists it as not runnable.
             error.NotATranscriptionModel, error.UnsupportedModelFile => return .{ .kind = null, .architecture = arch, .runnable = false, .quantization = if (file_type) |t| fileTypeName(t) else null, .warning = try arena.dupe(u8, diag.message()) },
         };
         return .{ .kind = .transcription, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };

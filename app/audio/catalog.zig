@@ -40,7 +40,8 @@ pub const Error = error{ WrongKind, ModelNotFound, MissingHome, PathEscapesModel
 /// server), a name the registry and the catalogue do not know is
 /// `ModelNotFound` instead of a directory.
 pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Models, name: []const u8, kind: Kind, paths: bool, diag: *config.Diagnostic) Error!Located {
-    if (registry.find(name)) |entry| {
+    // An entry of overrides on a catalogue name locates nothing: the catalogue's files apply.
+    if (registry.locator(name)) |entry| {
         const entry_kind = entry.kind orelse .generation;
         if (entry_kind != kind.model()) {
             diag.set("{s} is a registry entry of a {s} model; `{s}` opens a {s} model (an entry with \"kind\": \"{s}\")", .{ name, catalog.kindName(entry_kind), catalog.command(kind.model()), @tagName(kind), @tagName(kind) });
@@ -416,6 +417,11 @@ test "names resolve by kind; another kind's name is refused by name; the server 
     try std.testing.expectEqualStrings("/r/models/me/voice", (try resolve(arena, "/r", registry, "mine", .speech, false, &diag)).directory);
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", registry, "mine", .transcription, false, &diag));
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", registry, "chat", .speech, false, &diag));
+    // An entry of overrides on a catalogue name resolves as the catalogue's model.
+    const sparse: config.Models = .{ .entries = &.{.{ .name = "nemotron-asr-0.6b", .entry = .{ .ctx_size = 4096 } }} };
+    const overridden = try resolve(arena, "/r", sparse, "nemotron-asr-0.6b", .transcription, false, &diag);
+    try std.testing.expectEqualStrings((try resolve(arena, "/r", .{}, "nemotron-asr-0.6b", .transcription, false, &diag)).directory, overridden.directory);
+    try std.testing.expect(overridden.entry != null);
 }
 
 test "a model not pulled names the pull that fetches it" {

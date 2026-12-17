@@ -9,8 +9,6 @@ const compare = app.inventory;
 const validation = @import("validate.zig");
 const generate = @import("generate.zig");
 const bench = @import("bench.zig");
-const discover = app.discover;
-const discover_cli = @import("discover_cli.zig");
 const tokenize = @import("tokenize.zig");
 const eval = @import("eval.zig");
 const engine = app.engine;
@@ -48,15 +46,9 @@ pub const Options = struct {
     words: []const []const u8 = &.{},
     /// Which command's page `--help` asked for; null is the overview.
     help_topic: ?help_text.Topic = null,
-    config_action: enum { init, sync, show, set } = .show,
-    /// `config init --discover`: the old spelling of what `init` now does;
-    /// accepted with a notice.
-    discover: bool = false,
-    dry_run: bool = false,
-    /// `config sync --prune`: remove the entries whose file is gone.
-    prune: bool = false,
-    /// An old spelling was used (`mtp` for `draft`, `--discover`): the
-    /// command runs and a notice names the new one.
+    config_action: enum { show, set } = .show,
+    /// An old spelling was used (`mtp` for the `draft` role): the command
+    /// runs and a notice names the new one.
     old_spelling: ?[]const u8 = null,
     /// `config set <key> <value>`.
     set_key: []const u8 = "",
@@ -242,8 +234,7 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
         i = 2;
     }
     if (command == .config) {
-        // The action is positional and required: `config init`, `sync`,
-        // `show`, or `set`.
+        // The action is positional and required: `config show` or `set`.
         if (args.len < 2) return error.MissingConfigAction;
         options.config_action = std.meta.stringToEnum(@FieldType(Options, "config_action"), args[1]) orelse return error.UnknownConfigAction;
         i = 2;
@@ -265,16 +256,6 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             if (options.json) return error.DuplicateOption;
             if (command == .config and options.config_action == .set) return error.UnknownOption;
             options.json = true;
-        } else if (command == .config and options.config_action == .init and std.mem.eql(u8, args[i], "--discover")) {
-            if (options.discover) return error.DuplicateOption;
-            options.discover = true;
-            options.old_spelling = "`config init --discover` is now `config init`, which registers what is installed; `config sync` does it for an existing file";
-        } else if (command == .config and (options.config_action == .init or options.config_action == .sync) and std.mem.eql(u8, args[i], "--dry-run")) {
-            if (options.dry_run) return error.DuplicateOption;
-            options.dry_run = true;
-        } else if (command == .config and options.config_action == .sync and std.mem.eql(u8, args[i], "--prune")) {
-            if (options.prune) return error.DuplicateOption;
-            options.prune = true;
         } else if (command != .config and std.mem.eql(u8, args[i], "--model")) {
             if (options.model != null) return error.DuplicateOption;
             i += 1;
@@ -805,7 +786,6 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                     break :blk null;
                 };
                 defer if (loaded) |*l| l.deinit();
-                if (loaded) |l| oldMtpNotice(l.config.models);
                 return model.ls(alloc, io, dir, if (loaded) |l| l.config.models else .{}, if (loaded) |l| l.config.engine.model else null, options.ls, options.json, out, ui);
             },
             .adopt => return model.adopt(alloc, io, dir, options.pull.repo, options.pull.force, options.json, out, ui, diag),
@@ -899,62 +879,10 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     if (options.command == .config) {
         const file = config_path orelse return error.MissingHome;
         switch (options.config_action) {
-            .init, .sync => {
-                var arena_state = std.heap.ArenaAllocator.init(alloc);
-                defer arena_state.deinit();
-                const arena = arena_state.allocator();
-                const current = try config.readText(alloc, io, .cwd(), file, diag);
-                defer if (current) |c| alloc.free(c);
-                if (options.config_action == .init and current != null) {
-                    try kit.blocks.result(out, ui, .not_checked, try std.fmt.allocPrint(arena, "{s} exists", .{try kit.text.clean(arena, file)}), "not overwritten");
-                    try kit.blocks.hint(out, ui, "", "nuclis config sync", " adds what is installed; `nuclis config show` prints it");
-                    return;
-                }
-                if (options.config_action == .sync and current == null) {
-                    diag.set("no {s}: `nuclis config init` writes one from what is installed", .{file});
-                    return error.MissingConfigFile;
-                }
-                var registry: config.Models = .{};
-                var loaded: ?config.Loaded = null;
-                defer if (loaded) |*l| l.deinit();
-                if (current) |text| {
-                    loaded = try config.fromText(alloc, text, file, diag);
-                    registry = loaded.?.config.models;
-                    oldMtpNotice(registry);
-                }
-                var report = try discover.plan(arena, alloc, io, root.?, registry, if (loaded) |l| l.config.engine.model else null);
-                report.config_file = file;
-                report.dry_run = options.dry_run;
-                const entries = try discover.toEntries(arena, report.registered);
-                if (options.config_action == .init) {
-                    const model_name = discover.defaultModel(report.registered, report.default_installed);
-                    if (!options.dry_run) {
-                        _ = try config.init(io, .cwd(), file, config.initial(entries, model_name));
-                        report.written = true;
-                    }
-                    if (options.json) try discover_cli.render(report, arena, out, true, ui) else try discover_cli.renderInit(report, arena, out, ui, model_name);
-                } else {
-                    const prune: []const []const u8 = if (options.prune) blk: {
-                        const names = try arena.alloc([]const u8, report.gone.len);
-                        for (report.gone, names) |g, *n| n.* = g.name;
-                        break :blk names;
-                    } else &.{};
-                    report.pruned = prune.len > 0;
-                    report.added = try config.missingKeys(arena, current.?);
-                    const edits = try discover.toEdits(arena, report.refreshed);
-                    if (!options.dry_run and (entries.len > 0 or prune.len > 0 or edits.len > 0 or report.added.len > 0)) {
-                        const text = try config.registerEntries(alloc, current, file, entries, .{ .prune = prune, .edits = edits, .fill = true }, diag);
-                        defer alloc.free(text);
-                        try config.write(io, .cwd(), file, text);
-                        report.written = true;
-                    }
-                    try discover_cli.render(report, arena, out, options.json, ui);
-                }
-            },
+            // A missing file is shown as the defaults it means; nothing is written.
             .show => {
                 var loaded = try config.load(alloc, io, .cwd(), file, diag);
                 defer loaded.deinit();
-                oldMtpNotice(loaded.config.models);
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
                 defer arena_state.deinit();
                 try config_cli.show(arena_state.allocator(), &loaded, out, options.json, ui);
@@ -1419,20 +1347,9 @@ fn previewNotice(path: []const u8) void {
     if (catalog.ofPath(path)) |a| if (catalog.notice(&buffer, a)) |line| std.log.warn("{s}", .{line});
 }
 
-/// A warning on stderr naming the registry entries that still spell `mtp`,
-/// which reads as `draft` for one minor release.
-fn oldMtpNotice(models: config.Models) void {
-    if (models.old_mtp.len == 0) return;
-    var buffer: [256]u8 = undefined;
-    var names: std.Io.Writer = .fixed(&buffer);
-    for (models.old_mtp, 0..) |name, i| names.print("{s}{s}", .{ if (i == 0) "" else ", ", name }) catch break;
-    std.log.warn("models.<name>.mtp is now models.<name>.draft; rename it in {s}", .{names.buffered()});
-}
-
-/// What `config init` leaves: the file, the model it runs, and the next
-/// command.
-/// `config set`: `✓ <key>  <was> → <now>`, then the file, muted. Values
-/// came from the command line and the file, so they are cleaned.
+/// `config set`: `✓ <key>  <was> → <now>`, then the file, muted; `<was>`
+/// only when the file stated the key. Values came from the command line and
+/// the file, so they are cleaned.
 fn renderSet(out: *std.Io.Writer, ui: kit.Ui, key: []const u8, previous: ?[]const u8, value: []const u8, file: []const u8) !void {
     var buffer: [4096]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&buffer);
@@ -1640,17 +1557,13 @@ test "sampling flags are per-option overrides shared by generate, bench, and the
 }
 
 test "config parses its positional action and rejects the model and generation flags" {
-    try std.testing.expectEqual(.init, (try parseArgs(&.{ "config", "init" })).config_action);
-    const discovering = try parseArgs(&.{ "config", "init", "--discover", "--dry-run", "--json" });
-    try std.testing.expect(discovering.discover and discovering.dry_run and discovering.json and discovering.old_spelling != null);
-    try std.testing.expect((try parseArgs(&.{ "config", "init", "--dry-run" })).dry_run);
-    try std.testing.expect((try parseArgs(&.{ "config", "init", "--json" })).json);
-    const sync = try parseArgs(&.{ "config", "sync", "--prune", "--dry-run", "--json" });
-    try std.testing.expect(sync.config_action == .sync and sync.prune and sync.dry_run and sync.json);
-    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "config", "init", "--prune" }));
-    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "config", "sync", "--discover" }));
+    // `init` and `sync` are retired: the file holds only what `set` wrote.
+    try std.testing.expectError(error.UnknownConfigAction, parseArgs(&.{ "config", "init" }));
+    try std.testing.expectError(error.UnknownConfigAction, parseArgs(&.{ "config", "sync" }));
     try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "config", "show", "--discover" }));
-    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "config", "init", "--discover", "--discover" }));
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "config", "show", "--dry-run" }));
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "config", "show", "--prune" }));
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "config", "show", "--json", "--json" }));
     const show = try parseArgs(&.{ "config", "show", "--json" });
     try std.testing.expectEqual(.config, show.command);
     try std.testing.expectEqual(.show, show.config_action);
@@ -1668,7 +1581,7 @@ test "config parses its positional action and rejects the model and generation f
     try std.testing.expectEqual(.help, (try parseArgs(&.{ "config", "--help" })).command);
 }
 
-test "config init and show run against NUCLIS_HOME without touching the real root" {
+test "config show and set run against NUCLIS_HOME without touching the real root" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1682,34 +1595,50 @@ test "config init and show run against NUCLIS_HOME without touching the real roo
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     var diag: config.Diagnostic = .{};
-    // show before init: defaults, not found, and nothing written.
+    // No file: every value with its layer, and nothing written.
     try run(alloc, io, &environ, try parseArgs(&.{ "config", "show" }), &out.writer, &diag);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "not found; built-in defaults") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), " catalogue\n") != null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "nuclis.json", .{}));
+    // set writes the one key, sparse, under the root it was given.
     out.clearRetainingCapacity();
-    try run(alloc, io, &environ, try parseArgs(&.{ "config", "init" }), &out.writer, &diag);
-    // A fresh root: nothing installed, so the default model and an empty
-    // registry, and the next step is its pull, then a sync.
-    try std.testing.expect(std.mem.endsWith(u8, out.written(), "/nuclis.json\n\n✓ wrote nuclis.json  engine.model inkling-2-mini · 0 entries\n→ next: nuclis model pull inkling-2-mini --all fetches it, then `nuclis config sync` registers it\n"));
-    try tmp.dir.access(io, "nuclis.json", .{});
+    try run(alloc, io, &environ, try parseArgs(&.{ "config", "set", "generation.sampling.temperature", "0.7" }), &out.writer, &diag);
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "✓ generation.sampling.temperature  0.7  in "));
+    out.clearRetainingCapacity();
+    try run(alloc, io, &environ, try parseArgs(&.{ "config", "set", "models.inkling-2-mini.ctx_size", "16384" }), &out.writer, &diag);
     {
-        var written = try config.load(alloc, io, tmp.dir, "nuclis.json", &diag);
-        defer written.deinit();
-        try std.testing.expectEqual(@as(usize, 0), written.config.models.entries.len);
+        const text = try tmp.dir.readFileAlloc(io, "nuclis.json", alloc, .limited(4096));
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(
+            \\{
+            \\  "schema_version": 1,
+            \\  "generation": {
+            \\    "sampling": {
+            \\      "temperature": 0.7
+            \\    }
+            \\  },
+            \\  "models": {
+            \\    "inkling-2-mini": {
+            \\      "ctx_size": 16384
+            \\    }
+            \\  }
+            \\}
+            \\
+        , text);
     }
-    // sync finds nothing to add on an empty root and writes nothing.
-    out.clearRetainingCapacity();
-    try run(alloc, io, &environ, try parseArgs(&.{ "config", "sync" }), &out.writer, &diag);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n\n– nothing to register  under ") != null);
-    out.clearRetainingCapacity();
-    try run(alloc, io, &environ, try parseArgs(&.{ "config", "init" }), &out.writer, &diag);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "/nuclis.json exists  not overwritten\n→ nuclis config sync adds") != null);
+    // A model that is not there is refused before the file changes.
+    try std.testing.expectError(error.UnknownModel, run(alloc, io, &environ, try parseArgs(&.{ "config", "set", "engine.model", "missing.gguf" }), &out.writer, &diag));
     out.clearRetainingCapacity();
     try run(alloc, io, &environ, try parseArgs(&.{ "config", "show", "--json" }), &out.writer, &diag);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("found").?.bool);
-    try std.testing.expectEqualStrings("file", parsed.value.object.get("sources").?.object.get("engine.model").?.string);
+    const sources = parsed.value.object.get("sources").?.object;
+    try std.testing.expectEqualStrings("default", sources.get("engine.model").?.string);
+    try std.testing.expectEqualStrings("file", sources.get("generation.sampling.temperature").?.string);
+    try std.testing.expectEqualStrings("model", sources.get("engine.ctx_size").?.string);
+    try std.testing.expectEqualStrings("catalogue", sources.get("agent.think").?.string);
+    try std.testing.expectEqual(@as(i64, 16384), parsed.value.object.get("effective").?.object.get("engine").?.object.get("ctx_size").?.integer);
     // The effective view carries every section the file can hold.
     inline for (@typeInfo(config.Config).@"struct".field_names) |name| {
         if (comptime std.mem.eql(u8, name, "schema_version") or std.mem.eql(u8, name, "models")) continue;
@@ -1906,7 +1835,6 @@ test {
     _ = bench;
     _ = generate;
     _ = eval;
-    _ = discover_cli;
     _ = config_cli;
     _ = cache_cli;
     _ = voice_cli;
