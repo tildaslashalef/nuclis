@@ -65,7 +65,9 @@ fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, vie
                 return err;
             };
             errdefer gpu.deinit();
-            const plan = try Family.Plan.init(alloc, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft);
+            var plan = try Family.Plan.init(alloc, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft);
+            // A plan with host-side helper tasks (Qwen4's engram readers) runs them on this Io.
+            if (comptime @hasField(Family.Plan, "io")) plan.io = io else _ = &plan;
             break :blk .{ .metal = .{ .backend = gpu, .plan = plan } };
         },
     };

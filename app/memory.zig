@@ -3,7 +3,10 @@
 //! shards (family-agnostic: a family that keeps a shard off-GPU still has all
 //! shards summed here); the cache is, per token, the output widths of each
 //! block's own K and V projections, stored at the engine's cache precisions
-//! (`inference.session.Precision`). A block without its own K/V (shared KV)
+//! (`inference.session.Precision`). A sparse attention's indexer keys
+//! (`indexer.k_proj`) stay F32 at every precision, each row also holding
+//! `1 / ratio` of its completed block's pooled key, the block's entry of
+//! `attention.compress_ratios`. A block without its own K/V (shared KV)
 //! adds nothing; a recurrent block's state is constant per sequence and is not
 //! counted. A declared sliding window is not applied (which blocks slide is
 //! the adapter's knowledge), so the cache is an upper bound whenever one is
@@ -28,7 +31,7 @@ pub const Memory = struct {
     /// Number of weight shards summed into `weights` (1 for a single file).
     shards: u32 = 1,
     /// Blocks with their own K and V projections, and the values one token
-    /// adds to all of them together.
+    /// adds to all of them together, an indexer's keys and shares included.
     cache_blocks: u32,
     values_per_token: u64,
     /// Blocks holding recurrent state (`ssm_*` tensors), not counted.
@@ -61,29 +64,37 @@ pub fn estimate(arena: std.mem.Allocator, inv: compare.Inventory, weights: u64, 
     }
     if (contexts.items.len == 0) return error.InvalidContext;
 
-    // Per block: the K and V output widths, and whether it is recurrent.
-    const Block = struct { k: u64 = 0, v: u64 = 0, recurrent: bool = false };
+    // Per block: the K and V output widths, the indexer's key width, and
+    // whether it is recurrent.
+    const Block = struct { k: u64 = 0, v: u64 = 0, index: u64 = 0, recurrent: bool = false };
     var blocks: std.AutoArrayHashMapUnmanaged(u32, Block) = .empty;
     for (inv.tensors) |t| {
         const f = try compare.fold(arena, t.name, null);
         const block = f.block orelse continue;
         const b = try blocks.getOrPutValue(arena, block, .{});
-        if (isProjection(f.name, .k)) b.value_ptr.k += outputWidth(t.shape, inv.outermost_first);
-        if (isProjection(f.name, .v)) b.value_ptr.v += outputWidth(t.shape, inv.outermost_first);
+        if (isIndexerKey(f.name)) {
+            b.value_ptr.index += outputWidth(t.shape, inv.outermost_first);
+        } else {
+            if (isProjection(f.name, .k)) b.value_ptr.k += outputWidth(t.shape, inv.outermost_first);
+            if (isProjection(f.name, .v)) b.value_ptr.v += outputWidth(t.shape, inv.outermost_first);
+        }
         if (std.mem.indexOf(u8, f.name, ".ssm_") != null or std.mem.indexOf(u8, f.name, ".linear_attn.") != null) b.value_ptr.recurrent = true;
     }
+    const ratios = try compressRatios(arena, inv);
     var cache_blocks: u32 = 0;
     var recurrent: u32 = 0;
     var per_token_f16: u64 = 0;
     var per_token_q8: u64 = 0;
     var values: u64 = 0;
-    for (blocks.values()) |b| {
+    for (blocks.keys(), blocks.values()) |block, b| {
         if (b.recurrent) recurrent += 1;
-        if (b.k == 0) continue;
+        if (b.k == 0 and b.index == 0) continue;
         cache_blocks += 1;
-        values += b.k + b.v;
-        per_token_f16 += Precision.f16.bytes(@intCast(b.k)) + Precision.f16.bytes(@intCast(b.v));
-        per_token_q8 += Precision.q8_0.bytes(@intCast(b.k)) + Precision.q8_0.bytes(@intCast(b.v));
+        const index = b.index + blockKeyShare(b.index, if (block < ratios.len) ratios[block] else 0);
+        values += b.k + b.v + index;
+        const exact = Precision.f32.bytes(@intCast(index));
+        per_token_f16 += Precision.f16.bytes(@intCast(b.k)) + Precision.f16.bytes(@intCast(b.v)) + exact;
+        per_token_q8 += Precision.q8_0.bytes(@intCast(b.k)) + Precision.q8_0.bytes(@intCast(b.v)) + exact;
     }
     const rows = try arena.alloc(Row, contexts.items.len);
     for (contexts.items, rows) |n, *r| {
@@ -114,6 +125,38 @@ fn isProjection(folded: []const u8, which: Projection) bool {
     };
     for (names) |n| if (std.mem.endsWith(u8, folded, n)) return true;
     return false;
+}
+
+/// A sparse attention indexer's key projection, which `isProjection` would
+/// otherwise count as the block's K.
+fn isIndexerKey(folded: []const u8) bool {
+    return std.mem.endsWith(u8, folded, ".indexer.k_proj.weight");
+}
+
+/// Values per row of a block's pooled key: an indexer key `width` wide
+/// pooled over `ratio` rows, spread across them. None without a ratio, or
+/// one that does not divide the key.
+fn blockKeyShare(width: u64, ratio: u64) u64 {
+    if (width == 0 or ratio == 0 or width % ratio != 0) return 0;
+    return width / ratio;
+}
+
+/// Each block's `attention.compress_ratios` entry, by block; empty when the
+/// file has none or the inventory does not spell the array out.
+fn compressRatios(arena: std.mem.Allocator, inv: compare.Inventory) ![]const u64 {
+    for (inv.keys) |k| {
+        if (!std.mem.endsWith(u8, k.name, ".attention.compress_ratios")) continue;
+        const text = k.value;
+        if (text.len < 2 or text[0] != '[' or text[text.len - 1] != ']') return &.{};
+        var out: std.ArrayList(u64) = .empty;
+        var it = std.mem.splitScalar(u8, text[1 .. text.len - 1], ',');
+        while (it.next()) |raw| {
+            const n = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " "), 10) catch return &.{};
+            try out.append(arena, n);
+        }
+        return out.items;
+    }
+    return &.{};
 }
 
 /// A projection's output width: GGUF stores the innermost (input) dimension
@@ -170,13 +213,15 @@ test "the cache counts blocks with their own K and V, at the engine's precisions
     const a = arena_state.allocator();
     const models = inference.chat.test_inventory;
     // Qwen4: 10 attention blocks and the MTP block hold K/V, 512 values each
-    // and the sparse attention's 128-value index key; the 30 recurrent
-    // blocks hold constant state.
+    // at the cache's precision, and the sparse attention's 128-value index
+    // key with a quarter of its block's pooled key (ratio 4), both F32: the
+    // session's `qwen4` layouts. The 30 recurrent blocks hold constant state.
     const qwen = try estimate(a, try fixture(a, models.qwen4), 1000, "4096,max", null);
     try testing.expectEqual(@as(u32, 11), qwen.cache_blocks);
     try testing.expectEqual(@as(u32, 30), qwen.recurrent_blocks);
-    try testing.expectEqual(@as(u64, 11 * (2 * 512 + 128)), qwen.values_per_token);
-    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 + 128) * 2), qwen.rows[0].cache_f16);
+    try testing.expectEqual(@as(u64, 11 * (2 * 512 + 128 + 32)), qwen.values_per_token);
+    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 * 2 + (128 + 32) * 4)), qwen.rows[0].cache_f16);
+    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 / 32 * 34 + (128 + 32) * 4)), qwen.rows[0].cache_q8_0);
     try testing.expectEqual(qwen.rows[0].cache_f16 + 1000, qwen.rows[0].total_f16);
     try testing.expectEqual(@as(u64, 1048576), qwen.rows[1].context);
     try testing.expect(qwen.rows[0].cache_q8_0 < qwen.rows[0].cache_f16);
@@ -187,4 +232,28 @@ test "the cache counts blocks with their own K and V, at the engine's precisions
     try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen4), 0, "0", null));
     try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen4), 0, "4k", null));
     try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen4), 0, "1,2,3,4,5,6,7,8,9", null));
+}
+
+test "an indexer's pooled share comes from its block's compress ratio" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expect(isIndexerKey("blk.N.indexer.k_proj.weight"));
+    try testing.expect(!isIndexerKey("blk.N.attn_k.weight"));
+    try testing.expectEqual(@as(u64, 32), blockKeyShare(128, 4));
+    try testing.expectEqual(@as(u64, 0), blockKeyShare(128, 0));
+    try testing.expectEqual(@as(u64, 0), blockKeyShare(128, 3));
+    try testing.expectEqual(@as(u64, 0), blockKeyShare(0, 4));
+    const keys = [_]compare.Key{
+        .{ .name = "general.architecture", .value = "x" },
+        .{ .name = "x.attention.compress_ratios", .value = "[0, 4, 0, 8]" },
+    };
+    const ratios = try compressRatios(a, .{ .architecture = "x", .keys = &keys, .tensors = &.{} });
+    try testing.expectEqualSlices(u64, &.{ 0, 4, 0, 8 }, ratios);
+    // An array the inventory cut short, or only typed, gives no ratios.
+    for ([_][]const u8{ "[4, 4, … 99 in all]", "int32[99]", "[]" }) |value| {
+        const cut = [_]compare.Key{.{ .name = "x.attention.compress_ratios", .value = value }};
+        try testing.expectEqual(@as(usize, 0), (try compressRatios(a, .{ .architecture = "x", .keys = &cut, .tensors = &.{} })).len);
+    }
+    try testing.expectEqual(@as(usize, 0), (try compressRatios(a, .{ .architecture = "x", .keys = &.{}, .tensors = &.{} })).len);
 }

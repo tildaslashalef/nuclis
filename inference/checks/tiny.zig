@@ -943,6 +943,45 @@ fn draftDeviation(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
     return Deviation.of(rounds.logits, serial.logits).merge(.of(rounds.block, serial.block));
 }
 
+/// Qwen4's prediction block on Metal after a reset: a proposal at position 0
+/// leaves its first row's seed, and the reset zeroes the row it stands for,
+/// so the prompt's commit, starting at that token and position, must write
+/// the row again. The block's logits past the prompt must be a fresh plan's.
+fn resetDraftRun(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
+    const family = inference.models.qwen4;
+    const n = family.residual;
+    const vocabulary = family.vocabulary;
+    const length = 6;
+    var tokens: [length]u32 = undefined;
+    for (&tokens, 0..) |*token, i| token.* = DraftRun.tokenAt(i);
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+    var diagnostic: [8192]u8 = @splat(0);
+    var backend = try inference.metal.Backend.init(gpa, &diagnostic);
+    defer backend.deinit();
+    backend.generic_only = true;
+    const h_rows = try gpa.alloc(f32, length * n);
+    defer gpa.free(h_rows);
+    const rows = try gpa.alloc(f32, 2 * vocabulary);
+    defer gpa.free(rows);
+    const fresh, const reset = .{ rows[0..vocabulary], rows[vocabulary..] };
+    for ([_]bool{ false, true }, [_][]f32{ fresh, reset }) |proposed, out| {
+        var plan = try inference.models.qwen4_metal.Plan.init(gpa, &backend, mapped.view(), binding, capacity, capacity, .f32, true, true);
+        defer plan.deinit();
+        if (proposed) {
+            var proposals: [DraftRun.proposed]u32 = undefined;
+            if (try plan.propose(tokens[0], &proposals, .{}) != proposals.len) return error.ShortProposal;
+            plan.reset();
+        }
+        try plan.prefill(&tokens, null, null, null, null, h_rows, null);
+        try plan.commit(&tokens, h_rows);
+        try plan.draftForwardHost(plan.drafter().?.carried(), DraftRun.tokenAt(length), length, null, null, out);
+        try expectFinite(out);
+    }
+    return .of(reset, fresh);
+}
+
 /// A run of 64 bytes in the middle of `blk.0.ffn_up.weight` changed (of
 /// `blk.0.attn_q.weight` in a family without one), a block or so of one
 /// early matrix: what a decoder wrong in a corner would do. The stepped
@@ -1019,6 +1058,10 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "draft", drafted.max_abs, drafted.rel_rms, "", if (kept) "ok" else "OUT OF BOUNDS" });
                 passed = passed and held;
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "verify", batch.max_abs, batch.rel_rms, "", if (held) "ok" else "OUT OF BOUNDS" });
+                const reseeded = try resetDraftRun(gpa, io, path);
+                const clean = reseeded.within(bounds.step);
+                passed = passed and clean;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "reset", reseeded.max_abs, reseeded.rel_rms, "", if (clean) "ok" else "OUT OF BOUNDS" });
             }
             try corruptBlock(gpa, bytes);
             const mutated = try writeFile(gpa, io, dir, prefix, "mutated.gguf", bytes);

@@ -115,30 +115,117 @@ const few_tiles = 128;
 /// are scored and selected in groups that fit.
 const score_scratch_bytes: usize = 64 << 20;
 
-/// Threads touching the engram rows a prompt chunk will gather, so that a
+/// Up to `most` reader tasks that take one job after another: spawned by the
+/// first job of at least `min_items` items, handed every later one, and
+/// joined once by `deinit`. `work(job, reader, stride)` takes the job's items
+/// `reader, reader + stride, …`. `start` first waits for the readers to be
+/// done with the last job, so at most one is in flight; whatever a job
+/// borrows must outlive the next `start`, `wait`, or `deinit`. Without an
+/// `Io`, or where it has no concurrency, nothing runs and the caller's own
+/// work is unaffected. The pool must not move after its first `start`.
+fn Readers(comptime Job: type, comptime work: fn (Job, usize, usize) void, comptime most: usize, comptime min_items: usize) type {
+    return struct {
+        const Self = @This();
+        io: ?std.Io,
+        mutex: std.Io.Mutex = .init,
+        changed: std.Io.Condition = .init,
+        job: Job = undefined,
+        /// Bumped under `mutex` once per job; each reader takes each one once.
+        generation: u64 = 0,
+        /// Readers not yet done with the current job.
+        busy: usize = 0,
+        stopping: bool = false,
+        tasks: [most]std.Io.Future(void) = undefined,
+        /// Live entries of `tasks`, the readers' stride; set before the first
+        /// job is published and fixed until `deinit`.
+        spawned: usize = 0,
+
+        /// Waits for the last job, then hands `job` (`items` items) to the
+        /// readers, spawning them, one per item up to `most`, the first time.
+        fn start(self: *Self, job: Job, items: usize) void {
+            self.wait();
+            if (items < min_items) return;
+            const io = self.io orelse return;
+            if (self.spawned == 0) {
+                const want = @min(most, items);
+                while (self.spawned < want) : (self.spawned += 1) {
+                    self.tasks[self.spawned] = io.concurrent(read, .{ self, self.spawned }) catch break;
+                }
+                if (self.spawned == 0) return;
+            }
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.job = job;
+            self.generation += 1;
+            self.busy = self.spawned;
+            self.changed.broadcast(io);
+        }
+
+        /// Returns once every reader is done with the last job.
+        fn wait(self: *Self) void {
+            if (self.spawned == 0) return;
+            const io = self.io.?;
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            while (self.busy > 0) self.changed.waitUncancelable(io, &self.mutex);
+        }
+
+        /// Stops and joins the readers; a reader inside a job finishes its
+        /// share first, one that has not taken it yet skips it.
+        fn deinit(self: *Self) void {
+            if (self.spawned == 0) return;
+            const io = self.io.?;
+            self.mutex.lockUncancelable(io);
+            self.stopping = true;
+            self.changed.broadcast(io);
+            self.mutex.unlock(io);
+            for (self.tasks[0..self.spawned]) |*task| task.cancel(io);
+            self.spawned = 0;
+        }
+
+        fn read(self: *Self, reader: usize) void {
+            const io = self.io.?;
+            var taken: u64 = 0;
+            while (true) {
+                self.mutex.lockUncancelable(io);
+                while (self.generation == taken and !self.stopping) self.changed.waitUncancelable(io, &self.mutex);
+                if (self.stopping) {
+                    self.mutex.unlock(io);
+                    return;
+                }
+                taken = self.generation;
+                const job = self.job;
+                const stride = self.spawned;
+                self.mutex.unlock(io);
+                work(job, reader, stride);
+                self.mutex.lockUncancelable(io);
+                self.busy -= 1;
+                if (self.busy == 0) self.changed.broadcast(io);
+                self.mutex.unlock(io);
+            }
+        }
+    };
+}
+
+/// Readers touching the engram rows a prompt chunk will gather, so that a
 /// table not in the page cache is read many rows at a time: a fault takes
 /// one, and the gather alone takes them in turn. Nothing is written and
-/// `engramRows` decodes the same rows with or without it, so a thread that
-/// does not start costs only time. `join` must run before the table's view
-/// or the tokens go away.
+/// `engramRows` decodes the same rows with or without it, so a reader that
+/// does not start costs only time. One `Pool` serves a whole prompt; its
+/// `deinit` must run before the table's view or the tokens go away.
 const Warm = struct {
     const readers = 32;
     /// Fewer tokens are gathered directly: a step's 16 rows.
     const min_tokens = 16;
     const Job = struct { table: cpu.Matrix, hash: cpu.engram.Hash, tokens: []const u32, history: cpu.engram.History };
-    threads: [readers]?std.Thread = @splat(null),
+    const Pool = Readers(Job, touch, readers, min_tokens);
 
-    fn start(self: *Warm, job: Job) void {
-        self.join();
-        if (job.tokens.len < min_tokens or job.table.rows == 0) return;
-        for (&self.threads, 0..) |*t, i| t.* = std.Thread.spawn(.{ .stack_size = 64 << 10 }, touch, .{ job, i }) catch null;
-    }
-    fn touch(job: Job, reader: usize) void {
+    fn touch(job: Job, reader: usize, stride: usize) void {
         const row_bytes = job.table.bytes.len / job.table.rows;
         var history = job.history;
         var seen: u8 = 0;
         for (job.tokens, 0..) |token, t| {
-            if (t % readers == reader) for (cpu.engram.rows(job.hash, token, history)) |r| {
+            if (t % stride == reader) for (cpu.engram.rows(job.hash, token, history)) |r| {
                 if (r >= job.table.rows) continue; // `gather` refuses it
                 const start_of: usize = @intCast(r);
                 seen +%= job.table.bytes[start_of * row_bytes];
@@ -148,16 +235,13 @@ const Warm = struct {
         }
         std.mem.doNotOptimizeAway(seen);
     }
-    fn join(self: *Warm) void {
-        for (&self.threads) |*t| if (t.*) |thread| {
-            thread.join();
-            t.* = null;
-        };
-    }
 };
 
 pub const Plan = struct {
     alloc: std.mem.Allocator,
+    /// Runs the readers that warm a prompt's engram rows (`Warm`); null, as
+    /// `init` leaves it until the engine sets it, gathers them cold.
+    io: ?std.Io,
     backend: *metal.Backend,
     view: weights.View,
     binding: model.Binding,
@@ -282,6 +366,7 @@ pub const Plan = struct {
         errdefer alloc.free(constants);
         var self: Plan = undefined;
         self.alloc = alloc;
+        self.io = null;
         self.backend = backend;
         self.view = view;
         self.binding = binding;
@@ -401,9 +486,19 @@ pub const Plan = struct {
         self.state.deinit();
         self.* = undefined;
     }
+    /// Returns the plan to `init`'s state. The session reset zeroes the
+    /// prediction block's cache rows, so the last proposal's seed goes too:
+    /// a `commit` that matched it would skip writing its first row.
     pub fn reset(self: *Plan) void {
         self.state.reset();
         @memset(self.draft_pending_h.floats(), 0);
+        self.draft_seed = null;
+        // Rows an image span turned hold their text angles again.
+        if (self.rope_text_from > 0) {
+            if (metal.Backend.ropeTable(self.rope_table, self.rope_text_from, model.rope_dimensions, model.rope_base, null)) |_| {
+                self.rope_text_from = 0;
+            } else |_| {}
+        }
     }
 
     /// A small F32 tensor copied into its own device buffer once.
@@ -590,16 +685,17 @@ pub const Plan = struct {
         try self.settle();
         try model.addSpans(&self.state, spans);
         // The first chunk's table rows are read before it, each later one's
-        // while the GPU runs the chunk before.
-        var warm: Warm = .{};
-        defer warm.join();
+        // while the GPU runs the chunk before; `warmEngram` returns once the
+        // readers are done with the chunk about to run. The readers are
+        // joined before `tokens` and the view can go, on every path.
+        var warm: Warm.Pool = .{ .io = self.io };
+        defer warm.deinit();
         var ids = runtime.loadHistory(self.state.layers[runtime.engram_slot].recurrent.matrix);
         try self.warmEngram(&warm, tokens[0..@min(self.chunk, tokens.len)], ids);
         var offset: usize = 0;
         while (offset < tokens.len) {
             const count = @min(self.chunk, tokens.len - offset);
             const last = offset + count == tokens.len;
-            warm.join();
             for (tokens[offset..][0..count]) |t| ids = cpu.engram.advance(self.binding.hash, ids, t);
             try self.warmEngram(&warm, tokens[offset + count ..][0..@min(self.chunk, tokens.len - offset - count)], ids);
             try self.state.beginChunk(count);
@@ -969,13 +1065,15 @@ pub const Plan = struct {
         }
     }
 
+    /// Waits for the readers to finish the last chunk's table rows, then
+    /// starts them on those of `tokens`, which follow `history`.
+    fn warmEngram(self: *Plan, warm: *Warm.Pool, tokens: []const u32, history: cpu.engram.History) !void {
+        const table = try self.view.matrix(self.binding.engram_table);
+        warm.start(.{ .table = table, .hash = self.binding.hash, .tokens = tokens, .history = history }, if (table.rows == 0) 0 else tokens.len);
+    }
     /// Hashes each row's token with its segment's prior ids and decodes the
     /// 16 table rows into `engram_rows`, advancing the ids in the session.
     /// The table is read in place on the CPU, never wrapped.
-    /// Starts reading the table rows of `tokens`, which follow `history`.
-    fn warmEngram(self: *Plan, warm: *Warm, tokens: []const u32, history: cpu.engram.History) !void {
-        warm.start(.{ .table = try self.view.matrix(self.binding.engram_table), .hash = self.binding.hash, .tokens = tokens, .history = history });
-    }
     fn engramRows(self: *Plan, tokens: []const u32) !void {
         const slot = self.state.layers[runtime.engram_slot].recurrent;
         var history = runtime.loadHistory(slot.matrix);
@@ -1272,3 +1370,84 @@ pub const Plan = struct {
         return self.readout.readLogits(out);
     }
 };
+
+/// A `Readers` job that counts each item it is handed.
+const Counted = struct {
+    hits: []std.atomic.Value(u32),
+
+    fn work(job: Counted, reader: usize, stride: usize) void {
+        var i = reader;
+        while (i < job.hits.len) : (i += stride) _ = job.hits[i].fetchAdd(1, .monotonic);
+    }
+};
+const CountedPool = Readers(Counted, Counted.work, 4, 3);
+
+fn expectHits(hits: []std.atomic.Value(u32), want: u32) !void {
+    for (hits) |*hit| try std.testing.expectEqual(want, hit.load(.monotonic));
+}
+
+test "readers: a job under the floor, or no Io, starts none" {
+    var hits: [8]std.atomic.Value(u32) = @splat(.init(0));
+    var pool: CountedPool = .{ .io = std.testing.io };
+    defer pool.deinit();
+    pool.start(.{ .hits = hits[0..2] }, 2);
+    pool.start(.{ .hits = hits[0..0] }, 0);
+    pool.wait();
+    try std.testing.expectEqual(@as(usize, 0), pool.spawned);
+    var cold: CountedPool = .{ .io = null };
+    defer cold.deinit();
+    cold.start(.{ .hits = &hits }, hits.len);
+    cold.wait();
+    try std.testing.expectEqual(@as(usize, 0), cold.spawned);
+    try expectHits(&hits, 0);
+}
+
+test "readers: one job takes each item once, a reader per item up to the most" {
+    // The Io may grant fewer tasks than asked for; the items are taken
+    // exactly once all the same.
+    for ([_]usize{ 3, 11 }) |items| {
+        var hits: [11]std.atomic.Value(u32) = @splat(.init(0));
+        var pool: CountedPool = .{ .io = std.testing.io };
+        defer pool.deinit();
+        pool.start(.{ .hits = hits[0..items] }, items);
+        pool.wait();
+        try std.testing.expect(pool.spawned >= 1 and pool.spawned <= @min(4, items));
+        try expectHits(hits[0..items], 1);
+        try expectHits(hits[items..], 0);
+    }
+}
+
+test "readers: later jobs reuse the first job's readers, one job at a time" {
+    var first: [3]std.atomic.Value(u32) = @splat(.init(0));
+    var pool: CountedPool = .{ .io = std.testing.io };
+    defer pool.deinit();
+    pool.start(.{ .hits = &first }, first.len);
+    const spawned = pool.spawned;
+    try std.testing.expect(spawned >= 1 and spawned <= 3);
+    var rounds: [5][10]std.atomic.Value(u32) = @splat(@splat(.init(0)));
+    for (&rounds) |*round| {
+        // `start` waits for the job before it.
+        pool.start(.{ .hits = round }, round.len);
+        try std.testing.expectEqual(spawned, pool.spawned);
+    }
+    pool.wait();
+    try expectHits(&first, 1);
+    for (&rounds) |*round| try expectHits(round, 1);
+    // A job under the floor still waits for the one before it.
+    var last: [10]std.atomic.Value(u32) = @splat(.init(0));
+    pool.start(.{ .hits = &last }, last.len);
+    pool.start(.{ .hits = last[0..0] }, 0);
+    try expectHits(&last, 1);
+}
+
+test "readers: deinit right after start joins every reader" {
+    for (0..8) |_| {
+        var hits: [16]std.atomic.Value(u32) = @splat(.init(0));
+        var pool: CountedPool = .{ .io = std.testing.io };
+        pool.start(.{ .hits = &hits }, hits.len);
+        pool.deinit();
+        for (&hits) |*hit| try std.testing.expect(hit.load(.monotonic) <= 1);
+        pool.deinit();
+        try std.testing.expectEqual(@as(usize, 0), pool.spawned);
+    }
+}
