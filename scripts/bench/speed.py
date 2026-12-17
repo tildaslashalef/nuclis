@@ -30,10 +30,14 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import checkout  # noqa: E402
 import manifest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEED = ROOT / ".zig-cache" / "speed"
+# In the main checkout, so every worktree compares against one base binary and
+# restores the same prefixes.
+SPEED = checkout.main_root() / ".zig-cache" / "speed"
 BASE_DIR = SPEED / "base"
 PREFIX_DIR = SPEED / "prefix"
 CANDIDATE = ROOT / "zig-out" / "bin" / "nuclis"

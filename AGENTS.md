@@ -21,23 +21,20 @@ folder per kind (`guide/`, `models/`, `engine/`, `app/`, `benchmarks/`).
 
 ## The session protocol
 
-Work arrives as **units**, grouped into **milestones**: one unit is one
-session and one commit, however many tasks it holds; one milestone is one
-branch and one pull request. If `AGENTS.local.md` exists, read it: it names
-the tracker and overrides the queue rules here. Without it, ask the user
-what to work on.
+This is the protocol of the v1.0.0 refactor, on the branch `v1`. Work
+arrives as **units**, grouped into **milestones**: one unit is one commit on
+`v1`, however many tasks it holds. No tracker and no pull request is part
+of it: a tracker `AGENTS.local.md` names is not this work's queue.
 
 | Where | Holds |
 | --- | --- |
-| the maintainer's tracker | the queue: the units agreed and not yet done, each with its design, in order, and a hand-off note |
-| the unit's commit | the record, as its body: what changed and why, the evidence, what remains (`.github/pull_request_template.md` gives the shape) |
-| the milestone's pull request | the list of its units; the user reviews and merges it |
+| `~/Downloads/nuclis-v1-refactor-plan.md` | the queue: the milestones and their units, in order, each with its design, and the decisions behind them |
+| `~/Downloads/nuclis-v1-handoff.md` | the hand-off: what was delivered, what remains, the next unit |
+| the unit's commit | the record, as its body: what changed and why, the evidence, what remains |
 
-**A fresh session reads the queue first.** If it lists work, summarize the
-hand-off and the next unit, ask how the user wants to continue, then
-continue that unit; do not replan. If it is empty, ask what to work on,
-agree the theme, and write the plan into the tracker before touching code.
-There is no roadmap, and GitHub's issues, projects, and wiki are off.
+**A fresh session reads the plan and the hand-off first.** Summarize the
+hand-off and the next unit, then continue that unit; do not replan. Where
+the plan and an older document disagree, the plan wins.
 
 **A unit's design is written for whoever implements it next**, which may
 be another model: files, functions, numbers, and gate commands, not intent.
@@ -45,45 +42,42 @@ Refer to code and documents by name and heading, never by line number. A
 unit whose design waits on facts reads them first and rewrites its design
 at that level before any code.
 
-**A milestone has one branch**, named for its theme (`hostile-input`), from
-an up-to-date `main`, or from the previous milestone's branch when that one
-has not merged yet (rebased onto `main` before its pull request). A unit
-starts as soon as the unit before it is committed: nothing waits for a
-merge or for CI.
+**Each unit has its own worktree** under `.worktrees/`, on its own branch
+from `v1`, and becomes one commit on `v1` once reviewed. Worktrees share the
+main checkout's global Zig cache, speed-loop base, kernel baseline, and
+downloads (`.zig-cache/` and `.reference/` there); `zig-out` and the rest of
+`.zig-cache` are each worktree's own.
+
+**One GPU run at a time**, across every worktree and session: a gate, a
+benchmark, or a model run waits for the one before it. Two at once
+invalidate each other's timings and can exhaust the 48 GB.
 
 **Finishing a unit**: the checks pass, here and for Linux (`make
-build-linux`; CI's Linux job runs once per milestone); the documents it
-changed are updated; the unit is one commit with a Conventional Commit
-subject and the record as its body; the hand-off names the next unit. A
-session that ends early leaves its work committed and the hand-off saying
-what was delivered and what remains; the next session folds that into the
-unit's one commit.
-
-**Finishing a milestone**: after its last unit, on the user's word, the
-branch is rebased onto `origin/main` and lands one of two ways, as the
-user says: pushed to `main` as a fast-forward (the maintainer's bypass of
-the `main` ruleset; CI runs on the push), or pushed as a branch with one
-pull request, titled for the milestone and listing its units, that the
-user merges by rebase. Either way each unit stays one commit and
-`git log main` is the history of the work.
+build-linux`); the unit is one commit with a Conventional Commit subject,
+the record as its body, and no attribution trailer; the hand-off names the
+next unit. A session that ends early leaves the hand-off saying what was
+delivered and what remains.
 
 **Nothing lands silently.** A side fix found inside a unit, and work the
 user asks for during a session, belong to that unit's commit and its
-record. Only work outside any milestone is a small unit of its own, with
-its own branch and a pull request of that one commit. Every pull request
-is merged by rebase; GitHub allows no other method.
+record.
 
-**Durable knowledge never lives only in the tracker or a commit message**:
-requirements go to `docs/spec.md`, environment facts to
-`docs/development.md`, designs and the decisions behind them to the
-document under `docs/` that owns them.
+**`docs/` describes 0.x until milestone 9**, which rewrites it. Until then a
+unit changes there only what `make check` holds to the code
+(`docs/facts.json`), and records what milestone 9 must say in its commit
+body. Where a document contradicts the code on `v1`, the code is right.
+
+**External references are temporary.** A checkout read as the definition of
+a format goes under `.zig-cache/ref/`; nothing is copied from it into the
+tree.
 
 **Session hygiene.** One session per unit. Compact only between units,
 with a note of what to keep: the unit, the changed files, the gate
-commands, and measured numbers not yet written into the docs. Never let
+commands, and measured numbers not yet recorded. Never let
 auto-compaction fire mid-measurement. Keep tool output out of the context
 (pipe builds and benchmarks through `grep`/`tail`, read documents by
-section) and write measurements into the docs as soon as they are taken.
+section) and write measurements into the hand-off as soon as they are
+taken.
 
 ## Working mode
 
@@ -104,9 +98,8 @@ inference stack. **Extend it only when the user asks**; then read it first
 and keep its examples grounded in what is implemented.
 
 Use [docs/spec.md](docs/spec.md) to control scope. Distinguish accepted
-decisions, proposed targets, and measured results. Update documentation
-when behavior or architecture changes, and remove stale guidance instead of
-keeping competing sources of truth.
+decisions, proposed targets, and measured results. On `v1` the plan decides
+scope where the two differ.
 
 ## Repository architecture
 
@@ -223,9 +216,8 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
    (`make agent-eval VARIANT=…`,
    [docs/development.md § The agent's task list](docs/development.md#the-agents-task-list));
    the pinned prompt is re-pinned only with the new table.
-6. Update the specifications, command help, and guides the change touches.
-   For documentation-only work, `make docs-check`; do not claim a build or
-   test that did not run.
+6. Update the command help the change touches; `docs/` waits for milestone 9
+   (§ The session protocol). Do not claim a build or test that did not run.
 7. Report what changed, what was validated, and what remains.
 
 ## Local toolchain
@@ -252,10 +244,11 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
 
 Annotated Git tags (`vX.Y.Z`) are the single source of truth for the version:
 `build.zig` derives `nuclis --version` from `git describe` (`src/version_tag.zig`),
-and `build.zig.zon` `.version` is a `"0.0.0"` placeholder. Semantic
-Versioning with the 0.x convention: the minor is the breaking axis. Tags
-never move. The Zig toolchain is its own axis, and a Zig upgrade is its own
-unit ([docs/development.md § Versioning](docs/development.md#versioning)).
+and the three packages' `build.zig.zon` `.version` is `"1.0.0"`, which no
+build reads. Semantic Versioning; until `v1.0.0` is tagged, the 0.x
+convention holds: the minor is the breaking axis. Tags never move. The Zig
+toolchain is its own axis, and a Zig upgrade is its own unit
+([docs/development.md § Versioning](docs/development.md#versioning)).
 
 When the user says "release", an agent:
 
@@ -278,20 +271,18 @@ publishes.
 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/#specification):
 `type(optional-scope): short description`, with `feat`, `fix`, `docs`,
 `build`, `test`, `refactor`, `perf`, `ci`, or `chore`, and `!` or a
-`BREAKING CHANGE:` footer for a breaking change. A unit's commit subject
-and a pull request's title follow the same form. Work is named by what it
-does, never by an invented identifier.
+`BREAKING CHANGE:` footer for a breaking change. The body is the unit's
+record; no attribution trailer (`Co-Authored-By:`, "Generated with"). Work
+is named by what it does, never by an invented identifier.
 
 Commit each coherent, verified step while a unit is in progress; when it is
 finished, fold the steps into the unit's one commit. Inspect the staged
 diff and run the applicable checks before committing.
 
-**Authorized without asking:** commits on the milestone's branch. **Ask
-first, every time:** pushing a branch, fast-forwarding `main` to a
-finished milestone, opening a pull request, updating its description.
-**Never:** any other push to `main`, merging a pull request,
-force-pushing a branch others may have fetched, rewriting `main`'s history,
-or opening issues on GitHub.
+**Authorized without asking:** commits on `v1` and on a unit's worktree
+branch. **Ask first, every time:** pushing any branch. **Never:** a push to
+`main`, force-pushing a branch others may have fetched, rewriting `main`'s
+history, or opening issues or pull requests on GitHub.
 
 ### Code comments
 

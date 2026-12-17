@@ -382,7 +382,8 @@ pub const artifacts = [_]Artifact{
         .name = "inkling-2-mini",
         .title = "Inkling 2 Mini",
         .kind = .generation,
-        .summary = "Thinking Machines' looped mixture of experts: 24 stored blocks run as 48",
+        .role = .default,
+        .summary = "the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter",
         .repo = "unsloth/Inkling-2-Mini-GGUF",
         .revision = "8078d149286eec7193795413b9e0643da6d11fa1",
         .architecture = "inkling2_loop",
@@ -403,8 +404,7 @@ pub const artifacts = [_]Artifact{
         .name = "qwen4-35b-a3b",
         .title = "Qwen4 35B-A3B",
         .kind = .generation,
-        .role = .default,
-        .summary = "the flagship: a hybrid mixture of experts, 3B of 35B active, that drafts for itself",
+        .summary = "Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself",
         .repo = "unsloth/Qwen4-35B-A3B-GGUF",
         .revision = "85a51187d937d87d799be9a10fa30732ee31432c",
         .architecture = "qwen4exp",
@@ -1007,14 +1007,14 @@ pub fn status(alloc: Allocator, io: std.Io, path: []const u8, sha256: []const u8
 
 test "the picks: one default per kind, the extras, and the archived entries" {
     const picks = [_]struct { ModelKind, []const u8 }{
-        .{ .generation, "qwen4-35b-a3b" },
+        .{ .generation, "inkling-2-mini" },
         .{ .decision, "laya" },
         .{ .embedding, "embeddinggemma-2" },
         .{ .speech, "qwen3-tts-1.7b-customvoice" },
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "inkling-2-mini", "qwen3.8-27b", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "qwen3.8-27b", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }

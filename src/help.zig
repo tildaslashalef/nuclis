@@ -316,7 +316,7 @@ fn innerList(comptime T: type) []const u8 {
 /// The options `generate`, `bench`, and `agent` share (the engine's).
 fn engineOptions(p: *Page) !void {
     try row(p, "--model <name|path>", "registry entry, catalogue name, or path; default");
-    try more(p, "engine.model of the config file (qwen4-35b-a3b)");
+    try more(p, "engine.model of the config file (inkling-2-mini)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--ctx-size <n>", "context window in tokens, 1.." ++ max_ctx ++ "; default 65536");
     try row(p, "--kv f16|f32|q8_0", "attention cache precision on the GPU; default f16 (on the CPU, Inkling 2 rounds only if given)");
@@ -577,7 +577,7 @@ fn eval(p: *Page) !void {
     try more(p, "an existing file): the result, the text's and");
     try more(p, "the model's digests, the revision, and the flags");
     try row(p, "--model <name|path>", "registry entry, catalogue name, or path; default");
-    try more(p, "engine.model of the config file (qwen4-35b-a3b)");
+    try more(p, "engine.model of the config file (inkling-2-mini)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--kv f16|f32|q8_0", "attention cache precision on the GPU; default f16 (on the CPU, Inkling 2 rounds only if given)");
     try row(p, "--prompt-profile <p>", "force qwen38, qwen4, gemma4, gemma4_e,");
@@ -1070,9 +1070,9 @@ fn model(p: *Page) !void {
     try more(p, "mtp, dflash2); mtp is the old name of draft");
     try row(p, "--all", "every companion the entry names, one per role;");
     try more(p, "with --variants, every draft variant");
-    try row(p, "--catalogue", "pull: each kind's default, with --all (about 45 GB)");
+    try row(p, "--catalogue", "pull: each kind's default, with --all (about 26 GB)");
     try row(p, "--extra", "with --catalogue: every extra not archived too");
-    try more(p, "(about 59 GB more)");
+    try more(p, "(about 78 GB more)");
     try row(p, "--file <name>", "which weight file (.gguf, .safetensors); required");
     try more(p, "when several; its support files come with it");
     try row(p, "--revision <rev>", "a branch, tag, or commit; default main");
@@ -1089,7 +1089,7 @@ fn model(p: *Page) !void {
     try more(p, "(a pull from several repositories: an array)");
 
     try heading(p, "Examples:");
-    try example(p, "nuclis model pull qwen4-35b-a3b --all", "the default model and its projector");
+    try example(p, "nuclis model pull inkling-2-mini --all", "the default model, its projector and drafter");
     try example(p, "nuclis model pull --catalogue", "the defaults, then nuclis config init");
     try code(p, "nuclis model pull unsloth/gemma-4-12b-it-GGUF \\");
     try example(p, "    --file gemma-4-12b-it-UD-Q4_K_XL.gguf --register gemma-fast", "any file of a repository, under a name");
@@ -1121,7 +1121,7 @@ fn config(p: *Page) !void {
     try heading(p, "Commands:");
     try row(p, "init", "write the file from what is installed: the defaults,");
     try more(p, "an entry for each installed model that needs one, and");
-    try more(p, "engine.model the default (qwen4-35b-a3b) or, when it");
+    try more(p, "engine.model the default (inkling-2-mini) or, when it");
     try more(p, "is not installed, the first installed chat model; an");
     try more(p, "existing file is kept");
     try row(p, "sync", "add entries for installed models that have none, set");
@@ -1153,7 +1153,7 @@ fn config(p: *Page) !void {
 
     try heading(p, "Examples:");
     try example(p, "nuclis config sync --dry-run", "what a sync would change");
-    try example(p, "nuclis config set engine.model qwen4-35b-a3b", "the default model");
+    try example(p, "nuclis config set engine.model inkling-2-mini", "the default model");
     try example(p, "nuclis config set models.qwen3.8-27b.generation.draft dflash2", "another drafter for one model");
     try example(p, "nuclis config set generation.sampling.temperature 0.7", "a sampling override");
     try example(p, "nuclis config set models.mine.profile gemma4", "force a profile on one entry");

@@ -15,10 +15,12 @@
 #   LINUX_OPT, LINUX_PREFIX  build-linux: the optimize mode (Debug) and the install prefix
 
 ZIG      ?= zig
+# The main checkout, whose global Zig cache and downloads its worktrees share.
+MAIN_ROOT := $(abspath $(dir $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo .git)))
 # `zig build` reads the global cache location from the environment only.
-export ZIG_GLOBAL_CACHE_DIR ?= $(CURDIR)/.zig-cache/global
+export ZIG_GLOBAL_CACHE_DIR ?= $(MAIN_ROOT)/.zig-cache/global
 OPT      ?= ReleaseSafe
-MODEL    ?= $(HOME)/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+MODEL    ?= $(HOME)/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf
 BACKEND  ?= metal
 VARIANT  ?= baseline
 PROMPT   ?= Write a Zig function that reverses a string.
@@ -34,7 +36,7 @@ LINUX_PREFIX ?= .zig-cache/linux
 METAL    := -Dmetal=true -Doptimize=$(OPT)
 
 .DEFAULT_GOAL := build
-.PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny test-tiny-all fuzz input-safety check check-gpu check-all watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
+.PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny test-tiny-all fuzz input-safety kernel-hashes-check check check-gpu check-all watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
         fmt fmt-check fmt-py lint-py inspect validate generate bench bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-hadamard bench-experts bench-attention \
         workload workloads-list workloads-validate speed speed-base spec-matrix \
         agent agent-eval api-check shot playground model-ls eval-corpus speech-corpus trace capture clean clean-cache distclean hf-downloader test-hf release-draft tag site-check site-serve docs-check docs-gen docs-facts-bin docs-facts-check
@@ -101,7 +103,11 @@ input-safety: ## No panic, assert, unchecked cast, or forced optional on outside
 	python3 scripts/repo/input-safety-check.py --self-test
 	python3 scripts/repo/input-safety-check.py
 
-check: fmt-check input-safety test gates-validate workloads-validate scripts-validate docs-facts-check ## Fast check: format, input-safety, unit tests (fuzz corpora included), manifests, scripts, and docs facts (no GPU)
+kernel-hashes-check: ## No Metal function modified or added since the baseline in the main checkout's .zig-cache (whole ones may go; passes without a baseline)
+	python3 scripts/repo/kernel-hashes-check.py --self-test
+	python3 scripts/repo/kernel-hashes-check.py
+
+check: fmt-check input-safety kernel-hashes-check test gates-validate workloads-validate scripts-validate docs-facts-check ## Fast check: format, input-safety, kernel hashes, unit tests (fuzz corpora included), manifests, scripts, and docs facts (no GPU)
 
 check-gpu: test-metal test-tiny ## Metal kernel checks and active tiny-model checks (needs a Metal device, no download)
 
@@ -308,10 +314,15 @@ index: build ## Write src/catalog.json, the index as data for the gate runner an
 # Fetched, never committed; the pinned references name its SHA-256 and
 # `nuclis eval --reference` refuses any other file.
 
-EVAL_DIR := .reference/eval
+# The gates read .reference/ under the tree they run in, so a worktree links the
+# main checkout's folder unless it has its own.
+link_reference = @[ -e .reference/$(1) ] || { mkdir -p .reference && ln -sfn "$(MAIN_ROOT)/.reference/$(1)" .reference/$(1); }
+
+EVAL_DIR := $(MAIN_ROOT)/.reference/eval
 EVAL_TEXT := $(EVAL_DIR)/wikitext-2-raw/wiki.test.raw
-eval-corpus: ## Fetch wikitext-2-raw (the perplexity gates' text) into .reference/eval and check its SHA-256
+eval-corpus: ## Fetch wikitext-2-raw (the perplexity gates' text) into the main checkout's .reference/eval and check its SHA-256
 	@mkdir -p $(EVAL_DIR)
+	$(call link_reference,eval)
 	@test -f $(EVAL_TEXT) || (curl -fsSL -o $(EVAL_DIR)/wikitext-2-raw-v1.zip \
 	  https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip && \
 	  unzip -o -q $(EVAL_DIR)/wikitext-2-raw-v1.zip -d $(EVAL_DIR))
@@ -321,7 +332,9 @@ eval-corpus: ## Fetch wikitext-2-raw (the perplexity gates' text) into .referenc
 # Public clips with human transcripts, each pinned by SHA-256 in
 # tests/fixtures/speech-corpus.json; fetched, never committed.
 
-speech-corpus: ## Fetch the speech corpus (LibriSpeech test-clean, FLEURS) into .reference/speech and check every clip's SHA-256
+speech-corpus: ## Fetch the speech corpus (LibriSpeech test-clean, FLEURS) into the main checkout's .reference/speech and check every clip's SHA-256
+	@mkdir -p $(MAIN_ROOT)/.reference/speech
+	$(call link_reference,speech)
 	python3 scripts/fixtures/speech-corpus.py fetch
 
 # ---- GPU trace (Xcode Instruments via xctrace; see AGENTS.md § Local toolchain) --

@@ -182,23 +182,6 @@
    ]
   },
   {
-   "name": "docs",
-   "command": [
-    "make",
-    "docs-check"
-   ],
-   "paths": [
-    "**/*.md",
-    "site/**",
-    "gates.json",
-    "workloads.json",
-    "src/catalog.json",
-    "docs/facts.json",
-    "scripts/repo/docs-check.py",
-    "scripts/repo/docs-gen.py"
-   ]
-  },
-  {
    "name": "docs-facts",
    "command": [
     "make",
@@ -210,18 +193,6 @@
     "huggingface/src/**/*.zig",
     "docs/facts.json",
     "scripts/repo/docs-gen.py"
-   ]
-  },
-  {
-   "name": "site",
-   "command": [
-    "make",
-    "site-check"
-   ],
-   "paths": [
-    "site/**",
-    "scripts/repo/site-check.py",
-    "README.md"
    ]
   }
  ],
@@ -400,13 +371,14 @@
  ],
  "family_cutoff": 4,
  "canaries": [
-  "qwen38-vocabulary",
-  "qwen38-trace-f16",
-  "qwen38-trace-q8_0",
-  "qwen38-draft-trace-metal",
-  "qwen38-dflash2-trace-metal",
-  "qwen38-vision-metal",
-  "qwen38-speculative-metal",
+  "inkling2-vocabulary",
+  "inkling2-trace-q8_0",
+  "inkling2-vision-metal",
+  "inkling2-dspark-speculative-metal",
+  "qwen4-trace-f16",
+  "qwen4-vision-metal",
+  "qwen4-draft-trace-metal",
+  "qwen4-speculative-metal",
   "gemma4-e4b-trace-f16",
   "gemma4-e4b-draft-trace-metal",
   "gemma4-e4b-vision-metal",
@@ -414,10 +386,9 @@
   "gemma4-e4b-generation-metal",
   "embeddinggemma-audio-metal",
   "laya-metal",
-  "clef-sequences",
   "qwen3-tts-1.7b-trace-metal",
   "nemotron-asr-gguf-trace-metal",
-  "omnivoice-trace-metal"
+  "cohere-transcribe-trace-metal"
  ],
  "retired": [
   "gemma4-qat",

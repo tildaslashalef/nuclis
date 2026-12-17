@@ -38,9 +38,13 @@ import urllib.request
 from dataclasses import dataclass
 from typing import IO, Any
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
+import checkout  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORPUS = ROOT / "tests/fixtures/speech-corpus.json"
-OUT = ROOT / ".reference/speech"
+# In the main checkout, so worktrees share one download.
+OUT = checkout.main_root() / ".reference/speech"
 USER_AGENT = "nuclis-speech-corpus/1"
 
 FLEURS_REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"

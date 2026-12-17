@@ -1,5 +1,6 @@
 .DS_Store
 .zig-cache/
+.worktrees/
 zig-out/
 *.gguf
 .nuclis/

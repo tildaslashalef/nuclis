@@ -78,6 +78,13 @@ pub fn unitBase(arena: Allocator, io: std.Io, cwd: ?[]const u8) Error!?[]const u
     return if (trimmed.len == 0) null else trimmed;
 }
 
+/// The main checkout's root, which its linked worktrees share; null outside
+/// a repository.
+pub fn mainRoot(arena: Allocator, io: std.Io, cwd: ?[]const u8) Error!?[]const u8 {
+    const text = try output(arena, io, cwd, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" }) orelse return null;
+    return std.fs.path.dirname(std.mem.trim(u8, text, " \r\n"));
+}
+
 /// `git rev-parse --short HEAD`, or "unknown".
 pub fn revision(arena: Allocator, io: std.Io) Error![]const u8 {
     const text = try output(arena, io, null, &.{ "rev-parse", "--short", "HEAD" }) orelse return "unknown";
@@ -90,6 +97,23 @@ fn runGit(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]const 
     const identity = [_][]const u8{ "-c", "user.name=t", "-c", "user.email=t@t" };
     const text = try output(arena, testing.io, cwd, try std.mem.concat(arena, []const u8, &.{ &identity, args }));
     return std.mem.trim(u8, text orelse return error.GitFailed, " \r\n");
+}
+
+test "a linked worktree and its main checkout name the same main root" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try a.print(".zig-cache/tmp/{s}/main", .{tmp.sub_path});
+    try tmp.dir.createDirPath(testing.io, "main");
+    _ = try runGit(a, cwd, &.{ "init", "-q" });
+    _ = try runGit(a, cwd, &.{ "commit", "-q", "--allow-empty", "-m", "base" });
+    _ = try runGit(a, cwd, &.{ "worktree", "add", "-q", "../linked" });
+    const root = (try mainRoot(a, testing.io, cwd)).?;
+    try testing.expectEqualStrings("main", std.fs.path.basename(root));
+    const linked = try a.print(".zig-cache/tmp/{s}/linked", .{tmp.sub_path});
+    try testing.expectEqualStrings(root, (try mainRoot(a, testing.io, linked)).?);
 }
 
 test "the unit base is where the branch left origin/main" {

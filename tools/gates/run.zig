@@ -465,9 +465,15 @@ pub const Session = struct {
     fn zigEnv(s: *Session) !void {
         if (s.env.get("ZIG_GLOBAL_CACHE_DIR") != null) return;
         // `zig build` takes the global cache from the environment only;
-        // every build and gate inherits it.
+        // every build and gate inherits it. A worktree takes the main
+        // checkout's when it is there, as the Makefile does.
         const root = try std.process.currentPathAlloc(s.io, s.arena);
-        try s.env.put("ZIG_GLOBAL_CACHE_DIR", try std.fs.path.join(s.arena, &.{ root, s.m.cache }));
+        var path = try std.fs.path.join(s.arena, &.{ root, s.m.cache });
+        if (try git.mainRoot(s.arena, s.io, null)) |main_root| {
+            const shared = try std.fs.path.join(s.arena, &.{ main_root, s.m.cache });
+            if (exists(s.io, shared)) path = shared;
+        }
+        try s.env.put("ZIG_GLOBAL_CACHE_DIR", path);
     }
 
     fn build(s: *Session, argv: []const []const u8) !f64 {

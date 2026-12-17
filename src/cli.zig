@@ -1686,7 +1686,7 @@ test "config init and show run against NUCLIS_HOME without touching the real roo
     try run(alloc, io, &environ, try parseArgs(&.{ "config", "init" }), &out.writer, &diag);
     // A fresh root: nothing installed, so the default model and an empty
     // registry, and the next step is its pull, then a sync.
-    try std.testing.expect(std.mem.endsWith(u8, out.written(), "/nuclis.json\n\n✓ wrote nuclis.json  engine.model qwen4-35b-a3b · 0 entries\n→ next: nuclis model pull qwen4-35b-a3b --all fetches it, then `nuclis config sync` registers it\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "/nuclis.json\n\n✓ wrote nuclis.json  engine.model inkling-2-mini · 0 entries\n→ next: nuclis model pull inkling-2-mini --all fetches it, then `nuclis config sync` registers it\n"));
     try tmp.dir.access(io, "nuclis.json", .{});
     {
         var written = try config.load(alloc, io, tmp.dir, "nuclis.json", &diag);
@@ -1724,7 +1724,7 @@ test "config init and show run against NUCLIS_HOME without touching the real roo
     // A model that is not there fails before anything opens, naming the resolved path.
     try tmp.dir.writeFile(io, .{ .sub_path = "nuclis.json", .data = "{ \"schema_version\": 1 }" });
     try std.testing.expectError(error.ModelFileNotFound, run(alloc, io, &environ, try parseArgs(&.{ "inspect", "--json" }), &out.writer, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "/models/unsloth/Qwen4-35B-A3B-GGUF/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "/models/unsloth/Inkling-2-Mini-GGUF/") != null);
     try std.testing.expectError(error.ModelFileNotFound, run(alloc, io, &environ, try parseArgs(&.{ "inspect", "--model", "missing.gguf" }), &out.writer, &diag));
     try std.testing.expectEqualStrings("no model file at missing.gguf", diag.message()[0.."no model file at missing.gguf".len]);
 }

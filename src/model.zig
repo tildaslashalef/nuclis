@@ -4334,7 +4334,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expect(std.mem.indexOf(u8, view, "\nclef-flash                  decision       extra    Q4_K_M      ") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "gemma-4-12b-qat") == null);
-    const order = [_][]const u8{ "\nqwen4-35b-a3b ", "\ngemma-4-e4b-qat ", "\ninkling-2-mini ", "\nqwen3.8-27b ", "\nqwen3-tts-1.7b-customvoice ", "\nvoicetut-tts ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
+    const order = [_][]const u8{ "\ninkling-2-mini ", "\ngemma-4-e4b-qat ", "\nqwen3.8-27b ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nvoicetut-tts ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
     try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 9 archived entries hidden: nuclis model ls --available --all\n") != null);
     // With --all the archived rows join their kind after its default, marked.

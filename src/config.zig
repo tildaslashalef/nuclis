@@ -173,13 +173,11 @@ pub const Config = struct {
     pub const Engine = struct {
         /// A registry entry name, a catalogue name (`src/catalog.zig`), or a
         /// path relative to `<root>/models` unless absolute, in that order
-        /// (`paths.modelPath`). Defaults to the catalogue's chat default,
-        /// the flagship: with its drafter the dense 27B codes at about 25
-        /// tokens/s on the target machine.
+        /// (`paths.modelPath`). Defaults to the catalogue's chat default.
         model: []const u8 = catalog.defaultFor(.generation).name,
         backend: Backend = if (inference.metal.enabled) .metal else .cpu,
         /// 64K, the supported ceiling: the agent's long tasks were tuned in
-        /// this window, and the flagship's session is about 4.5 GB in it
+        /// this window, and Qwen3.8's session is about 4.5 GB in it
         /// (docs/benchmarks/record/benchmarks.md, 2026-11-20).
         ctx_size: usize = 65536,
         /// Attention cache precision on the GPU; the CPU reference keeps
@@ -1002,7 +1000,7 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
     var r: Resolved = .{
         .model = name,
         .entry = entry,
-        .profile = flags.prompt_profile orelse e.profile orelse pinnedProfile(name) orelse .qwen38,
+        .profile = flags.prompt_profile orelse e.profile orelse pinnedProfile(name) orelse catalog.defaultFor(.generation).defaults.profile.?,
         .forced_profile = flags.prompt_profile orelse e.profile orelse pinnedProfile(name),
         .backend = flags.backend orelse cfg.engine.backend,
         .ctx_size = flags.ctx_size orelse e.ctx_size orelse cfg.engine.ctx_size,
@@ -2049,7 +2047,7 @@ test "resolve applies defaults < file < flags per command and records the source
     , "t.json", &diag);
     defer loaded.deinit();
     const gen = resolve(&loaded, null, .{ .ctx_size = 1024, .sampling = .{ .top_k = 10 } }, .generate);
-    try std.testing.expectEqualStrings("qwen4-35b-a3b", gen.model);
+    try std.testing.expectEqualStrings("inkling-2-mini", gen.model);
     try std.testing.expect(gen.entry == null);
     try std.testing.expectEqual(.default, gen.source("engine.model"));
     try std.testing.expectEqual(.cpu, gen.backend);
@@ -2069,7 +2067,7 @@ test "resolve applies defaults < file < flags per command and records the source
     // An unset override takes the profile's value, and says so.
     try std.testing.expectEqual(.profile, gen.source("generation.sampling.min_p"));
     try std.testing.expectEqual(.profile, gen.source("generation.sampling.top_p"));
-    try std.testing.expectEqual(inference.sampling.Options{ .temperature = 0.5, .top_k = 10, .top_p = 0.95 }, gen.samplingOptions());
+    try std.testing.expectEqual(inference.sampling.Options{ .temperature = 0.5, .top_k = 10, .top_p = 1 }, gen.samplingOptions());
     try std.testing.expectEqualStrings("t.json", gen.config_file.?);
     const agent = resolve(&loaded, "/abs/m.gguf", .{ .think = .low }, .agent);
     try std.testing.expectEqualStrings("/abs/m.gguf", agent.model);
@@ -2103,8 +2101,12 @@ test "resolve applies defaults < file < flags per command and records the source
     try std.testing.expectEqual(@as(usize, 65536), plain.ctx_size);
     try std.testing.expectEqual(@as(usize, 8192), plain.max_tokens);
     try std.testing.expectEqual(.off, plain.think);
-    try std.testing.expectEqual(.qwen4, plain.profile);
-    try std.testing.expectEqual(inference.profiles.Profile.qwen4.samplingDefaults(plain.think), plain.samplingOptions());
+    try std.testing.expectEqual(.inkling2, plain.profile);
+    try std.testing.expectEqual(inference.profiles.Profile.inkling2.samplingDefaults(plain.think), plain.samplingOptions());
+    // A model nothing names a profile for samples as the default model does.
+    const unknown = resolve(&none, "/abs/m.gguf", .{}, .generate);
+    try std.testing.expectEqual(.inkling2, unknown.profile);
+    try std.testing.expect(unknown.forced_profile == null);
     try std.testing.expectEqual(.low, resolve(&none, null, .{}, .agent).think);
     try std.testing.expect(plain.config_file == null);
     try std.testing.expectEqual(.profile, plain.source("generation.sampling.temperature"));
@@ -2228,7 +2230,7 @@ test "set edits one key of the file's own text, validates it, and reports the pr
     var first = try set(alloc, null, "t.json", "engine.model", "gemma-4-12b", &diag);
     defer first.deinit(alloc);
     try std.testing.expect(first.previous != null);
-    try std.testing.expectEqualStrings("\"qwen4-35b-a3b\"", first.previous.?);
+    try std.testing.expectEqualStrings("\"inkling-2-mini\"", first.previous.?);
     try std.testing.expect(std.mem.indexOf(u8, first.text, "\"model\": \"gemma-4-12b\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first.text, "\"models\": {}") != null);
     // A value is JSON when it parses as JSON, a string otherwise; a stated
@@ -2394,7 +2396,7 @@ test "show prints the effective value of every key with its source in both forms
     , "/r/nuclis.json", &diag);
     defer active.deinit();
     try show(arena, &active, &out.writer, false, .plain);
-    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · mine (registry entry, profile qwen38)\n"));
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · mine (registry entry, profile inkling2)\n"));
     try expectRow(out.written(), "engine.model", "mine", "file");
     try expectRow(out.written(), "engine.ctx_size", "2048", "model");
     // Styled: a default reads muted, the padding outside the span.
