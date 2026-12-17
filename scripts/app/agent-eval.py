@@ -47,7 +47,7 @@ import playground
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / ".zig-cache" / "agent-eval"
 DEFAULT_BINARY = ROOT / "zig-out" / "bin" / "nuclis"
-DEFAULT_INSTRUCTIONS = ROOT / "tests" / "fixtures" / "agent-eval" / "AGENTS.md"
+DEFAULT_INSTRUCTIONS = ROOT / "fixtures" / "app" / "agent-eval" / "AGENTS.md"
 TURN_TIMEOUT = 900
 
 

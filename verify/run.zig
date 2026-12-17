@@ -406,8 +406,9 @@ pub fn needsSpeech(gate: *const Gate) bool {
 /// `{name}` placeholders a command may use, replaced by `expand`. `{model}`
 /// is the file, except in a command that runs the nuclis CLI, which takes an
 /// index entry by name and finds its companions (the projector) itself;
-/// `{entry}` is always the name. `{harness}` is `verify-harness`; `{data}`
-/// the main checkout's corpora.
+/// `{entry}` is always the name and `{model_path}` always the file (for a
+/// command that starts `nuclis serve` under its own data root). `{harness}`
+/// is `verify-harness`; `{data}` the main checkout's corpora.
 fn placeholderValue(arena: Allocator, gate: *const Gate, models: *const Models, env: Env, name: []const u8) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, name, "nuclis")) return nuclis_binary;
     if (std.mem.eql(u8, name, "harness")) return harness_binary;
@@ -416,6 +417,7 @@ fn placeholderValue(arena: Allocator, gate: *const Gate, models: *const Models, 
     if (std.mem.eql(u8, name, "family")) return gate.family;
     if (std.mem.eql(u8, name, "gate")) return gate.name;
     if (std.mem.eql(u8, name, "entry")) return if (models.model) |m| m.entry else null;
+    if (std.mem.eql(u8, name, "model_path")) return if (models.model) |m| m.path else null;
     if (std.mem.eql(u8, name, "model")) {
         const m = models.model orelse return null;
         if (runsNuclis(gate)) if (m.entry) |entry| return entry;
@@ -749,6 +751,9 @@ test "exact commands: a check binary takes the file, the nuclis CLI the entry" {
     // A path-named model has no entry, so even the CLI gets the file.
     const by_path: Models = .{ .model = present("m", "/p/m.gguf") };
     try expectArgv(&.{ "python3", "scripts/gate/wer.py", "--nuclis", nuclis_binary, "--chat", "--model", "/p/m.gguf", "--backend", "metal" }, (try planned(a, &asr, "x", &by_path, .{})).argv);
+    // `{model_path}` is the file even in a command that runs the CLI.
+    const route: manifest.GateSpec = .{ .template = .exact, .variant = "file-route", .fixture = speech_corpus, .command = &.{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model_path}" } };
+    try expectArgv(&.{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", nuclis_binary, "--model", "/n/models/unsloth/g/g.gguf" }, (try planned(a, &route, "t-exact-file-route", &models, .{})).argv);
 }
 
 test "trace plans run the harness, then compare layers against the fixture" {
@@ -756,20 +761,21 @@ test "trace plans run the harness, then compare layers against the fixture" {
     defer state.deinit();
     const a = state.allocator();
     const models: Models = .{ .model = present("gemma4_e4b", "/m/g.gguf") };
-    const trace_f16: manifest.GateSpec = .{ .template = .trace, .cache = .f16, .model = "gemma4_e4b", .fixture = "tests/fixtures/gemma4-e4b-hello-comma", .positions = 3, .embedding = 2560, .layers = 42, .vocab = 262144, .max_abs = 0.05, .rel_rms = 0.002 };
+    const trace_f16: manifest.GateSpec = .{ .template = .trace, .cache = .f16, .model = "gemma4_e4b", .fixture = "fixtures/gemma4/e4b-hello-comma.nutr", .positions = 3, .embedding = 2560, .layers = 42, .vocab = 262144, .max_abs = 0.05, .rel_rms = 0.002 };
     const step = try planned(a, &trace_f16, "gemma4-trace-metal-f16", &models, .{});
     try expectArgv(&.{
         harness_binary,    "trace",
         "--model",         "/m/g.gguf",
         "--backend",       "metal",
         "--kv",            "f16",
-        "--prompt-tokens", "tests/fixtures/gemma4-e4b-hello-comma/prompt-tokens.json",
+        "--prompt-tokens", ".zig-cache/verify-tmp/gemma4-trace-metal-f16/prompt-tokens.json",
         "--out-dir",       ".zig-cache/verify-tmp/gemma4-trace-metal-f16/trace",
     }, step.argv);
     try testing.expectEqualStrings(".zig-cache/verify-tmp/gemma4-trace-metal-f16", step.scratch.?);
+    try testing.expectEqualStrings("fixtures/gemma4/e4b-hello-comma.nutr", step.extract.?.container);
     const check = step.check.?;
     try testing.expectEqualStrings(".zig-cache/verify-tmp/gemma4-trace-metal-f16/trace", check.native);
-    try testing.expectEqualStrings("tests/fixtures/gemma4-e4b-hello-comma", check.reference);
+    try testing.expectEqualStrings("fixtures/gemma4/e4b-hello-comma.nutr", check.reference);
     try testing.expectEqual(compare.Mode.layers, check.options.mode);
     try testing.expectEqual(@as(u32, 3), check.options.positions);
     try testing.expectEqual(@as(u32, 42), check.options.layers);
@@ -793,11 +799,20 @@ test "trace plans run the harness, then compare layers against the fixture" {
     try testing.expectEqualStrings("fx/t.nutr", nutr_step.check.?.reference);
     try testing.expect(std.mem.startsWith(u8, try describe(a, &nutr_step), "extract fx/t.nutr:prompt-tokens.json to "));
 
-    // Qwen4's long history is the generation check's own comparison.
-    const long: manifest.GateSpec = .{ .template = .trace, .cache = .f32, .variant = "long-history", .model = "qwen4", .fixture = "tests/fixtures/qwen4-long", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320 };
+    // Qwen4's long history is the generation check's own comparison; its
+    // prompt tokens come out of the container into the scratch.
+    const long: manifest.GateSpec = .{ .template = .trace, .cache = .f32, .variant = "long-history", .model = "qwen4", .fixture = "fixtures/qwen4/long.nutr", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320 };
     const long_step = try planned(a, &long, "qwen4-trace-metal-f32-long-history", &models, .{});
-    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--long-history", "tests/fixtures/qwen4-long/prompt-tokens.json" }, long_step.argv);
-    try testing.expect(long_step.check == null and long_step.scratch == null);
+    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--long-history", ".zig-cache/verify-tmp/qwen4-trace-metal-f32-long-history/prompt-tokens.json" }, long_step.argv);
+    try testing.expect(long_step.check == null);
+    try testing.expectEqualStrings(".zig-cache/verify-tmp/qwen4-trace-metal-f32-long-history", long_step.scratch.?);
+    try testing.expectEqualStrings("fixtures/qwen4/long.nutr", long_step.extract.?.container);
+    // A directory fixture is read in place, with no scratch.
+    var long_dir = long;
+    long_dir.fixture = "fx/long";
+    const long_dir_step = try planned(a, &long_dir, "qwen4-trace-metal-f32-long-history", &models, .{});
+    try testing.expectEqualStrings("fx/long/prompt-tokens.json", long_dir_step.argv[long_dir_step.argv.len - 1]);
+    try testing.expect(long_dir_step.scratch == null and long_dir_step.extract == null);
 }
 
 test "perplexity plans run the harness over the text, or skip without it" {
@@ -805,7 +820,7 @@ test "perplexity plans run the harness over the text, or skip without it" {
     defer state.deinit();
     const a = state.allocator();
     const models: Models = .{ .model = present("inkling2", "/m/i.gguf") };
-    const spec: manifest.GateSpec = .{ .template = .perplexity, .model = "inkling2", .fixture = "tests/fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 };
+    const spec: manifest.GateSpec = .{ .template = .perplexity, .model = "inkling2", .fixture = "fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 };
     try testing.expect(needsText(&testGate(&spec, "p")));
     const env: Env = .{ .main_root = "/main", .text = "/main/.zig-cache/data/eval/wikitext-2-raw/wiki.test.raw" };
     try expectArgv(&.{
@@ -814,7 +829,7 @@ test "perplexity plans run the harness over the text, or skip without it" {
         "--backend",    "metal",
         "--kv",         "f16",
         "--text",       "/main/.zig-cache/data/eval/wikitext-2-raw/wiki.test.raw",
-        "--reference",  "tests/fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json",
+        "--reference",  "fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json",
         "--windows",    "2",
         "--ctx-size",   "512",
     }, (try planned(a, &spec, "inkling2-perplexity-metal", &models, env)).argv);
@@ -873,11 +888,15 @@ test "speculative plans: each variant's mode, the draft file, and the draft comp
 
     // Inkling 2's DSpark drafter: the flash trace, plain and generic, and the loop.
     const inkling: Models = .{ .model = present("inkling2", "/m/i.gguf"), .draft_model = present("inkling2_dspark", "/m/dspark.gguf") };
-    const generic: manifest.GateSpec = .{ .template = .speculative, .variant = "dspark-trace-generic", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "tests/fixtures/inkling2-dspark", .positions = 8, .embedding = 2304, .max_abs = 0.002, .rel_rms = 1e-4 };
+    const generic: manifest.GateSpec = .{ .template = .speculative, .variant = "dspark-trace-generic", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "fixtures/inkling2/dspark.nutr", .positions = 8, .embedding = 2304, .max_abs = 0.002, .rel_rms = 1e-4 };
     const generic_step = try planned(a, &generic, "inkling2-speculative-metal-dspark-trace-generic", &inkling, .{});
     try expectArgv(&.{ harness_binary, "generation", "/m/i.gguf", "--metal", "--generic-kernels", "--flash-trace", ".zig-cache/verify-tmp/inkling2-speculative-metal-dspark-trace-generic/trace", "--draft-model", "/m/dspark.gguf" }, generic_step.argv);
     try testing.expectEqual(@as(u32, 8), generic_step.check.?.options.positions);
-    const flash: manifest.GateSpec = .{ .template = .speculative, .variant = "dspark-trace", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "tests/fixtures/inkling2-dspark", .positions = 8, .embedding = 2304, .max_abs = 0.05, .rel_rms = 0.008 };
+    // The container is the draft comparison's reference as it stands.
+    try testing.expectEqual(compare.Mode.draft, generic_step.check.?.options.mode);
+    try testing.expectEqualStrings("fixtures/inkling2/dspark.nutr", generic_step.check.?.reference);
+    try testing.expect(generic_step.extract == null);
+    const flash: manifest.GateSpec = .{ .template = .speculative, .variant = "dspark-trace", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "fixtures/inkling2/dspark.nutr", .positions = 8, .embedding = 2304, .max_abs = 0.05, .rel_rms = 0.008 };
     const flash_step = try planned(a, &flash, "inkling2-speculative-metal-dspark-trace", &inkling, .{});
     try expectArgv(&.{ harness_binary, "generation", "/m/i.gguf", "--metal", "--flash-trace", ".zig-cache/verify-tmp/inkling2-speculative-metal-dspark-trace/trace", "--draft-model", "/m/dspark.gguf" }, flash_step.argv);
     try testing.expectEqual(@as(f64, 0.05), flash_step.check.?.options.max_absolute);
@@ -919,11 +938,11 @@ test "depth plans run verify-depth on Metal with the shared prefix cache" {
     defer state.deinit();
     const a = state.allocator();
     const gemma: Models = .{ .model = present("gemma4_e4b", "/m/g.gguf"), .draft_model = present("gemma4_e4b_draft", "/m/MTP/mtp.gguf") };
-    const deep: manifest.GateSpec = .{ .template = .depth, .tier = .full, .variant = "64k", .model = "gemma4_e4b", .draft_model = "gemma4_e4b_draft", .fixture = "tests/fixtures/run-2026-10-04-gemma4-e4b/prompt-65407.json", .depth_tokens = 65407, .ctx_size = 65536 };
-    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--draft-model", "/m/MTP/mtp.gguf", "--verify-depth", "tests/fixtures/run-2026-10-04-gemma4-e4b/prompt-65407.json", "--prefix-cache", "/main/.zig-cache/speed/prefix", "--capacity", "65536" }, (try planned(a, &deep, "gemma4-depth-metal-64k", &gemma, .{ .main_root = "/main" })).argv);
+    const deep: manifest.GateSpec = .{ .template = .depth, .tier = .full, .variant = "64k", .model = "gemma4_e4b", .draft_model = "gemma4_e4b_draft", .fixture = "fixtures/runs/gemma4-e4b/prompt-65407.json", .depth_tokens = 65407, .ctx_size = 65536 };
+    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--draft-model", "/m/MTP/mtp.gguf", "--verify-depth", "fixtures/runs/gemma4-e4b/prompt-65407.json", "--prefix-cache", "/main/.zig-cache/speed/prefix", "--capacity", "65536" }, (try planned(a, &deep, "gemma4-depth-metal-64k", &gemma, .{ .main_root = "/main" })).argv);
     const qwen: Models = .{ .model = present("qwen4", "/m/q.gguf") };
-    const shallow: manifest.GateSpec = .{ .template = .depth, .variant = "512", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json", .depth_tokens = 512 };
-    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf", "--metal", "--verify-depth", "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json", "--prefix-cache", "./.zig-cache/speed/prefix" }, (try planned(a, &shallow, "qwen4-depth-metal-512", &qwen, .{})).argv);
+    const shallow: manifest.GateSpec = .{ .template = .depth, .variant = "512", .model = "qwen4", .fixture = "fixtures/runs/qwen4/prompt-512.json", .depth_tokens = 512 };
+    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf", "--metal", "--verify-depth", "fixtures/runs/qwen4/prompt-512.json", "--prefix-cache", "./.zig-cache/speed/prefix" }, (try planned(a, &shallow, "qwen4-depth-metal-512", &qwen, .{})).argv);
     var cpu = shallow;
     cpu.executor = .cpu;
     try testing.expect(std.mem.indexOf(u8, try skipped(a, &cpu, &qwen, .{}), "Metal only") != null);

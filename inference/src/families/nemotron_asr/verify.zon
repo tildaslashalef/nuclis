@@ -25,7 +25,7 @@
         // nemotron-asr-file-route: every corpus clip through POST
         // /v1/audio/transcriptions equal to nuclis transcribe --json on
         // Metal, byte for byte.
-        .{ .template = .exact, .variant = "file-route", .model = "nemotron_asr", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model}" } },
+        .{ .template = .exact, .variant = "file-route", .model = "nemotron_asr", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model_path}" } },
         // nemotron-asr-stream-route: four corpus clips over the live
         // WebSocket at three times real time, every final equal to nuclis
         // transcribe --json of the same samples.

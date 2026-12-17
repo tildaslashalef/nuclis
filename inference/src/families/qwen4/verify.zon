@@ -18,16 +18,16 @@
         // from the authors' code, relative RMS 2e-5.
         .{ .template = .exact, .executor = .none, .tier = .full, .variant = "modules", .model = "qwen4", .command = .{ "{harness}", "qwen4-modules", "{model}" } },
         // qwen4-trace-cpu
-        .{ .template = .trace, .executor = .cpu, .cache = .f32, .tier = .full, .model = "qwen4", .fixture = "tests/fixtures/qwen4-chat", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .trace, .executor = .cpu, .cache = .f32, .tier = .full, .model = "qwen4", .fixture = "fixtures/qwen4/chat.nutr", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
         // qwen4-trace-f32
-        .{ .template = .trace, .cache = .f32, .model = "qwen4", .fixture = "tests/fixtures/qwen4-chat", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .trace, .cache = .f32, .model = "qwen4", .fixture = "fixtures/qwen4/chat.nutr", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
         // qwen4-trace-f16
-        .{ .template = .trace, .cache = .f16, .representative = true, .model = "qwen4", .fixture = "tests/fixtures/qwen4-chat-f16", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.004, .rel_rms = 2.5e-4 },
+        .{ .template = .trace, .cache = .f16, .representative = true, .model = "qwen4", .fixture = "fixtures/qwen4/chat-f16.nutr", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.004, .rel_rms = 2.5e-4 },
         // qwen4-long-history-metal: Metal prefills 2,645 of the 2,648 tokens
         // (F32 cache, past the sparse budget), its session is restored into
         // the CPU reference, and both step the last three: logits within
         // 2e-3 / 1e-4.
-        .{ .template = .trace, .cache = .f32, .variant = "long-history", .model = "qwen4", .fixture = "tests/fixtures/qwen4-long", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .trace, .cache = .f32, .variant = "long-history", .model = "qwen4", .fixture = "fixtures/qwen4/long.nutr", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
         // qwen4-generation-metal
         .{ .template = .generation, .model = "qwen4" },
         // qwen4-vision-metal
@@ -48,18 +48,18 @@
         // draft per cell.
         .{ .template = .speculative, .tier = .full, .variant = "draft-stats", .model = "qwen4", .draft_model = "qwen4" },
         // qwen4-verify-depth-512
-        .{ .template = .depth, .variant = "512", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json", .depth_tokens = 512 },
+        .{ .template = .depth, .variant = "512", .model = "qwen4", .fixture = "fixtures/runs/qwen4/prompt-512.json", .depth_tokens = 512 },
         // qwen4-verify-depth-4k
-        .{ .template = .depth, .variant = "4k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-4096.json", .depth_tokens = 4096 },
+        .{ .template = .depth, .variant = "4k", .model = "qwen4", .fixture = "fixtures/runs/qwen4/prompt-4096.json", .depth_tokens = 4096 },
         // qwen4-verify-depth-16k
-        .{ .template = .depth, .tier = .full, .variant = "16k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-16384.json", .depth_tokens = 16384 },
+        .{ .template = .depth, .tier = .full, .variant = "16k", .model = "qwen4", .fixture = "fixtures/runs/qwen4/prompt-16384.json", .depth_tokens = 16384 },
         // qwen4-verify-depth-32k
-        .{ .template = .depth, .tier = .full, .variant = "32k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-32639.json", .depth_tokens = 32639 },
+        .{ .template = .depth, .tier = .full, .variant = "32k", .model = "qwen4", .fixture = "fixtures/runs/qwen4/prompt-32639.json", .depth_tokens = 32639 },
         // qwen4-verify-depth-64k: run with a 65,536-token capacity.
-        .{ .template = .depth, .tier = .full, .variant = "64k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-65407.json", .depth_tokens = 65407, .ctx_size = 65536 },
+        .{ .template = .depth, .tier = .full, .variant = "64k", .model = "qwen4", .fixture = "fixtures/runs/qwen4/prompt-65407.json", .depth_tokens = 65407, .ctx_size = 65536 },
         // qwen4-perplexity: two of the reference's 512-token windows.
-        .{ .template = .perplexity, .model = "qwen4", .fixture = "tests/fixtures/perplexity/qwen4-35b-a3b-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 },
+        .{ .template = .perplexity, .model = "qwen4", .fixture = "fixtures/perplexity/qwen4-35b-a3b-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 },
         // qwen4-perplexity-long: two of the reference's 4,096-token windows.
-        .{ .template = .perplexity, .tier = .full, .variant = "4k", .model = "qwen4", .fixture = "tests/fixtures/perplexity/qwen4-35b-a3b-wikitext2-c4096x8.json", .ctx_size = 4096, .windows = 2 },
+        .{ .template = .perplexity, .tier = .full, .variant = "4k", .model = "qwen4", .fixture = "fixtures/perplexity/qwen4-35b-a3b-wikitext2-c4096x8.json", .ctx_size = 4096, .windows = 2 },
     },
 }

@@ -3,8 +3,9 @@
 
 A block is the text between `<!-- gen:NAME -->` and `<!-- /gen -->` (or
 `<!-- gen:NAME:ARG -->` for one command, kind, or family). Blocks render from
-`docs/facts.json` and the committed manifests (`app/catalog.json`,
-`gates.json`, `workloads.json`), so checking them needs no build.
+`docs/facts.json` and the committed manifests (`app/catalog.json`, and the
+retired `gates.json` and `workloads.json` while present), so checking them
+needs no build.
 `docs/facts.json` is collected from the source tables (encodings, profiles,
 limits, `NUCLIS_*` variables) and the built binary's help pages.
 
@@ -361,19 +362,24 @@ def markdown_files():
     return [p for p in out.stdout.split() if (ROOT / p).exists()]
 
 
-# The retired gate registry: until its blocks render from verify.zon, an
-# absent file renders as no gates.
+# The retired gate and workload registries: until their blocks render from
+# verify.zon and bench/workloads.zon, an absent file renders as none.
 NO_GATES = {"models": {}, "gates": []}
+NO_WORKLOADS = {"shapes": {}, "models": {}}
+
+
+def load_or(name, default):
+    """The JSON file `name` at the root, or `default` when it is absent."""
+    path = ROOT / name
+    return json.loads(path.read_text()) if path.exists() else default
 
 
 def load():
     facts = json.loads((ROOT / FACTS).read_text())
-    gates_file = ROOT / "gates.json"
-    gates = json.loads(gates_file.read_text()) if gates_file.exists() else NO_GATES
     manifests = (
         json.loads((ROOT / "app/catalog.json").read_text()),
-        gates,
-        json.loads((ROOT / "workloads.json").read_text()),
+        load_or("gates.json", NO_GATES),
+        load_or("workloads.json", NO_WORKLOADS),
     )
     return facts, manifests
 

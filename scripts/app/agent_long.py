@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURES = ROOT / "tests" / "fixtures" / "agent-eval" / "long"
+FIXTURES = ROOT / "fixtures" / "app" / "agent-eval" / "long"
 PORT = 3000
 BASE = f"http://localhost:{PORT}"
 CHECKS = ("build", "serves", "wal", "crud")

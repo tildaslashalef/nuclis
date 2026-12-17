@@ -12,31 +12,31 @@
         // inkling2-vocabulary
         .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "inkling2", .command = .{ "{harness}", "vocabulary", "{model}" } },
         // inkling2-trace-cpu
-        .{ .template = .trace, .executor = .cpu, .tier = .full, .model = "inkling2", .fixture = "tests/fixtures/inkling2-quick-brown", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .trace, .executor = .cpu, .tier = .full, .model = "inkling2", .fixture = "fixtures/inkling2/quick-brown.nutr", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
         // inkling2-trace-cpu-f16
-        .{ .template = .trace, .executor = .cpu, .cache = .f16, .tier = .full, .model = "inkling2", .fixture = "tests/fixtures/inkling2-quick-brown-f16", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .trace, .executor = .cpu, .cache = .f16, .tier = .full, .model = "inkling2", .fixture = "fixtures/inkling2/quick-brown-f16.nutr", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
         // inkling2-trace-cpu-q8_0
-        .{ .template = .trace, .executor = .cpu, .cache = .q8_0, .tier = .full, .model = "inkling2", .fixture = "tests/fixtures/inkling2-quick-brown-q8_0", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .trace, .executor = .cpu, .cache = .q8_0, .tier = .full, .model = "inkling2", .fixture = "fixtures/inkling2/quick-brown-q8_0.nutr", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
         // inkling2-trace-f32
-        .{ .template = .trace, .cache = .f32, .model = "inkling2", .fixture = "tests/fixtures/inkling2-quick-brown", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .trace, .cache = .f32, .model = "inkling2", .fixture = "fixtures/inkling2/quick-brown.nutr", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
         // inkling2-trace-f16: against the CPU reference with its cache
         // rounded to F16, 3.0e-3 / 8.8e-5 (2026-11-27).
-        .{ .template = .trace, .cache = .f16, .model = "inkling2", .fixture = "tests/fixtures/inkling2-quick-brown-f16", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.01, .rel_rms = 3e-4 },
+        .{ .template = .trace, .cache = .f16, .model = "inkling2", .fixture = "fixtures/inkling2/quick-brown-f16.nutr", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.01, .rel_rms = 3e-4 },
         // inkling2-trace-q8_0: against the CPU reference with its cache
         // rounded to Q8_0, 0.14 / 2.5e-3: a code a last-place difference
         // flips at application 11 (2026-11-27).
-        .{ .template = .trace, .cache = .q8_0, .representative = true, .model = "inkling2", .fixture = "tests/fixtures/inkling2-quick-brown-q8_0", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.5, .rel_rms = 0.01 },
+        .{ .template = .trace, .cache = .q8_0, .representative = true, .model = "inkling2", .fixture = "fixtures/inkling2/quick-brown-q8_0.nutr", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.5, .rel_rms = 0.01 },
         // inkling2-dspark-trace-cpu: the drafter's trace, 8 positions at
         // width 2304.
-        .{ .template = .speculative, .executor = .cpu, .tier = .full, .variant = "dspark-trace", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "tests/fixtures/inkling2-dspark", .positions = 8, .embedding = 2304, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .speculative, .executor = .cpu, .tier = .full, .variant = "dspark-trace", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "fixtures/inkling2/dspark.nutr", .positions = 8, .embedding = 2304, .max_abs = 0.002, .rel_rms = 1e-4 },
         // inkling2-dspark-trace-metal: the target's and the drafter's Q8_0
         // and NVFP4 projections run the half-operand tiles; measured
         // 3.7e-2 / 4.6e-3, drafts identical.
-        .{ .template = .speculative, .variant = "dspark-trace", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "tests/fixtures/inkling2-dspark", .positions = 8, .embedding = 2304, .max_abs = 0.05, .rel_rms = 0.008 },
+        .{ .template = .speculative, .variant = "dspark-trace", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "fixtures/inkling2/dspark.nutr", .positions = 8, .embedding = 2304, .max_abs = 0.05, .rel_rms = 0.008 },
         // inkling2-dspark-trace-metal-generic: with --generic-kernels, the
         // generic F32 kernels: summation order alone; measured 1.6e-4 /
         // 3.0e-6, drafts identical.
-        .{ .template = .speculative, .variant = "dspark-trace-generic", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "tests/fixtures/inkling2-dspark", .positions = 8, .embedding = 2304, .max_abs = 0.002, .rel_rms = 1e-4 },
+        .{ .template = .speculative, .variant = "dspark-trace-generic", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "fixtures/inkling2/dspark.nutr", .positions = 8, .embedding = 2304, .max_abs = 0.002, .rel_rms = 1e-4 },
         // inkling2-dspark-speculative-cpu
         .{ .template = .speculative, .executor = .cpu, .tier = .full, .variant = "dspark", .model = "inkling2", .draft_model = "inkling2_dspark" },
         // inkling2-dspark-speculative-metal
@@ -44,7 +44,7 @@
         // inkling2-generation-metal
         .{ .template = .generation, .model = "inkling2" },
         // inkling2-perplexity: two of the reference's 512-token windows.
-        .{ .template = .perplexity, .model = "inkling2", .fixture = "tests/fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 },
+        .{ .template = .perplexity, .model = "inkling2", .fixture = "fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 },
         // inkling2-vision-metal
         .{ .template = .media, .variant = "vision", .model = "inkling2", .mmproj = "inkling2_mmproj" },
         // inkling2-vision-cpu

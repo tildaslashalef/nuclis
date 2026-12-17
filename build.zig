@@ -181,6 +181,20 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = verify_tool.root_module })).step);
     check_step.dependOn(&b.addTest(.{ .root_module = verify_tool.root_module }).step);
 
+    // The benchmark driver over bench/workloads.zon and bench/results/: no
+    // imports of ours either, and it calls `zig build` and the binary itself.
+    const bench_tool = b.addExecutable(.{
+        .name = "nuclis-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.step("bench-tool", "Install the benchmark driver (zig-out/bin/nuclis-bench)").dependOn(&b.addInstallArtifact(bench_tool, .{}).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bench_tool.root_module })).step);
+    check_step.dependOn(&b.addTest(.{ .root_module = bench_tool.root_module }).step);
+
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run nuclis").dependOn(&run.step);

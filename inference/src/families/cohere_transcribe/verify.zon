@@ -45,6 +45,6 @@
         // languages through POST /v1/audio/transcriptions equal to nuclis
         // transcribe --json byte for byte, and srt, vtt, verbose_json and
         // the stream's events the command's.
-        .{ .template = .exact, .variant = "file-route", .model = "cohere_transcribe_q8_0", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model}" } },
+        .{ .template = .exact, .variant = "file-route", .model = "cohere_transcribe_q8_0", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model_path}" } },
     },
 }

@@ -1,19 +1,17 @@
 # nuclis task runner: thin wrappers around `zig build`. Run `make help`.
 #
-# Variables (override on the command line, e.g. `make bench MODEL=/x.gguf`):
-#   MODEL     GGUF path for full-model targets (default: the pinned artifact)
+# Variables (override on the command line, e.g. `make shot MODEL=/x.gguf`):
+#   MODEL     GGUF path for shot and trace (default: the pinned artifact)
 #   OPT       Zig optimize mode for build and GPU targets (ReleaseSafe)
-#   BACKEND   cpu | metal for bench and shot (metal)
-#   PROMPT    prompt text for bench and trace
+#   BACKEND   cpu | metal for shot (metal)
+#   PROMPT    prompt text for trace
 #   ARGS      extra arguments, passed through by every target that runs something
 #   PREFIX    install root for `make install` ($(HOME)/.local: the binary goes to $(PREFIX)/bin)
-#   NAME      verify, workload: which (a name or a glob)
+#   NAME      verify: which gates (a name or a glob)
 #   MODE      trace: `capture` for a .gputrace instead of a Metal System Trace
 #   V         release: the version
 #   TARGET    fuzz: the fuzz target (without it, the list); SECONDS its budget
-#   VARIANT   agent-eval: the label of the run (baseline)
 #   BASE      verify: the revision to compare against (HEAD)
-#   CAPTURE   bench-kernels, bench-matvec-rows, bench-attention: the kernels to capture
 #   LINUX_OPT, LINUX_PREFIX  build-linux: the optimize mode (Debug) and the install prefix
 
 ZIG      ?= zig
@@ -24,12 +22,12 @@ export ZIG_GLOBAL_CACHE_DIR ?= $(MAIN_ROOT)/.zig-cache/global
 OPT      ?= ReleaseSafe
 MODEL    ?= $(HOME)/.nuclis/models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf
 BACKEND  ?= metal
-VARIANT  ?= baseline
 PROMPT   ?= Write a Zig function that reverses a string.
 ARGS     ?=
 PREFIX   ?= $(HOME)/.local
 BIN      := ./zig-out/bin/nuclis
 VERIFY   := ./zig-out/bin/nuclis-verify
+BENCH    := ./zig-out/bin/nuclis-bench
 # The Linux build: CPU only, x86-64 with AVX2 and glibc 2.35 or newer.
 LINUX_TARGET := x86_64-linux-gnu.2.35
 LINUX_CPU    := x86_64_v3
@@ -37,7 +35,7 @@ LINUX_OPT    ?= Debug
 LINUX_PREFIX ?= .zig-cache/linux
 METAL    := -Dmetal=true -Doptimize=$(OPT)
 # Every Zig source tree, named so `fmt` never walks into .worktrees/.
-ZIG_SOURCES := build.zig build.zig.zon cli/ inference/ huggingface/ term/ app/ agent/ server/ verify/ fixtures/
+ZIG_SOURCES := build.zig build.zig.zon cli/ inference/ huggingface/ term/ app/ agent/ server/ verify/ bench/ fixtures/
 # The Python scripts' tools, pinned and fetched by uv (pyproject.toml).
 RUFF    := uvx ruff@0.14.11
 PYRIGHT := uvx basedpyright@1.40.1
@@ -45,13 +43,12 @@ PYRIGHT := uvx basedpyright@1.40.1
 .DEFAULT_GOAL := build
 .PHONY: help _build build build-linux install fmt watch check check-gpu verify verify-all test-linux fuzz bench shot trace gen release-draft release clean distclean \
         arch-check fmt-check fmt-py lint-py input-safety kernel-hashes-check scripts-validate test test-metal test-tiny test-tiny-all test-hf hf-downloader \
-        verify-tool verify-harness verify-validate \
-        workload workloads-list workloads-validate speed speed-base spec-matrix bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-experts bench-attention agent-eval playground \
+        verify-tool verify-harness verify-validate bench-tool bench-validate \
         index docs-facts-bin docs-gen docs-facts-check docs-check capture
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*##"} /^# ---- transition/{print "\n  transition targets:"} /^[a-zA-Z_-]+:.*##/{printf "  \033[36m%-24s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
-	@echo; echo "Variables: MODEL OPT BACKEND PROMPT ARGS PREFIX NAME MODE V TARGET VARIANT BASE CAPTURE LINUX_OPT LINUX_PREFIX  (see Makefile header)"
+	@echo; echo "Variables: MODEL OPT BACKEND PROMPT ARGS PREFIX NAME MODE V TARGET BASE LINUX_OPT LINUX_PREFIX  (see Makefile header)"
 
 # ---- build -----------------------------------------------------------------
 
@@ -85,7 +82,7 @@ watch: ## Compile errors on every save, in about 0.25 s (Ctrl-C to stop)
 
 # ---- checks ----------------------------------------------------------------
 
-check: fmt-check lint-py input-safety kernel-hashes-check arch-check test verify-validate workloads-validate scripts-validate docs-facts-check ## Fast check: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, scripts, docs facts (no GPU)
+check: fmt-check lint-py input-safety kernel-hashes-check arch-check test verify-validate bench-validate scripts-validate docs-facts-check ## Fast check: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, benchmark records, scripts, docs facts (no GPU)
 
 # The application packages reach inference through its public root only; the
 # root build.zig already refuses any import outside the layering.
@@ -118,8 +115,8 @@ fuzz: ## One fuzz test under the fuzzer for SECONDS (default 60): TARGET=NAME; w
 
 # ---- run and measure (always the freshly built binary) --------------------
 
-bench: _build ## Repeated prefill/decode measurement of MODEL
-	$(BIN) bench --backend $(BACKEND) --model "$(MODEL)" --prompt "$(PROMPT)" --max-tokens 64 --ctx-size 2048 $(ARGS)
+bench: _build bench-tool ## Benchmark tool: ARGS='list | run ... | ab ... | kernels ... | report'
+	$(BENCH) $(ARGS)
 
 shot: _build ## Drive `nuclis agent` in a Rex terminal and capture its screen: make shot ARGS='until=ready,60 capture=idle --stop' (scripts/app/tui-shot.py --help)
 	python3 scripts/app/tui-shot.py --command "$(BIN) agent --backend $(BACKEND) --model $(MODEL)" $(ARGS)
@@ -228,63 +225,17 @@ verify-harness: ## Build the checks the gates run (zig-out/bin/verify-harness)
 verify-validate: verify-tool ## Validate every verify.zon manifest against the tree (no model; passes with none yet)
 	$(VERIFY) --validate
 
-# Every benchmark workload is data in workloads.json; reports are saved under
-# .zig-cache/bench/<workload>/.
+# The benchmark driver: the workloads of bench/workloads.zon, the A/B speed
+# loop against a saved base, the kernel benchmarks, and docs/benchmarks.md,
+# rendered from the accepted records in bench/results/ (make bench ARGS=...).
 
-workload: ## Run workloads by name or glob: make workload NAME=qwen4/prose512 (ARGS=--dry-run)
-	python3 scripts/bench/workloads.py --run $(NAME) $(ARGS)
+bench-tool: ## Build the benchmark driver (zig-out/bin/nuclis-bench)
+	$(ZIG) build bench-tool -Doptimize=$(OPT)
 
-workloads-list: ## Every workload with its model's status, shape, and evidence
-	python3 scripts/bench/workloads.py --list
+bench-validate: bench-tool ## Validate bench/workloads.zon and bench/results/, and that docs/benchmarks.md is their rendering (no model)
+	$(BENCH) --validate
 
-workloads-validate: ## Validate workloads.json and the bench scripts' self-tests (no model)
-	python3 scripts/bench/workloads.py --validate
-	python3 scripts/bench/bench-report.py --self-test
-	python3 scripts/bench/speed.py --self-test
-	python3 scripts/bench/spec-matrix.py --self-test
-	python3 scripts/bench/nuclis-baseline.py --self-test
-
-speed-base: _build ## Save the built binary as the speed loop's base (.zig-cache/speed/base, with its revision)
-	python3 scripts/bench/speed.py --save-base
-
-speed: _build ## Interleaved A/B of the tree against the base: make speed ARGS='--contexts 512,4096 --model inkling2'
-	python3 scripts/bench/speed.py $(ARGS)
-
-spec-matrix: _build ## Real speculation, off/on pairs per cell: make spec-matrix ARGS='--model qwen4 --drafts 2-7'
-	python3 scripts/bench/spec-matrix.py $(ARGS)
-
-bench-profile: _build ## Per-kernel GPU time per token from GPU timestamps (diagnostic)
-	$(BIN) bench --backend metal --model "$(MODEL)" --prompt "$(PROMPT)" --max-tokens 64 --ctx-size 2048 --profile $(ARGS)
-
-# CAPTURE=<substring>: each matching case's last warm-up command buffer into
-# .zig-cache/trace/kernels/<label>.gputrace.
-CAPTURE_ENV = $(if $(CAPTURE),rm -rf .zig-cache/trace/kernels && mkdir -p .zig-cache/trace/kernels && MTL_CAPTURE_ENABLED=1 NUCLIS_CAPTURE="$(CAPTURE)")
-
-bench-kernels: ## Achieved GB/s of each matvec kernel on model-shaped matrices, or ARGS="<ENCODING> [<shape substring>]" (no model)
-	$(CAPTURE_ENV) $(ZIG) build bench-kernels $(METAL) $(if $(ARGS),-- $(ARGS))
-
-bench-matvec-split: ## Split-K matvec GB/s on the row-poor shapes at 1/2/4/8 splits, or ARGS=<ENCODING> (no model)
-	$(ZIG) build bench-matvec-split $(METAL) $(if $(ARGS),-- $(ARGS))
-
-bench-matmul: ## Throughput of the batched prefill matmul on model shapes, 256 tokens or ARGS=<tokens> (no model)
-	$(ZIG) build bench-matmul $(METAL) $(if $(ARGS),-- $(ARGS))
-
-bench-matvec-rows: ## Multi-row matvec vs the 16x8 tile at 1-8 rows, or ARGS="<max rows> [head|frag|gemma|inkling]" (no model)
-	$(CAPTURE_ENV) $(ZIG) build bench-matvec-rows $(METAL) $(if $(ARGS),-- $(ARGS))
-
-bench-experts: ## GB/s of the gathered expert kernels on model shapes; prefill tiles over ARGS=<chunk> [encoding] (no model)
-	$(ZIG) build bench-experts $(METAL) $(if $(ARGS),-- $(ARGS))
-
-bench-attention: ## Prefill chunk attention, row-split vs register-reuse; ARGS="gemma [<case>]" for Gemma 4's shapes (no model)
-	$(CAPTURE_ENV) $(ZIG) build bench-attention $(METAL) $(if $(ARGS),-- $(ARGS))
-
-agent-eval: _build ## The agent's task list against the playground: make agent-eval VARIANT=name ARGS='--seeds 1,2'
-	python3 scripts/app/agent-eval.py --variant $(VARIANT) $(ARGS)
-
-playground: ## Generate the agent's scratch project under .zig-cache/playground/ and print its path
-	python3 scripts/app/playground.py
-
-index: _build ## Write app/catalog.json, the index as data for the gate runner and the bench scripts
+index: _build ## Write app/catalog.json, the index as data for the gate runner and the benchmark driver
 	$(BIN) __index > app/catalog.json
 
 # The facts the generated blocks render from, collected with a Debug build in

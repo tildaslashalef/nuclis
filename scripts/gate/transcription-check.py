@@ -97,7 +97,7 @@ CODES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt",
 CLIPS = 65
 # Its longest chunk, in seconds.
 CHUNK_S = 35.0
-JAPANESE = ROOT / "tests/fixtures/cohere-transcribe/fleurs-ja/clip.wav"
+JAPANESE = ROOT / "fixtures/cohere_transcribe/fleurs-ja/clip.wav"
 
 
 # A server that does not start fails the same way as everything else here.
@@ -789,12 +789,12 @@ def long(args: argparse.Namespace) -> int:
 
 def build_fixture_join() -> pathlib.Path:
     """Four pinned fixtures joined by silence, under .zig-cache/transcription/."""
-    fixtures = ROOT / "tests/fixtures"
+    fixtures = ROOT / "fixtures"
     parts = [
-        (fixtures / "embeddinggemma-inputs/speech-2.wav", 1.2),
-        (fixtures / "embeddinggemma-inputs/speech-1.wav", 1.7),
-        (fixtures / "nemotron-asr/fleurs-de/clip.wav", 1.1),
-        (fixtures / "nemotron-asr/librispeech/clip.wav", 0.0),
+        (fixtures / "embeddinggemma/embeddinggemma-inputs/speech-2.wav", 1.2),
+        (fixtures / "embeddinggemma/embeddinggemma-inputs/speech-1.wav", 1.7),
+        (fixtures / "nemotron_asr/fleurs-de/clip.wav", 1.1),
+        (fixtures / "nemotron_asr/librispeech/clip.wav", 0.0),
     ]
     pieces: list[bytes] = []
     for path, gap in parts:
@@ -813,7 +813,7 @@ def languages(args: argparse.Namespace) -> int:
     """Multi-language arbiter gate: stream == pieced on CPU and Metal, and
     list order flips equal-coverage choice on fleurs-de."""
     join4 = build_fixture_join()
-    fleurs_de = ROOT / "tests/fixtures/nemotron-asr/fleurs-de/clip.wav"
+    fleurs_de = ROOT / "fixtures/nemotron_asr/fleurs-de/clip.wav"
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
     for backend in backends:
         pieced = cli(args.nuclis, args.model, join4, "de-DE,ar,en-US,auto", backend, alternatives=True)

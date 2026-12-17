@@ -1,6 +1,6 @@
 //! Explicit full-model check of Cohere Transcribe, on the CPU reference or
 //! with `--metal` on Metal, against the trace pinned from the authors' code
-//! (scripts/fixtures/cohere-trace.py, tests/fixtures/cohere-transcribe/).
+//! (scripts/fixtures/cohere-trace.py, fixtures/cohere_transcribe/).
 //! First the file's own mel filter bank and window against nuclis's. Then per
 //! clip: the normalized log-mel features of its WAV; the encoder from the
 //! pinned features, stage by stage at the pinned rows; the encoder from
@@ -20,7 +20,7 @@
 //! against the authors' (`times.json`); on Metal also the heads' logits and
 //! a full chunk's words against the CPU's. Without `--part` the CPU checks
 //! everything, Metal everything but the words. FIXTURES defaults to
-//! `tests/fixtures/cohere-transcribe`, read at run time.
+//! `fixtures/cohere_transcribe`, read at run time.
 //!
 //! `--bench` times the front end, the encoder and the decoder instead, over
 //! the trace's clips or each `--clip FILE`; with `--metal`, `--steps K` sets
@@ -315,7 +315,7 @@ pub fn execute(init: std.process.Init, args: []const []const u8) !void {
         std.debug.print("usage: cohere-transcribe-check MODEL.gguf [FIXTURES] [--metal] [--part encoder|decoder|times] [--bench [--steps K] [--group B] [--profile] [--capture PATH] | --compare | --batch [--minutes M] | --pin] [--half] [--clip FILE | --clips DIR]... [--language CODE]\n", .{});
         return error.ExpectedModelFile;
     }
-    const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/cohere-transcribe";
+    const fixtures = if (positional.items.len == 2) positional.items[1] else "fixtures/cohere_transcribe";
 
     const model = try transcribe.Model.open(gpa, io, positional.items[0]);
     defer model.close(io);

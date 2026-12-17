@@ -20,7 +20,7 @@ Usage:
     .zig-cache/qwen4-ref/bin/python scripts/fixtures/qwen4-modules.py \\
         --model ~/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \\
         --config .zig-cache/qwen4-ref/config.json \\
-        --out tests/fixtures/qwen4-modules
+        --out fixtures/qwen4/modules
 """
 
 from __future__ import annotations
@@ -894,7 +894,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="Path to Qwen4 shard 1 GGUF")
     parser.add_argument("--config", type=Path, required=True, help="Path to Qwen/Qwen4-35B-A3B config.json")
-    parser.add_argument("--out", type=Path, default=Path("tests/fixtures/qwen4-modules"))
+    parser.add_argument("--out", type=Path, default=Path("fixtures/qwen4/modules"))
     parser.add_argument("--work-dir", type=Path, default=Path(".zig-cache/qwen4-ref/weights"))
     parser.add_argument(
         "--dump-bin",

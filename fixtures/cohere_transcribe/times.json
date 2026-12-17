@@ -1,0 +1,4933 @@
+{
+ "$comment": "Cohere Transcribe 2.0 Nano word times: scripts/fixtures/cohere-trace.py --times. Per clip and prompt language (auto: <|unklang|>), the text generate returned and align_word_timestamps's words: CTC labels, start and end in 10 ms frames. given: texts aligned to the clip though it does not say them, with where the times come from; path, for times kept from the CTC head: the F32 log probabilities by row (columns: labels, the blank last), the steps each row is cut in, and forced_align's span of each label in steps. labels: the words of texts without audio. Words without a label are left out, as the processor leaves them out.",
+ "model": {
+  "repository": "CohereLabs/cohere-transcribe-2.0-nano",
+  "revision": "d99838e261282b5198596c33d7a106ca66230ff0",
+  "sha256": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
+  "alignment_tokenizer_sha256": "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
+ },
+ "transformers": "5.27.1",
+ "torch": "2.15.0",
+ "torchaudio": "2.11.1",
+ "numpy": "2.5.5",
+ "dither": 0.0,
+ "clips": [
+  {
+   "name": "librispeech",
+   "wav": "../nemotron_asr/librispeech/clip.wav",
+   "wav_sha256": "55cf2b15b6e0909c26d3854b9855c80731796a502802615745f6320f8f4b297d",
+   "samples": 80880,
+   "language": "en",
+   "prompts": {
+    "en": {
+     "text": "Also, a popular contrivance, whereby love-making may be suspended.",
+     "words": [
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 22,
+       "end": 78
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 78,
+       "end": 107
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 107,
+       "end": 161
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 161,
+       "end": 232
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 276,
+       "end": 316
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 316,
+       "end": 390
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 390,
+       "end": 407
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 407,
+       "end": 426
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 426,
+       "end": 496
+      }
+     ]
+    },
+    "auto": {
+     "text": "Also, a popular contrivance, whereby love-making may be suspended.",
+     "words": [
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 22,
+       "end": 78
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 78,
+       "end": 107
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 107,
+       "end": 161
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 161,
+       "end": 232
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 276,
+       "end": 316
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 316,
+       "end": 390
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 390,
+       "end": 407
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 407,
+       "end": 426
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 426,
+       "end": 496
+      }
+     ]
+    }
+   },
+   "given": [
+    {
+     "text": "Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended.",
+     "source": "boundary",
+     "words": [
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 0,
+       "end": 6
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 19,
+       "end": 25
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 25,
+       "end": 45
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 45,
+       "end": 60
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 60,
+       "end": 66
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 66,
+       "end": 72
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 72,
+       "end": 78
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 78,
+       "end": 84
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 84,
+       "end": 107
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 107,
+       "end": 113
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 113,
+       "end": 158
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 158,
+       "end": 164
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 164,
+       "end": 179
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 179,
+       "end": 206
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 206,
+       "end": 216
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 216,
+       "end": 231
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 231,
+       "end": 237
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 237,
+       "end": 243
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 270,
+       "end": 276
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 276,
+       "end": 282
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 282,
+       "end": 293
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 293,
+       "end": 313
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 313,
+       "end": 319
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 319,
+       "end": 344
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 344,
+       "end": 350
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 350,
+       "end": 366
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 375,
+       "end": 386
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 386,
+       "end": 392
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 392,
+       "end": 404
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 404,
+       "end": 410
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 410,
+       "end": 424
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 424,
+       "end": 430
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 430,
+       "end": 482
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 482,
+       "end": 493
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 493,
+       "end": 499
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 499,
+       "end": 505
+      }
+     ]
+    },
+    {
+     "text": "Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended.",
+     "source": "boundary",
+     "words": [
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 19,
+       "end": 25
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 25,
+       "end": 45
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 45,
+       "end": 60
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 60,
+       "end": 66
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 66,
+       "end": 72
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 72,
+       "end": 78
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 78,
+       "end": 84
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 84,
+       "end": 103
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 103,
+       "end": 109
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 109,
+       "end": 115
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 115,
+       "end": 158
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 158,
+       "end": 164
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 164,
+       "end": 179
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 179,
+       "end": 204
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 204,
+       "end": 210
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 210,
+       "end": 216
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 216,
+       "end": 225
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 225,
+       "end": 231
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 231,
+       "end": 237
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 237,
+       "end": 243
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 243,
+       "end": 249
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 270,
+       "end": 276
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 276,
+       "end": 282
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 282,
+       "end": 290
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 290,
+       "end": 296
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 296,
+       "end": 304
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 304,
+       "end": 310
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 310,
+       "end": 316
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 316,
+       "end": 322
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 322,
+       "end": 330
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 330,
+       "end": 336
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 336,
+       "end": 344
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 344,
+       "end": 350
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 350,
+       "end": 356
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 356,
+       "end": 365
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 365,
+       "end": 375
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 375,
+       "end": 382
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 382,
+       "end": 388
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 388,
+       "end": 394
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 394,
+       "end": 400
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 400,
+       "end": 406
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 406,
+       "end": 412
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 412,
+       "end": 419
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 419,
+       "end": 425
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 425,
+       "end": 431
+      },
+      {
+       "text": "Also,",
+       "labels": [
+        656
+       ],
+       "start": 431,
+       "end": 439
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 439,
+       "end": 445
+      },
+      {
+       "text": "popular",
+       "labels": [
+        5286
+       ],
+       "start": 445,
+       "end": 456
+      },
+      {
+       "text": "contrivance,",
+       "labels": [
+        555,
+        381,
+        12491,
+        713
+       ],
+       "start": 458,
+       "end": 464
+      },
+      {
+       "text": "whereby",
+       "labels": [
+        816,
+        1636
+       ],
+       "start": 464,
+       "end": 480
+      },
+      {
+       "text": "love-making",
+       "labels": [
+        1688,
+        12484,
+        4752
+       ],
+       "start": 480,
+       "end": 486
+      },
+      {
+       "text": "may",
+       "labels": [
+        900
+       ],
+       "start": 487,
+       "end": 493
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 493,
+       "end": 499
+      },
+      {
+       "text": "suspended.",
+       "labels": [
+        7302,
+        2946
+       ],
+       "start": 499,
+       "end": 505
+      }
+     ]
+    },
+    {
+     "text": "Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended. Also, a popular contrivance, whereby love-making may be suspended.",
+     "source": "none",
+     "words": []
+    },
+    {
+     "text": "a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be a be",
+     "source": "ctc",
+     "words": [
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 24,
+       "end": 28
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 28,
+       "end": 32
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 32,
+       "end": 36
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 36,
+       "end": 40
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 40,
+       "end": 44
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 44,
+       "end": 48
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 48,
+       "end": 52
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 52,
+       "end": 56
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 56,
+       "end": 60
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 60,
+       "end": 64
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 64,
+       "end": 68
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 68,
+       "end": 72
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 72,
+       "end": 76
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 76,
+       "end": 80
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 80,
+       "end": 84
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 84,
+       "end": 88
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 88,
+       "end": 92
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 92,
+       "end": 96
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 96,
+       "end": 100
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 100,
+       "end": 104
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 104,
+       "end": 108
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 108,
+       "end": 112
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 112,
+       "end": 116
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 116,
+       "end": 120
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 120,
+       "end": 124
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 136,
+       "end": 144
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 144,
+       "end": 148
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 148,
+       "end": 152
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 152,
+       "end": 156
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 156,
+       "end": 160
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 160,
+       "end": 164
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 164,
+       "end": 168
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 168,
+       "end": 172
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 172,
+       "end": 176
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 176,
+       "end": 180
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 180,
+       "end": 184
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 200,
+       "end": 204
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 204,
+       "end": 208
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 208,
+       "end": 212
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 212,
+       "end": 216
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 216,
+       "end": 220
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 220,
+       "end": 224
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 224,
+       "end": 228
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 228,
+       "end": 232
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 232,
+       "end": 236
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 272,
+       "end": 276
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 276,
+       "end": 280
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 280,
+       "end": 284
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 284,
+       "end": 288
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 288,
+       "end": 292
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 292,
+       "end": 296
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 296,
+       "end": 304
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 304,
+       "end": 308
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 308,
+       "end": 312
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 312,
+       "end": 316
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 316,
+       "end": 320
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 320,
+       "end": 324
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 324,
+       "end": 328
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 328,
+       "end": 332
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 332,
+       "end": 336
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 336,
+       "end": 340
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 340,
+       "end": 344
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 344,
+       "end": 348
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 348,
+       "end": 352
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 352,
+       "end": 356
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 356,
+       "end": 360
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 360,
+       "end": 364
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 364,
+       "end": 368
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 368,
+       "end": 372
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 372,
+       "end": 376
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 376,
+       "end": 380
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 380,
+       "end": 384
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 384,
+       "end": 388
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 388,
+       "end": 392
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 392,
+       "end": 396
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 396,
+       "end": 400
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 400,
+       "end": 404
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 404,
+       "end": 408
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 408,
+       "end": 412
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 412,
+       "end": 416
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 416,
+       "end": 420
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 420,
+       "end": 424
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 424,
+       "end": 428
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 428,
+       "end": 432
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 432,
+       "end": 436
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 436,
+       "end": 440
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 440,
+       "end": 444
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 444,
+       "end": 448
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 456,
+       "end": 460
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 460,
+       "end": 464
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 464,
+       "end": 468
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 468,
+       "end": 472
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 472,
+       "end": 476
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 476,
+       "end": 480
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 480,
+       "end": 484
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 484,
+       "end": 488
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 488,
+       "end": 492
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 492,
+       "end": 496
+      },
+      {
+       "text": "a",
+       "labels": [
+        258
+       ],
+       "start": 496,
+       "end": 500
+      },
+      {
+       "text": "be",
+       "labels": [
+        331
+       ],
+       "start": 500,
+       "end": 504
+      }
+     ],
+     "path": {
+      "columns": [
+       258,
+       331,
+       14964
+      ],
+      "steps": 2,
+      "log_probs": [
+       [
+        -747.8462524414062,
+        -746.4799194335938,
+        -719.9926147460938
+       ],
+       [
+        -511.15277099609375,
+        -508.0293884277344,
+        -489.91119384765625
+       ],
+       [
+        -546.150146484375,
+        -550.9328002929688,
+        -533.7904663085938
+       ],
+       [
+        -607.2150268554688,
+        -617.9267578125,
+        -609.0256958007812
+       ],
+       [
+        -662.8724365234375,
+        -669.2056274414062,
+        -657.1641235351562
+       ],
+       [
+        -743.658935546875,
+        -748.5115356445312,
+        -731.900634765625
+       ],
+       [
+        -723.3211669921875,
+        -731.8327026367188,
+        -714.516845703125
+       ],
+       [
+        -677.587890625,
+        -687.02783203125,
+        -678.8228759765625
+       ],
+       [
+        -708.549560546875,
+        -715.3903198242188,
+        -707.8702392578125
+       ],
+       [
+        -688.8189697265625,
+        -692.7943115234375,
+        -684.0521850585938
+       ],
+       [
+        -654.4814453125,
+        -668.3629150390625,
+        -658.0338745117188
+       ],
+       [
+        -638.1237182617188,
+        -649.0607299804688,
+        -646.5989990234375
+       ],
+       [
+        -702.1513671875,
+        -708.265380859375,
+        -711.5667114257812
+       ],
+       [
+        -719.3632202148438,
+        -720.033447265625,
+        -714.6558837890625
+       ],
+       [
+        -590.5125732421875,
+        -593.8839111328125,
+        -578.5308837890625
+       ],
+       [
+        -660.263427734375,
+        -669.79931640625,
+        -652.6533203125
+       ],
+       [
+        -749.4004516601562,
+        -753.3331909179688,
+        -736.650146484375
+       ],
+       [
+        -684.077880859375,
+        -662.72119140625,
+        -664.2027587890625
+       ],
+       [
+        -719.5859375,
+        -710.3785400390625,
+        -703.899169921875
+       ],
+       [
+        -704.3939819335938,
+        -705.3536987304688,
+        -704.852294921875
+       ],
+       [
+        -668.5804443359375,
+        -662.1642456054688,
+        -660.5045166015625
+       ],
+       [
+        -645.9033203125,
+        -647.8472900390625,
+        -639.9666137695312
+       ],
+       [
+        -695.7045288085938,
+        -695.1339111328125,
+        -686.42724609375
+       ],
+       [
+        -693.8428344726562,
+        -700.4248657226562,
+        -681.9409790039062
+       ],
+       [
+        -671.3475341796875,
+        -681.9320678710938,
+        -660.4613647460938
+       ],
+       [
+        -701.1853637695312,
+        -701.8982543945312,
+        -690.5392456054688
+       ],
+       [
+        -655.6106567382812,
+        -654.8026123046875,
+        -650.8265380859375
+       ],
+       [
+        -689.5932006835938,
+        -677.9459838867188,
+        -678.260009765625
+       ],
+       [
+        -707.69140625,
+        -698.000244140625,
+        -694.8551635742188
+       ],
+       [
+        -646.61669921875,
+        -635.885498046875,
+        -625.7550659179688
+       ],
+       [
+        -544.6539306640625,
+        -540.0921630859375,
+        -516.6780395507812
+       ],
+       [
+        -528.5396728515625,
+        -525.25146484375,
+        -501.29986572265625
+       ],
+       [
+        -469.6298828125,
+        -466.1409606933594,
+        -446.2768859863281
+       ],
+       [
+        -506.8154296875,
+        -510.302001953125,
+        -485.5947265625
+       ],
+       [
+        -601.1028442382812,
+        -595.276123046875,
+        -588.35205078125
+       ],
+       [
+        -675.7640380859375,
+        -672.36328125,
+        -668.78759765625
+       ],
+       [
+        -674.6881103515625,
+        -674.1961669921875,
+        -674.9423217773438
+       ],
+       [
+        -631.8162841796875,
+        -610.6400756835938,
+        -629.0244750976562
+       ],
+       [
+        -616.7154541015625,
+        -607.57373046875,
+        -612.94873046875
+       ],
+       [
+        -689.5230712890625,
+        -687.4878540039062,
+        -687.7861328125
+       ],
+       [
+        -624.5274658203125,
+        -624.4359130859375,
+        -616.604736328125
+       ],
+       [
+        -665.8304443359375,
+        -674.6737060546875,
+        -659.344970703125
+       ],
+       [
+        -698.625,
+        -698.573974609375,
+        -687.7083129882812
+       ],
+       [
+        -730.7910766601562,
+        -718.4576416015625,
+        -721.0537109375
+       ],
+       [
+        -654.203369140625,
+        -653.8983154296875,
+        -651.7281494140625
+       ],
+       [
+        -703.208251953125,
+        -708.16162109375,
+        -694.793212890625
+       ],
+       [
+        -667.6286010742188,
+        -667.87060546875,
+        -663.392333984375
+       ],
+       [
+        -705.5553588867188,
+        -700.451416015625,
+        -700.15478515625
+       ],
+       [
+        -710.14111328125,
+        -706.7587280273438,
+        -699.4328002929688
+       ],
+       [
+        -609.6239624023438,
+        -599.1705322265625,
+        -610.5682373046875
+       ],
+       [
+        -683.3738403320312,
+        -676.2249755859375,
+        -685.017822265625
+       ],
+       [
+        -697.0411987304688,
+        -676.02001953125,
+        -694.0985107421875
+       ],
+       [
+        -625.83984375,
+        -605.7284545898438,
+        -617.8206787109375
+       ],
+       [
+        -641.1815795898438,
+        -631.7137451171875,
+        -631.907470703125
+       ],
+       [
+        -588.093017578125,
+        -598.2381591796875,
+        -591.3659057617188
+       ],
+       [
+        -614.912109375,
+        -624.50146484375,
+        -611.551513671875
+       ],
+       [
+        -607.8238525390625,
+        -615.273681640625,
+        -593.509765625
+       ],
+       [
+        -602.6927490234375,
+        -591.5657958984375,
+        -591.1735229492188
+       ],
+       [
+        -661.5123291015625,
+        -668.582275390625,
+        -654.08056640625
+       ],
+       [
+        -744.6591796875,
+        -744.3353881835938,
+        -733.4238891601562
+       ],
+       [
+        -684.730712890625,
+        -679.2848510742188,
+        -678.9260864257812
+       ],
+       [
+        -723.9994506835938,
+        -716.1659545898438,
+        -713.3441162109375
+       ],
+       [
+        -645.1287841796875,
+        -629.8045654296875,
+        -624.802490234375
+       ],
+       [
+        -671.2676391601562,
+        -661.1124877929688,
+        -635.7871704101562
+       ]
+      ],
+      "spans": [
+       [
+        6,
+        7
+       ],
+       [
+        7,
+        8
+       ],
+       [
+        8,
+        9
+       ],
+       [
+        9,
+        10
+       ],
+       [
+        10,
+        11
+       ],
+       [
+        11,
+        12
+       ],
+       [
+        12,
+        13
+       ],
+       [
+        13,
+        14
+       ],
+       [
+        14,
+        15
+       ],
+       [
+        15,
+        16
+       ],
+       [
+        16,
+        17
+       ],
+       [
+        17,
+        18
+       ],
+       [
+        18,
+        19
+       ],
+       [
+        19,
+        20
+       ],
+       [
+        20,
+        21
+       ],
+       [
+        21,
+        22
+       ],
+       [
+        22,
+        23
+       ],
+       [
+        23,
+        24
+       ],
+       [
+        24,
+        25
+       ],
+       [
+        25,
+        26
+       ],
+       [
+        26,
+        27
+       ],
+       [
+        27,
+        28
+       ],
+       [
+        28,
+        29
+       ],
+       [
+        29,
+        30
+       ],
+       [
+        30,
+        31
+       ],
+       [
+        34,
+        36
+       ],
+       [
+        36,
+        37
+       ],
+       [
+        37,
+        38
+       ],
+       [
+        38,
+        39
+       ],
+       [
+        39,
+        40
+       ],
+       [
+        40,
+        41
+       ],
+       [
+        41,
+        42
+       ],
+       [
+        42,
+        43
+       ],
+       [
+        43,
+        44
+       ],
+       [
+        44,
+        45
+       ],
+       [
+        45,
+        46
+       ],
+       [
+        50,
+        51
+       ],
+       [
+        51,
+        52
+       ],
+       [
+        52,
+        53
+       ],
+       [
+        53,
+        54
+       ],
+       [
+        54,
+        55
+       ],
+       [
+        55,
+        56
+       ],
+       [
+        56,
+        57
+       ],
+       [
+        57,
+        58
+       ],
+       [
+        58,
+        59
+       ],
+       [
+        68,
+        69
+       ],
+       [
+        69,
+        70
+       ],
+       [
+        70,
+        71
+       ],
+       [
+        71,
+        72
+       ],
+       [
+        72,
+        73
+       ],
+       [
+        73,
+        74
+       ],
+       [
+        74,
+        76
+       ],
+       [
+        76,
+        77
+       ],
+       [
+        77,
+        78
+       ],
+       [
+        78,
+        79
+       ],
+       [
+        79,
+        80
+       ],
+       [
+        80,
+        81
+       ],
+       [
+        81,
+        82
+       ],
+       [
+        82,
+        83
+       ],
+       [
+        83,
+        84
+       ],
+       [
+        84,
+        85
+       ],
+       [
+        85,
+        86
+       ],
+       [
+        86,
+        87
+       ],
+       [
+        87,
+        88
+       ],
+       [
+        88,
+        89
+       ],
+       [
+        89,
+        90
+       ],
+       [
+        90,
+        91
+       ],
+       [
+        91,
+        92
+       ],
+       [
+        92,
+        93
+       ],
+       [
+        93,
+        94
+       ],
+       [
+        94,
+        95
+       ],
+       [
+        95,
+        96
+       ],
+       [
+        96,
+        97
+       ],
+       [
+        97,
+        98
+       ],
+       [
+        98,
+        99
+       ],
+       [
+        99,
+        100
+       ],
+       [
+        100,
+        101
+       ],
+       [
+        101,
+        102
+       ],
+       [
+        102,
+        103
+       ],
+       [
+        103,
+        104
+       ],
+       [
+        104,
+        105
+       ],
+       [
+        105,
+        106
+       ],
+       [
+        106,
+        107
+       ],
+       [
+        107,
+        108
+       ],
+       [
+        108,
+        109
+       ],
+       [
+        109,
+        110
+       ],
+       [
+        110,
+        111
+       ],
+       [
+        111,
+        112
+       ],
+       [
+        114,
+        115
+       ],
+       [
+        115,
+        116
+       ],
+       [
+        116,
+        117
+       ],
+       [
+        117,
+        118
+       ],
+       [
+        118,
+        119
+       ],
+       [
+        119,
+        120
+       ],
+       [
+        120,
+        121
+       ],
+       [
+        121,
+        122
+       ],
+       [
+        122,
+        123
+       ],
+       [
+        123,
+        124
+       ],
+       [
+        124,
+        125
+       ],
+       [
+        125,
+        126
+       ]
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "fleurs-de",
+   "wav": "../nemotron_asr/fleurs-de/clip.wav",
+   "wav_sha256": "ca605c79e74ec23a41584d82e4d1f59905f0f22bb1731cef1b7d0e7a85e2fe1a",
+   "samples": 80880,
+   "language": "de",
+   "prompts": {
+    "de": {
+     "text": "Die Romantik hatte ein starkes kulturell-deterministisches Element.",
+     "words": [
+      {
+       "text": "Die",
+       "labels": [
+        479
+       ],
+       "start": 60,
+       "end": 75
+      },
+      {
+       "text": "Romantik",
+       "labels": [
+        7600,
+        362,
+        1397
+       ],
+       "start": 75,
+       "end": 129
+      },
+      {
+       "text": "hatte",
+       "labels": [
+        5411
+       ],
+       "start": 129,
+       "end": 150
+      },
+      {
+       "text": "ein",
+       "labels": [
+        670
+       ],
+       "start": 150,
+       "end": 170
+      },
+      {
+       "text": "starkes",
+       "labels": [
+        4523,
+        2340
+       ],
+       "start": 170,
+       "end": 235
+      },
+      {
+       "text": "kulturell-deterministisches",
+       "labels": [
+        343,
+        10819,
+        12480,
+        395,
+        3201,
+        3233,
+        2366,
+        266
+       ],
+       "start": 235,
+       "end": 437
+      },
+      {
+       "text": "Element.",
+       "labels": [
+        3165
+       ],
+       "start": 441,
+       "end": 495
+      }
+     ]
+    },
+    "auto": {
+     "text": "Die Romantik hatte ein starkes kulturell-deterministisches Element.",
+     "words": [
+      {
+       "text": "Die",
+       "labels": [
+        479
+       ],
+       "start": 60,
+       "end": 75
+      },
+      {
+       "text": "Romantik",
+       "labels": [
+        7600,
+        362,
+        1397
+       ],
+       "start": 75,
+       "end": 129
+      },
+      {
+       "text": "hatte",
+       "labels": [
+        5411
+       ],
+       "start": 129,
+       "end": 150
+      },
+      {
+       "text": "ein",
+       "labels": [
+        670
+       ],
+       "start": 150,
+       "end": 170
+      },
+      {
+       "text": "starkes",
+       "labels": [
+        4523,
+        2340
+       ],
+       "start": 170,
+       "end": 235
+      },
+      {
+       "text": "kulturell-deterministisches",
+       "labels": [
+        343,
+        10819,
+        12480,
+        395,
+        3201,
+        3233,
+        2366,
+        266
+       ],
+       "start": 235,
+       "end": 437
+      },
+      {
+       "text": "Element.",
+       "labels": [
+        3165
+       ],
+       "start": 441,
+       "end": 495
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "fleurs-ja",
+   "wav": "fleurs-ja/clip.wav",
+   "wav_sha256": "9c8102a292195b484d915d52adc708843777a27ed89f948431b396e401310004",
+   "samples": 160320,
+   "language": "ja",
+   "prompts": {
+    "ja": {
+     "text": "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。",
+     "words": [
+      {
+       "text": "ロ",
+       "labels": [
+        12899
+       ],
+       "start": 232,
+       "end": 240
+      },
+      {
+       "text": "ス",
+       "labels": [
+        12719
+       ],
+       "start": 240,
+       "end": 264
+      },
+      {
+       "text": "B",
+       "labels": [
+        281
+       ],
+       "start": 264,
+       "end": 280
+      },
+      {
+       "text": "数",
+       "labels": [
+        13203
+       ],
+       "start": 280,
+       "end": 304
+      },
+      {
+       "text": "が",
+       "labels": [
+        12585
+       ],
+       "start": 304,
+       "end": 320
+      },
+      {
+       "text": "小",
+       "labels": [
+        13049
+       ],
+       "start": 320,
+       "end": 360
+      },
+      {
+       "text": "さい",
+       "labels": [
+        6714
+       ],
+       "start": 360,
+       "end": 376
+      },
+      {
+       "text": "ほど",
+       "labels": [
+        9501
+       ],
+       "start": 376,
+       "end": 384
+      },
+      {
+       "text": "気",
+       "labels": [
+        12933
+       ],
+       "start": 384,
+       "end": 400
+      },
+      {
+       "text": "判",
+       "labels": [
+        13786
+       ],
+       "start": 400,
+       "end": 424
+      },
+      {
+       "text": "定",
+       "labels": [
+        13052
+       ],
+       "start": 424,
+       "end": 440
+      },
+      {
+       "text": "に",
+       "labels": [
+        12575
+       ],
+       "start": 440,
+       "end": 448
+      },
+      {
+       "text": "関",
+       "labels": [
+        13220
+       ],
+       "start": 448,
+       "end": 480
+      },
+      {
+       "text": "して",
+       "labels": [
+        1387
+       ],
+       "start": 480,
+       "end": 496
+      },
+      {
+       "text": "星",
+       "labels": [
+        13952
+       ],
+       "start": 496,
+       "end": 520
+      },
+      {
+       "text": "の",
+       "labels": [
+        12543
+       ],
+       "start": 520,
+       "end": 528
+      },
+      {
+       "text": "活",
+       "labels": [
+        13293
+       ],
+       "start": 528,
+       "end": 560
+      },
+      {
+       "text": "性",
+       "labels": [
+        13092
+       ],
+       "start": 560,
+       "end": 568
+      },
+      {
+       "text": "が",
+       "labels": [
+        12585
+       ],
+       "start": 568,
+       "end": 576
+      },
+      {
+       "text": "低",
+       "labels": [
+        13895
+       ],
+       "start": 576,
+       "end": 592
+      },
+      {
+       "text": "下",
+       "labels": [
+        12951
+       ],
+       "start": 592,
+       "end": 608
+      },
+      {
+       "text": "する",
+       "labels": [
+        2658
+       ],
+       "start": 608,
+       "end": 632
+      },
+      {
+       "text": "わけ",
+       "labels": [
+        10878
+       ],
+       "start": 632,
+       "end": 648
+      },
+      {
+       "text": "です",
+       "labels": [
+        972
+       ],
+       "start": 648,
+       "end": 680
+      }
+     ]
+    },
+    "auto": {
+     "text": "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。",
+     "words": [
+      {
+       "text": "ロ",
+       "labels": [
+        12899
+       ],
+       "start": 232,
+       "end": 240
+      },
+      {
+       "text": "ス",
+       "labels": [
+        12719
+       ],
+       "start": 240,
+       "end": 264
+      },
+      {
+       "text": "B",
+       "labels": [
+        281
+       ],
+       "start": 264,
+       "end": 280
+      },
+      {
+       "text": "数",
+       "labels": [
+        13203
+       ],
+       "start": 280,
+       "end": 304
+      },
+      {
+       "text": "が",
+       "labels": [
+        12585
+       ],
+       "start": 304,
+       "end": 320
+      },
+      {
+       "text": "小",
+       "labels": [
+        13049
+       ],
+       "start": 320,
+       "end": 360
+      },
+      {
+       "text": "さい",
+       "labels": [
+        6714
+       ],
+       "start": 360,
+       "end": 376
+      },
+      {
+       "text": "ほど",
+       "labels": [
+        9501
+       ],
+       "start": 376,
+       "end": 384
+      },
+      {
+       "text": "気",
+       "labels": [
+        12933
+       ],
+       "start": 384,
+       "end": 400
+      },
+      {
+       "text": "判",
+       "labels": [
+        13786
+       ],
+       "start": 400,
+       "end": 424
+      },
+      {
+       "text": "定",
+       "labels": [
+        13052
+       ],
+       "start": 424,
+       "end": 440
+      },
+      {
+       "text": "に",
+       "labels": [
+        12575
+       ],
+       "start": 440,
+       "end": 448
+      },
+      {
+       "text": "関",
+       "labels": [
+        13220
+       ],
+       "start": 448,
+       "end": 480
+      },
+      {
+       "text": "して",
+       "labels": [
+        1387
+       ],
+       "start": 480,
+       "end": 496
+      },
+      {
+       "text": "星",
+       "labels": [
+        13952
+       ],
+       "start": 496,
+       "end": 520
+      },
+      {
+       "text": "の",
+       "labels": [
+        12543
+       ],
+       "start": 520,
+       "end": 528
+      },
+      {
+       "text": "活",
+       "labels": [
+        13293
+       ],
+       "start": 528,
+       "end": 560
+      },
+      {
+       "text": "性",
+       "labels": [
+        13092
+       ],
+       "start": 560,
+       "end": 568
+      },
+      {
+       "text": "が",
+       "labels": [
+        12585
+       ],
+       "start": 568,
+       "end": 576
+      },
+      {
+       "text": "低",
+       "labels": [
+        13895
+       ],
+       "start": 576,
+       "end": 592
+      },
+      {
+       "text": "下",
+       "labels": [
+        12951
+       ],
+       "start": 592,
+       "end": 608
+      },
+      {
+       "text": "する",
+       "labels": [
+        2658
+       ],
+       "start": 608,
+       "end": 632
+      },
+      {
+       "text": "わけ",
+       "labels": [
+        10878
+       ],
+       "start": 632,
+       "end": 648
+      },
+      {
+       "text": "です",
+       "labels": [
+        972
+       ],
+       "start": 648,
+       "end": 680
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "fleurs-ar",
+   "wav": "fleurs-ar/clip.wav",
+   "wav_sha256": "8f594de9f67cbe7930daa2ad28acb61d9206af67f68a09d8a473e136bfeb8738",
+   "samples": 97920,
+   "language": "ar",
+   "prompts": {
+    "ar": {
+     "text": "لم يحدد رقما للتخفيضات قائلا إنها ستعتمد على الناتج الاقتصادي للصين.",
+     "words": [
+      {
+       "text": "لم",
+       "labels": [
+        9648
+       ],
+       "start": 56,
+       "end": 79
+      },
+      {
+       "text": "يحدد",
+       "labels": [
+        1335,
+        10275,
+        12588
+       ],
+       "start": 79,
+       "end": 121
+      },
+      {
+       "text": "رقما",
+       "labels": [
+        4302,
+        12613,
+        2493
+       ],
+       "start": 121,
+       "end": 148
+      },
+      {
+       "text": "للتخفيضات",
+       "labels": [
+        7382,
+        12560,
+        12689,
+        10500,
+        12748,
+        2252
+       ],
+       "start": 154,
+       "end": 224
+      },
+      {
+       "text": "قائلا",
+       "labels": [
+        2640,
+        7609,
+        2132
+       ],
+       "start": 228,
+       "end": 265
+      },
+      {
+       "text": "إنها",
+       "labels": [
+        13728,
+        12534,
+        2544
+       ],
+       "start": 276,
+       "end": 313
+      },
+      {
+       "text": "ستعتمد",
+       "labels": [
+        2800,
+        12560,
+        12571,
+        12560,
+        12533,
+        12588
+       ],
+       "start": 333,
+       "end": 390
+      },
+      {
+       "text": "على",
+       "labels": [
+        3698
+       ],
+       "start": 390,
+       "end": 402
+      },
+      {
+       "text": "الناتج",
+       "labels": [
+        554,
+        1637,
+        12560,
+        12641
+       ],
+       "start": 402,
+       "end": 434
+      },
+      {
+       "text": "الاقتصادي",
+       "labels": [
+        2210,
+        10950,
+        12680,
+        12511,
+        3687
+       ],
+       "start": 434,
+       "end": 496
+      },
+      {
+       "text": "للصين.",
+       "labels": [
+        7382,
+        12680,
+        2088
+       ],
+       "start": 496,
+       "end": 543
+      }
+     ]
+    },
+    "auto": {
+     "text": "لم يحدد رقما للتخفيضات قائلا إنها ستعتمد على الناتج الاقتصادي للصين.",
+     "words": [
+      {
+       "text": "لم",
+       "labels": [
+        9648
+       ],
+       "start": 56,
+       "end": 79
+      },
+      {
+       "text": "يحدد",
+       "labels": [
+        1335,
+        10275,
+        12588
+       ],
+       "start": 79,
+       "end": 121
+      },
+      {
+       "text": "رقما",
+       "labels": [
+        4302,
+        12613,
+        2493
+       ],
+       "start": 121,
+       "end": 148
+      },
+      {
+       "text": "للتخفيضات",
+       "labels": [
+        7382,
+        12560,
+        12689,
+        10500,
+        12748,
+        2252
+       ],
+       "start": 154,
+       "end": 224
+      },
+      {
+       "text": "قائلا",
+       "labels": [
+        2640,
+        7609,
+        2132
+       ],
+       "start": 228,
+       "end": 265
+      },
+      {
+       "text": "إنها",
+       "labels": [
+        13728,
+        12534,
+        2544
+       ],
+       "start": 276,
+       "end": 313
+      },
+      {
+       "text": "ستعتمد",
+       "labels": [
+        2800,
+        12560,
+        12571,
+        12560,
+        12533,
+        12588
+       ],
+       "start": 333,
+       "end": 390
+      },
+      {
+       "text": "على",
+       "labels": [
+        3698
+       ],
+       "start": 390,
+       "end": 402
+      },
+      {
+       "text": "الناتج",
+       "labels": [
+        554,
+        1637,
+        12560,
+        12641
+       ],
+       "start": 402,
+       "end": 434
+      },
+      {
+       "text": "الاقتصادي",
+       "labels": [
+        2210,
+        10950,
+        12680,
+        12511,
+        3687
+       ],
+       "start": 434,
+       "end": 496
+      },
+      {
+       "text": "للصين.",
+       "labels": [
+        7382,
+        12680,
+        2088
+       ],
+       "start": 496,
+       "end": 543
+      }
+     ]
+    }
+   },
+   "source": {
+    "corpus_id": "fleurs-ar_eg-1661",
+    "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/ar_eg/audio/test.tar.gz",
+    "member": "test/2421850724272049290.wav",
+    "sha256": "b8be3578e3b90e05949fd5f0bacbb65a14d2e5405dea426e3b73a2d500fe04a2",
+    "license": "CC BY 4.0",
+    "attribution": "FLEURS (Conneau et al., 2022), google/fleurs at 70bb2e84, ar_eg test split",
+    "cut": "whole, rounded to 16-bit PCM"
+   }
+  }
+ ],
+ "labels": [
+  {
+   "language": "en",
+   "text": "Well, I'd pay $3.50 (or 1,200.75) for version 2.0 -- wouldn't you?",
+   "words": [
+    {
+     "text": "Well,",
+     "labels": [
+      857
+     ]
+    },
+    {
+     "text": "I'd",
+     "labels": [
+      4691
+     ]
+    },
+    {
+     "text": "pay",
+     "labels": [
+      1880
+     ]
+    },
+    {
+     "text": "$3.50",
+     "labels": [
+      6263,
+      5713
+     ]
+    },
+    {
+     "text": "(or",
+     "labels": [
+      425
+     ]
+    },
+    {
+     "text": "1,200.75)",
+     "labels": [
+      2442,
+      653,
+      4539,
+      4991,
+      4511
+     ]
+    },
+    {
+     "text": "for",
+     "labels": [
+      355
+     ]
+    },
+    {
+     "text": "version",
+     "labels": [
+      5084
+     ]
+    },
+    {
+     "text": "2.0",
+     "labels": [
+      4958,
+      2599
+     ]
+    },
+    {
+     "text": "wouldn't",
+     "labels": [
+      594,
+      604
+     ]
+    },
+    {
+     "text": "you?",
+     "labels": [
+      319
+     ]
+    }
+   ]
+  },
+  {
+   "language": "en",
+   "text": "The U.S.A. e-mail: info@example.com, 50% off... #1 AT&T",
+   "words": [
+    {
+     "text": "The",
+     "labels": [
+      273
+     ]
+    },
+    {
+     "text": "U.S.A.",
+     "labels": [
+      559,
+      12472
+     ]
+    },
+    {
+     "text": "e-mail:",
+     "labels": [
+      7210
+     ]
+    },
+    {
+     "text": "info@example.com,",
+     "labels": [
+      809,
+      12474,
+      3568,
+      315,
+      855,
+      2924
+     ]
+    },
+    {
+     "text": "50%",
+     "labels": [
+      4427
+     ]
+    },
+    {
+     "text": "off...",
+     "labels": [
+      870
+     ]
+    },
+    {
+     "text": "#1",
+     "labels": [
+      464
+     ]
+    },
+    {
+     "text": "AT&T",
+     "labels": [
+      1025
+     ]
+    }
+   ]
+  },
+  {
+   "language": "de",
+   "text": "Die Straße in Österreich ist 12,5 km lang – Grüße aus Köln!",
+   "words": [
+    {
+     "text": "Die",
+     "labels": [
+      479
+     ]
+    },
+    {
+     "text": "Straße",
+     "labels": [
+      916,
+      5020
+     ]
+    },
+    {
+     "text": "in",
+     "labels": [
+      294
+     ]
+    },
+    {
+     "text": "Österreich",
+     "labels": [
+      12595,
+      3184,
+      5720
+     ]
+    },
+    {
+     "text": "ist",
+     "labels": [
+      758
+     ]
+    },
+    {
+     "text": "12,5",
+     "labels": [
+      2442,
+      4511
+     ]
+    },
+    {
+     "text": "km",
+     "labels": [
+      343,
+      12484
+     ]
+    },
+    {
+     "text": "lang",
+     "labels": [
+      2131
+     ]
+    },
+    {
+     "text": "Grüße",
+     "labels": [
+      599,
+      12095,
+      420
+     ]
+    },
+    {
+     "text": "aus",
+     "labels": [
+      1608
+     ]
+    },
+    {
+     "text": "Köln!",
+     "labels": [
+      343,
+      11520,
+      12475
+     ]
+    }
+   ]
+  },
+  {
+   "language": "fr",
+   "text": "L'Œuvre d'Émile coûte 3,20 €, n'est-ce pas ?",
+   "words": [
+    {
+     "text": "L'Œuvre",
+     "labels": [
+      280,
+      13195,
+      12482,
+      2984
+     ]
+    },
+    {
+     "text": "d'Émile",
+     "labels": [
+      11452,
+      818
+     ]
+    },
+    {
+     "text": "coûte",
+     "labels": [
+      632,
+      12932,
+      387
+     ]
+    },
+    {
+     "text": "3,20",
+     "labels": [
+      887,
+      2146
+     ]
+    },
+    {
+     "text": "n'est-ce",
+     "labels": [
+      285,
+      321,
+      357
+     ]
+    },
+    {
+     "text": "pas",
+     "labels": [
+      753
+     ]
+    }
+   ]
+  },
+  {
+   "language": "es",
+   "text": "¿Dónde están los Estados Unidos? ¡Aquí, señor Ñúñez!",
+   "words": [
+    {
+     "text": "¿Dónde",
+     "labels": [
+      264,
+      12514,
+      4772
+     ]
+    },
+    {
+     "text": "están",
+     "labels": [
+      4538
+     ]
+    },
+    {
+     "text": "los",
+     "labels": [
+      736
+     ]
+    },
+    {
+     "text": "Estados",
+     "labels": [
+      436,
+      1076
+     ]
+    },
+    {
+     "text": "Unidos?",
+     "labels": [
+      361,
+      2900
+     ]
+    },
+    {
+     "text": "¡Aquí,",
+     "labels": [
+      3052
+     ]
+    },
+    {
+     "text": "señor",
+     "labels": [
+      3084
+     ]
+    },
+    {
+     "text": "Ñúñez!",
+     "labels": [
+      12629,
+      12621,
+      12629,
+      6377
+     ]
+    }
+   ]
+  },
+  {
+   "language": "it",
+   "text": "Perché l'Unione Europea è così? È già il 25 aprile.",
+   "words": [
+    {
+     "text": "Perché",
+     "labels": [
+      2198
+     ]
+    },
+    {
+     "text": "l'Unione",
+     "labels": [
+      280,
+      358,
+      580
+     ]
+    },
+    {
+     "text": "Europea",
+     "labels": [
+      2386
+     ]
+    },
+    {
+     "text": "è",
+     "labels": [
+      829
+     ]
+    },
+    {
+     "text": "così?",
+     "labels": [
+      5247
+     ]
+    },
+    {
+     "text": "È",
+     "labels": [
+      829
+     ]
+    },
+    {
+     "text": "già",
+     "labels": [
+      4644
+     ]
+    },
+    {
+     "text": "il",
+     "labels": [
+      582
+     ]
+    },
+    {
+     "text": "25",
+     "labels": [
+      3492
+     ]
+    },
+    {
+     "text": "aprile.",
+     "labels": [
+      968,
+      381,
+      304
+     ]
+    }
+   ]
+  },
+  {
+   "language": "pt",
+   "text": "A Comissão Europeia e a União: não há opções.",
+   "words": [
+    {
+     "text": "A",
+     "labels": [
+      258
+     ]
+    },
+    {
+     "text": "Comissão",
+     "labels": [
+      2906,
+      437
+     ]
+    },
+    {
+     "text": "Europeia",
+     "labels": [
+      822,
+      422
+     ]
+    },
+    {
+     "text": "e",
+     "labels": [
+      290
+     ]
+    },
+    {
+     "text": "a",
+     "labels": [
+      258
+     ]
+    },
+    {
+     "text": "União:",
+     "labels": [
+      361,
+      7877
+     ]
+    },
+    {
+     "text": "não",
+     "labels": [
+      908
+     ]
+    },
+    {
+     "text": "há",
+     "labels": [
+      2839
+     ]
+    },
+    {
+     "text": "opções.",
+     "labels": [
+      744,
+      1533
+     ]
+    }
+   ]
+  },
+  {
+   "language": "nl",
+   "text": "Zo'n 's-Hertogenbosch, zei IJsbrand.",
+   "words": [
+    {
+     "text": "Zo'n",
+     "labels": [
+      384,
+      265
+     ]
+    },
+    {
+     "text": "'s-Hertogenbosch,",
+     "labels": [
+      457,
+      259,
+      431,
+      719,
+      12490,
+      299,
+      289
+     ]
+    },
+    {
+     "text": "zei",
+     "labels": [
+      10078
+     ]
+    },
+    {
+     "text": "IJsbrand.",
+     "labels": [
+      309,
+      12496,
+      12477,
+      986,
+      376
+     ]
+    }
+   ]
+  },
+  {
+   "language": "pl",
+   "text": "Źródło, Łódź i Żółć są w Świętokrzyskiem.",
+   "words": [
+    {
+     "text": "Źródło,",
+     "labels": [
+      13008,
+      4400,
+      12481,
+      2359
+     ]
+    },
+    {
+     "text": "Łódź",
+     "labels": [
+      12549,
+      11799,
+      13008
+     ]
+    },
+    {
+     "text": "i",
+     "labels": [
+      309
+     ]
+    },
+    {
+     "text": "Żółć",
+     "labels": [
+      11330,
+      5323,
+      12596
+     ]
+    },
+    {
+     "text": "są",
+     "labels": [
+      2995
+     ]
+    },
+    {
+     "text": "w",
+     "labels": [
+      267
+     ]
+    },
+    {
+     "text": "Świętokrzyskiem.",
+     "labels": [
+      3756,
+      12488,
+      1817,
+      431,
+      12492,
+      5903,
+      1451,
+      1538
+     ]
+    }
+   ]
+  },
+  {
+   "language": "el",
+   "text": "Ο Οδυσσέας και οι Έλληνες της Ευρωπαϊκής Ένωσης.",
+   "words": [
+    {
+     "text": "Ο",
+     "labels": [
+      817
+     ]
+    },
+    {
+     "text": "Οδυσσέας",
+     "labels": [
+      817,
+      9957,
+      5389,
+      12519,
+      1838
+     ]
+    },
+    {
+     "text": "και",
+     "labels": [
+      623
+     ]
+    },
+    {
+     "text": "οι",
+     "labels": [
+      1912
+     ]
+    },
+    {
+     "text": "Έλληνες",
+     "labels": [
+      796,
+      11238,
+      1547,
+      12505
+     ]
+    },
+    {
+     "text": "της",
+     "labels": [
+      590,
+      12505
+     ]
+    },
+    {
+     "text": "Ευρωπαϊκής",
+     "labels": [
+      2239,
+      12528,
+      12505
+     ]
+    },
+    {
+     "text": "Ένωσης.",
+     "labels": [
+      796,
+      3423,
+      12505
+     ]
+    }
+   ]
+  },
+  {
+   "language": "el",
+   "text": "Στις 5 Μαΐου πραΰνω τον θυμό. Τῶν ἀνθρώπων τῇ ᾠδῇ.",
+   "words": [
+    {
+     "text": "Στις",
+     "labels": [
+      3220,
+      12505
+     ]
+    },
+    {
+     "text": "5",
+     "labels": [
+      1112
+     ]
+    },
+    {
+     "text": "Μαΐου",
+     "labels": [
+      724,
+      438,
+      205,
+      137,
+      205,
+      130,
+      421
+     ]
+    },
+    {
+     "text": "πραΰνω",
+     "labels": [
+      416,
+      747,
+      12508,
+      205,
+      137,
+      205,
+      130,
+      1850
+     ]
+    },
+    {
+     "text": "τον",
+     "labels": [
+      2411
+     ]
+    },
+    {
+     "text": "θυμό.",
+     "labels": [
+      775,
+      12508,
+      2459
+     ]
+    },
+    {
+     "text": "Τῶν",
+     "labels": [
+      380,
+      226,
+      192,
+      183,
+      12501
+     ]
+    },
+    {
+     "text": "ἀνθρώπων",
+     "labels": [
+      226,
+      189,
+      129,
+      12501,
+      12536,
+      3180,
+      12504,
+      780
+     ]
+    },
+    {
+     "text": "τῇ",
+     "labels": [
+      380,
+      226,
+      192,
+      135,
+      12499
+     ]
+    },
+    {
+     "text": "ᾠδῇ.",
+     "labels": [
+      226,
+      190,
+      161,
+      12499,
+      12526,
+      226,
+      192,
+      135,
+      12499
+     ]
+    }
+   ]
+  },
+  {
+   "language": "es",
+   "text": "El n.º 5, la 1.ª vez, 10 m² y 3.½ tazas.",
+   "words": [
+    {
+     "text": "El",
+     "labels": [
+      489
+     ]
+    },
+    {
+     "text": "n.º",
+     "labels": [
+      428
+     ]
+    },
+    {
+     "text": "5,",
+     "labels": [
+      1112
+     ]
+    },
+    {
+     "text": "la",
+     "labels": [
+      365
+     ]
+    },
+    {
+     "text": "1.ª",
+     "labels": [
+      464,
+      12472
+     ]
+    },
+    {
+     "text": "vez,",
+     "labels": [
+      2576
+     ]
+    },
+    {
+     "text": "10",
+     "labels": [
+      1465
+     ]
+    },
+    {
+     "text": "m²",
+     "labels": [
+      275,
+      4101
+     ]
+    },
+    {
+     "text": "y",
+     "labels": [
+      308
+     ]
+    },
+    {
+     "text": "3.½",
+     "labels": [
+      6263,
+      4091,
+      4101
+     ]
+    },
+    {
+     "text": "tazas.",
+     "labels": [
+      257,
+      751,
+      287
+     ]
+    }
+   ]
+  },
+  {
+   "language": "pt",
+   "text": "A 2ª Guerra, o 3º lugar, H₂O, x³ e ¾ de 25 ℃.",
+   "words": [
+    {
+     "text": "A",
+     "labels": [
+      258
+     ]
+    },
+    {
+     "text": "2ª",
+     "labels": [
+      498,
+      12472
+     ]
+    },
+    {
+     "text": "Guerra,",
+     "labels": [
+      10763
+     ]
+    },
+    {
+     "text": "o",
+     "labels": [
+      274
+     ]
+    },
+    {
+     "text": "3º",
+     "labels": [
+      887,
+      12474
+     ]
+    },
+    {
+     "text": "lugar,",
+     "labels": [
+      3989
+     ]
+    },
+    {
+     "text": "H₂O,",
+     "labels": [
+      278,
+      4101,
+      12474
+     ]
+    },
+    {
+     "text": "x³",
+     "labels": [
+      1598,
+      4532
+     ]
+    },
+    {
+     "text": "e",
+     "labels": [
+      290
+     ]
+    },
+    {
+     "text": "¾",
+     "labels": [
+      887,
+      4950
+     ]
+    },
+    {
+     "text": "de",
+     "labels": [
+      306
+     ]
+    },
+    {
+     "text": "25",
+     "labels": [
+      3492
+     ]
+    },
+    {
+     "text": "℃.",
+     "labels": [
+      268
+     ]
+    }
+   ]
+  },
+  {
+   "language": "en",
+   "text": "Acme™ № 7: ⅔ cup, 2⁵, and ＡＢＣ１２．５.",
+   "words": [
+    {
+     "text": "Acme™",
+     "labels": [
+      562,
+      6227,
+      12484
+     ]
+    },
+    {
+     "text": "№",
+     "labels": [
+      428
+     ]
+    },
+    {
+     "text": "7:",
+     "labels": [
+      1661
+     ]
+    },
+    {
+     "text": "⅔",
+     "labels": [
+      7096
+     ]
+    },
+    {
+     "text": "cup,",
+     "labels": [
+      10593
+     ]
+    },
+    {
+     "text": "2⁵,",
+     "labels": [
+      3492
+     ]
+    },
+    {
+     "text": "and",
+     "labels": [
+      302
+     ]
+    },
+    {
+     "text": "ＡＢＣ１２．５.",
+     "labels": [
+      415,
+      12483,
+      4091,
+      4092,
+      4511
+     ]
+    }
+   ]
+  },
+  {
+   "language": "vi",
+   "text": "Ở Việt Nam, Ổ khóa và Đường Ấn Độ rất đẹp.",
+   "words": [
+    {
+     "text": "Ở",
+     "labels": [
+      5819
+     ]
+    },
+    {
+     "text": "Việt",
+     "labels": [
+      9786
+     ]
+    },
+    {
+     "text": "Nam,",
+     "labels": [
+      2113
+     ]
+    },
+    {
+     "text": "Ổ",
+     "labels": [
+      12886
+     ]
+    },
+    {
+     "text": "khóa",
+     "labels": [
+      1401,
+      12434
+     ]
+    },
+    {
+     "text": "và",
+     "labels": [
+      1805
+     ]
+    },
+    {
+     "text": "Đường",
+     "labels": [
+      11236
+     ]
+    },
+    {
+     "text": "Ấn",
+     "labels": [
+      8667
+     ]
+    },
+    {
+     "text": "Độ",
+     "labels": [
+      4648
+     ]
+    },
+    {
+     "text": "rất",
+     "labels": [
+      9173
+     ]
+    },
+    {
+     "text": "đẹp.",
+     "labels": [
+      603,
+      13529,
+      12485
+     ]
+    }
+   ]
+  },
+  {
+   "language": "ko",
+   "text": "안녕하세요, 저는 3.5킬로미터를 뛰었습니다. 뷁!",
+   "words": [
+    {
+     "text": "안녕하세요,",
+     "labels": [
+      10872,
+      12327
+     ]
+    },
+    {
+     "text": "저는",
+     "labels": [
+      5795
+     ]
+    },
+    {
+     "text": "3.5킬로미터를",
+     "labels": [
+      6263,
+      4511,
+      13825,
+      12582,
+      12792,
+      12787,
+      12605
+     ]
+    },
+    {
+     "text": "뛰었습니다.",
+     "labels": [
+      14219,
+      8549
+     ]
+    },
+    {
+     "text": "뷁!",
+     "labels": [
+      236,
+      184,
+      130
+     ]
+    }
+   ]
+  },
+  {
+   "language": "ar",
+   "text": "أهلاً وسهلاً، كيف حالُكَ؟ عندي meeting الساعة 10:30.",
+   "words": [
+    {
+     "text": "أهلاً",
+     "labels": [
+      10358,
+      12537,
+      2132,
+      14135
+     ]
+    },
+    {
+     "text": "وسهلاً،",
+     "labels": [
+      849,
+      12028,
+      2132,
+      14135
+     ]
+    },
+    {
+     "text": "كيف",
+     "labels": [
+      1861,
+      8493
+     ]
+    },
+    {
+     "text": "حالُكَ؟",
+     "labels": [
+      2541,
+      1190,
+      13130,
+      12586,
+      12790
+     ]
+    },
+    {
+     "text": "عندي",
+     "labels": [
+      4285,
+      3687
+     ]
+    },
+    {
+     "text": "meeting",
+     "labels": [
+      4193
+     ]
+    },
+    {
+     "text": "الساعة",
+     "labels": [
+      5425,
+      9944,
+      13458
+     ]
+    },
+    {
+     "text": "10:30.",
+     "labels": [
+      1465,
+      6315
+     ]
+    }
+   ]
+  },
+  {
+   "language": "ar",
+   "text": "قال: «مُحَمَّدٌ» ذهب إلى القاهرة ٣٫٥ مرات ؟",
+   "words": [
+    {
+     "text": "قال:",
+     "labels": [
+      10796
+     ]
+    },
+    {
+     "text": "«مُحَمَّدٌ»",
+     "labels": [
+      892,
+      13130,
+      12616,
+      12790,
+      12533,
+      12790,
+      13317,
+      12588,
+      14723
+     ]
+    },
+    {
+     "text": "ذهب",
+     "labels": [
+      6167,
+      12567
+     ]
+    },
+    {
+     "text": "إلى",
+     "labels": [
+      13728,
+      12516,
+      12688
+     ]
+    },
+    {
+     "text": "القاهرة",
+     "labels": [
+      5926,
+      8727,
+      12562,
+      13458
+     ]
+    },
+    {
+     "text": "٣٫٥",
+     "labels": [
+      218,
+      164,
+      4539,
+      218,
+      166
+     ]
+    },
+    {
+     "text": "مرات",
+     "labels": [
+      892,
+      12562,
+      2252
+     ]
+    }
+   ]
+  },
+  {
+   "language": "ja",
+   "text": "東京タワーは333メートル、つまり0.333kmです。「AI と ML」の話。",
+   "words": [
+    {
+     "text": "東京",
+     "labels": [
+      12239
+     ]
+    },
+    {
+     "text": "タ",
+     "labels": [
+      12851
+     ]
+    },
+    {
+     "text": "ワ",
+     "labels": [
+      13287
+     ]
+    },
+    {
+     "text": "ー",
+     "labels": [
+      12626
+     ]
+    },
+    {
+     "text": "は",
+     "labels": [
+      12590
+     ]
+    },
+    {
+     "text": "3",
+     "labels": [
+      887
+     ]
+    },
+    {
+     "text": "3",
+     "labels": [
+      887
+     ]
+    },
+    {
+     "text": "3",
+     "labels": [
+      887
+     ]
+    },
+    {
+     "text": "メ",
+     "labels": [
+      12935
+     ]
+    },
+    {
+     "text": "ート",
+     "labels": [
+      6940
+     ]
+    },
+    {
+     "text": "ル",
+     "labels": [
+      12754
+     ]
+    },
+    {
+     "text": "つ",
+     "labels": [
+      12768
+     ]
+    },
+    {
+     "text": "ま",
+     "labels": [
+      6416
+     ]
+    },
+    {
+     "text": "り",
+     "labels": [
+      12630
+     ]
+    },
+    {
+     "text": "0.",
+     "labels": [
+      6572
+     ]
+    },
+    {
+     "text": "3",
+     "labels": [
+      887
+     ]
+    },
+    {
+     "text": "3",
+     "labels": [
+      887
+     ]
+    },
+    {
+     "text": "3",
+     "labels": [
+      887
+     ]
+    },
+    {
+     "text": "k",
+     "labels": [
+      343
+     ]
+    },
+    {
+     "text": "m",
+     "labels": [
+      275
+     ]
+    },
+    {
+     "text": "です",
+     "labels": [
+      972
+     ]
+    },
+    {
+     "text": "A",
+     "labels": [
+      258
+     ]
+    },
+    {
+     "text": "I",
+     "labels": [
+      309
+     ]
+    },
+    {
+     "text": "と",
+     "labels": [
+      12563
+     ]
+    },
+    {
+     "text": "M",
+     "labels": [
+      275
+     ]
+    },
+    {
+     "text": "L",
+     "labels": [
+      280
+     ]
+    },
+    {
+     "text": "の",
+     "labels": [
+      12543
+     ]
+    },
+    {
+     "text": "話",
+     "labels": [
+      13167
+     ]
+    }
+   ]
+  },
+  {
+   "language": "zh",
+   "text": "他说：“龘字很难写”，价格是3.14元。OK吗？",
+   "words": [
+    {
+     "text": "他",
+     "labels": [
+      10283
+     ]
+    },
+    {
+     "text": "说",
+     "labels": [
+      12924
+     ]
+    },
+    {
+     "text": "字",
+     "labels": [
+      13761
+     ]
+    },
+    {
+     "text": "很",
+     "labels": [
+      13228
+     ]
+    },
+    {
+     "text": "难",
+     "labels": [
+      14101
+     ]
+    },
+    {
+     "text": "写",
+     "labels": [
+      13881
+     ]
+    },
+    {
+     "text": "价",
+     "labels": [
+      14541
+     ]
+    },
+    {
+     "text": "格",
+     "labels": [
+      13662
+     ]
+    },
+    {
+     "text": "是",
+     "labels": [
+      12694
+     ]
+    },
+    {
+     "text": "3.",
+     "labels": [
+      887
+     ]
+    },
+    {
+     "text": "1",
+     "labels": [
+      464
+     ]
+    },
+    {
+     "text": "4",
+     "labels": [
+      1130
+     ]
+    },
+    {
+     "text": "元",
+     "labels": [
+      13438
+     ]
+    },
+    {
+     "text": "O",
+     "labels": [
+      274
+     ]
+    },
+    {
+     "text": "K",
+     "labels": [
+      343
+     ]
+    },
+    {
+     "text": "吗",
+     "labels": [
+      13314
+     ]
+    }
+   ]
+  },
+  {
+   "language": null,
+   "text": "これは日本語です。",
+   "words": [
+    {
+     "text": "これ",
+     "labels": [
+      5808
+     ]
+    },
+    {
+     "text": "は",
+     "labels": [
+      12590
+     ]
+    },
+    {
+     "text": "日本",
+     "labels": [
+      5892
+     ]
+    },
+    {
+     "text": "語",
+     "labels": [
+      13785
+     ]
+    },
+    {
+     "text": "です",
+     "labels": [
+      972
+     ]
+    }
+   ]
+  },
+  {
+   "language": null,
+   "text": "This is mostly English, 日本.",
+   "words": [
+    {
+     "text": "This",
+     "labels": [
+      386
+     ]
+    },
+    {
+     "text": "is",
+     "labels": [
+      326
+     ]
+    },
+    {
+     "text": "mostly",
+     "labels": [
+      8014
+     ]
+    },
+    {
+     "text": "English,",
+     "labels": [
+      5372
+     ]
+    },
+    {
+     "text": "日本.",
+     "labels": [
+      5892
+     ]
+    }
+   ]
+  },
+  {
+   "language": "en",
+   "text": "... -- !?",
+   "words": []
+  }
+ ]
+}

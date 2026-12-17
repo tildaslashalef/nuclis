@@ -1,7 +1,7 @@
 //! Qwen4 35B-A3B's new modules against the fixtures pinned from the
 //! authors' code over the pinned set's decoded weights
-//! (`tests/fixtures/qwen4-modules/`, provenance in
-//! tests/fixtures/provenance.md): the engram hash (exact), its gather and
+//! (`fixtures/qwen4/modules/`, provenance in
+//! fixtures/provenance.zon): the engram hash (exact), its gather and
 //! gated block, the hyper-connection reads and writes and the output head's
 //! read, the router and the shared expert's gate, the DeltaNet projection's
 //! slices, the MTP head's input fusion, and layer 3's indexer and sparse
@@ -513,7 +513,7 @@ pub fn execute(init: std.process.Init, args: []const []const u8) !void {
         .io = init.io,
         .view = mapped.view(),
         .binding = try qwen4.bind(gpa, &mapped.document),
-        .dir = if (args.len == 3) args[2] else "tests/fixtures/qwen4-modules",
+        .dir = if (args.len == 3) args[2] else "fixtures/qwen4/modules",
     };
     try checkHash(ctx);
     try checkEngramBlock(ctx);

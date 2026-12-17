@@ -31,11 +31,11 @@
         // qwen3-tts-1.7b-roundtrip-metal: the 20 pinned sentences spoken on
         // Metal and recognized by Nemotron ASR (the registry's baseline,
         // named here by its index entry), word error rate at most 6 %.
-        .{ .template = .exact, .variant = "roundtrip", .model = "qwen3_tts_17b_entry", .fixture = "tests/fixtures/tts-roundtrip.json", .command = .{ "python3", "scripts/gate/wer.py", "--nuclis", "{nuclis}", "--model", "nemotron-asr-0.6b", "--speak", "{fixture}", "--tts-model", "{model}", "--max-wer", "0.06" } },
+        .{ .template = .exact, .variant = "roundtrip", .model = "qwen3_tts_17b_entry", .fixture = "fixtures/qwen3_tts/tts-roundtrip.json", .command = .{ "python3", "scripts/gate/wer.py", "--nuclis", "{nuclis}", "--model", "nemotron-asr-0.6b", "--speak", "{fixture}", "--tts-model", "{model}", "--max-wer", "0.06" } },
         // No counterpart in the retired registry: the 1.7B Base's speaker and codec
         // encoders on its reference case, every stage within relative RMS
         // 1e-4 (the retired 0.6B Base gate's bound) and the codes equal.
-        // tests/fixtures/qwen3-tts pins only the 0.6B Base's reference case,
+        // fixtures/qwen3_tts pins only the 0.6B Base's reference case,
         // so this reports no case until the 1.7B Base's trace is pinned.
         .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "clone", .model = "qwen3_tts_17b_base", .command = .{ "{harness}", "qwen3-tts", "{model}", "clone", "--max-relative-rms", "1e-4" } },
         // No counterpart in the retired registry: the 1.7B VoiceDesign's

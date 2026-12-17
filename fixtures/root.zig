@@ -1,12 +1,23 @@
 //! Small, attributable test fixtures shared by every package's unit tests
 //! (`@import("fixtures")`). `provenance.zon` records where each fixture came
 //! from; `parseProvenance` reads it and `check` holds it to its schema, so a
-//! fixture without a source does not pass the tests.
+//! fixture without a source does not pass the tests. The tree is held to a
+//! byte budget (`max_total_bytes`, `max_trace_bytes`); a test run from the
+//! repository root walks `fixtures/` and refuses a tree over it.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// The registry as embedded at build time.
 pub const provenance_source: [:0]const u8 = @embedFile("provenance.zon");
+
+/// Every fixture file's bytes together, `root.zig` and `provenance.zon` aside.
+pub const max_total_bytes: u64 = 70 * 1024 * 1024;
+/// One `.nutr` trace container's bytes.
+pub const max_trace_bytes: u64 = 6 * 1024 * 1024;
+/// The tree's directory, relative to the repository root.
+pub const tree_dir = "fixtures";
+/// A trace container's extension.
+pub const trace_extension = ".nutr";
 
 pub const ProvenanceEntry = struct {
     /// Relative to `fixtures/`.
@@ -115,6 +126,70 @@ test "a registry with entries parses field by field" {
     try testing.expect(provenance.entries[1].model_sha256 == null);
     var bad: []const u8 = "";
     try check(provenance, &bad);
+}
+
+fn listed(provenance: Provenance, path: []const u8) bool {
+    for (provenance.entries) |entry| {
+        if (std.mem.eql(u8, entry.path, path)) return true;
+    }
+    return false;
+}
+
+/// True when the working directory is a checkout's root, as under `zig build
+/// test`; a test binary run elsewhere (copied to another machine) has no tree.
+fn atRepositoryRoot(io: std.Io) bool {
+    std.Io.Dir.cwd().access(io, "build.zig", .{}) catch return false;
+    return true;
+}
+
+test "every registered fixture exists under fixtures/" {
+    if (!atRepositoryRoot(testing.io)) return error.SkipZigTest;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const provenance = try parseProvenance(testing.allocator, a);
+    for (provenance.entries) |entry| {
+        const path = try std.fs.path.join(a, &.{ tree_dir, entry.path });
+        std.Io.Dir.cwd().access(testing.io, path, .{}) catch |err| {
+            std.debug.print("fixtures/provenance.zon names {s}, which is absent: {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+    }
+}
+
+test "the tree holds to its byte budget, and every trace container is registered" {
+    if (!atRepositoryRoot(testing.io)) return error.SkipZigTest;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const provenance = try parseProvenance(testing.allocator, a);
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, tree_dir, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
+    var total: u64 = 0;
+    var traces: usize = 0;
+    while (try walker.next(testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.eql(u8, entry.path, "root.zig") or std.mem.eql(u8, entry.path, "provenance.zon")) continue;
+        const size = (try dir.statFile(testing.io, entry.path, .{})).size;
+        total += size;
+        if (!std.mem.endsWith(u8, entry.path, trace_extension)) continue;
+        traces += 1;
+        if (size > max_trace_bytes) {
+            std.debug.print("fixtures/{s}: {d} bytes, over the {d}-byte trace budget\n", .{ entry.path, size, max_trace_bytes });
+            return error.TraceOverBudget;
+        }
+        if (!listed(provenance, entry.path)) {
+            std.debug.print("fixtures/{s} has no entry in fixtures/provenance.zon\n", .{entry.path});
+            return error.UnregisteredTrace;
+        }
+    }
+    if (total > max_total_bytes) {
+        std.debug.print("fixtures/: {d} bytes, over the {d}-byte budget\n", .{ total, max_total_bytes });
+        return error.TreeOverBudget;
+    }
+    try testing.expect(traces > 0);
 }
 
 test "malformed ZON and an unknown field are refused" {

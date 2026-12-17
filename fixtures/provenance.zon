@@ -8,6 +8,146 @@
 //   .date         the day it was taken, YYYY-MM-DD
 //   .model_sha256 the SHA-256 of the model file it was computed from, when
 //                 one was (64 lowercase hex digits; omit otherwise)
+//
+// A `.nutr` is a trace directory packed losslessly (`nuclis-verify
+// pack-trace`); its entries are the directory's files, byte for byte. Where
+// the producing run named no revision, `.revision` is the nuclis commit
+// that added the fixture. A fixture whose model digest was recorded only
+// truncated omits `.model_sha256` and names the prefix in `.source`.
 .{
-    .entries = .{},
+    .entries = .{
+        .{
+            .path = "gemma4/e4b-hello-comma.nutr",
+            .source = "llama.cpp layer/logit traces of Gemma 4 E4B QAT (unsloth/gemma-4-E4B-it-qat-GGUF gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf) on <bos>Hello, ([2, 9259, 236764]): 126 layer files (3 positions x 42 layers, 2560 floats) and logits.f32; scripts/reference-generation.cpp (tag v0.11.0) on Metal, F32 cache",
+            .revision = "llama.cpp 7620399f58aebfd2196b74021f9581bcf7218cb9",
+            .date = "2026-09-26",
+            .model_sha256 = "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3",
+        },
+        .{
+            .path = "gemma4/medgemma-2-e4b-hello-comma.nutr",
+            .source = "nuclis's CPU reference (generate --backend cpu --trace-dir, ReleaseFast) on MedGemma 2 E4B (unsloth/medgemma-2-E4B-it-GGUF medgemma-2-E4B-it-UD-Q4_K_XL.gguf at 2b6419ab) on <bos>Hello, ([2, 9259, 236764]): 126 layer files (3 positions x 42 layers, 2560 floats) and logits.f32",
+            .revision = "ac203330",
+            .date = "2026-12-07",
+            .model_sha256 = "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+        },
+        .{
+            .path = "inkling2/quick-brown.nutr",
+            .source = "nuclis's CPU reference (nuclis generate --backend cpu --prompt-tokens prompt-tokens.json --max-tokens 1 --ctx-size 16 --temperature 0 --logits --trace-dir, ReleaseFast) on Inkling 2 Mini (unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf at 45fd0876, SHA-256 e62d463c...): 384 layer files (8 positions x 48 applications, 2304 floats) and logits.f32; the re-pinned main file (8078d149, SHA-256 e6427665...) matches this and the two rounded traces at max abs 0 (ec6ffcc1)",
+            .revision = "a8a7269",
+            .date = "2026-11-26",
+        },
+        .{
+            .path = "inkling2/quick-brown-f16.nutr",
+            .source = "inkling2/quick-brown.nutr's run with the CPU reference's cache rounded to F16 (generate --backend cpu --kv f16), the same model file (SHA-256 e62d463c...); the reference of inkling2-trace-f16 and inkling2-trace-cpu-f16",
+            .revision = "7801a094",
+            .date = "2026-11-27",
+        },
+        .{
+            .path = "inkling2/quick-brown-q8_0.nutr",
+            .source = "inkling2/quick-brown.nutr's run with the CPU reference's cache rounded to Q8_0 (generate --backend cpu --kv q8_0), the same model file (SHA-256 e62d463c...); the reference of inkling2-trace-q8_0 and inkling2-trace-cpu-q8_0",
+            .revision = "7801a094",
+            .date = "2026-11-27",
+        },
+        .{
+            .path = "inkling2/dspark.nutr",
+            .source = "nuclis's CPU reference of Inkling 2 Mini's DSpark drafter (verify-harness generation --flash-trace, dspark-Inkling-2-Mini-Q8_0.gguf with Inkling-2-Mini-UD-Q4_K_XL.gguf) on quick-brown's 8 ids: each block row's final hidden (p0-h.f32 to p7-h.f32, 2304 floats) and the greedy chain (greedy.txt)",
+            .revision = "3e874eef",
+            .date = "2026-11-27",
+        },
+        .{
+            .path = "qwen4/chat.nutr",
+            .source = "nuclis's CPU reference (nuclis generate --backend cpu --kv f32 --prompt-tokens prompt-tokens.json --max-tokens 1 --ctx-size 32 --temperature 0 --logits --trace-dir, ReleaseFast) on Qwen4 35B-A3B (unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL shard set at 85a51187d937; the digest is shard 1's, shard 2's is 419b9385...) on the 25 ids of Hello, rendered by the qwen4 profile at effort off: 120 layer files (3 positions x 40 layers, 8192 floats) and the last position's logits.f32",
+            .revision = "d517dbc",
+            .date = "2026-12-12",
+            .model_sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+        },
+        .{
+            .path = "qwen4/chat-f16.nutr",
+            .source = "qwen4/chat.nutr's command with --kv f16 (every attention key and value row rounded to F16, Runtime.cache_rounding), ReleaseFast, the same shard set (shard 1's digest); the reference of qwen4-trace-f16",
+            .revision = "49d6a2c",
+            .date = "2026-12-13",
+            .model_sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+        },
+        .{
+            .path = "qwen4/long.nutr",
+            .source = "nuclis's CPU reference with index-selected sparse attention (nuclis generate --backend cpu --kv f32 --prompt-tokens prompt-tokens.json --max-tokens 1 --ctx-size 2656 --temperature 0 --logits --trace-dir, ReleaseFast) on the same shard set (shard 1's digest), on 2,648 ids (the first 31 paragraphs of docs/llm-guide.md at 4ff5f27, qwen4 profile, effort off): 120 layer files at positions 2,645-2,647 and the last position's logits.f32",
+            .revision = "5e818a81",
+            .date = "2026-12-12",
+            .model_sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+        },
+        .{
+            .path = "qwen4/modules",
+            .source = "scripts/fixtures/qwen4-modules.py in a throwaway .zig-cache/qwen4-ref/ (transformers 5.26.0.dev0 at cff9901bbfb5, torch 2.15.0, numpy 2.5.5, CPU, F32) over weights decoded to F32 from the Qwen4 35B-A3B UD-Q4_K_XL shard set at 85a51187d937 (shard 1's digest; shard 2's is 419b9385...) by zig build dump-tensor, on deterministic splitmix64_dyadic_f32 inputs: engram hash and block, hyper-connection block, indexer, sparse attention, MoE route, DeltaNet split, MTP head",
+            .revision = "864c7f93",
+            .date = "2026-12-06",
+            .model_sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+        },
+        .{
+            .path = "corpora/speech-corpus.json",
+            .source = "scripts/fixtures/speech-corpus.py pin: 40 LibriSpeech test-clean utterances and FLEURS test utterances (5 each in de, fr, es_419, ru; 10 in ar_eg), each its archive URL at a pinned revision, archive and member SHA-256, sample count, locale and transcript; the clips are fetched, never committed. First pinned 2026-10-27 at 616236e9",
+            .revision = "e45e6e28",
+            .date = "2026-12-15",
+        },
+        .{
+            .path = "corpora/wikitext-2.json",
+            .source = "the perplexity gates' text: WikiText-2's raw test split (Merity, Xiong, Bradbury, Socher, 2016, CC BY-SA 3.0), wikitext-2-raw/wiki.test.raw from the ggml-org/ci wikitext-2-raw-v1.zip, fetched by scripts/fixtures/eval-corpus.py and refused unless its SHA-256 is the one recorded; never committed",
+            .revision = "e4f9d35e",
+            .date = "2026-12-17",
+        },
+        .{
+            .path = "perplexity",
+            .source = "pinned perplexity results on wikitext-2-raw's wiki.test.raw (SHA-256 173c87a5...), per-token decode: gemma4-e4b-* (c512x8 and c4096x4) by scripts/reference-perplexity.py --ubatch 1 against llama.cpp 7620399f, Metal, 2026-09-24; medgemma-2-e4b-* by nuclis eval --backend metal, 2026-12-07; inkling2-mini-* by nuclis on the pinned main file (8078d149, Metal, F16 cache, 8 windows of 512) at ec6ffcc1, 2026-11-27; qwen4-35b-a3b-* (c512x8 and c4096x8) by nuclis eval --backend metal at 1ddd8f80, 2026-12-16; each file records its flags, the text's digest, and its CPU cross-check where one was run",
+            .revision = "0c67d72b",
+            .date = "2026-12-16",
+        },
+        .{
+            .path = "runs/gemma4-e4b",
+            .source = "scripts/reference-baseline.py --family gemma4-e --prompt-lengths 512,4096,16384,32639 (tag v0.11.0) against the gemma-4-e4b-qat file, server at 32,768 context: prompt token arrays, responses, checksums and summary; prompt-65407.json made by nuclis-baseline.py --make-prompts, recorded under made_by_nuclis in prompt-construction.json (added at be36ecbe, 2026-11-19)",
+            .revision = "2d5886b6",
+            .date = "2026-10-04",
+            .model_sha256 = "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3",
+        },
+        .{
+            .path = "runs/inkling2",
+            .source = "Inkling 2 Mini's acceptance token arrays (512, 4,096, 16,384, 32,639 and 65,407 tokens), made by nuclis tokenize from the synthetic-code corpus, with prompt-construction.json (template, prefix and suffix ids, corpus digests, made at 0c6a67b8)",
+            .revision = "1ecae3c7",
+            .date = "2026-11-27",
+        },
+        .{
+            .path = "runs/qwen4",
+            .source = "Qwen4 35B-A3B's acceptance token arrays (512, 4,096, 16,384, 32,639 and 65,407 tokens), made by nuclis from the synthetic-code corpus, with prompt-construction.json (template, prefix and suffix ids, corpus digests, made at d72c1df8)",
+            .revision = "e9a4ac7a",
+            .date = "2026-12-15",
+        },
+        .{
+            .path = "app/agent-eval",
+            .source = "written for nuclis: AGENTS.md, the playground task list's instructions (added at 0be2323e, 2026-09-22), and long/todo-bun.md, the long task's session (added at de017adc, 2026-11-20)",
+            .revision = "de017adc",
+            .date = "2026-11-20",
+        },
+        .{
+            .path = "cohere_transcribe",
+            .source = "scripts/fixtures/cohere-trace.py in .reference/venv-transformers/ (transformers 5.27.1, torch 2.15.0, numpy 2.5.5, CPU, F32) on CohereLabs/cohere-transcribe-2.0-nano at d99838e2 (model.safetensors SHA-256 4b59b6ce...), dither 0: per clip (librispeech, fleurs-de, fleurs-ja) features, encoder stages, CTC and boundary heads, greedy steps, index.json; times.json and fleurs-ar/clip.wav by --times with torchaudio 2.11.1 (cef8d761); q8_0.json by zig build test-cohere-transcribe --pin on handy-computer/cohere-transcribe-2.0-nano-gguf at e964315c (9e2a5a9e). Clips: LibriSpeech and FLEURS, CC BY 4.0",
+            .revision = "2dbe56b2",
+            .date = "2026-12-15",
+        },
+        .{
+            .path = "nemotron_asr",
+            .source = "scripts/speech-traces/nemotron_trace.py (tag v0.11.0) in .reference/venv-transformers/ (transformers c0d024fb, torch 2.14.1, librosa 1.0.0, CPU, F32) on nvidia/nemotron-3.5-asr-streaming-0.6b at ea30d66d (model.safetensors SHA-256 9eebdd65...): two clips (LibriSpeech 121-121726-0000, FLEURS de sentence 1660, CC BY 4.0), features, encoder stages, transducer steps, index.json; q8_0.json by zig build test-nemotron-asr --pin on handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf at 53ce288f (02b5fb2c, 2026-12-15)",
+            .revision = "616236e9",
+            .date = "2026-10-27",
+        },
+        .{
+            .path = "qwen3_tts",
+            .source = "scripts/speech-traces/qwen3_tts_trace.py (tag v0.11.0; --clone for the Base) with Qwen's package 022e286b, transformers 4.57.3, torch 2.14.1, CPU, F32, seed 0: CustomVoice 0.6B and 1.7B, VoiceDesign 1.7B, and 0.6B Base clone cases (the clone cases at 55e015ca, 2026-10-29), index.json; tts-roundtrip.json, the round trip's 20 sentences, written for nuclis",
+            .revision = "616236e9",
+            .date = "2026-10-27",
+        },
+        .{
+            .path = "embeddinggemma",
+            .source = "EmbeddingGemma 2 oracles: embeddinggemma-inputs (our own texts, images and clips, written 2026-10-09; og.png replaced at 2fe07524, 2026-10-14); embeddinggemma-vectors (st-f32 by scripts/embedding-reference.py on google/embeddinggemma-2 at 914f7f89 with sentence-transformers 6.1.0, transformers 5.19.0, torch 2.14.1; llama-q8_0 and llama-bf16 by scripts/reference-embedding.cpp on unsloth/embeddinggemma-2-GGUF at 031f0d4b, Q8_0 SHA-256 6f1bd4ac..., BF16 f315cbbb..., mmproj 995aaa56...); embeddinggemma-audio-features (the processor's log-mel features); the five traced cases' llama.cpp traces (north.raw and north.query on ggml's CPU backend over the Q8_0 weights widened to F32; image.logo, mix.logo, audio.north on Metal). Generators at tag v0.11.0",
+            .revision = "llama.cpp b11514 (de7fa0a3c6a2e1b4cd9f22eb8d6bf5b12dbdb63b)",
+            .date = "2026-10-09",
+        },
+    },
 }

@@ -469,7 +469,7 @@ def check_embeddings(client: Client) -> None:
 
 
 LOGO = Path(__file__).resolve().parents[2] / "docs/branding/nuclis.png"
-VECTORS = Path(__file__).resolve().parents[2] / "tests/fixtures/embeddinggemma-vectors/st-f32"
+VECTORS = Path(__file__).resolve().parents[2] / "fixtures/embeddinggemma/embeddinggemma-vectors/st-f32"
 
 
 def google_vector(case: str) -> list[float]:
@@ -526,7 +526,7 @@ def check_images(client: Client) -> None:
     )
 
 
-SPEECH = Path(__file__).resolve().parents[2] / "tests/fixtures/embeddinggemma-inputs/speech-1.wav"
+SPEECH = Path(__file__).resolve().parents[2] / "fixtures/embeddinggemma/embeddinggemma-inputs/speech-1.wav"
 
 
 def check_audio(client: Client) -> None:
@@ -565,7 +565,7 @@ def check_audio(client: Client) -> None:
     )
 
 
-VOICE_CLIP = ROOT / "tests/fixtures/qwen3-tts/0.6b-clone-reference/reference.wav"
+VOICE_CLIP = ROOT / "fixtures/qwen3_tts/0.6b-clone-reference/reference.wav"
 VOICE_TEXT = "Every morning I walk along the river and listen to the birds."
 # The speech checkpoints outside the catalogue: the registry names the check
 # calls them by, and the Hub repository each was pulled from.

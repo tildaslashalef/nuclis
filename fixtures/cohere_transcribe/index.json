@@ -1,0 +1,1139 @@
+{
+ "$comment": "Cohere Transcribe 2.0 Nano bring-up trace: scripts/fixtures/cohere-trace.py. Arrays are little-endian, row-major; rows names the encoder rows pinned. top_ids_X, top_logits_X: each greedy step's five largest logits, largest first, under the prompt language X (auto: <|unklang|>). ctc_top_*: the word timestamp head's five largest logits per encoder row; boundary: the word boundary head's two logits per feature frame.",
+ "model": {
+  "repository": "CohereLabs/cohere-transcribe-2.0-nano",
+  "revision": "d99838e261282b5198596c33d7a106ca66230ff0",
+  "sha256": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
+  "config_sha256": "257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95"
+ },
+ "transformers": "5.27.1",
+ "torch": "2.15.0",
+ "numpy": "2.5.5",
+ "dither": 0.0,
+ "clips": [
+  {
+   "name": "librispeech",
+   "wav": "../nemotron_asr/librispeech/clip.wav",
+   "wav_sha256": "55cf2b15b6e0909c26d3854b9855c80731796a502802615745f6320f8f4b297d",
+   "samples": 80880,
+   "frames": 506,
+   "valid_frames": 505,
+   "rows": 64,
+   "language": "en",
+   "source": {
+    "corpus_id": "librispeech-121-121726-0000",
+    "url": "https://www.openslr.org/resources/12/test-clean.tar.gz",
+    "member": "LibriSpeech/test-clean/121/121726/121-121726-0000.flac",
+    "sha256": "81378fdb3e648b43efb1cb8c4f87da3fc9cfbe19c5dda97e9e7361c4a2470d2f",
+    "license": "CC BY 4.0",
+    "attribution": "LibriSpeech ASR corpus (Panayotov, Chen, Povey, Khudanpur, 2015), OpenSLR SLR12",
+    "cut": "the first 80880 samples, rounded to 16-bit PCM"
+   },
+   "arrays": [
+    {
+     "name": "top_ids_en",
+     "file": "librispeech/top_ids_en.i32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "4a628bcc88ba890499f41f9b96cd1ecf941d40e03bf582a99ec3e4e183724e68"
+    },
+    {
+     "name": "top_logits_en",
+     "file": "librispeech/top_logits_en.f32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "2e167075fa380ba0ef4c068f2f403d50dd0010cef75d10f12d273fad17d8dad7"
+    },
+    {
+     "name": "features",
+     "file": "librispeech/features.f32",
+     "shape": [
+      506,
+      128
+     ],
+     "dtype": "f32",
+     "sha256": "8b89929d86e948c22d2124128b0e223dd830742ff762a5f03e545be7e9bba033"
+    },
+    {
+     "name": "subsampling",
+     "file": "librispeech/subsampling.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "7b19bc29a048bf944887a9183e08fe90cbc77d1093a22bb0b2f9c83574e930a2",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block0",
+     "file": "librispeech/block0.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "aefd2fc5b1ee92acda49563f5bd95dbd1cccb7df4237c52303e30f3c2f8d99bd",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block8",
+     "file": "librispeech/block8.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "7a97d48c032e6a07c3b407d70db84619fbd8a7466e0c36545d9afac0182e3b22",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block18",
+     "file": "librispeech/block18.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "d319df7b5a4aaba6b78492d92140025f272e422594a6a1197f9af67eac69f8c2",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block23",
+     "file": "librispeech/block23.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "b383736605cd953ba96bf5729bbeedbd22243598478c997ef26f6e4e1339e1ab",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "final",
+     "file": "librispeech/final.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "e0cc66947c7cf22e772fde57d38e1a7d479e178e2f18f33d1006f5e099691e94",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "projector",
+     "file": "librispeech/projector.f32",
+     "shape": [
+      16,
+      1024
+     ],
+     "dtype": "f32",
+     "sha256": "865b9c10504d4b31f6f79fd079f81e9a2e3952deca2b012d11545e4eb46cdc43",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "ctc_top_ids",
+     "file": "librispeech/ctc_top_ids.i32",
+     "shape": [
+      64,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "464387299ac454e1855024187146468fa3a22ae5e1d1592f4869e3d11d887fa7"
+    },
+    {
+     "name": "ctc_top_logits",
+     "file": "librispeech/ctc_top_logits.f32",
+     "shape": [
+      64,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "bfb6e6596e7bf51ee7c09c2ee849b60be6030e382af9f0ce72523e689df859d2"
+    },
+    {
+     "name": "boundary",
+     "file": "librispeech/boundary.f32",
+     "shape": [
+      506,
+      2
+     ],
+     "dtype": "f32",
+     "sha256": "cf9425c0592f69e793fd7c3e6a8e25d5309bc78953bb4a19851571c509a9621c"
+    },
+    {
+     "name": "top_ids_auto",
+     "file": "librispeech/top_ids_auto.i32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "fc88b00d5bb769a561d96af40d4dc1fa6dfdf32aa20771f8191de0eb82284b40"
+    },
+    {
+     "name": "top_logits_auto",
+     "file": "librispeech/top_logits_auto.f32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "7c1ecddf56c328112834c88bd3051dc62b20a17069a5163e7d060d4b7e06b70e"
+    }
+   ],
+   "decodes": {
+    "en": {
+     "prompt": [
+      13764,
+      7,
+      4,
+      5,
+      221,
+      62
+     ],
+     "ids": [
+      2601,
+      13784,
+      512,
+      5896,
+      835,
+      644,
+      13787,
+      997,
+      13784,
+      1105,
+      1983,
+      2035,
+      13830,
+      13778,
+      5309,
+      1192,
+      586,
+      8075,
+      3384,
+      13785,
+      3
+     ],
+     "steps": 21,
+     "text": "Also, a popular contrivance, whereby love-making may be suspended."
+    },
+    "auto": {
+     "prompt": [
+      13764,
+      7,
+      4,
+      5,
+      221,
+      21
+     ],
+     "ids": [
+      2601,
+      13784,
+      512,
+      5896,
+      835,
+      644,
+      13787,
+      997,
+      13784,
+      1105,
+      1983,
+      2035,
+      13830,
+      13778,
+      5309,
+      1192,
+      586,
+      8075,
+      3384,
+      13785,
+      3
+     ],
+     "steps": 21,
+     "text": "Also, a popular contrivance, whereby love-making may be suspended."
+    }
+   }
+  },
+  {
+   "name": "fleurs-de",
+   "wav": "../nemotron_asr/fleurs-de/clip.wav",
+   "wav_sha256": "ca605c79e74ec23a41584d82e4d1f59905f0f22bb1731cef1b7d0e7a85e2fe1a",
+   "samples": 80880,
+   "frames": 506,
+   "valid_frames": 505,
+   "rows": 64,
+   "language": "de",
+   "source": {
+    "corpus_id": "fleurs-de_de-1660",
+    "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/de_de/audio/test.tar.gz",
+    "member": "test/1191248392415945452.wav",
+    "sha256": "7fedda3ac6a639187b484a968421f8c5f6abdcc7eb264ef8021ffca1014c99fa",
+    "license": "CC BY 4.0",
+    "attribution": "FLEURS (Conneau et al., 2022), google/fleurs at 70bb2e84, de_de test split",
+    "cut": "the first 80880 samples, rounded to 16-bit PCM"
+   },
+   "arrays": [
+    {
+     "name": "top_ids_de",
+     "file": "fleurs-de/top_ids_de.i32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "8d4ebdc2c3245aaaf7050aeeeca961c391876179967dd6407631a00e1534b6f6"
+    },
+    {
+     "name": "top_logits_de",
+     "file": "fleurs-de/top_logits_de.f32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "41b4f9ff80f795388b2b6541fd569a60d8e19130b6f9daa7cc802b7aa2988efa"
+    },
+    {
+     "name": "features",
+     "file": "fleurs-de/features.f32",
+     "shape": [
+      506,
+      128
+     ],
+     "dtype": "f32",
+     "sha256": "783c05e52e0809d2b0bce24763e2f45c83ab36a92742a340c3d8060939c05b54"
+    },
+    {
+     "name": "subsampling",
+     "file": "fleurs-de/subsampling.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "a05fb222249ae77aee0379495649c41bef21a5d7bcbc11fadca17f35e950bb00",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block0",
+     "file": "fleurs-de/block0.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "37d655d1d89813c202825cbadd9fe566899c10b9bd0e0c54735a0c8d8313cdf9",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block8",
+     "file": "fleurs-de/block8.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "bd53694a78fa246fefe43946cb5083a9073127a034657f6d7faced328681f7e8",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block18",
+     "file": "fleurs-de/block18.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "d3d8c988768a456cc1386c34ae69cfc995375f5588ad1be905c0694ba03b3228",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "block23",
+     "file": "fleurs-de/block23.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "ad4574dbae7470831b6e1b96daa51244bd310a527995f3a6dc1ef049f1b8c298",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "final",
+     "file": "fleurs-de/final.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "e5f61f37943bd4ae4e22720cff67fc501e3e5d438fcea1aba31b2256575ce129",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "projector",
+     "file": "fleurs-de/projector.f32",
+     "shape": [
+      16,
+      1024
+     ],
+     "dtype": "f32",
+     "sha256": "ef8ce44feacc4e24c54257d4522db1ccfacdfe92ed19b3d655ce92ea24302d60",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63
+     ]
+    },
+    {
+     "name": "ctc_top_ids",
+     "file": "fleurs-de/ctc_top_ids.i32",
+     "shape": [
+      64,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "3711492d9299c33b9b4ff8d35fe178f8bacb099ff30c3c27e9ffaf874c51aea9"
+    },
+    {
+     "name": "ctc_top_logits",
+     "file": "fleurs-de/ctc_top_logits.f32",
+     "shape": [
+      64,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "ad83a50ba736375e468d3565fd2cd9e32358dd4ad927eba4bcdb9bed9dd6abd0"
+    },
+    {
+     "name": "boundary",
+     "file": "fleurs-de/boundary.f32",
+     "shape": [
+      506,
+      2
+     ],
+     "dtype": "f32",
+     "sha256": "a529a646f58e424214d9103e4b6903204fc9046f41366ecf6347131b91eed0a7"
+    },
+    {
+     "name": "top_ids_auto",
+     "file": "fleurs-de/top_ids_auto.i32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "e6da367510f9cf8de6fce8976ccbc7c25d54a9774ac2e22b544899063a2c731b"
+    },
+    {
+     "name": "top_logits_auto",
+     "file": "fleurs-de/top_logits_auto.f32",
+     "shape": [
+      21,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "7a19631be77a1f62efbb0b3979976c3565eb622d3fb50124fa49327dfa99cb57"
+    }
+   ],
+   "decodes": {
+    "de": {
+     "prompt": [
+      13764,
+      7,
+      4,
+      5,
+      221,
+      76
+     ],
+     "ids": [
+      2088,
+      8711,
+      621,
+      1720,
+      6028,
+      954,
+      5062,
+      2734,
+      600,
+      11943,
+      894,
+      13830,
+      13775,
+      3655,
+      3690,
+      2760,
+      520,
+      607,
+      2119,
+      13785,
+      3
+     ],
+     "steps": 21,
+     "text": "Die Romantik hatte ein starkes kulturell-deterministisches Element."
+    },
+    "auto": {
+     "prompt": [
+      13764,
+      7,
+      4,
+      5,
+      221,
+      21
+     ],
+     "ids": [
+      2088,
+      8711,
+      621,
+      1720,
+      6028,
+      954,
+      5062,
+      2734,
+      600,
+      11943,
+      894,
+      13830,
+      13775,
+      3655,
+      3690,
+      2760,
+      520,
+      607,
+      2119,
+      13785,
+      3
+     ],
+     "steps": 21,
+     "text": "Die Romantik hatte ein starkes kulturell-deterministisches Element."
+    }
+   }
+  },
+  {
+   "name": "fleurs-ja",
+   "wav": "fleurs-ja/clip.wav",
+   "wav_sha256": "9c8102a292195b484d915d52adc708843777a27ed89f948431b396e401310004",
+   "samples": 160320,
+   "frames": 1003,
+   "valid_frames": 1002,
+   "rows": 126,
+   "language": "ja",
+   "source": {
+    "corpus_id": "fleurs-ja_jp-1744",
+    "file": "tests/audio/ja_jp-1744__row_000641.wav of CohereLabs/cohere-transcribe-2.0-nano at d99838e2",
+    "license": "CC BY 4.0",
+    "attribution": "FLEURS (Conneau et al., 2022), ja_jp test split, as shipped in the checkpoint repository"
+   },
+   "arrays": [
+    {
+     "name": "top_ids_ja",
+     "file": "fleurs-ja/top_ids_ja.i32",
+     "shape": [
+      31,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "50413a1a9516eae8504c9fcf7b1045855776f51ba06553efa45ac2c194a1c6d9"
+    },
+    {
+     "name": "top_logits_ja",
+     "file": "fleurs-ja/top_logits_ja.f32",
+     "shape": [
+      31,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "570220b79619ba0417287d448f76d318ce4b1d5179930cea5e9e8190b43e5678"
+    },
+    {
+     "name": "features",
+     "file": "fleurs-ja/features.f32",
+     "shape": [
+      1003,
+      128
+     ],
+     "dtype": "f32",
+     "sha256": "4f3449dc6a2924287d71c3e1392635ecdaeb4afdfc1ada24b7ce5f59cb45b609"
+    },
+    {
+     "name": "subsampling",
+     "file": "fleurs-ja/subsampling.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "9b9141dc801084b04810cada60bf3d0edde575feff06f6f81eaf624890f24297",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125
+     ]
+    },
+    {
+     "name": "block0",
+     "file": "fleurs-ja/block0.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "e2826b1f56a07723961506a59869897837eea31a80274c2ae7174fddd6433f2d",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125
+     ]
+    },
+    {
+     "name": "block8",
+     "file": "fleurs-ja/block8.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "8bb6cdb238e68494619f96c6acd61f82255e2da73ef965d4550b254b18bc034b",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125
+     ]
+    },
+    {
+     "name": "block18",
+     "file": "fleurs-ja/block18.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "6239504d86c41a17c9593ecb2ae0a198de2d111d557bb11fdf540fbce9dfcfa4",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125
+     ]
+    },
+    {
+     "name": "block23",
+     "file": "fleurs-ja/block23.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "680c230545cdf077b0c76b73d9545779b6b60a99ca4199ff906574dee552a898",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125
+     ]
+    },
+    {
+     "name": "final",
+     "file": "fleurs-ja/final.f32",
+     "shape": [
+      16,
+      768
+     ],
+     "dtype": "f32",
+     "sha256": "83677859ff3a6289005e6a2a845c3302ef34bb4927f611bf69883de347bc69c3",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125
+     ]
+    },
+    {
+     "name": "projector",
+     "file": "fleurs-ja/projector.f32",
+     "shape": [
+      16,
+      1024
+     ],
+     "dtype": "f32",
+     "sha256": "5fb0aa7c403105bfc88a95411ab6e2052249885fb71bb4f97de1026b9f5a756a",
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125
+     ]
+    },
+    {
+     "name": "ctc_top_ids",
+     "file": "fleurs-ja/ctc_top_ids.i32",
+     "shape": [
+      126,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "c10ada9ec17e8326fe00f98b94899b987907fbfb74dfa23c3c1e2f0905ad82bc"
+    },
+    {
+     "name": "ctc_top_logits",
+     "file": "fleurs-ja/ctc_top_logits.f32",
+     "shape": [
+      126,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "42af96e33b1fc7a281e1cfa9edc8048364286bb53e4280f6401dc970af48224f"
+    },
+    {
+     "name": "boundary",
+     "file": "fleurs-ja/boundary.f32",
+     "shape": [
+      1003,
+      2
+     ],
+     "dtype": "f32",
+     "sha256": "7216f7f442d5d2e41715cdda53fca17db8d020c046fcc12eb632538998d18773"
+    },
+    {
+     "name": "top_ids_auto",
+     "file": "fleurs-ja/top_ids_auto.i32",
+     "shape": [
+      31,
+      5
+     ],
+     "dtype": "i32",
+     "sha256": "e06fde89816fe49377938380ef42f2008a4184c7878ad6130f0dc93d07bbde39"
+    },
+    {
+     "name": "top_logits_auto",
+     "file": "fleurs-ja/top_logits_auto.f32",
+     "shape": [
+      31,
+      5
+     ],
+     "dtype": "f32",
+     "sha256": "da3a0f3e317a999e43020d11abc55346b2889a83bd30faebe6f2f786b3aca755"
+    }
+   ],
+   "decodes": {
+    "ja": {
+     "prompt": [
+      13764,
+      7,
+      4,
+      5,
+      221,
+      98
+     ],
+     "ids": [
+      13764,
+      14261,
+      14067,
+      13822,
+      14578,
+      13916,
+      14421,
+      7445,
+      10495,
+      13895,
+      486,
+      418,
+      384,
+      14295,
+      15178,
+      14424,
+      13906,
+      14596,
+      1710,
+      15349,
+      13867,
+      14674,
+      14464,
+      13916,
+      15292,
+      14315,
+      3070,
+      12008,
+      1270,
+      13859,
+      3
+     ],
+     "steps": 31,
+     "text": "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。"
+    },
+    "auto": {
+     "prompt": [
+      13764,
+      7,
+      4,
+      5,
+      221,
+      21
+     ],
+     "ids": [
+      13764,
+      14261,
+      14067,
+      13822,
+      14578,
+      13916,
+      14421,
+      7445,
+      10495,
+      13895,
+      486,
+      418,
+      384,
+      14295,
+      15178,
+      14424,
+      13906,
+      14596,
+      1710,
+      15349,
+      13867,
+      14674,
+      14464,
+      13916,
+      15292,
+      14315,
+      3070,
+      12008,
+      1270,
+      13859,
+      3
+     ],
+     "steps": 31,
+     "text": "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。"
+    }
+   }
+  }
+ ]
+}

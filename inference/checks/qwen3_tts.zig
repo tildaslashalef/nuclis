@@ -1,6 +1,6 @@
 //! Explicit full-model check of Qwen3-TTS against the authors' bring-up
 //! trace (`scripts/speech-traces/qwen3_tts_trace.py` at tag v0.11.0, pinned under
-//! `tests/fixtures/qwen3-tts/`). `codec`: each case's codes through the
+//! `fixtures/qwen3_tts/`). `codec`: each case's codes through the
 //! codec decoder's `decode`, every stage the fixture holds compared with
 //! its rows, then the samples; then the same frames pushed through a
 //! `Stream` in pieces of 5, which must give `decode`'s samples bit for bit.
@@ -858,7 +858,7 @@ pub fn execute(init: std.process.Init, args: []const []const u8) !void {
         return error.InvalidArguments;
     };
     var bounds: Bounds = .{ .relative_rms = 1e-5, .absolute = 1e-5 };
-    var fixtures: []const u8 = "tests/fixtures/qwen3-tts";
+    var fixtures: []const u8 = "fixtures/qwen3_tts";
     // Each Metal talker cache to check, with its bound (the F16 cache's from --max-relative-rms-f16).
     var f32_cache = true;
     var f16_cache = false;

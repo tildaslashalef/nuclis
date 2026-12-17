@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "workload": "speed",
+  "model": "gemma-4-e4b-qat",
+  "model_sha256": "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3",
+  "date": "2026-11-19",
+  "git_revision": "a0263e5fef82",
+  "nuclis_version": "nuclis 0.13.0-dev+a0263e5.dirty",
+  "build_mode": "safe",
+  "zig_version": "0.17.1",
+  "hardware": "Apple M4 Pro (12 CPU cores, 48 GB unified)",
+  "backend": "metal",
+  "kv_precision": "f16",
+  "context": 32768,
+  "output_tokens": 128,
+  "method": "See README.md#acceptance-runs. Each run feeds the run's token array (tests/fixtures) through `bench --prompt-tokens`; every sample is greedy with a fixed output budget and starts from an empty session; warmups are excluded from the means; peak resident memory is /usr/bin/time -l over the whole bench process (weights are memory-mapped, so it counts resident model pages).",
+  "rows": [
+    {
+      "prompt_tokens": 512,
+      "samples": 3,
+      "prefill_tok_s": 549.3,
+      "decode_tok_s": 52.88,
+      "ttft_ms": 932.09,
+      "session_bytes": 1879048192,
+      "peak_rss_bytes": 2464612352
+    },
+    {
+      "prompt_tokens": 4096,
+      "samples": 3,
+      "prefill_tok_s": 507.42,
+      "decode_tok_s": 51.53,
+      "ttft_ms": 8072.26,
+      "session_bytes": 1879048192,
+      "peak_rss_bytes": 2464628736
+    },
+    {
+      "prompt_tokens": 16384,
+      "samples": 3,
+      "prefill_tok_s": 456.65,
+      "decode_tok_s": 47.18,
+      "ttft_ms": 35878.51,
+      "session_bytes": 1879048192,
+      "peak_rss_bytes": 2464677888
+    },
+    {
+      "prompt_tokens": 32639,
+      "samples": 3,
+      "prefill_tok_s": 358.92,
+      "decode_tok_s": 39.71,
+      "ttft_ms": 91032.77,
+      "session_bytes": 1879048192,
+      "peak_rss_bytes": 2464661504
+    }
+  ]
+}

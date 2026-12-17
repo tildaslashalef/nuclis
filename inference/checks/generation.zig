@@ -3007,7 +3007,7 @@ const spark_trace_tokens = [_]u32{ 371, 157021, 161319, 220, 32329, 160581, 82, 
 /// rows committed, then one block from the prompt's greedy token writes
 /// every row's final hidden (`p{r}-h.f32`), and the greedy chain at `p_min`
 /// 0 writes the anchor and its 7 drafts (`greedy.txt`). The CPU reference
-/// pinned the rows in `tests/fixtures/inkling2-dspark`; the Metal plan
+/// pinned the rows in `fixtures/inkling2/dspark.nutr`; the Metal plan
 /// (F32 cache) is compared against them (`nuclis-gates compare --draft
 /// --positions 8`), through the specialized kernels or, with `generic`
 /// (`--generic-kernels`), the generic F32 ones.

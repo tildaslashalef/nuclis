@@ -1,5 +1,5 @@
 //! Explicit full-model check of EmbeddingGemma 2's forward against the
-//! recorded oracles (tests/fixtures/provenance.md, `embeddinggemma-*` rows).
+//! recorded oracles (fixtures/provenance.zon, the `embeddinggemma` entry).
 //!
 //!   embeddinggemma-check MODEL.gguf traces|vectors|google|images|audio|bench [--backend cpu|metal] [--mmproj MMPROJ.gguf] [--only CASE] [FIXTURES_DIR]
 //!
@@ -29,7 +29,7 @@
 //! where they must differ and, tokenized the oracle's way, must match. On
 //! Metal, `vectors` and `google` also embed every text case in packed
 //! batches, which must give the one-at-a-time vectors bit for bit.
-//! FIXTURES_DIR defaults to `tests/fixtures`, read at run time.
+//! FIXTURES_DIR defaults to `fixtures/embeddinggemma`, read at run time.
 const std = @import("std");
 const inference = @import("inference");
 const check_stats = @import("check_stats.zig");
@@ -570,7 +570,7 @@ pub fn execute(init: std.process.Init, args: []const []const u8) !void {
         return error.InvalidArguments;
     }
     var backend: embed.Backend = .cpu;
-    var fixtures: []const u8 = "tests/fixtures";
+    var fixtures: []const u8 = "fixtures/embeddinggemma";
     var rest = args[3..];
     if (rest.len >= 2 and std.mem.eql(u8, rest[0], "--backend")) {
         backend = std.meta.stringToEnum(embed.Backend, rest[1]) orelse {

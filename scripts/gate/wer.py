@@ -23,7 +23,7 @@ library only. docs/benchmarks/record/nemotron-asr.md § Transducer against the t
 and word error rate.
 
 `--speak SENTENCES` scores text to speech instead: each sentence of the
-list (`tests/fixtures/tts-roundtrip.json`) is spoken by `nuclis speak
+list (`fixtures/qwen3_tts/tts-roundtrip.json`) is spoken by `nuclis speak
 --model <--tts-model> --backend <--tts-backend>` with its seed, recognized
 as above, and its words scored against the text, normalized alike.
 docs/benchmarks/record/qwen3-tts.md § The round trip.
@@ -404,7 +404,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(char_edits(["النهارده"], ["النهار", "ده"]), (0, 8))
 
     def test_round_trip_list(self) -> None:
-        plan = json.loads((ROOT / "tests/fixtures/tts-roundtrip.json").read_text())
+        plan = json.loads((ROOT / "fixtures/qwen3_tts/tts-roundtrip.json").read_text())
         ids = [s["id"] for s in plan["sentences"]]
         self.assertEqual(len(ids), 20)
         self.assertEqual(len(set(ids)), 20)

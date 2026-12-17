@@ -227,8 +227,8 @@ test "manifest paths: the data root, HOME, absolute, in the tree, and under the 
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const a = state.allocator();
-    try tmp.dir.createDirPath(testing.io, "tests/fixtures");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tests/fixtures/m.gguf", .data = "x" });
+    try tmp.dir.createDirPath(testing.io, "fixtures");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixtures/m.gguf", .data = "x" });
     const root = try a.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
     var env: Environ.Map = .init(a);
     try env.put("HOME", "/h");
@@ -238,7 +238,7 @@ test "manifest paths: the data root, HOME, absolute, in the tree, and under the 
     try testing.expectEqualStrings("/data/nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf", try resolvePath(a, testing.io, root, &env, projector));
     try testing.expectEqualStrings("/h/elsewhere/m.gguf", try resolvePath(a, testing.io, root, &env, "~/elsewhere/m.gguf"));
     try testing.expectEqualStrings("/abs/m.gguf", try resolvePath(a, testing.io, root, &env, "/abs/m.gguf"));
-    try testing.expectEqualStrings(try a.print("{s}/tests/fixtures/m.gguf", .{root}), try resolvePath(a, testing.io, root, &env, "tests/fixtures/m.gguf"));
+    try testing.expectEqualStrings(try a.print("{s}/fixtures/m.gguf", .{root}), try resolvePath(a, testing.io, root, &env, "fixtures/m.gguf"));
     try testing.expectEqualStrings("/data/nuclis/models/unsloth/x/m.gguf", try resolvePath(a, testing.io, root, &env, "unsloth/x/m.gguf"));
 }
 

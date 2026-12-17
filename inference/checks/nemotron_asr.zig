@@ -1,6 +1,6 @@
 //! Explicit full-model check of Nemotron 3.5 ASR against the trace pinned from
 //! the authors' code (scripts/speech-traces/nemotron_trace.py at tag v0.11.0,
-//! tests/fixtures/nemotron-asr/), on the CPU reference or, with `--metal`,
+//! fixtures/nemotron_asr/), on the CPU reference or, with `--metal`,
 //! the Metal plan. Per clip: the log-mel frames of its WAV; then at each
 //! pinned lookahead, from the pinned features as one pass and from the
 //! samples in 80 ms pieces, the encoder's stages and the projector at the
@@ -14,7 +14,7 @@
 //! log-mel frames hold no weight, so every file meets the trace's tightly.
 //! `--bench` times the clips instead (with `--metal`, on the device);
 //! `--agree` holds Metal's tokens to the CPU's over the `--clip` files.
-//! MODEL is a GGUF; FIXTURES defaults to `tests/fixtures/nemotron-asr`, read
+//! MODEL is a GGUF; FIXTURES defaults to `fixtures/nemotron_asr`, read
 //! at run time. Results: docs/benchmarks/record/nemotron-asr.md § Front end
 //! and encoder against the trace, § Transducer against the trace, and word
 //! error rate, § On Metal, § The GGUF.
@@ -227,7 +227,7 @@ pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     }
     if (positional.items.len < 1 or positional.items.len > 2) return error.ExpectedModelPath;
     const model_path = positional.items[0];
-    const fixtures = if (positional.items.len == 2) positional.items[1] else "tests/fixtures/nemotron-asr";
+    const fixtures = if (positional.items.len == 2) positional.items[1] else "fixtures/nemotron_asr";
     if (agree) return checkAgreement(gpa, io, arena, model_path, clips.items);
     if (pin) return pinTokens(gpa, io, arena, model_path, fixtures);
     if (bench) return benchmark(gpa, io, arena, model_path, fixtures, clips.items, engine);
