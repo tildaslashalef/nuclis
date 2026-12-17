@@ -1,29 +1,31 @@
 //! Architecture adapters own metadata interpretation and named weight
-//! bindings. This root is the adapter registry's table: the explicit
-//! list the engine selects from by `general.architecture`. Container code
-//! stays unaware of the adapters' equations, layer schedules, and prompt
-//! conventions; it only knows that every family in the table exposes the
-//! names `registry.zig` documents.
+//! bindings. This root is the adapter registry: the engine selects from
+//! `table` by `general.architecture`. Container code stays unaware of the
+//! adapters' equations, layer schedules, and prompt conventions; it only
+//! knows that every family in the table exposes the names `kinds/chat.zig`
+//! documents.
 //!
-//! Adding an architecture is one line in `table` plus the adapter's own
-//! files: the `Adapter` enum and the engine's executor union are both
-//! derived from the table, so nothing else in the tree lists the families.
+//! The chat families live under `families/` and are listed once, in
+//! `families.zig` (`chat`); the names below alias them for existing callers.
+//! The `Adapter` enum and the engine's executor union are derived from the
+//! table, so nothing else in the tree lists the families.
 const std = @import("std");
-pub const registry_module = @import("registry.zig");
+pub const registry_module = @import("../kinds/chat.zig");
+const families = @import("../families.zig");
 
-pub const gemma4 = @import("gemma4.zig");
-pub const gemma4_runtime = @import("gemma4_runtime.zig");
-pub const gemma4_metal = @import("gemma4_metal.zig");
+pub const gemma4 = families.gemma4.model;
+pub const gemma4_runtime = families.gemma4.cpu;
+pub const gemma4_metal = families.gemma4.gpu;
 /// The output readout the two chat Metal plans share.
-pub const chat_plan = @import("chat_plan.zig");
-pub const inkling2 = @import("inkling2.zig");
-pub const inkling2_runtime = @import("inkling2_runtime.zig");
-pub const qwen4 = @import("qwen4.zig");
-pub const qwen4_runtime = @import("qwen4_runtime.zig");
-pub const qwen4_metal = @import("qwen4_metal.zig");
+pub const chat_plan = @import("../blocks/chat_plan.zig");
+pub const inkling2 = families.inkling2.model;
+pub const inkling2_runtime = families.inkling2.cpu;
+pub const qwen4 = families.qwen4.model;
+pub const qwen4_runtime = families.qwen4.cpu;
+pub const qwen4_metal = families.qwen4.gpu;
 /// Inkling 2 Mini's DSpark draft companion (bound by `inkling2.attachDraft`).
-pub const dspark = @import("dspark.zig");
-pub const dspark_runtime = @import("dspark_runtime.zig");
+pub const dspark = families.inkling2.draft;
+pub const dspark_runtime = families.inkling2.draft_cpu;
 pub const inventory = @import("inventory.zig");
 /// Generated random-weight models: test support for the `tiny_models` build.
 pub const tiny = @import("tiny.zig");
@@ -42,9 +44,9 @@ pub const qwen3_tts = @import("qwen3_tts.zig");
 pub const qwen3_tts_runtime = @import("qwen3_tts_runtime.zig");
 pub const qwen3_tts_metal = @import("qwen3_tts_metal.zig");
 
-/// The registered families, in lookup order. Each registers itself through
-/// its `family` declaration.
-pub const table = [_]type{ gemma4.family, inkling2.family, qwen4.family };
+/// The registered families, in lookup order (`families.chat`). Each
+/// registers itself through its `family` declaration.
+pub const table = families.chat;
 
 pub const Registry = registry_module.Registry;
 pub const BindError = registry_module.BindError;

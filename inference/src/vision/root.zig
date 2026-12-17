@@ -12,11 +12,11 @@ pub const max_image_tokens = 4096;
 
 pub const image = @import("../media/image.zig");
 pub const preprocess = @import("../media/preprocess.zig");
-pub const qwen3vl = @import("qwen3vl.zig");
-pub const attention_metal = @import("attention_metal.zig");
-pub const gemma4 = @import("gemma4.zig");
-pub const inkling2v = @import("inkling2v.zig");
-pub const projector = @import("projector.zig");
+pub const qwen3vl = @import("../families/qwen3vl/model.zig");
+pub const attention_metal = @import("../blocks/vision/attention_metal.zig");
+pub const gemma4 = @import("../families/gemma4/vision.zig");
+pub const inkling2v = @import("../families/inkling2/vision.zig");
+pub const projector = @import("../blocks/vision/projector.zig");
 pub const Projector = projector.Projector;
 pub const Grid = projector.Grid;
 

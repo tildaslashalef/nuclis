@@ -1,0 +1,65 @@
+// Qwen4 35B-A3B's gates. The comment above each gate names its gates.json
+// counterpart; that registry's `verify` tier is `fast` here, and its
+// `verify-cpu`, `verify-release`, and `verify-long` tiers are `full`. The
+// draft source is the prediction block embedded in the main file, so a
+// speculative gate's `draft_model` is the model itself.
+.{
+    .family = "qwen4",
+    .models = .{
+        .{ .alias = "qwen4", .catalog = "qwen4-35b-a3b" },
+        .{ .alias = "qwen4_mmproj", .path = "~/.nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf" },
+    },
+    .gates = .{
+        // qwen4-vocabulary
+        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "qwen4", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "{model}" } },
+        // qwen4-modules-cpu: the engram hash exactly, its gather and gated
+        // block, the hyper-connection reads and writes, the router, the
+        // DeltaNet slices, and the MTP input against the fixtures pinned
+        // from the authors' code, relative RMS 2e-5.
+        .{ .template = .exact, .executor = .none, .tier = .full, .variant = "modules", .model = "qwen4", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-qwen4-modules", "--", "{model}" } },
+        // qwen4-trace-cpu
+        .{ .template = .trace, .executor = .cpu, .cache = .f32, .tier = .full, .model = "qwen4", .fixture = "tests/fixtures/qwen4-chat", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
+        // qwen4-trace-f32
+        .{ .template = .trace, .cache = .f32, .model = "qwen4", .fixture = "tests/fixtures/qwen4-chat", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
+        // qwen4-trace-f16
+        .{ .template = .trace, .cache = .f16, .representative = true, .model = "qwen4", .fixture = "tests/fixtures/qwen4-chat-f16", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.004, .rel_rms = 2.5e-4 },
+        // qwen4-long-history-metal: Metal prefills 2,645 of the 2,648 tokens
+        // (F32 cache, past the sparse budget), its session is restored into
+        // the CPU reference, and both step the last three: logits within
+        // 2e-3 / 1e-4.
+        .{ .template = .trace, .cache = .f32, .variant = "long-history", .model = "qwen4", .fixture = "tests/fixtures/qwen4-long", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
+        // qwen4-generation-metal
+        .{ .template = .generation, .model = "qwen4" },
+        // qwen4-vision-metal
+        .{ .template = .media, .variant = "vision", .model = "qwen4", .mmproj = "qwen4_mmproj" },
+        // qwen4-vision-cpu
+        .{ .template = .media, .executor = .cpu, .tier = .full, .variant = "vision", .model = "qwen4", .mmproj = "qwen4_mmproj" },
+        // qwen4-draft-trace-metal: the block's trace, 2 positions at width
+        // 2048.
+        .{ .template = .speculative, .variant = "draft-trace", .model = "qwen4", .draft_model = "qwen4", .fixture = "inference/src/models/fixtures/qwen4-mtp", .positions = 2, .embedding = 2048, .max_abs = 0.02, .rel_rms = 0.001 },
+        // qwen4-draft-trace-cpu
+        .{ .template = .speculative, .executor = .cpu, .tier = .full, .variant = "draft-trace", .model = "qwen4", .draft_model = "qwen4", .fixture = "inference/src/models/fixtures/qwen4-mtp", .positions = 2, .embedding = 2048, .max_abs = 0.002, .rel_rms = 1e-4 },
+        // qwen4-speculative-metal
+        .{ .template = .speculative, .model = "qwen4", .draft_model = "qwen4" },
+        // qwen4-speculative-cpu
+        .{ .template = .speculative, .executor = .cpu, .tier = .full, .model = "qwen4", .draft_model = "qwen4" },
+        // qwen4-draft-stats: prints the per-depth acceptance table; a change
+        // to the block's forward or commit must reproduce it within one
+        // draft per cell.
+        .{ .template = .speculative, .tier = .full, .variant = "draft-stats", .model = "qwen4", .draft_model = "qwen4" },
+        // qwen4-verify-depth-512
+        .{ .template = .depth, .variant = "512", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json", .depth_tokens = 512 },
+        // qwen4-verify-depth-4k
+        .{ .template = .depth, .variant = "4k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-4096.json", .depth_tokens = 4096 },
+        // qwen4-verify-depth-16k
+        .{ .template = .depth, .tier = .full, .variant = "16k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-16384.json", .depth_tokens = 16384 },
+        // qwen4-verify-depth-32k
+        .{ .template = .depth, .tier = .full, .variant = "32k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-32639.json", .depth_tokens = 32639 },
+        // qwen4-verify-depth-64k: run with a 65,536-token capacity.
+        .{ .template = .depth, .tier = .full, .variant = "64k", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-65407.json", .depth_tokens = 65407, .ctx_size = 65536 },
+        // qwen4-perplexity: two of the reference's 512-token windows.
+        .{ .template = .perplexity, .model = "qwen4", .fixture = "tests/fixtures/perplexity/qwen4-35b-a3b-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 },
+        // qwen4-perplexity-long: two of the reference's 4,096-token windows.
+        .{ .template = .perplexity, .tier = .full, .variant = "4k", .model = "qwen4", .fixture = "tests/fixtures/perplexity/qwen4-35b-a3b-wikitext2-c4096x8.json", .ctx_size = 4096, .windows = 2 },
+    },
+}

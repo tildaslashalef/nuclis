@@ -14,9 +14,9 @@ const gguf = @import("../core/formats/gguf.zig");
 const gguf_writer = @import("../core/formats/gguf_writer.zig");
 const sample = @import("../core/quant/sample.zig");
 const layouts = @import("../core/encoding.zig");
-const gemma4 = @import("gemma4.zig");
-const inkling2 = @import("inkling2.zig");
-const qwen4 = @import("qwen4.zig");
+const gemma4 = @import("../families/gemma4/model.zig");
+const inkling2 = @import("../families/inkling2/model.zig");
+const qwen4 = @import("../families/qwen4/model.zig");
 const cpu = @import("../cpu/root.zig");
 const Allocator = std.mem.Allocator;
 

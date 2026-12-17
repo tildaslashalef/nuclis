@@ -160,7 +160,7 @@ test "shard-set fixture hydrates shard indices and per-shard offsets" {
 }
 
 test "qwen4 shard-set and projector inventory fixtures hydrate" {
-    var doc = try document(std.testing.allocator, @embedFile("fixtures/qwen4.json"));
+    var doc = try document(std.testing.allocator, @embedFile("../families/qwen4/fixtures/qwen4.json"));
     defer doc.deinit();
     try std.testing.expectEqualStrings("qwen4exp", doc.string("general.architecture").?);
     try std.testing.expectEqual(@as(usize, 912), doc.tensors.len);
@@ -179,7 +179,7 @@ test "qwen4 shard-set and projector inventory fixtures hydrate" {
         }
     }
 
-    var mmproj = try document(std.testing.allocator, @embedFile("../vision/fixtures/qwen4-mmproj.json"));
+    var mmproj = try document(std.testing.allocator, @embedFile("../families/qwen3vl/fixtures/qwen4-mmproj.json"));
     defer mmproj.deinit();
     try std.testing.expectEqualStrings("clip", mmproj.string("general.architecture").?);
     try std.testing.expectEqual(@as(usize, 334), mmproj.tensors.len);

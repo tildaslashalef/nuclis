@@ -152,10 +152,14 @@ def collect(binary):
     if not encodings:
         raise SystemExit("docs-gen: no layouts found in inference/src/core/encoding.zig `layout`")
     profiles = []
-    root = (ROOT / "inference/src/text/profiles/root.zig").read_text()
+    profiles_dir = ROOT / "inference/src/text/profiles"
+    root = (profiles_dir / "root.zig").read_text()
+    # A profile's source is wherever the registry imports it from (a family's
+    # folder, or beside the registry), so a move needs no change here.
+    sources = dict(re.findall(r'^pub const (\w+) = @import\("([^"]+\.zig)"\);', root, re.MULTILINE))
     names = re.search(r"pub const Profile = enum \{([^}]*?)\n\n", root)
     for name in re.findall(r"^\s*(\w+),", names[1], re.MULTILINE) if names else []:
-        m = TEMPLATE.search((ROOT / f"inference/src/text/profiles/{name}.zig").read_text())
+        m = TEMPLATE.search((profiles_dir / sources.get(name, f"{name}.zig")).read_text())
         profiles.append({"name": name, "template_sha256": m[1] if m else None})
     limits = []
     for label, path, name in LIMITS:

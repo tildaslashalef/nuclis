@@ -16,10 +16,10 @@ const vocabulary = @import("../tokenizer/vocabulary.zig");
 const bpe = @import("../tokenizer/bpe.zig");
 pub const stream = @import("stream.zig");
 
-pub const qwen4 = @import("qwen4.zig");
-pub const gemma4 = @import("gemma4.zig");
-pub const gemma4_e = @import("gemma4_e.zig");
-pub const inkling2 = @import("inkling2.zig");
+pub const qwen4 = @import("../../families/qwen4/profile.zig");
+pub const gemma4 = @import("../../families/gemma4/profile.zig");
+pub const gemma4_e = @import("../../families/gemma4/profile_e.zig");
+pub const inkling2 = @import("../../families/inkling2/profile.zig");
 /// Laya's input contract and calibration: a decision model, not a chat
 /// template, so not in the registry below.
 pub const laya = @import("laya.zig");

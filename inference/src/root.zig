@@ -20,6 +20,12 @@ pub const text_stream = text.text_stream;
 pub const tokenizer = text.tokenizer;
 pub const hf_tokenizer = text.hf_tokenizer;
 pub const models = @import("models/root.zig");
+/// Pieces several families share: the chat readout and the vision blocks.
+pub const blocks = @import("blocks/root.zig");
+/// Each kind's family contract and registry (`kinds.chat`).
+pub const kinds = @import("kinds/root.zig");
+/// Every family's folder, and the tables the kinds' registries use.
+pub const families = @import("families.zig");
 pub const weights = core.weights;
 pub const sampling = text.sampling;
 pub const speculative = text.speculative;
@@ -60,6 +66,9 @@ test {
     _ = hf_tokenizer;
     _ = text_stream;
     _ = models;
+    _ = blocks;
+    _ = kinds;
+    _ = families;
     _ = weights;
     _ = session;
     _ = prefix_cache;

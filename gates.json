@@ -172,11 +172,13 @@
    "paths": [
     "inference/src/cpu/**",
     "inference/src/models/*_runtime.zig",
+    "inference/src/families/*/cpu.zig",
+    "inference/src/families/inkling2/draft_cpu.zig",
     "inference/src/core/quant/**",
-    "inference/src/vision/gemma4.zig",
-    "inference/src/vision/inkling2v.zig",
-    "inference/src/vision/qwen3vl.zig",
-    "inference/src/vision/rows_cpu.zig",
+    "inference/src/families/gemma4/vision.zig",
+    "inference/src/families/inkling2/vision.zig",
+    "inference/src/families/qwen3vl/model.zig",
+    "inference/src/blocks/vision/rows_cpu.zig",
     "inference/src/media/mel.zig"
    ],
    "reason": "may change what the CPU reference computes; not required for an addition nothing calls yet or a refactor a unit test pins (AGENTS.md, Validation and definition of done)"
@@ -191,7 +193,10 @@
     "inference/src/gpu/metal/ops/*.zig",
     "inference/src/gpu/metal/profile.zig",
     "inference/src/core/runtime/session.zig",
-    "inference/src/models/gemma4*.zig"
+    "inference/src/families/gemma4/model.zig",
+    "inference/src/families/gemma4/cpu.zig",
+    "inference/src/families/gemma4/gpu.zig",
+    "inference/src/families/gemma4/draft.zig"
    ],
    "reason": "required when the change touches attention, the KV cache, or a windowed schedule; these files hold them among other things, so judge the diff"
   }
@@ -200,10 +205,7 @@
   "gemma4": [
    "inference/generation-check.zig",
    "inference/vocabulary-check.zig",
-   "inference/src/models/gemma4*.zig",
-   "inference/src/audio/gemma4a*.zig",
-   "inference/src/vision/gemma4*.zig",
-   "inference/src/text/profiles/gemma4*.zig",
+   "inference/src/families/gemma4/**",
    "tests/fixtures/perplexity/gemma4-*.json"
   ],
   "laya": [
@@ -219,8 +221,8 @@
    "inference/embeddinggemma-check.zig",
    "inference/src/embed.zig",
    "inference/src/models/embeddinggemma*.zig",
-   "inference/src/audio/gemma4a*.zig",
-   "inference/src/vision/gemma4*.zig",
+   "inference/src/families/gemma4/audio*.zig",
+   "inference/src/families/gemma4/vision*.zig",
    "inference/src/media/image.zig",
    "inference/src/media/image_bridge.m",
    "inference/src/media/preprocess.zig",
@@ -248,19 +250,12 @@
   ],
   "inkling2": [
    "inference/vocabulary-check.zig",
-   "inference/src/text/profiles/inkling2.zig",
-   "inference/src/text/profiles/fixtures/inkling2-*.json",
+   "inference/src/families/inkling2/**",
    "inference/src/text/tokenizer/o200k.zig",
    "inference/src/text/tokenizer/case_table.zig",
-   "inference/src/models/inkling2*.zig",
-   "inference/src/models/dspark*.zig",
-   "inference/src/models/fixtures/inkling2-*.json",
-   "inference/src/models/fixtures/dspark-*.json",
    "tests/fixtures/inkling2-*/**",
-   "inference/src/vision/inkling2*.zig",
    "inference/src/vision/fixtures/inkling2*/**",
-   "inference/src/vision/fixtures/inkling2-mmproj.json",
-   "inference/src/vision/rows_cpu.zig"
+   "inference/src/blocks/vision/rows_cpu.zig"
   ],
   "cohere-transcribe": [
    "inference/cohere-transcribe-check.zig",
@@ -279,15 +274,11 @@
   ],
   "qwen4": [
    "inference/vocabulary-check.zig",
-   "inference/src/text/profiles/qwen4.zig",
-   "inference/src/text/profiles/fixtures/qwen4-*.json",
-   "inference/src/models/fixtures/qwen4*.json",
+   "inference/src/families/qwen4/**",
+   "inference/src/families/qwen3vl/**",
    "inference/src/models/fixtures/qwen4-mtp/**",
    "inference/src/vision/fixtures/qwen4*/**",
-   "inference/src/vision/fixtures/qwen4-mmproj.json",
-   "inference/src/vision/qwen3vl*.zig",
    "tests/fixtures/qwen4-*/**",
-   "inference/src/models/qwen4*.zig",
    "inference/src/cpu/hyper.zig",
    "inference/src/cpu/engram.zig",
    "inference/src/cpu/sparse.zig",
@@ -302,11 +293,15 @@
   "inference/src/text/root.zig",
   "inference/src/media/root.zig",
   "inference/src/engine.zig",
-  "inference/src/models/registry.zig",
+  "inference/src/kinds/root.zig",
+  "inference/src/kinds/chat.zig",
+  "inference/src/blocks/root.zig",
+  "inference/src/families.zig",
+  "inference/src/families/*/root.zig",
   "inference/src/models/root.zig",
   "inference/src/audio/root.zig",
   "inference/src/vision/root.zig",
-  "inference/src/vision/projector.zig",
+  "inference/src/blocks/vision/projector.zig",
   "inference/src/text/profiles/root.zig"
  ],
  "family_cutoff": 4,

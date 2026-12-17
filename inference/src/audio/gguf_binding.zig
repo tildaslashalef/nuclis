@@ -4,7 +4,7 @@
 //! name, shape and encoding. A tensor taken borrows the `Document`.
 const std = @import("std");
 const gguf = @import("../core/formats/gguf.zig");
-const registry = @import("../models/registry.zig");
+const registry = @import("../kinds/chat.zig");
 const Tensor = gguf.Tensor;
 
 pub const Error = registry.BindError;

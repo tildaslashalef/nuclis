@@ -5,7 +5,7 @@
 //! (docs/models/qwen3-tts.md).
 pub const audio = @import("../media/audio.zig");
 pub const mel = @import("../media/mel.zig");
-pub const gemma4a = @import("gemma4a.zig");
+pub const gemma4a = @import("../families/gemma4/audio.zig");
 /// Qwen3-TTS's codec decoder: speech out, codes to samples.
 pub const qwen3_codec = @import("qwen3_codec.zig");
 /// Qwen3-TTS Base's speaker encoder (mel and ECAPA-TDNN), on the CPU.
