@@ -9,7 +9,8 @@ const std = @import("std");
 const inference = @import("inference");
 const config = @import("app").config;
 const catalog = @import("app").catalog;
-const model_ls = @import("../../model.zig");
+const model_registry = @import("app").registry;
+const values = @import("term").ui.values;
 const paths = @import("app").paths;
 const engine = @import("app").engine;
 const http = @import("../http.zig");
@@ -124,8 +125,8 @@ pub const Service = struct {
         const self: *Service = @ptrCast(@alignCast(context));
         const root = self.language.root orelse return;
         const loaded = self.language.loaded;
-        const listing = try model_ls.list(arena, io, root, loaded.config.models, loaded.config.engine.model);
-        for (try model_ls.runnableModels(arena, listing, loaded.config.models)) |runnable| {
+        const listing = try model_registry.list(arena, io, root, loaded.config.models, loaded.config.engine.model);
+        for (try runnableModels(arena, listing, loaded.config.models)) |runnable| {
             const about = describe(arena, io, root, loaded.config.models, runnable.name);
             const details = try self.languageDetails(arena, io, runnable.name, about, true);
             try details.put(arena, "detail", .{ .string = runnable.detail });
@@ -303,6 +304,47 @@ fn shardSetDiskSize(arena: std.mem.Allocator, io: std.Io, path: []const u8) u64 
         total += language_mod.fileSize(io, sibling);
     }
     return total;
+}
+
+/// A language model the server can open: a registry entry or an index name,
+/// as a request's `model` names it.
+const Runnable = struct {
+    name: []const u8,
+    /// Architecture, quantization, and size for an index file or a file
+    /// whose GGUF header names its architecture; the file's name otherwise.
+    detail: []const u8,
+};
+
+/// The chat models whose files are present, as `listing` found them:
+/// registry entries in the file's order, then index names no entry
+/// shadows. Other kinds, absent files, and index files whose digest
+/// disagrees with the index are left out.
+fn runnableModels(arena: std.mem.Allocator, listing: model_registry.Listing, registry: config.Models) ![]const Runnable {
+    var out: std.ArrayList(Runnable) = .empty;
+    entries: for (registry.entries) |named| {
+        if ((named.entry.kind orelse .generation) != .generation) continue;
+        for (listing.missing) |m| if (std.mem.eql(u8, m.name, named.name)) continue :entries;
+        const e = named.entry;
+        const location = e.path orelse joined: {
+            if (e.repo) |repo| if (e.file) |file| break :joined try std.fs.path.join(arena, &.{ repo, file });
+            continue;
+        };
+        const detail = for (listing.installed) |row| {
+            if ((row.artifact != null or row.architecture != null) and row.kind == .generation and std.mem.eql(u8, row.files[0].path, location)) break try installedDetail(arena, row);
+        } else std.fs.path.basename(location);
+        try out.append(arena, .{ .name = named.name, .detail = detail });
+    }
+    for (listing.installed) |row| {
+        const name = row.artifact orelse continue;
+        if (row.kind != .generation or registry.find(name) != null) continue;
+        if (row.files[0].role != .main or row.files[0].status == .mismatch) continue;
+        try out.append(arena, .{ .name = name, .detail = try installedDetail(arena, row) });
+    }
+    return out.items;
+}
+
+fn installedDetail(arena: std.mem.Allocator, row: model_registry.Installed) ![]const u8 {
+    return arena.print("{s} · {s} · {f}", .{ row.architecture orelse "?", row.quantization, values.size(row.size) });
 }
 
 /// A language model's name, architecture, quantization, and size: the

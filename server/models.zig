@@ -7,7 +7,6 @@ const std = @import("std");
 const http = @import("http.zig");
 const errors = @import("errors.zig");
 const router_mod = @import("router.zig");
-const model_files = @import("../model.zig");
 const values = @import("term").ui.values;
 const memory = @import("memory.zig");
 

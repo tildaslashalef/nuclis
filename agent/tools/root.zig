@@ -9,7 +9,8 @@
 //! symlinks) and refuses anything that does not stay under the root, so
 //! `..`, an absolute path, or a symlink cannot escape it.
 const std = @import("std");
-const tui = @import("../../tui/root.zig");
+const diff_mod = @import("../diff.zig");
+const text_mod = @import("../text.zig");
 pub const read_file = @import("read_file.zig");
 const glob = @import("glob.zig");
 const grep = @import("grep.zig");
@@ -245,7 +246,7 @@ pub fn within(root: []const u8, abs: []const u8) bool {
 /// unified text the model and session record.
 pub const Change = struct {
     path: []u8,
-    diff: tui.diff.Diff,
+    diff: diff_mod.Diff,
     /// Whether the model reads the unified text after the result; false when
     /// it would only repeat what the model just wrote (a new file).
     echo: bool = true,
@@ -258,7 +259,7 @@ pub const Change = struct {
 
 /// The detail row of a mutation: added and removed line counts from the
 /// structured diff (`+12 −3`).
-pub fn changeSummary(alloc: Allocator, rows: []const tui.diff.Row) ![]u8 {
+pub fn changeSummary(alloc: Allocator, rows: []const diff_mod.Row) ![]u8 {
     var added: usize = 0;
     var removed: usize = 0;
     for (rows) |row| switch (row.kind) {
@@ -440,7 +441,7 @@ pub fn describe(alloc: Allocator, name: []const u8, arguments: []const u8) !Desc
         var clean: std.Io.Writer.Allocating = .init(alloc);
         defer clean.deinit();
         try writeDisplayValue(&clean.writer, .{ .string = first });
-        const shown = try tui.view.fit(alloc, clean.written(), max_argument_cells);
+        const shown = text_mod.fit(clean.written(), max_argument_cells);
         const summary = try alloc.print("{s}({s}…)", .{ tool.display, shown });
         errdefer alloc.free(summary);
         const detail = try alloc.print("{s}{s} (+{d} line{s})", .{ tool.detail_prefix orelse "", clean.written(), more, if (more == 1) "" else "s" });
@@ -451,7 +452,7 @@ pub fn describe(alloc: Allocator, name: []const u8, arguments: []const u8) !Desc
     defer full.deinit();
     try writeDisplayValue(&full.writer, subject);
     // `fit` borrows: the cut is a prefix of the full text.
-    const shown = try tui.view.fit(alloc, full.written(), max_argument_cells);
+    const shown = text_mod.fit(full.written(), max_argument_cells);
     const cut = shown.len < full.written().len;
     const summary = try alloc.print("{s}({s}{s})", .{ tool.display, shown, if (cut) "…" else "" });
     errdefer alloc.free(summary);

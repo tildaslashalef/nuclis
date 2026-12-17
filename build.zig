@@ -87,6 +87,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("agent/root.zig"),
         .target = target,
         .optimize = optimize,
+        // `tools/bash.zig` calls `waitid` via `std.c`; Linux links no libc unless asked.
+        .link_libc = true,
         .imports = &.{
             .{ .name = "app", .module = app_mod },
             .{ .name = "inference", .module = inference_mod },
@@ -97,6 +99,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("server/root.zig"),
         .target = target,
         .optimize = optimize,
+        // `http.zig`, `deadline.zig`, `memory.zig`, `request_log.zig` call `std.c`.
+        .link_libc = true,
         .imports = &.{
             .{ .name = "app", .module = app_mod },
             .{ .name = "inference", .module = inference_mod },
@@ -146,7 +150,7 @@ pub fn build(b: *std.Build) void {
     const fuzz_target = b.option([]const u8, "fuzz-target", "The fuzz test to build, by target name (make fuzz)") orelse "";
     const fuzz_step = b.step("fuzz", "One fuzz test over its corpus, or under the fuzzer with --fuzz (-Dfuzz-target=NAME)");
     const fuzz_filters: []const []const u8 = &.{b.fmt("fuzz {s}:", .{fuzz_target})};
-    for ([_]*std.Build.Module{ exe.root_module, inference_mod, term_mod }) |module| {
+    for ([_]*std.Build.Module{ exe.root_module, inference_mod, term_mod, agent_mod, server_mod }) |module| {
         fuzz_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = fuzz_filters })).step);
     }
     // Compile errors only: artifacts nothing installs or runs, so the build

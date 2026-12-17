@@ -23,10 +23,10 @@ ROOT = Path(__file__).resolve().parents[2]
 # The parsers of outside bytes: requests, sessions, tool arguments, terminal
 # input, model output, and model, audio, and image files.
 FILES = (
-    "src/api/**/*.zig",
-    "src/agent/session.zig",
-    "src/agent/resume.zig",
-    "src/agent/tools/**/*.zig",
+    "server/**/*.zig",
+    "agent/session.zig",
+    "agent/resume.zig",
+    "agent/tools/**/*.zig",
     "term/keys.zig",
     "term/terminal.zig",
     "term/markdown.zig",

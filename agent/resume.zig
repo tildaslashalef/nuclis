@@ -1,6 +1,6 @@
 //! Resuming a stored conversation: list the sessions of a working directory,
-//! find one by id, rebuild the message list the loop renders, and replay the
-//! entries into a transcript.
+//! find one by id, and rebuild the message list the loop renders. A front end
+//! draws the listing and replays the entries into its own transcript.
 //!
 //! A resume is a **replay through the profile into a fresh session**, never a
 //! state restore (docs/spec.md § Sessions and storage). Nothing here touches the
@@ -11,18 +11,13 @@ const std = @import("std");
 const inference = @import("inference");
 const paths = @import("app").paths;
 const catalog = @import("app").catalog;
-const tui = @import("../tui/root.zig");
 const session = @import("session.zig");
 const cache = @import("app").completer.cache;
-const tools = @import("tools/root.zig");
 const loop = @import("loop.zig");
 const handoff = @import("handoff.zig");
-const kit = @import("term").ui;
 
 const Allocator = std.mem.Allocator;
 const Profile = inference.profiles;
-const transcript = tui.transcript;
-const screen = tui.screen;
 
 /// The id `find` resolves to the newest session of the workspace: `--resume
 /// latest`, and `--resume` with no id in print mode. A real id is 32 hex
@@ -64,58 +59,19 @@ pub const Summary = struct {
 
 const prompt_preview: usize = 72;
 
-/// The workspace's sessions as `nuclis agent ls` prints them: one form for
-/// the terminal, the same fields as JSON.
+/// The workspace's sessions as `nuclis agent ls` prints them: these fields
+/// are the JSON form, and the terminal form is drawn from them.
 pub const Listing = struct {
     schema_version: u32 = 1,
     cwd: []const u8,
     sessions: []const Summary,
 
-    /// The text form: a header with the workspace, one row per session
-    /// (its age against `now`, seconds since the epoch), and how to resume.
-    pub fn render(self: Listing, arena: Allocator, out: *std.Io.Writer, json: bool, ui: kit.Ui, now: i64) !void {
-        if (json) {
-            try std.json.Stringify.value(self, .{ .whitespace = .indent_2 }, out);
-            return out.writeByte('\n');
-        }
-        const v = kit.values;
-        try kit.blocks.header(out, ui, "sessions", try std.fmt.allocPrint(arena, "{s} · {f}", .{ try kit.text.clean(arena, self.cwd), v.count(self.sessions.len, "session") }));
-        if (self.sessions.len == 0) {
-            try kit.blocks.result(out, ui, .not_checked, "no saved sessions for this workspace", "");
-            return kit.blocks.hint(out, ui, "", "nuclis agent", " starts one");
-        }
-        const columns = [_]kit.table.Column{
-            .{ .title = "ID", .truncate = false },
-            .{ .title = "STARTED" },
-            .{ .title = "MODEL", .drop = 3 },
-            .{ .title = "EFFORT", .drop = 2 },
-            .{ .title = "CTX", .alignment = .right, .drop = 1 },
-            .{ .title = "PROMPT", .min = 12 },
-        };
-        const rows = try arena.alloc([]const kit.table.Cell, self.sessions.len);
-        for (self.sessions, rows) |s, *row| row.* = try arena.dupe(kit.table.Cell, &.{
-            .{ .text = try kit.text.clean(arena, s.id[0..@min(8, s.id.len)]), .role = .id },
-            .{ .text = if (v.parseUtc(s.time)) |t| try std.fmt.allocPrint(arena, "{f}", .{v.ago(now - t)}) else try kit.text.clean(arena, s.time) },
-            .{ .text = try kit.text.clean(arena, s.model) },
-            .{ .text = try kit.text.clean(arena, s.effort) },
-            .{ .text = try std.fmt.allocPrint(arena, "{f}", .{v.grouped(s.ctx_size)}) },
-            .{ .text = try kit.text.clean(arena, s.first_prompt), .role = .muted },
-        });
-        try kit.table.render(out, ui, arena, 0, &columns, rows);
+    /// The JSON form, one indented object and a newline.
+    pub fn writeJson(self: Listing, out: *std.Io.Writer) !void {
+        try std.json.Stringify.value(self, .{ .whitespace = .indent_2 }, out);
         try out.writeByte('\n');
-        try kit.blocks.hint(out, ui, "", "nuclis agent --resume <id>", " continues one; -c the newest, --resume alone picks");
     }
 };
-
-/// `nuclis agent ls`: the sessions recorded for `cwd`.
-pub fn ls(alloc: Allocator, io: std.Io, root_dir: []const u8, cwd: []const u8, json: bool, out: *std.Io.Writer, ui: kit.Ui) !void {
-    const sessions = try list(alloc, io, root_dir, cwd);
-    defer freeList(alloc, sessions);
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const listing: Listing = .{ .cwd = cwd, .sessions = sessions };
-    try listing.render(arena_state.allocator(), out, json, ui, std.Io.Timestamp.now(io, .real).toSeconds());
-}
 
 pub fn freeList(alloc: Allocator, items: []Summary) void {
     for (items) |item| item.deinit(alloc);
@@ -552,65 +508,6 @@ fn stubCalls(alloc: Allocator, m: *Profile.Message, stubs: *std.ArrayList([]u8),
     if (copy.len > 0) m.tool_calls = copy;
 }
 
-/// Applies a stored conversation to a transcript and returns the rows it
-/// closed, for the caller to insert above the live region. The turn boundary
-/// is recovered from the user entries: the live path emits one `turn_end` at
-/// the true end of a turn, which the file records only as the next `user`.
-pub fn replay(alloc: Allocator, tr: *transcript.Transcript, loaded: session.Loaded, options: transcript.Render) ![]const screen.Row {
-    var out: std.ArrayList(screen.Row) = .empty;
-    errdefer out.deinit(alloc);
-    var open_turn = false;
-    for (loaded.records) |record| {
-        switch (record.entry) {
-            .user => |u| {
-                if (open_turn) try tr.apply(.{ .turn_end = .{ .stop = .eos } });
-                try tr.apply(.{ .user = u.text });
-                for (u.images, 1..) |image, n| {
-                    const label = try alloc.print("image #{d}: {s} ({d}×{d} → {d}×{d} tokens)", .{ n, image.path, image.width, image.height, image.width_tokens, image.height_tokens });
-                    defer alloc.free(label);
-                    try tr.apply(.{ .attachment = .{ .label = label } });
-                }
-                for (u.audio, 1..) |clip, n| {
-                    const label = try alloc.print("audio #{d}: {s} ({d:.1} s → {d} tokens)", .{ n, clip.path, clip.seconds(), clip.tokens });
-                    defer alloc.free(label);
-                    try tr.apply(.{ .attachment = .{ .label = label } });
-                }
-                open_turn = true;
-            },
-            .assistant => |a| {
-                if (a.thinking.len > 0) {
-                    try tr.apply(.{ .thinking_delta = a.thinking });
-                    try tr.apply(.{ .thinking_end = a.stats.thinking_seconds });
-                }
-                if (a.answer.len > 0) try tr.apply(.{ .answer_delta = a.answer });
-                for (a.tool_calls) |call| {
-                    var described = try tools.describe(alloc, call.name, call.arguments);
-                    defer described.deinit(alloc);
-                    try tr.apply(.{ .tool_call = .{ .id = call.id, .name = call.name, .summary = described.summary, .detail = described.detail } });
-                }
-                tr.closeOpen();
-                open_turn = true;
-            },
-            .tool_result => |r| try tr.apply(.{ .tool_result = .{
-                .id = std.fmt.parseInt(u32, r.call, 10) catch 0,
-                .text = r.text,
-                .truncated = r.truncated,
-                .is_error = r.is_error,
-                .cancelled = r.cancelled,
-                .summary = r.summary,
-                .exit_code = r.exit_code,
-            } }),
-            // Display only: the rows above stay, the model resumes from here.
-            .handoff => try tr.apply(.{ .notice = "  — handed off here: the model continues from a summary of the above" }),
-            else => {},
-        }
-        try out.appendSlice(alloc, try tr.takeClosed(alloc, options));
-    }
-    if (open_turn) try tr.apply(.{ .turn_end = .{ .stop = .eos } });
-    try out.appendSlice(alloc, try tr.takeClosed(alloc, options));
-    return out.toOwnedSlice(alloc);
-}
-
 // ----- tests -----
 
 const testing = std.testing;
@@ -740,66 +637,6 @@ test "a resume sees what the model saw: no cancelled step, every compaction appl
     try testing.expectEqualSlices(usize, &.{ 2, 4, 5, 6, 7, 10 }, conv.records);
 }
 
-test "the replay renders the saved conversation, tool call and result included" {
-    const alloc = testing.allocator;
-    const loaded = try sampleSession(alloc);
-    defer loaded.deinit();
-    var tr: transcript.Transcript = .{ .alloc = alloc };
-    defer tr.deinit();
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const rows = try replay(arena.allocator(), &tr, loaded, .{ .width = 60, .th = .{ .kind = .plain } });
-    var text: std.ArrayList(u8) = .empty;
-    for (rows) |row| {
-        try text.appendSlice(arena.allocator(), row.text);
-        try text.append(arena.allocator(), '\n');
-    }
-    const s = text.items;
-    try testing.expect(std.mem.indexOf(u8, s, "add a greeting") != null);
-    try testing.expect(std.mem.indexOf(u8, s, "Let me look.") != null);
-    try testing.expect(std.mem.indexOf(u8, s, "Read(main.zig)") != null);
-    // The result's text stays in the file; the transcript shows its summary.
-    try testing.expect(std.mem.indexOf(u8, s, "pub fn main() {}") == null);
-    try testing.expect(std.mem.indexOf(u8, s, "lines 1 to 1 of 1") != null);
-    try testing.expect(std.mem.indexOf(u8, s, "Added it.") != null);
-    // The tool result follows the call it answers.
-    const answer_at = std.mem.indexOf(u8, s, "Let me look.") orelse return error.TestUnexpectedResult;
-    const call_at = std.mem.indexOf(u8, s, "Read(main.zig)") orelse return error.TestUnexpectedResult;
-    const result_at = std.mem.indexOf(u8, s, "lines 1 to 1 of 1") orelse return error.TestUnexpectedResult;
-    try testing.expect(answer_at < call_at);
-    try testing.expect(call_at < result_at);
-}
-
-test "a resumed command's output view ends with its exit status, an older file's with the note" {
-    const alloc = testing.allocator;
-    const call = "{\"type\":\"assistant\",\"id\":2,\"parent\":1,\"time\":\"t\",\"answer\":\"\",\"tool_calls\":[{\"id\":4,\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make\\\"}\"}],\"stop\":\"eos\"}\n";
-    const result = "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":\"t\",\"call\":\"4\",\"text\":\"boom\\n[bash: exit code 2]\",\"is_error\":true,\"summary\":\"exit 2 · 1 line\"";
-    const head = "{\"type\":\"session\",\"version\":2,\"id\":\"a\",\"time\":\"t\",\"cwd\":\"/w\",\"model\":{\"path\":\"/m\"},\"effort\":\"off\",\"ctx_size\":8}\n" ++
-        "{\"type\":\"user\",\"id\":1,\"parent\":null,\"time\":\"t\",\"text\":\"build\"}\n" ++ call;
-    for ([_]struct { line: []const u8, status: bool }{
-        .{ .line = result ++ ",\"exit_code\":2}\n", .status = true },
-        .{ .line = result ++ "}\n", .status = false },
-    }) |case| {
-        const text = try std.mem.concat(alloc, u8, &.{ head, case.line });
-        defer alloc.free(text);
-        const loaded = try session.parseText(alloc, text, null);
-        defer loaded.deinit();
-        var tr: transcript.Transcript = .{ .alloc = alloc, .tools = .output };
-        defer tr.deinit();
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const rows = try replay(arena.allocator(), &tr, loaded, .{ .width = 60, .th = .{ .kind = .plain } });
-        var shown: std.ArrayList(u8) = .empty;
-        for (rows) |row| {
-            try shown.appendSlice(arena.allocator(), row.text);
-            try shown.append(arena.allocator(), '\n');
-        }
-        try testing.expect(std.mem.indexOf(u8, shown.items, "boom") != null);
-        try testing.expectEqual(case.status, std.mem.indexOf(u8, shown.items, "  exit 2\n") != null);
-        try testing.expectEqual(!case.status, std.mem.indexOf(u8, shown.items, "[bash: exit code 2]") != null);
-    }
-}
-
 test "listing finds sessions for the working directory and orders them newest first" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -825,23 +662,6 @@ test "listing finds sessions for the working directory and orders them newest fi
     const items = try list(alloc, io, root, cwd);
     defer freeList(alloc, items);
     try testing.expectEqual(@as(usize, 2), items.len);
-    // The text form: newest first, each start as an age.
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    var text: std.Io.Writer.Allocating = .init(alloc);
-    defer text.deinit();
-    const listing: Listing = .{ .cwd = cwd, .sessions = items };
-    try listing.render(arena_state.allocator(), &text.writer, false, .plain, kit.values.parseUtc("2026-09-14T11:32:00Z").?);
-    try testing.expectEqualStrings(
-        \\◆ sessions · /work/proj · 2 sessions
-        \\
-        \\ID    STARTED  MODEL  EFFORT     CTX
-        \\bbbb  2m ago   m      medium  16,384
-        \\aaaa  2h ago   m      low      8,192
-        \\
-        \\→ nuclis agent --resume <id> continues one; -c the newest, --resume alone picks
-        \\
-    , text.written());
     try testing.expectEqualStrings("bbbb", items[0].id);
     try testing.expectEqualStrings("2026-09-14T11:30:00Z", items[0].time);
     try testing.expectEqualStrings("medium", items[0].effort);
@@ -866,6 +686,21 @@ test "listing finds sessions for the working directory and orders them newest fi
     const none = try list(alloc, io, root, "/work/other");
     defer freeList(alloc, none);
     try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "the listing's JSON form is its fields, schema version first" {
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    const listing: Listing = .{ .cwd = "/w", .sessions = &.{} };
+    try listing.writeJson(&text.writer);
+    try testing.expectEqualStrings(
+        \\{
+        \\  "schema_version": 1,
+        \\  "cwd": "/w",
+        \\  "sessions": []
+        \\}
+        \\
+    , text.written());
 }
 
 test "the preview is the first user entry, past the system block" {

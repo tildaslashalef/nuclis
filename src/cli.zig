@@ -32,7 +32,7 @@ const voice_cli = @import("voice_cli.zig");
 const embedding_catalog = app.embedding.catalog;
 const transcribe = @import("transcribe.zig");
 const audio_catalog = app.audio.catalog;
-const api = @import("api/root.zig");
+const api = @import("server");
 
 // Derived from the Git release tags in build.zig through build_options;
 // never edit a version string here.
@@ -1913,15 +1913,6 @@ test {
     _ = embed;
     _ = speak;
     _ = transcribe;
-    _ = @import("api/http.zig");
-    _ = @import("api/router.zig");
-    _ = @import("api/errors.zig");
-    _ = @import("api/gpu.zig");
-    _ = @import("api/models.zig");
-    _ = @import("api/decisions/pool.zig");
-    _ = @import("api/decisions/service.zig");
-    _ = api;
-    _ = @import("api/log.zig");
 }
 
 test "bench parses shared prompt flags and its own repetition flags" {

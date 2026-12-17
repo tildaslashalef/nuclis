@@ -313,6 +313,21 @@ fn withoutTimings(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return out.items;
 }
 
+/// What `nuclis decide --request <file> --json --backend cpu` writes for
+/// `body`, built from the same request and response modules outside the server.
+fn decideJson(arena: std.mem.Allocator, io: std.Io, dir: []const u8, body: []const u8, explain: bool) ![]const u8 {
+    var diag: config.Diagnostic = .{};
+    const request = try wire.fromJson(arena, io, try wire.parseJson(arena, body, "ticket.json", &diag), "ticket.json", .allowed, &diag);
+    try wire.checkLimits(request, &diag);
+    var decider = try inference.decide.Decider.open(std.testing.allocator, io, dir, .cpu);
+    defer decider.deinit(io);
+    var timings: inference.decide.Timings = .{};
+    const results = try decider.decide(arena, io, try wire.decisionStates(arena, request), request.questions, .{}, &timings);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try response.write(&out.writer, .{ .request = request, .results = results, .identity = .{ .name = "tiny" }, .load_ns = 0, .timings = timings, .explain = explain });
+    return out.written();
+}
+
 test "decisions: the response is what `nuclis decide --json` writes" {
     const io = std.testing.io;
     var f: Fixture = undefined;
@@ -330,14 +345,8 @@ test "decisions: the response is what `nuclis decide --json` writes" {
     for ([_]bool{ false, true }) |explain| {
         const served = f.post(arena, .decisions, if (explain) "explain=1" else "", ticket);
         try std.testing.expectEqual(std.http.Status.ok, served.status);
-        try f.tmp.dir.writeFile(io, .{ .sub_path = "ticket.json", .data = ticket });
-        const path = try std.fs.path.join(arena, &.{ f.directory, "ticket.json" });
-        const decide = @import("../../decide.zig");
-        var diag: config.Diagnostic = .{};
-        const args: []const []const u8 = if (explain) &.{ "--request", path, "--json", "--backend", "cpu", "--explain" } else &.{ "--request", path, "--json", "--backend", "cpu" };
-        var cli: std.Io.Writer.Allocating = .init(arena);
-        try decide.run(std.testing.allocator, io, f.directory, .{ .name = "tiny" }, try decide.parseArgs(arena, args, &diag), &cli.writer, .plain, &diag);
-        try std.testing.expectEqualStrings(try withoutTimings(arena, cli.written()), try withoutTimings(arena, served.body));
+        const cli = try decideJson(arena, io, f.directory, ticket, explain);
+        try std.testing.expectEqualStrings(try withoutTimings(arena, cli), try withoutTimings(arena, served.body));
     }
 
     // TypeSafe's own example request, as a Jev client sends it.

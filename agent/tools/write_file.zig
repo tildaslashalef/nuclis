@@ -10,13 +10,13 @@
 //! passed, and a file that is too large or not valid UTF-8 is refused rather
 //! than blindly overwritten — the model is told why, as a result it can read.
 //!
-//! The old and new contents become a structured diff (`tui.diff`) attached to
+//! The old and new contents become a structured diff (`diff.zig`) attached to
 //! the result, which the loop turns into the `diff` event and, for a
 //! replacement, the unified text the model and session record; a new file's
 //! or an append's diff would only repeat the content the model just wrote.
 const std = @import("std");
 const root = @import("root.zig");
-const tui = @import("../../tui/root.zig");
+const diff_mod = @import("../diff.zig");
 
 pub const tool: root.Tool = .{
     .name = "write_file",
@@ -94,7 +94,7 @@ const Mode = enum { create, replace, append };
 fn commit(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const u8, target: root.ResolvedTarget, old: []const u8, content: []const u8, mode: Mode) std.mem.Allocator.Error!root.Result {
     const path_owned = try alloc.dupe(u8, display);
     var change: root.Change = .{ .path = path_owned, .diff = undefined, .echo = mode == .replace };
-    change.diff = tui.diff.compute(alloc, old, content) catch |err| {
+    change.diff = diff_mod.compute(alloc, old, content) catch |err| {
         alloc.free(path_owned);
         return err;
     };

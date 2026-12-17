@@ -28,7 +28,7 @@ TEST = re.compile(r'^test "fuzz ([a-z0-9_-]+):', re.M)
 def targets() -> dict[str, Path]:
     """Every fuzz target, by name, with the file that declares it."""
     found: dict[str, Path] = {}
-    for top in ("src", "term", "inference/src"):
+    for top in ("src", "term", "agent", "server", "inference/src"):
         for path in sorted((ROOT / top).rglob("*.zig")):
             for name in TEST.findall(path.read_text(encoding="utf-8")):
                 found[name] = path.relative_to(ROOT)

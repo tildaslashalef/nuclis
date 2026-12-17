@@ -25,9 +25,9 @@ const screen = @import("term").screen;
 const theme = @import("term").theme;
 const markdown = @import("term").markdown;
 const view = @import("term").view;
-const diff = @import("diff.zig");
-const Event = @import("event.zig").Event;
-const event_mod = @import("event.zig");
+const diff = @import("agent").diff;
+const Event = @import("agent").event.Event;
+const event_mod = @import("agent").event;
 
 const Allocator = std.mem.Allocator;
 pub const Row = screen.Row;

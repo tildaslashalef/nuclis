@@ -20,7 +20,7 @@ const catalog = @import("app").catalog;
 const paths = @import("app").paths;
 const model = @import("model.zig");
 const engine = @import("app").engine;
-const resume_mod = @import("agent/resume.zig");
+const resume_mod = @import("agent").resume_mod;
 const voices = @import("app").audio.voices;
 const Allocator = std.mem.Allocator;
 

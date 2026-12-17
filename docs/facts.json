@@ -626,52 +626,52 @@
     {
       "limit": "agent turns per session",
       "value": 256,
-      "source": "src/agent/loop.zig `max_turns`"
+      "source": "agent/loop.zig `max_turns`"
     },
     {
       "limit": "agent instructions file (bytes)",
       "value": 8192,
-      "source": "src/agent/system_prompt.zig `max_instructions_bytes`"
+      "source": "agent/system_prompt.zig `max_instructions_bytes`"
     },
     {
       "limit": "read_file lines per call",
       "value": 2000,
-      "source": "src/agent/tools/read_file.zig `max_lines`"
+      "source": "agent/tools/read_file.zig `max_lines`"
     },
     {
       "limit": "read_file default lines",
       "value": 120,
-      "source": "src/agent/tools/read_file.zig `default_lines`"
+      "source": "agent/tools/read_file.zig `default_lines`"
     },
     {
       "limit": "read_file bytes",
       "value": 1048576,
-      "source": "src/agent/tools/read_file.zig `max_bytes`"
+      "source": "agent/tools/read_file.zig `max_bytes`"
     },
     {
       "limit": "grep matches shown",
       "value": 50,
-      "source": "src/agent/tools/grep.zig `max_shown`"
+      "source": "agent/tools/grep.zig `max_shown`"
     },
     {
       "limit": "grep files scanned",
       "value": 20000,
-      "source": "src/agent/tools/grep.zig `max_files`"
+      "source": "agent/tools/grep.zig `max_files`"
     },
     {
       "limit": "grep seconds",
       "value": 10,
-      "source": "src/agent/tools/grep.zig `max_seconds`"
+      "source": "agent/tools/grep.zig `max_seconds`"
     },
     {
       "limit": "edit_file edits per call",
       "value": 16,
-      "source": "src/agent/tools/edit_file.zig `max_edits`"
+      "source": "agent/tools/edit_file.zig `max_edits`"
     },
     {
       "limit": "glob results",
       "value": 200,
-      "source": "src/agent/tools/glob.zig `max_results`"
+      "source": "agent/tools/glob.zig `max_results`"
     },
     {
       "limit": "image tokens per image",
@@ -681,27 +681,27 @@
     {
       "limit": "server output tokens",
       "value": 16384,
-      "source": "src/api/chat/wire.zig `max_output_tokens`"
+      "source": "server/chat/wire.zig `max_output_tokens`"
     },
     {
       "limit": "server audio clip (bytes)",
       "value": 16777216,
-      "source": "src/api/chat/wire.zig `max_audio_bytes`"
+      "source": "server/chat/wire.zig `max_audio_bytes`"
     },
     {
       "limit": "server web rounds",
       "value": 6,
-      "source": "src/api/chat/service.zig `max_web_rounds`"
+      "source": "server/chat/service.zig `max_web_rounds`"
     },
     {
       "limit": "server speech input (bytes)",
       "value": 16384,
-      "source": "src/api/speech/wire.zig `max_input_bytes`"
+      "source": "server/speech/wire.zig `max_input_bytes`"
     },
     {
       "limit": "server live transcriptions",
       "value": 16,
-      "source": "src/api/transcription/stream.zig `max_sessions`"
+      "source": "server/transcription/stream.zig `max_sessions`"
     },
     {
       "limit": "decision questions per call",
@@ -736,9 +736,9 @@
     {
       "variable": "NUCLIS_HOME",
       "read_in": [
-        "src/agent/print.zig",
         "src/cli.zig",
         "src/completion.zig",
+        "agent/print.zig",
         "huggingface/src/root.zig"
       ]
     },

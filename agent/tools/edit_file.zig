@@ -12,7 +12,7 @@
 //! atomic replacement `write_file` uses, and the diff is on the result.
 const std = @import("std");
 const root = @import("root.zig");
-const tui = @import("../../tui/root.zig");
+const diff_mod = @import("../diff.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -150,7 +150,7 @@ fn run(workspace: root.Workspace, alloc: Allocator, arguments: []const u8) Alloc
 
     const path_owned = try alloc.dupe(u8, path);
     var change: root.Change = .{ .path = path_owned, .diff = undefined };
-    change.diff = tui.diff.compute(alloc, content, running) catch |err| {
+    change.diff = diff_mod.compute(alloc, content, running) catch |err| {
         alloc.free(path_owned);
         return err;
     };

@@ -1,5 +1,5 @@
 //! Prompt history on disk: `~/.nuclis/agent/history.jsonl`, one JSON object
-//! per line, oldest first. `src/tui/editor.zig` owns the in-memory list and
+//! per line, oldest first. The `term` package's editor owns the in-memory list and
 //! the recall keys; this file is the only thing that touches the filesystem,
 //! because the terminal surface does no I/O.
 //!

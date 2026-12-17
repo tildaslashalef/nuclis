@@ -16,7 +16,7 @@
 const std = @import("std");
 const theme = @import("term").theme;
 const view = @import("term").view;
-const event_mod = @import("event.zig");
+const event_mod = @import("agent").event;
 const Event = event_mod.Event;
 
 /// Padding for the bar's background; terminals clamp width to 400.
@@ -355,6 +355,13 @@ pub fn causePhrase(cause: []const u8) []const u8 {
     };
     for (phrases) |pair| if (std.mem.eql(u8, pair[0], cause)) return pair[1];
     return cause;
+}
+
+test "every replay cause has its own phrase on the bar" {
+    inline for (@typeInfo(@import("agent").loop.Replay.Cause).@"enum".field_names) |name| {
+        const phrase = causePhrase(name);
+        try std.testing.expect(!std.mem.eql(u8, phrase, name));
+    }
 }
 
 /// A byte count for a narrow row: `812 B`, `3.2 KB`.

@@ -2,7 +2,7 @@ const std = @import("std");
 const cli = @import("cli.zig");
 const style = @import("term").style;
 const terminal = @import("term").terminal;
-const request_log = @import("api/request_log.zig");
+const request_log = @import("server").request_log;
 const kit = @import("term").ui;
 const errors = @import("app").errors;
 

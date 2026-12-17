@@ -4,15 +4,14 @@
 const std = @import("std");
 const loop = @import("loop.zig");
 const session = @import("session.zig");
-const editor = @import("term").editor;
 
 /// Room for what an entry formats or gathers: a call id, a turn's images
-/// and clips (at most the editor's bounds), and the clips' hex digests.
+/// and clips (at most the loop's bounds), and the clips' hex digests.
 pub const Scratch = struct {
     call: [16]u8 = undefined,
-    images: [editor.max_images]session.ImageEntry = undefined,
-    clips: [editor.max_clips]session.AudioEntry = undefined,
-    digests: [editor.max_clips][64]u8 = undefined,
+    images: [loop.max_images]session.ImageEntry = undefined,
+    clips: [loop.max_clips]session.AudioEntry = undefined,
+    digests: [loop.max_clips][64]u8 = undefined,
 };
 
 pub fn entry(scratch: *Scratch, record: loop.Record) session.Entry {
@@ -71,7 +70,7 @@ pub fn entry(scratch: *Scratch, record: loop.Record) session.Entry {
 }
 
 /// A turn's images: path, size, and rows.
-fn imageEntries(buffer: *[editor.max_images]session.ImageEntry, media: []const loop.Image) []const session.ImageEntry {
+fn imageEntries(buffer: *[loop.max_images]session.ImageEntry, media: []const loop.Image) []const session.ImageEntry {
     var n: usize = 0;
     for (media) |image| {
         if (image.kind != .image or n == buffer.len) continue;
@@ -89,7 +88,7 @@ fn imageEntries(buffer: *[editor.max_images]session.ImageEntry, media: []const l
 
 /// A turn's clips: path, digest (hex, written into `digests`), length, and
 /// rows.
-fn audioEntries(buffer: *[editor.max_clips]session.AudioEntry, digests: *[editor.max_clips][64]u8, media: []const loop.Image) []const session.AudioEntry {
+fn audioEntries(buffer: *[loop.max_clips]session.AudioEntry, digests: *[loop.max_clips][64]u8, media: []const loop.Image) []const session.AudioEntry {
     var n: usize = 0;
     for (media) |item| {
         if (item.kind != .audio or n == buffer.len) continue;

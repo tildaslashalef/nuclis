@@ -22,21 +22,19 @@
 const std = @import("std");
 const inference = @import("inference");
 const engine = @import("app").engine;
-const generate = @import("../generate.zig");
 const config = @import("app").config;
 const interrupt = @import("app").interrupt;
-const model = @import("../model.zig");
+const registry = @import("app").registry;
 const paths = @import("app").paths;
-const tui = @import("../tui/root.zig");
 const session_log = @import("session.zig");
 const loop = @import("loop.zig");
 const record_entry = @import("record.zig");
 const tools = @import("tools/root.zig");
 const web = @import("app").web;
 const resume_mod = @import("resume.zig");
-const view = tui.view;
+const text_mod = @import("text.zig");
 
-const Event = tui.event.Event;
+const Event = @import("event.zig").Event;
 
 /// What print mode writes to, and how.
 const Printer = struct {
@@ -60,7 +58,7 @@ const Printer = struct {
             .answer_delta => |text| {
                 // Untrusted model text on a pipe: control bytes are stripped
                 // here exactly as the terminal surface strips them.
-                try view.safe(self.out, text);
+                try text_mod.safe(self.out, text);
                 self.wrote = true;
                 try self.out.flush();
             },
@@ -114,7 +112,7 @@ pub fn run(
     // root and no override writes nothing at all. The working directory is the
     // tool workspace, canonicalized once.
     var stamp: [20]u8 = undefined;
-    const now = model.rfc3339(&stamp, std.Io.Timestamp.now(io, .real).toSeconds());
+    const now = registry.rfc3339(&stamp, std.Io.Timestamp.now(io, .real).toSeconds());
     var id: [32]u8 = undefined;
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", alloc) catch try alloc.dupeSentinel(u8, ".", 0);
     defer alloc.free(cwd);
@@ -140,11 +138,10 @@ pub fn run(
 
     var printer: Printer = .{ .out = out, .json = options.json };
     var turn: Turn = .{ .io = io, .printer = &printer, .log = &log, .started = std.Io.Clock.awake.now(io) };
-    var trace: generate.Trace = .{
+    var trace: Watch = .{
         .io = io,
-        .directory = null,
         .started = turn.started,
-        .progress = if (options.json) .{ .context = &turn, .call = Turn.onProgress } else null,
+        .progress = if (options.json) &turn else null,
     };
     var completer: loop.Completer = .{
         .alloc = alloc,
@@ -273,7 +270,7 @@ const Turn = struct {
     fn record(context: *anyopaque, entry: loop.Record) anyerror!void {
         const self: *Turn = @ptrCast(@alignCast(context));
         var stamp: [20]u8 = undefined;
-        const now = model.rfc3339(&stamp, std.Io.Timestamp.now(self.io, .real).toSeconds());
+        const now = registry.rfc3339(&stamp, std.Io.Timestamp.now(self.io, .real).toSeconds());
         var scratch: record_entry.Scratch = .{};
         const mapped = record_entry.entry(&scratch, entry);
         try self.log.append(mapped, now);
@@ -290,6 +287,42 @@ const Turn = struct {
             .target = value.target,
             .elapsed_ns = @intCast(self.started.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds),
         } });
+    }
+};
+
+/// The layer observer a print turn runs under: Io and Ctrl-C cancellation and
+/// the wall-clock bound at every layer boundary, and the progress beats the
+/// JSON form reports. It writes no per-layer traces.
+const Watch = struct {
+    /// The longest one run may take before `check` stops it, as for
+    /// `nuclis generate`.
+    const time_limit_seconds = 3600;
+
+    io: std.Io,
+    started: std.Io.Timestamp,
+    /// Where progress goes; null for the text form, which shows none.
+    progress: ?*Turn = null,
+
+    fn check(context: *anyopaque) !void {
+        const self: *Watch = @ptrCast(@alignCast(context));
+        try self.io.checkCancel();
+        try interrupt.check();
+        if (self.started.durationTo(std.Io.Clock.awake.now(self.io)).toSeconds() > time_limit_seconds) return error.TimeLimitExceeded;
+    }
+
+    fn forward(context: *anyopaque, value: inference.observer.Progress) !void {
+        const self: *Watch = @ptrCast(@alignCast(context));
+        try Turn.onProgress(self.progress.?, value);
+    }
+
+    fn observer(self: *Watch) inference.engine.Observer {
+        return .{
+            .context = self,
+            .check = check,
+            .layer = null,
+            .progress = if (self.progress != null) forward else null,
+            .experts = null,
+        };
     }
 };
 

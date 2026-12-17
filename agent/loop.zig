@@ -27,11 +27,11 @@
 const std = @import("std");
 const inference = @import("inference");
 const engine = @import("app").engine;
-const tui = @import("../tui/root.zig");
+const event_mod = @import("event.zig");
 const tools = @import("tools/root.zig");
 const handoff_mod = @import("handoff.zig");
 const peek_mod = @import("peek.zig");
-const values = @import("term").ui.values;
+const values = @import("text.zig");
 const web = @import("app").web;
 const interrupt = @import("app").interrupt;
 const config = @import("app").config;
@@ -42,6 +42,10 @@ pub const Model = completer.Model;
 pub const Reply = completer.Reply;
 pub const Replay = completer.Replay;
 pub const Image = completer.Media;
+/// Images one user turn may attach; the prompt editor holds the same bound.
+pub const max_images = 8;
+/// Audio clips one user turn may attach; the prompt editor holds the same bound.
+pub const max_clips = 8;
 pub const freeImages = completer.freeImages;
 pub const Overflow = completer.Overflow;
 pub const Window = completer.Window;
@@ -50,7 +54,7 @@ pub const system_prompt = @import("system_prompt.zig");
 
 const Allocator = std.mem.Allocator;
 const Profile = inference.profiles;
-const Event = tui.event.Event;
+const Event = event_mod.Event;
 
 /// Model completions allowed in one turn before the loop stops, unless the
 /// driver passes its own (`agent.max_steps`, `--max-steps`). A host bound,
@@ -2474,8 +2478,8 @@ const Capture = struct {
     calls: usize = 0,
     diffs: usize = 0,
     turn_end: usize = 0,
-    last_turn_stop: ?tui.event.StopReason = null,
-    last_turn_stats: tui.event.TurnStats = .{},
+    last_turn_stop: ?event_mod.StopReason = null,
+    last_turn_stats: event_mod.TurnStats = .{},
 
     fn init(alloc: Allocator) Capture {
         return .{ .alloc = alloc, .answers = .init(alloc) };
@@ -2566,13 +2570,6 @@ const read_a: Profile.ToolCall = .{ .id = 0, .name = "read_file", .arguments = "
 const write_new: Profile.ToolCall = .{ .id = 0, .name = "write_file", .arguments = "{\"path\":\"new.txt\",\"content\":\"hello\"}" };
 
 const search_zig: Profile.ToolCall = .{ .id = 0, .name = "web_search", .arguments = "{\"query\":\"zig std.http\"}" };
-
-test "every replay cause has its own phrase on the bar" {
-    inline for (@typeInfo(Replay.Cause).@"enum".field_names) |name| {
-        const phrase = tui.status.causePhrase(name);
-        try std.testing.expect(!std.mem.eql(u8, phrase, name));
-    }
-}
 
 test "web off: no web definitions or guidelines, and a web call is not a tool" {
     const alloc = testing.allocator;
@@ -3587,14 +3584,14 @@ test "every step that reasoned closes its own thinking block" {
 
     // The turn's stop is the answering step's: a step that ran out of
     // output budget says so at the end of the turn.
-    try testing.expectEqual(tui.event.StopReason.eos, capture.last_turn_stop.?);
+    try testing.expectEqual(event_mod.StopReason.eos, capture.last_turn_stop.?);
     var cut: Stub = .{ .answers = &.{"partial"}, .stops = &.{.token_budget} };
     var cut_capture = Capture.init(alloc);
     defer cut_capture.deinit();
     var cut_agent = try Agent.init(alloc, testing.io, fixture.ws, cut.model(), cut_capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
     defer cut_agent.deinit();
     try testing.expectEqual(Stop.done, try cut_agent.turn("go", &.{}));
-    try testing.expectEqual(tui.event.StopReason.token_budget, cut_capture.last_turn_stop.?);
+    try testing.expectEqual(event_mod.StopReason.token_budget, cut_capture.last_turn_stop.?);
 
     // A step without reasoning sends no end at all.
     var silent: Stub = .{ .answers = &.{"hi"} };

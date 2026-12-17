@@ -26,8 +26,7 @@
 const std = @import("std");
 const inference = @import("inference");
 const paths = @import("app").paths;
-const model = @import("../model.zig");
-const repeat = @import("term").text.repeat;
+const repeat = @import("text.zig").repeat;
 
 const Profile = inference.profiles;
 const Allocator = std.mem.Allocator;
@@ -1112,10 +1111,6 @@ test "an identifier is 128 random bits in hex" {
     try testing.expectEqual(@as(usize, 32), a.len);
     try testing.expect(!std.mem.eql(u8, a, b));
     for (a) |c| try testing.expect(std.ascii.isHex(c));
-}
-
-test {
-    _ = model;
 }
 
 test "a user entry with images round-trips its paths and grids, and older files load without them" {

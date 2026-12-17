@@ -30,21 +30,48 @@ const model = @import("../model.zig");
 const interrupt = @import("app").interrupt;
 const web = @import("app").web;
 const tui = @import("../tui/root.zig");
-const prompt_history = @import("history.zig");
-pub const session_log = @import("session.zig");
+const agent_pkg = @import("agent");
+const prompt_history = agent_pkg.history;
+pub const session_log = agent_pkg.session;
 const commands = @import("commands.zig");
-pub const resume_mod = @import("resume.zig");
-pub const print_mode = @import("print.zig");
-pub const tools = @import("tools/root.zig");
-pub const loop = @import("loop.zig");
+const resume_replay = @import("resume_replay.zig");
+pub const print_mode = agent_pkg.print;
+pub const tools = agent_pkg.tools;
+pub const loop = agent_pkg.loop;
 const completer_mod = @import("app").completer;
-const ahead_mod = @import("ahead.zig");
-const clip_mod = @import("clip.zig");
+const ahead_mod = agent_pkg.ahead;
+const clip_mod = agent_pkg.clip;
+
+/// The headless resume module with the terminal's listing and replay, under
+/// the one name `src/cli.zig` and this file use.
+pub const resume_mod = struct {
+    const headless = agent_pkg.resume_mod;
+    pub const latest = headless.latest;
+    pub const pick = headless.pick;
+    pub const Summary = headless.Summary;
+    pub const Listing = headless.Listing;
+    pub const Match = headless.Match;
+    pub const SessionConfig = headless.SessionConfig;
+    pub const Conversation = headless.Conversation;
+    pub const list = headless.list;
+    pub const freeList = headless.freeList;
+    pub const modelLabel = headless.modelLabel;
+    pub const find = headless.find;
+    pub const match = headless.match;
+    pub const delete = headless.delete;
+    pub const lastBoundary = headless.lastBoundary;
+    pub const lastConfig = headless.lastConfig;
+    pub const modelNotice = headless.modelNotice;
+    pub const sessionsPath = headless.sessionsPath;
+    pub const conversation = headless.conversation;
+    pub const ls = resume_replay.ls;
+    pub const replay = resume_replay.replay;
+};
 const Open = completer_mod.Open;
 const terminal = tui.terminal;
 const screen = tui.screen;
 const editor = tui.editor;
-const record_entry = @import("record.zig");
+const record_entry = agent_pkg.record;
 const transcript = tui.transcript;
 const status_bar = tui.status;
 const view = tui.view;
@@ -61,7 +88,7 @@ const min_editor_rows = 3;
 /// One paintable row. The type is the screen module's: the agent builds
 /// rows, `tui.screen` decides how they reach the terminal.
 const Row = screen.Row;
-const peek = @import("peek.zig");
+const peek = agent_pkg.peek;
 
 /// Per-turn statistics with `bench`'s definitions: prefill covers this turn's
 /// new prompt tokens; decode covers `generated - 1` steps after the first token.
@@ -3025,20 +3052,16 @@ test "the live row names the step's phase, each timed from its own start" {
     try std.testing.expectEqualStrings("⠙ thinking… 0s (Tab to fold)", try thinkingLabel(a, gl, "⠙", true, 0.2));
 }
 
+// The `agent` package runs its own tests; only the files still here are listed.
 test {
     _ = tui;
-    _ = prompt_history;
-    _ = session_log;
     _ = commands;
-    _ = resume_mod;
-    _ = print_mode;
-    _ = tools;
-    _ = loop;
-    _ = loop.cache;
-    _ = ahead_mod;
-    _ = clip_mod;
-    _ = record_entry;
-    _ = peek;
+    _ = resume_replay;
+}
+
+test "the editor holds the loop's attachment bounds" {
+    try std.testing.expectEqual(loop.max_images, editor.max_images);
+    try std.testing.expectEqual(loop.max_clips, editor.max_clips);
 }
 
 test "the configuration's theme names are the terminal's" {
