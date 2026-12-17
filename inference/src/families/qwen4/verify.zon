@@ -1,5 +1,5 @@
-// Qwen4 35B-A3B's gates. The comment above each gate names its gates.json
-// counterpart; that registry's `verify` tier is `fast` here, and its
+// Qwen4 35B-A3B's gates. The comment above each gate names the gate it was
+// in the retired registry, whose `verify` tier is `fast` here, and its
 // `verify-cpu`, `verify-release`, and `verify-long` tiers are `full`. The
 // draft source is the prediction block embedded in the main file, so a
 // speculative gate's `draft_model` is the model itself.
@@ -11,12 +11,12 @@
     },
     .gates = .{
         // qwen4-vocabulary
-        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "qwen4", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "{model}" } },
+        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "qwen4", .command = .{ "{harness}", "vocabulary", "{model}" } },
         // qwen4-modules-cpu: the engram hash exactly, its gather and gated
         // block, the hyper-connection reads and writes, the router, the
         // DeltaNet slices, and the MTP input against the fixtures pinned
         // from the authors' code, relative RMS 2e-5.
-        .{ .template = .exact, .executor = .none, .tier = .full, .variant = "modules", .model = "qwen4", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-qwen4-modules", "--", "{model}" } },
+        .{ .template = .exact, .executor = .none, .tier = .full, .variant = "modules", .model = "qwen4", .command = .{ "{harness}", "qwen4-modules", "{model}" } },
         // qwen4-trace-cpu
         .{ .template = .trace, .executor = .cpu, .cache = .f32, .tier = .full, .model = "qwen4", .fixture = "tests/fixtures/qwen4-chat", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320, .max_abs = 0.002, .rel_rms = 1e-4 },
         // qwen4-trace-f32

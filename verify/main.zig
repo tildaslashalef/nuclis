@@ -27,7 +27,8 @@ const usage =
     \\  --changed [BASE]    the gates the working tree's change from BASE
     \\                      selects (default HEAD; untracked files count)
     \\  --family NAME       only this family's gates (repeatable)
-    \\  --gate PATTERN      only gates whose name matches; * and ? (repeatable)
+    \\  --gate PATTERN      only gates whose name matches, in either tier;
+    \\                      * and ? (repeatable)
     \\
     \\modes:
     \\  --validate          discover and validate every verify.zon (no model)
@@ -43,9 +44,10 @@ const usage =
     \\
     \\models: an index entry resolves through app/catalog.json, and a path
     \\  spelled ~/.nuclis/... under the data root ($NUCLIS_HOME when absolute,
-    \\  else ~/.nuclis); a gate whose model is not on disk is skipped. Trace and
-    \\  perplexity gates run zig-out/bin/verify-harness, the rest
-    \\  zig-out/bin/generation-check (zig build check-tools).
+    \\  else ~/.nuclis); a gate whose model is not on disk is skipped. Gates
+    \\  run zig-out/bin/verify-harness (zig build verify-harness) or
+    \\  zig-out/bin/nuclis; WikiText-2 and the speech corpus are fetched into
+    \\  the main checkout's .zig-cache/data/ when a selected gate needs them.
     \\
     \\compare options (NATIVE and REFERENCE: a trace directory or a .nutr):
     \\  --positions N --embedding E, then --layers L --vocab V (layer mode,
@@ -376,8 +378,10 @@ fn runGates(init: std.process.Init, command: Command, gates: []const manifest.Ga
         try candidates.appendSlice(arena, selection.gates);
         if (selection.needs_check_gpu) try out.writeAll("note: the shared engine changed; make check-gpu applies too\n");
     } else {
+        // A gate named by pattern is wanted whatever its tier.
+        const every_tier = command.all or command.patterns.len > 0;
         for (gates) |*gate| {
-            if (command.all or gate.spec.tier == .fast) try candidates.append(arena, gate);
+            if (every_tier or gate.spec.tier == .fast) try candidates.append(arena, gate);
         }
     }
     var selected: std.ArrayList(*const manifest.Gate) = .empty;

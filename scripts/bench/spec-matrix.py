@@ -189,7 +189,7 @@ def table_line(cell, row):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="qwen4", help="the gates.json model key (default: %(default)s)")
+    ap.add_argument("--model", default="qwen4", help="the bench model key (default: %(default)s)")
     ap.add_argument("--contexts", default="512,4096", help="prompt lengths and/or `code` (default: %(default)s)")
     ap.add_argument("--sampling", default="greedy,instruct", help="greedy, instruct, thinking (Qwen)")
     ap.add_argument("--drafts", default="2-7", help="draft lengths, e.g. 2-7 or 2,4,7 (default: %(default)s)")
@@ -215,7 +215,7 @@ def main():
         sys.exit(0 if unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful() else 1)
     gdoc = manifest.load()
     if args.model not in gdoc["models"]:
-        sys.exit(f"unknown model {args.model}; gates.json has {', '.join(gdoc['models'])}")
+        sys.exit(f"unknown model {args.model}; the keys are {', '.join(gdoc['models'])}")
     # A pair names the index entry and its draft variant.
     model = gdoc["models"][args.model].get("entry") or manifest.model_path(gdoc, args.model)
     variant = gdoc["models"][args.model].get("draft")

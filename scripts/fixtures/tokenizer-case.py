@@ -6,7 +6,7 @@ The table is the case side of the letter categories the o200k splitter
 code points of General_Category Lu or Lt (cased capitals, in its upper class
 only) and of Ll (in its lower class only), as inclusive ranges. Every other
 letter (Lm, Lo) is in both classes. The table is committed; this script only
-regenerates it. UnicodeData.txt is cached under .reference/ucd/<version>/ and
+regenerates it. UnicodeData.txt is cached under .zig-cache/data/ucd/<version>/ and
 checked against the digest tokenizer-nfc.py pins.
 
     python3 scripts/fixtures/tokenizer-case.py
@@ -26,7 +26,10 @@ CLASSES = {"Lu": UPPER, "Lt": UPPER, "Ll": LOWER}
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument(
-    "--ucd-dir", type=Path, default=ROOT / ".reference/ucd" / VERSION, help="where the UCD files are cached/downloaded"
+    "--ucd-dir",
+    type=Path,
+    default=ROOT / ".zig-cache/data/ucd" / VERSION,
+    help="where the UCD files are cached/downloaded",
 )
 parser.add_argument("--output", type=Path, default=ROOT / "inference/src/text/tokenizer/case_table.zig")
 parser.add_argument("--offline", action="store_true", help="fail instead of downloading")

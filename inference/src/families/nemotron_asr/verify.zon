@@ -1,11 +1,10 @@
 // Nemotron 3.5 ASR's deterministic gates. The comment above each gate names
-// its gates.json counterpart; that registry's `verify` tier is `fast` here
-// and its `verify-cpu` tier `full`. Each command is that gate's own, its
-// build placeholder expanded as the registry expands it (`{zig-cpu}` is a
-// ReleaseFast build, `{zig-metal}` a `-Dmetal=true` ReleaseSafe one); a
-// command that runs the nuclis CLI takes the index entry by name. A gate
-// that reads the speech corpus (`make speech-corpus`) names its listing as
-// its fixture. Not here, and kept in gates.json until `bench/` takes them:
+// the gate it was in the retired registry, whose `verify` tier is `fast`
+// here and its `verify-cpu` tier `full`. A check runs as `verify-harness
+// nemotron-asr` (`{harness}`); a command that runs the nuclis CLI takes the
+// index entry by name. A gate that reads the speech corpus, which
+// nuclis-verify fetches, names its listing as its fixture. Not here, and
+// left for `bench/`:
 // nemotron-asr-wer-cpu and nemotron-asr-wer-metal (word error rates) and
 // nemotron-asr-long (word error rates and peak memory).
 .{
@@ -18,19 +17,19 @@
         // pinned trace (two clips, lookaheads 0 and 3), the authors' chunks
         // as a stream equal to one pass bit for bit, and each step's
         // largest logits within 7.5e-5 of the file's own pinned CPU run.
-        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "trace", .model = "nemotron_asr", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-nemotron-asr", "--", "{model}" } },
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "trace", .model = "nemotron_asr", .command = .{ "{harness}", "nemotron-asr", "{model}" } },
         // nemotron-asr-gguf-trace-metal: the same check on Metal, every
         // number held to a CPU run of the same file (stages 1.5e-5,
         // projector rows and logits 4e-5).
-        .{ .template = .exact, .representative = true, .variant = "trace", .model = "nemotron_asr", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-nemotron-asr", "--", "{model}", "--metal" } },
+        .{ .template = .exact, .representative = true, .variant = "trace", .model = "nemotron_asr", .command = .{ "{harness}", "nemotron-asr", "{model}", "--metal" } },
         // nemotron-asr-file-route: every corpus clip through POST
         // /v1/audio/transcriptions equal to nuclis transcribe --json on
         // Metal, byte for byte.
-        .{ .template = .exact, .variant = "file-route", .model = "nemotron_asr", .fixture = "tests/fixtures/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model}" } },
+        .{ .template = .exact, .variant = "file-route", .model = "nemotron_asr", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model}" } },
         // nemotron-asr-stream-route: four corpus clips over the live
         // WebSocket at three times real time, every final equal to nuclis
         // transcribe --json of the same samples.
-        .{ .template = .exact, .variant = "stream-route", .model = "nemotron_asr", .fixture = "tests/fixtures/speech-corpus.json", .command = .{ "python3", "scripts/gate/ws-transcribe.py", "--check", "--nuclis", "{nuclis}", "--model", "{model}", "--speed", "3", "--clips", "librispeech-61-70968-0000,librispeech-6829-68769-0000,fleurs-de_de-1660,fleurs-fr_fr-1661" } },
+        .{ .template = .exact, .variant = "stream-route", .model = "nemotron_asr", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "python3", "scripts/gate/ws-transcribe.py", "--check", "--nuclis", "{nuclis}", "--model", "{model}", "--speed", "3", "--clips", "librispeech-61-70968-0000,librispeech-6829-68769-0000,fleurs-de_de-1660,fleurs-fr_fr-1661" } },
         // nemotron-asr-languages: four pinned fixtures joined with silence
         // under several languages, --stream equal to pieced on Metal and
         // the CPU (exact tokens on the CPU), and the listed order deciding

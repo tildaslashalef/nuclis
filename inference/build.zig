@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     });
     configure(b, tiny_mod, metal, .{ .tiny_models = true, .max_context = max_context });
     const tiny_root = b.createModule(.{
-        .root_source_file = b.path("tiny-check.zig"),
+        .root_source_file = b.path("checks/tiny.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "inference", .module = tiny_mod }},
@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
     configure(b, bench_mod, metal, .{ .bench_kernels = true, .max_context = max_context });
 
     const tensor_dump_root = b.createModule(.{
-        .root_source_file = b.path("tensor-dump.zig"),
+        .root_source_file = b.path("checks/tensor_dump.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "inference", .module = mod }},
@@ -55,34 +55,25 @@ pub fn build(b: *std.Build) void {
 
     // The check executables. The root declares every step that runs them
     // (AGENTS.md § Repository architecture); this file only builds them.
-    const checks = [_][]const u8{
-        "vocabulary-check",        "laya-check",
-        "embeddinggemma-check",    "qwen3-tts-check",
-        "nemotron-asr-check",      "generation-check",
-        "cross-encoding-check",    "qwen4-modules-check",
-        "cohere-transcribe-check", "metal-check",
-        "verify-harness",
-    };
-    for (checks) |name| {
-        b.installArtifact(b.addExecutable(.{
-            .name = name,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(b.fmt("{s}.zig", .{name})),
-                .target = target,
-                .optimize = optimize,
-                .imports = &.{.{ .name = "inference", .module = if (std.mem.eql(u8, name, "metal-check")) bench_mod else mod }},
-            }),
-        }));
-    }
-    // The verification harness's pure parts (flags, windows, the verdict)
-    // are tested without a model.
-    const harness_tests = b.createModule(.{
-        .root_source_file = b.path("checks/harness.zig"),
+    const metal_check_root = b.createModule(.{
+        .root_source_file = b.path("metal-check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "inference", .module = bench_mod }},
+    });
+    b.installArtifact(b.addExecutable(.{ .name = "metal-check", .root_module = metal_check_root }));
+
+    // One binary for the gates' engine side: trace, perplexity, and every
+    // family check as a subcommand. Its tests run the pure parts without a
+    // model and compile every family check.
+    const harness_root = b.createModule(.{
+        .root_source_file = b.path("verify-harness.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "inference", .module = mod }},
     });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = harness_tests })).step);
+    b.installArtifact(b.addExecutable(.{ .name = "verify-harness", .root_module = harness_root }));
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = harness_root })).step);
 }
 
 /// What one instance of the module swaps in: the adapters' tiny shapes, or

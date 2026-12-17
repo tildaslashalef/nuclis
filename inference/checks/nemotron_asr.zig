@@ -20,7 +20,7 @@
 //! error rate, § On Metal, § The GGUF.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 const audio = inference.audio;
 const mel = audio.mel;
 const nemotron = audio.nemotron_encoder;
@@ -195,13 +195,13 @@ const Recorder = struct {
     }
 };
 
-pub fn main(init: std.process.Init) !void {
+/// The `nemotron-asr` subcommand; `args[0]` is its name, the arguments follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     const gpa = init.gpa;
     const io = init.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const args = try init.minimal.args.toSlice(arena);
     var positional: std.ArrayList([]const u8) = .empty;
     var engine: asr.Engine = .cpu;
     var bench = false;

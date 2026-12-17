@@ -231,7 +231,7 @@ def main():
     ap.add_argument("--verify-rows", help="also compare the verify batch cost at these row counts, e.g. 1,4,8")
     ap.add_argument("--accept", type=int, help="drafts each verify batch accepts (default: half the drafts)")
     ap.add_argument("--no-decode", action="store_true", help="only the verify rows")
-    ap.add_argument("--model", default="inkling2", help="the gates.json model key (default: %(default)s)")
+    ap.add_argument("--model", default="inkling2", help="the bench model key (default: %(default)s)")
     ap.add_argument(
         "--kv", default="f16", choices=manifest.KV_PRECISIONS, help="attention cache (default: %(default)s)"
     )
@@ -251,7 +251,7 @@ def main():
     info = json.loads((BASE_DIR / "base.json").read_text())
     gdoc = manifest.load()
     if args.model not in gdoc["models"]:
-        sys.exit(f"unknown model {args.model}; gates.json has {', '.join(gdoc['models'])}")
+        sys.exit(f"unknown model {args.model}; the keys are {', '.join(gdoc['models'])}")
     model = gdoc["models"][args.model].get("entry") or manifest.model_path(gdoc, args.model)
     run = args.run or family_run(args.model)
     modes = [] if args.no_decode else [None]

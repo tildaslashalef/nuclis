@@ -5,7 +5,7 @@
 //! `tokenizer/tokenizer.json` is checked against the oracle's fixtures.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 
 const Expect = struct {
     tokens: usize,
@@ -58,7 +58,7 @@ fn expectations(profile: inference.profiles.Profile) Expect {
             },
             .control_ids = &.{ 248044, 248045, 248046, 248053, 248054, 248056, 248058, 248059, 248066, 248067, 248068, 248069 },
             .no_user_defined = true,
-            .fixture = @embedFile("src/families/qwen4/fixtures/qwen4-text.json"),
+            .fixture = @embedFile("../src/families/qwen4/fixtures/qwen4-text.json"),
             .byte_level = true,
         },
         .gemma4, .gemma4_e => .{
@@ -68,7 +68,7 @@ fn expectations(profile: inference.profiles.Profile) Expect {
             .eos = &.{ 106, 1 },
             .texts = &.{ "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>", "<eos>", "user", "model", "system", "thought", "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>" },
             .ids = &.{ 105, 106, 100, 101, 98, 1, 2364, 4368, 9731, 45518, 46, 47, 48, 49, 50, 51, 52 },
-            .fixture = if (profile == .gemma4_e) @embedFile("src/families/gemma4/fixtures/gemma4_e-text.json") else @embedFile("src/families/gemma4/fixtures/gemma4-text.json"),
+            .fixture = if (profile == .gemma4_e) @embedFile("../src/families/gemma4/fixtures/gemma4_e-text.json") else @embedFile("../src/families/gemma4/fixtures/gemma4-text.json"),
             .byte_level = false,
         },
         .inkling2 => .{
@@ -78,14 +78,14 @@ fn expectations(profile: inference.profiles.Profile) Expect {
             .eos = &.{200006},
             .texts = &.{ "<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_image|>", "<|content_model_end_sampling|>", "<|content_thinking|>", "<|end_message|>", "<|content_xml|>", "<|content_invoke_tool_json|>", "<|unused_200054|>" },
             .ids = &.{ 200000, 200001, 200002, 200003, 200004, 200005, 200006, 200008, 200010, 200024, 200049, 200054 },
-            .fixture = @embedFile("src/families/inkling2/fixtures/inkling2-text.json"),
+            .fixture = @embedFile("../src/families/inkling2/fixtures/inkling2-text.json"),
             .byte_level = true,
         },
     };
 }
 
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+/// The `vocabulary` subcommand; `args[0]` is its name, the model path follows.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     if (args.len != 2) return error.ExpectedModelPath;
     const stat = try std.Io.Dir.cwd().statFile(init.io, args[1], .{});
     if (stat.kind == .directory) return checkLaya(init.gpa, init.io, args[1]);
@@ -194,8 +194,8 @@ const laya_set = struct {
     const merges = 50_009;
     /// `cls`, `sep`, `mask`.
     const specials = [3]u32{ 50281, 50282, 50284 };
-    const tokens_json = @embedFile("src/models/fixtures/laya/tokens.json");
-    const requests_json = @embedFile("src/models/fixtures/laya/requests.json");
+    const tokens_json = @embedFile("../src/models/fixtures/laya/tokens.json");
+    const requests_json = @embedFile("../src/models/fixtures/laya/requests.json");
 };
 
 /// The oracle's text set, and every text each fixture request tokenized: its

@@ -3,8 +3,8 @@
 
 workloads.json is shapes × models (scripts/bench/manifest.py `expand`
 names each `<row>/<shape>`). A `bench` workload resolves into one `nuclis
-bench` command (model from gates.json and the index, prompt array or raw text, budget, context, cache precision,
-sampling, the off/on pair with `--speculative on`, and an optional
+bench` command (model from manifest.py's MODELS and the index, prompt array
+or raw text, budget, context, cache precision, sampling, the off/on pair with `--speculative on`, and an optional
 no-drafter baseline run) and saves the JSON report under
 `.zig-cache/bench/<workload>/<rev>-<n>.json`; an `acceptance` workload
 delegates to scripts/bench/nuclis-baseline.py, which writes the dated record under
@@ -52,7 +52,7 @@ SUPPORTS = ("verified", "preview", "archived")
 
 
 def index_problems(index):
-    """The index's own problems, as tools/gates/index.zig `validate` names them:
+    """The index's own problems:
     a schema other than INDEX_SCHEMA, or an artifact whose role or support is
     missing or unknown. Unknown is refused, never read as verified."""
     problems = []
@@ -83,7 +83,7 @@ def validate_rows(wdoc, gdoc, index):
     for row, m in wdoc.get("models", {}).items():
         key = m.get("model")
         if key not in gdoc["models"]:
-            problems.append(f'models.{row}: model names an unknown gates.json key "{key}"')
+            problems.append(f'models.{row}: model names an unknown model key "{key}"')
             continue
         artifact = manifest.index_artifact(index, gdoc["models"][key].get("artifact", ""))
         if artifact is not None and artifact.get("support") == "archived":
@@ -109,7 +109,7 @@ def validate(workloads, models):
         if kind not in KINDS:
             problems.append(f"{name}: kind must be one of {KINDS}")
         if w.get("model") not in models:
-            problems.append(f'{name}: model names an unknown gates.json key "{w.get("model")}"')
+            problems.append(f'{name}: model names an unknown model key "{w.get("model")}"')
         if not isinstance(w.get("evidence"), str):
             problems.append(f"{name}: missing evidence")
         if kind == "bench":
@@ -259,10 +259,10 @@ def record_path(directory, rev, n, suffix=""):
 
 
 def load():
-    """The expanded workloads and the resolved gates.json; exits on a problem."""
+    """The expanded workloads and the resolved models; exits on a problem."""
     wdoc = json.loads(MANIFEST.read_text())
     index = manifest.load_index()
-    gdoc = manifest.resolve(json.loads(manifest.MANIFEST.read_text()), index)
+    gdoc = manifest.resolve(manifest.document(), index)
     problems = validate_rows(wdoc, gdoc, index)
     workloads = {}
     if not problems:
@@ -546,7 +546,7 @@ class SelfTest(unittest.TestCase):
         rows["models"]["old"] = {"model": "old", "shapes": ["nope"]}
         rows["models"]["gone"] = {"model": "zz", "shapes": []}
         problems = validate_rows(rows, gdoc, SAMPLE_INDEX)
-        for needle in ("old is archived", "unknown shape 'nope'", 'unknown gates.json key "zz"'):
+        for needle in ("old is archived", "unknown shape 'nope'", 'unknown model key "zz"'):
             self.assertTrue(any(needle in p for p in problems), (needle, problems))
 
     def test_index_fails_closed(self):
@@ -580,7 +580,7 @@ class SelfTest(unittest.TestCase):
         doc["workloads"]["a/code-draft"]["bars"] = {"nope": {"min": 1}}
         doc["workloads"]["B/x"] = {"kind": "bench", "model": "zz"}
         problems = validate(doc["workloads"], {"a": {}})
-        for needle in ("exactly one of prompt", "bars.nope", "lower-case", 'unknown gates.json key "zz"'):
+        for needle in ("exactly one of prompt", "bars.nope", "lower-case", 'unknown model key "zz"'):
             self.assertTrue(any(needle in p for p in problems), (needle, problems))
 
     def test_bench_argv(self):

@@ -24,7 +24,7 @@
 //!   qwen3-tts-check MODEL_DIR clone [--max-relative-rms X] [--fixtures DIR]
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 const codec = inference.audio.qwen3_codec;
 const ecapa = inference.audio.ecapa;
 const codec_encoder = inference.audio.qwen3_codec_encoder;
@@ -847,11 +847,11 @@ fn checkClone(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, mode
     return passed;
 }
 
-pub fn main(init: std.process.Init) !void {
+/// The `qwen3-tts` subcommand; `args[0]` is its name, the arguments follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
     const Mode = enum { codec, talker, @"codec-metal", @"talker-metal", clone };
     const mode = std.meta.stringToEnum(Mode, if (args.len >= 3) args[2] else "") orelse {
         std.debug.print(usage, .{});

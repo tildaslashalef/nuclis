@@ -361,9 +361,20 @@ def markdown_files():
     return [p for p in out.stdout.split() if (ROOT / p).exists()]
 
 
+# The retired gate registry: until its blocks render from verify.zon, an
+# absent file renders as no gates.
+NO_GATES = {"models": {}, "gates": []}
+
+
 def load():
     facts = json.loads((ROOT / FACTS).read_text())
-    manifests = tuple(json.loads((ROOT / p).read_text()) for p in ("app/catalog.json", "gates.json", "workloads.json"))
+    gates_file = ROOT / "gates.json"
+    gates = json.loads(gates_file.read_text()) if gates_file.exists() else NO_GATES
+    manifests = (
+        json.loads((ROOT / "app/catalog.json").read_text()),
+        gates,
+        json.loads((ROOT / "workloads.json").read_text()),
+    )
     return facts, manifests
 
 

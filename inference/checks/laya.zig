@@ -10,12 +10,12 @@
 //! request and of all the requests packed.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 const laya = inference.models.laya;
 const metal = inference.metal;
 
-const requests_json = @embedFile("src/models/fixtures/laya/requests.json");
-const activations_f32 = @embedFile("src/models/fixtures/laya/activations.f32");
+const requests_json = @embedFile("../src/models/fixtures/laya/requests.json");
+const activations_f32 = @embedFile("../src/models/fixtures/laya/activations.f32");
 
 /// Bounds relative to magnitude, since F32 summation-order differences scale
 /// with the values summed and the pre-norm residual carries outliers near
@@ -64,10 +64,10 @@ fn reference(activations: []const u8, index: usize) f32 {
     return @bitCast(std.mem.readInt(u32, activations[index * 4 ..][0..4], .little));
 }
 
-pub fn main(init: std.process.Init) !void {
+/// The `laya` subcommand; `args[0]` is its name, the arguments follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     const gpa = init.gpa;
     const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2 and !(args.len >= 4 and args.len <= 5 and std.mem.eql(u8, args[2], "--backend"))) return error.ExpectedLayaDirectory;
     const backend: laya.Backend = if (args.len >= 4) std.meta.stringToEnum(laya.Backend, args[3]) orelse return error.UnknownBackend else .cpu;
     const profile = args.len == 5 and std.mem.eql(u8, args[4], "--profile") and backend == .metal;

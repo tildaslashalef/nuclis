@@ -1,11 +1,12 @@
-"""Reads what the bench scripts share with the gate manifest: model paths, builds, and the workloads.
+"""What the bench scripts share: model paths, the build, and the workloads.
 
-A `gates.json` model names an index artifact (`app/catalog.json`, written by
-`make index`) and a file of it, resolved here the way tools/gates/index.zig
-resolves it; `workloads.json` is shapes × models, expanded by `workloads()`
-into the named workloads every script reads.
+A model of `MODELS` names an index artifact (`app/catalog.json`, written by
+`make index`) and a file of it, or a path, resolved here the way
+verify/catalog.zig resolves one; `workloads.json` is shapes × models,
+expanded by `workloads()` into the named workloads every script reads.
 """
 
+import copy
 import json
 import os
 import subprocess
@@ -14,8 +15,30 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MANIFEST = ROOT / "gates.json"
 INDEX = ROOT / "app" / "catalog.json"
+# The bench scripts' model keys: an index artifact and its file (main,
+# mmproj, draft, draft:<variant>, or directory), or a path.
+MODELS = {
+    "gemma4_e4b": {"artifact": "gemma-4-e4b-qat"},
+    "gemma4_e4b_mtp": {"artifact": "gemma-4-e4b-qat", "file": "draft"},
+    "medgemma2_e4b": {"artifact": "medgemma-2-e4b"},
+    "laya": {"artifact": "laya", "file": "directory"},
+    "embeddinggemma": {"artifact": "embeddinggemma-2"},
+    "embeddinggemma_bf16": {
+        "path": "~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf",
+        "mmproj": "~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/mmproj-BF16.gguf",
+    },
+    "embeddinggemma_mmproj": {"artifact": "embeddinggemma-2", "file": "mmproj"},
+    "qwen3_tts_17b": {"artifact": "qwen3-tts-1.7b-customvoice", "file": "directory"},
+    "nemotron_asr": {"artifact": "nemotron-asr-0.6b"},
+    "inkling2": {"artifact": "inkling-2-mini"},
+    "inkling2_dspark": {"artifact": "inkling-2-mini", "file": "draft:dspark"},
+    "inkling2_dspark_pair": {"artifact": "inkling-2-mini", "draft": "dspark"},
+    "cohere_transcribe_q8_0": {"artifact": "cohere-transcribe-2.0-nano"},
+    "qwen4": {"artifact": "qwen4-35b-a3b"},
+}
+# The optimize mode of the Metal binary the bench scripts build.
+BUILD = {"metal_optimize": "ReleaseSafe"}
 WORKLOADS = ROOT / "workloads.json"
 MODELS_ROOT = "~/.nuclis/models/"
 # The attention cache precisions `nuclis bench --kv` takes.
@@ -64,8 +87,13 @@ def load_index():
     return json.loads(INDEX.read_text())
 
 
+def document():
+    """A fresh, unresolved {"models", "build"} document; `resolve` fills it in place."""
+    return {"models": copy.deepcopy(MODELS), "build": dict(BUILD)}
+
+
 def load():
-    return resolve(json.loads(MANIFEST.read_text()), load_index())
+    return resolve(document(), load_index())
 
 
 def model_path(doc, key, env=None):
@@ -129,7 +157,7 @@ def expand(wdoc, gdoc, index):
 
 def workloads(gdoc=None, index=None):
     index = load_index() if index is None else index
-    gdoc = resolve(json.loads(MANIFEST.read_text()), index) if gdoc is None else gdoc
+    gdoc = resolve(document(), index) if gdoc is None else gdoc
     return expand(json.loads(WORKLOADS.read_text()), gdoc, index)
 
 

@@ -5,8 +5,9 @@ Runs the given binary (by default the fresh `./zig-out/bin/nuclis`) as
 
     nuclis transcribe <clip> --json --backend <cpu|metal> --model <dir> --language <locale>
 
-over the clips of `tests/fixtures/speech-corpus.json` (fetched by `make
-speech-corpus` into `.reference/speech/`), each under its own locale unless
+over the clips of `fixtures/corpora/speech-corpus.json` (fetched by
+`scripts/fixtures/speech-corpus.py fetch` into the main checkout's
+`.zig-cache/data/speech/`), each under its own locale unless
 `--auto` (`--codes`: the locale's language code, `de-DE` as `de`, and no
 `--lookahead`, for Cohere Transcribe), and reports the word error rate per language and over all: the
 edits (substitutions, deletions, insertions) of a word-level alignment over
@@ -48,9 +49,13 @@ import unittest
 from dataclasses import dataclass
 from typing import Any
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
+import checkout  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-CORPUS = ROOT / "tests/fixtures/speech-corpus.json"
-SPEECH = ROOT / ".reference/speech"
+CORPUS = ROOT / "fixtures/corpora/speech-corpus.json"
+# In the main checkout, so worktrees share one download.
+SPEECH = checkout.main_root() / ".zig-cache/data/speech"
 APOSTROPHES = "'’ʼ`´"
 # Arabic diacritics, tatweel, and orthographic folds (Egyptian-aware).
 ARABIC_FOLDS = str.maketrans(
@@ -158,7 +163,7 @@ def transcribe(
 ) -> Result:
     path = speech / clip["file"]
     if not path.is_file():
-        raise SystemExit(f"{path}: missing; run make speech-corpus")
+        raise SystemExit(f"{path}: missing; run python3 scripts/fixtures/speech-corpus.py fetch")
     if chat:
         report = hear(nuclis, model, path, backend, clip["samples"])
     else:
@@ -260,7 +265,9 @@ def main() -> int:
     parser.add_argument(
         "--chat", action="store_true", help="a language model hears each clip (nuclis generate --audio)"
     )
-    parser.add_argument("--speech", type=pathlib.Path, default=SPEECH, help="the fetched corpus (.reference/speech)")
+    parser.add_argument(
+        "--speech", type=pathlib.Path, default=SPEECH, help="the fetched corpus (.zig-cache/data/speech)"
+    )
     parser.add_argument("--clips", help="comma-separated corpus ids; default every clip")
     parser.add_argument("--auto", action="store_true", help="the prompt auto instead of each clip's locale")
     parser.add_argument("--lookahead", type=int, default=3, choices=(0, 3, 6, 13))

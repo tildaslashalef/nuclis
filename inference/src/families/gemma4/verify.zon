@@ -1,6 +1,6 @@
 // Gemma 4's gates: the E4B's, and MedGemma 2 E4B's three (it shares the
-// E4B's architecture). The comment above each gate names its gates.json
-// counterpart; that registry's `verify` tier is `fast` here, and its
+// E4B's architecture). The comment above each gate names the gate it was in
+// the retired registry, whose `verify` tier is `fast` here, and its
 // `verify-cpu`, `verify-release`, and `verify-long` tiers are `full`.
 .{
     .family = "gemma4",
@@ -34,13 +34,13 @@
         // prompt, 11 greedy steps against one prefill within 2e-2.
         .{ .template = .media, .variant = "audio", .model = "gemma4_e4b", .mmproj = "gemma4_e4b_mmproj", .fixture = "tests/fixtures/embeddinggemma-inputs", .max_abs = 0.002, .rel_rms = 4e-5 },
         // gemma4-e4b-audio-asr: word error rate over six speech-corpus clips
-        // (make speech-corpus) at most 5 % (first run: 0.88 %).
+        // (fetched by nuclis-verify) at most 5 % (first run: 0.88 %).
         .{
             .template = .media,
             .variant = "asr",
             .model = "gemma4_e4b",
             .mmproj = "gemma4_e4b_mmproj",
-            .fixture = "tests/fixtures/speech-corpus.json",
+            .fixture = "fixtures/corpora/speech-corpus.json",
             .command = .{ "python3", "scripts/gate/wer.py", "--nuclis", "{nuclis}", "--chat", "--model", "{model}", "--backend", "metal", "--clips", "librispeech-61-70968-0000,librispeech-672-122797-0000,librispeech-1089-134686-0000,fleurs-de_de-1661,fleurs-fr_fr-1662,fleurs-es_419-1661", "--max-wer", "0.05" },
         },
         // gemma4-e4b-draft-trace-metal: the check compares its rows against
@@ -49,7 +49,7 @@
         // gemma4-e4b-draft-trace-cpu
         .{ .template = .speculative, .executor = .cpu, .tier = .full, .variant = "draft-trace", .model = "gemma4_e4b", .draft_model = "gemma4_e4b_draft", .fixture = "inference/src/models/fixtures/gemma4-mtp-e4b" },
         // gemma4-e4b-vocabulary
-        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "gemma4_e4b", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "{model}" } },
+        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "gemma4_e4b", .command = .{ "{harness}", "vocabulary", "{model}" } },
         // gemma4-e4b-perplexity: two of the reference's 512-token windows.
         .{ .template = .perplexity, .model = "gemma4_e4b", .fixture = "tests/fixtures/perplexity/gemma4-e4b-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 },
         // gemma4-e4b-perplexity-full
@@ -67,7 +67,7 @@
         // gemma4-e4b-verify-depth-64k: run with a 65,536-token capacity.
         .{ .template = .depth, .tier = .full, .variant = "64k", .model = "gemma4_e4b", .draft_model = "gemma4_e4b_draft", .fixture = "tests/fixtures/run-2026-10-04-gemma4-e4b/prompt-65407.json", .depth_tokens = 65407, .ctx_size = 65536 },
         // medgemma-2-e4b-vocabulary
-        .{ .template = .exact, .executor = .none, .variant = "vocabulary-medgemma", .model = "medgemma2_e4b", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "{model}" } },
+        .{ .template = .exact, .executor = .none, .variant = "vocabulary-medgemma", .model = "medgemma2_e4b", .command = .{ "{harness}", "vocabulary", "{model}" } },
         // medgemma-2-e4b-trace-f16: against nuclis's CPU trace; measured
         // 7.2e-3 / 3.4e-4 (2026-12-07), the F16 keys' rounding as on the E4B.
         .{ .template = .trace, .cache = .f16, .variant = "medgemma", .model = "medgemma2_e4b", .fixture = "tests/fixtures/medgemma-2-e4b-hello-comma", .positions = 3, .embedding = 2560, .layers = 42, .vocab = 262144, .max_abs = 0.05, .rel_rms = 0.002 },

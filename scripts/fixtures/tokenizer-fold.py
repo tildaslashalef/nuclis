@@ -5,7 +5,7 @@ The table is full case folding (CaseFolding.txt, statuses C and F), which
 fold.zig applies: single-character folds as runs of equally spaced code
 points with one offset, and the folds to several characters one by one. The
 table is committed; this script only regenerates it. CaseFolding.txt is
-cached under .reference/ucd/<version>/ and checked against a pinned digest.
+cached under .zig-cache/data/ucd/<version>/ and checked against a pinned digest.
 
     python3 scripts/fixtures/tokenizer-fold.py
 """
@@ -22,7 +22,10 @@ DIGEST = "ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183"
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument(
-    "--ucd-dir", type=Path, default=ROOT / ".reference/ucd" / VERSION, help="where the UCD files are cached/downloaded"
+    "--ucd-dir",
+    type=Path,
+    default=ROOT / ".zig-cache/data/ucd" / VERSION,
+    help="where the UCD files are cached/downloaded",
 )
 parser.add_argument("--output", type=Path, default=ROOT / "inference/src/text/tokenizer/fold_table.zig")
 parser.add_argument("--offline", action="store_true", help="fail instead of downloading")

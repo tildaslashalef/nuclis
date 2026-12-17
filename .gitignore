@@ -7,7 +7,6 @@ zig-out/
 .env
 .env.*
 !.env.example
-.reference/
 .cloudflare/
 .wrangler/
 dist/

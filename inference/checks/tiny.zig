@@ -11,7 +11,7 @@
 //! named variant), against the CPU reference, with a negative control per variant.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 const tiny = inference.models.tiny;
 const Engine = inference.engine.Engine;
 const Precision = inference.session.Precision;

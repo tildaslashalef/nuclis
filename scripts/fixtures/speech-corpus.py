@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Fetch, or pin, the speech corpus: public clips with human transcripts.
 
-The corpus (`tests/fixtures/speech-corpus.json`) names each clip by the
+The corpus (`fixtures/corpora/speech-corpus.json`) names each clip by the
 archive it comes from (a URL at a pinned revision), its member path inside
 it, and the SHA-256 of the clip's bytes, with its reference transcript. The
-clips themselves are never committed; `make speech-corpus` runs
+clips themselves are never committed; nuclis-verify runs
 
     python3 scripts/fixtures/speech-corpus.py fetch
 
-which streams each archive that still has a missing clip, extracts only the
-listed members into `.reference/speech/`, stops reading once it has them
-all, and refuses any clip whose digest differs. Standard library only.
+when a selected gate reads them, which checks the clips present, streams
+each archive that still has a missing clip, extracts only the listed
+members into the main checkout's `.zig-cache/data/speech/`, stops reading
+once it has them all, and refuses any clip whose digest differs. Standard
+library only.
 
 `pin` rebuilds the JSON from the archives (downloaded whole into
-`.reference/speech/archives/`, digests recorded): 40 LibriSpeech test-clean
+`.zig-cache/data/speech/archives/`, digests recorded): 40 LibriSpeech test-clean
 utterances, one per speaker, and 5 FLEURS test utterances in each of four
 languages, each the first in sorted order whose duration lies within bounds.
 It is run once, when the corpus is chosen; the JSON is the record.
@@ -42,9 +44,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 import checkout  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-CORPUS = ROOT / "tests/fixtures/speech-corpus.json"
+CORPUS = ROOT / "fixtures/corpora/speech-corpus.json"
 # In the main checkout, so worktrees share one download.
-OUT = checkout.main_root() / ".reference/speech"
+OUT = checkout.main_root() / ".zig-cache/data/speech"
 USER_AGENT = "nuclis-speech-corpus/1"
 
 FLEURS_REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
@@ -291,8 +293,8 @@ def pin(archives: pathlib.Path) -> dict[str, Any]:
         sources.append(source)
         clips += chosen
     return {
-        "$comment": "The speech corpus: scripts/fixtures/speech-corpus.py (`make speech-corpus` fetches it into "
-        ".reference/speech/). Each clip is a member of its source archive, pinned by SHA-256, with its "
+        "$comment": "The speech corpus: scripts/fixtures/speech-corpus.py (`fetch`, run by nuclis-verify, "
+        "fetches it into the main checkout's .zig-cache/data/speech/). Each clip is a member of its source archive, pinned by SHA-256, with its "
         "reference transcript; FLEURS clips also carry FLEURS's normalized transcript.",
         "sources": sources,
         "clips": clips,
@@ -303,7 +305,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="fetch", choices=["fetch", "pin", "add"])
     parser.add_argument("directory", nargs="?", help="with add: the FLEURS directory of `FLEURS` to pin")
-    parser.add_argument("--out", type=pathlib.Path, default=OUT, help="where clips go (default .reference/speech)")
+    parser.add_argument("--out", type=pathlib.Path, default=OUT, help="where clips go (default .zig-cache/data/speech)")
     args = parser.parse_args()
     if args.command == "pin":
         corpus = pin(args.out / "archives")

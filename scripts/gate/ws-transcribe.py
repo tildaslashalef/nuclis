@@ -19,11 +19,11 @@ Reads 16 kHz mono WAV (16-bit PCM or 32-bit float, converted to 16-bit as
 sent); anything else (the corpus's FLAC) through macOS's `afconvert`.
 
 `--check` is the gate `nemotron-asr-stream-route`: it starts `--nuclis serve
---model <--serve-model>`, streams each corpus clip (`make speech-corpus`)
-on one connection, each under its locale (a `language` message before its
-audio), and requires every final's text to equal `nuclis transcribe
---json --model <--model>` of the same 16-bit samples at the same lookahead
-and locale, exactly.
+--model <--serve-model>`, streams each corpus clip (fetched by
+`scripts/fixtures/speech-corpus.py fetch`) on one connection, each under
+its locale (a `language` message before its audio), and requires every
+final's text to equal `nuclis transcribe --json --model <--model>` of the
+same 16-bit samples at the same lookahead and locale, exactly.
 
 `--measure` starts the server with `--model <--beside-chat> --pin
 <--serve-model>` (or alone without `--beside-chat`), streams the clips at
@@ -55,10 +55,12 @@ from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
+import checkout  # noqa: E402
 import serve  # noqa: E402
 
-CORPUS = ROOT / "tests/fixtures/speech-corpus.json"
-SPEECH = ROOT / ".reference/speech"
+CORPUS = ROOT / "fixtures/corpora/speech-corpus.json"
+# In the main checkout, so worktrees share one download.
+SPEECH = checkout.main_root() / ".zig-cache/data/speech"
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 RATE = 16000
 STORY = "Write a long story about a lighthouse keeper who finds a message in a bottle. Tell it in detail."
@@ -381,7 +383,7 @@ def corpus_clips(ids: str) -> list[dict[str, Any]]:
 def clip_pcm(clip: dict[str, Any]) -> bytes:
     path = SPEECH / clip["file"]
     if not path.is_file():
-        raise Failure(f"{path}: missing; run make speech-corpus")
+        raise Failure(f"{path}: missing; run python3 scripts/fixtures/speech-corpus.py fetch")
     return load_pcm(path)
 
 

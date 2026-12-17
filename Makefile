@@ -7,12 +7,12 @@
 #   PROMPT    prompt text for bench and trace
 #   ARGS      extra arguments, passed through by every target that runs something
 #   PREFIX    install root for `make install` ($(HOME)/.local: the binary goes to $(PREFIX)/bin)
-#   NAME      verify, gate, workload: which (a name or a glob)
+#   NAME      verify, workload: which (a name or a glob)
 #   MODE      trace: `capture` for a .gputrace instead of a Metal System Trace
 #   V         release: the version
 #   TARGET    fuzz: the fuzz target (without it, the list); SECONDS its budget
 #   VARIANT   agent-eval: the label of the run (baseline)
-#   BASE      verify-auto, verify-changed: the revision to compare against
+#   BASE      verify: the revision to compare against (HEAD)
 #   CAPTURE   bench-kernels, bench-matvec-rows, bench-attention: the kernels to capture
 #   LINUX_OPT, LINUX_PREFIX  build-linux: the optimize mode (Debug) and the install prefix
 
@@ -29,7 +29,6 @@ PROMPT   ?= Write a Zig function that reverses a string.
 ARGS     ?=
 PREFIX   ?= $(HOME)/.local
 BIN      := ./zig-out/bin/nuclis
-GATES    := ./zig-out/bin/nuclis-gates
 VERIFY   := ./zig-out/bin/nuclis-verify
 # The Linux build: CPU only, x86-64 with AVX2 and glibc 2.35 or newer.
 LINUX_TARGET := x86_64-linux-gnu.2.35
@@ -38,7 +37,7 @@ LINUX_OPT    ?= Debug
 LINUX_PREFIX ?= .zig-cache/linux
 METAL    := -Dmetal=true -Doptimize=$(OPT)
 # Every Zig source tree, named so `fmt` never walks into .worktrees/.
-ZIG_SOURCES := build.zig build.zig.zon cli/ inference/ huggingface/ tools/ term/ app/ agent/ server/ verify/ fixtures/
+ZIG_SOURCES := build.zig build.zig.zon cli/ inference/ huggingface/ term/ app/ agent/ server/ verify/ fixtures/
 # The Python scripts' tools, pinned and fetched by uv (pyproject.toml).
 RUFF    := uvx ruff@0.14.11
 PYRIGHT := uvx basedpyright@1.40.1
@@ -46,10 +45,9 @@ PYRIGHT := uvx basedpyright@1.40.1
 .DEFAULT_GOAL := build
 .PHONY: help _build build build-linux install fmt watch check check-gpu verify verify-all test-linux fuzz bench shot trace gen release-draft release clean distclean \
         arch-check fmt-check fmt-py lint-py input-safety kernel-hashes-check scripts-validate test test-metal test-tiny test-tiny-all test-hf hf-downloader \
-        gates-tool verify-auto verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
-        verify-tool verify-validate \
+        verify-tool verify-harness verify-validate \
         workload workloads-list workloads-validate speed speed-base spec-matrix bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-experts bench-attention agent-eval playground \
-        api-check eval-corpus speech-corpus index docs-facts-bin docs-gen docs-facts-check docs-check capture
+        index docs-facts-bin docs-gen docs-facts-check docs-check capture
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*##"} /^# ---- transition/{print "\n  transition targets:"} /^[a-zA-Z_-]+:.*##/{printf "  \033[36m%-24s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -87,7 +85,7 @@ watch: ## Compile errors on every save, in about 0.25 s (Ctrl-C to stop)
 
 # ---- checks ----------------------------------------------------------------
 
-check: fmt-check lint-py input-safety kernel-hashes-check arch-check test gates-validate verify-validate workloads-validate scripts-validate docs-facts-check ## Fast check: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, scripts, docs facts (no GPU)
+check: fmt-check lint-py input-safety kernel-hashes-check arch-check test verify-validate workloads-validate scripts-validate docs-facts-check ## Fast check: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, scripts, docs facts (no GPU)
 
 # The application packages reach inference through its public root only; the
 # root build.zig already refuses any import outside the layering.
@@ -100,14 +98,12 @@ check-gpu: ## Metal kernel checks and active tiny-model checks (needs a Metal de
 	$(ZIG) build test-metal $(METAL) $(ARGS)
 	$(ZIG) build test-tiny $(METAL) $(ARGS)
 
-verify: eval-corpus gates-tool ## The fast Metal tier, or one gate or pattern with NAME=gemma4-e4b-trace-f16, NAME='qwen4-*'
-	$(if $(NAME),$(GATES) --gate $(NAME) $(ARGS),$(GATES) --tier verify $(ARGS))
+BASE ?= HEAD
+verify: _build verify-tool verify-harness ## The gates the change selects; NAME= for gates by name or pattern
+	$(if $(NAME),$(VERIFY) --gate $(NAME) $(ARGS),$(VERIFY) --changed $(BASE) $(ARGS))
 
-verify-all: eval-corpus gates-tool ## Every tier, strict: verify, verify-release, verify-long, verify-cpu (hours; before a tag)
-	$(GATES) --tier verify --strict $(ARGS)
-	$(GATES) --tier verify-release --strict $(ARGS)
-	$(GATES) --tier verify-long --strict $(ARGS)
-	$(GATES) --tier verify-cpu --strict $(ARGS)
+verify-all: _build verify-tool verify-harness ## Every gate, strict (every family, CPU, long context, full perplexities)
+	$(VERIFY) --all --strict $(ARGS)
 
 TEST_LINUX := $(MAIN_ROOT)/scripts/local/test-linux.sh
 test-linux: ## The Linux build's tests on a Linux machine, through the main checkout's untracked scripts/local/test-linux.sh
@@ -167,15 +163,15 @@ release: ## On the user's word only: the annotated tag V=X.Y.Z on main, pushed (
 
 # ---- housekeeping ----------------------------------------------------------
 
-clean: ## Remove build outputs (keeps the caches and .reference/)
+clean: ## Remove build outputs (keeps the caches and downloaded corpora)
 	rm -rf zig-out
 
-distclean: clean ## Also remove .zig-cache (builds, traces, results; .reference/ is kept)
+distclean: clean ## Also remove .zig-cache (builds, traces, results, and this tree's .zig-cache/data/)
 	rm -rf .zig-cache
 
 # ---- transition targets ----------------------------------------------------
-# Still used by the gates, the manifests, and the scripts until the verify/,
-# bench/, and docs/ rewrites replace them.
+# Still used by the gates, the manifests, and the scripts until the bench/
+# and docs/ rewrites replace them.
 
 fmt-check: ## Fail if any Zig source is not formatted
 	$(ZIG) fmt --check $(ZIG_SOURCES)
@@ -218,48 +214,16 @@ test-hf: ## Offline tests of the huggingface package only (`make test` includes 
 hf-downloader: ## Build the package's standalone downloader (zig-out/bin/hf-downloader)
 	$(ZIG) build hf-downloader -Doptimize=$(OPT)
 
-# Every model-specific numerical check is a gate in gates.json, run by the
-# Zig runner in tools/gates. A pass is remembered; ARGS=--no-cache runs it again.
-
-gates-tool: ## Build the gate runner (zig-out/bin/nuclis-gates)
-	$(ZIG) build gates-tool -Doptimize=$(OPT)
-
-BASE ?= HEAD
-verify-auto: eval-corpus gates-tool ## What a change needs: the model-free checks its paths select, the gates its impact selects, then the tiers it requires
-	$(GATES) --auto $(if $(filter command line,$(origin BASE)),$(BASE)) $(ARGS)
-
-verify-release: eval-corpus gates-tool ## Whole-file acceptance before a release: 8-window perplexities, draft statistics, second sizes of a verify path
-	$(GATES) --tier verify-release --strict $(ARGS)
-
-verify-long: eval-corpus gates-tool ## The long-context tier: when a unit touches attention, the caches, or a windowed schedule
-	$(GATES) --tier verify-long $(ARGS)
-
-verify-cpu: gates-tool ## The CPU-reference tier (hours): when a unit changes what the CPU reference computes
-	$(GATES) --tier verify-cpu $(ARGS)
-
-verify-changed: eval-corpus gates-tool ## The gates the change from $(BASE) selects (BASE=HEAD, untracked files count); ARGS='--tier verify-long' for that tier
-	$(GATES) --changed $(BASE) $(ARGS)
-
-sweep: eval-corpus gates-tool ## Every tier's gates not already cached, cheapest first, with skips reported
-	$(GATES) --sweep $(ARGS)
-
-gate: eval-corpus gates-tool ## Gates by name or pattern (make verify NAME=... does the same; ARGS=--dry-run prints the commands)
-	$(GATES) --gate $(NAME) $(ARGS)
-
-gates-list: gates-tool ## Every gate with its tier, family, model, evidence, and last seconds
-	$(GATES) --list
-
-gates-costs: gates-tool ## Each tier's and the canaries' last passing seconds against their budgets, as Markdown
-	$(GATES) --costs
-
-gates-validate: gates-tool ## Validate gates.json against the tree (no model)
-	$(GATES) --validate
-
-# The manifest runner beside it, over one verify.zon per family and the
-# server's, and the .nutr trace tools (pack, unpack, verify, inspect, compare).
+# The gate runner over one verify.zon per family and the server's, and the
+# .nutr trace tools (pack, unpack, verify, inspect, compare). A pass is
+# remembered; ARGS=--no-cache runs it again. It fetches the corpora a
+# selected gate reads into the main checkout's .zig-cache/data/.
 
 verify-tool: ## Build the manifest gate runner and trace tools (zig-out/bin/nuclis-verify)
 	$(ZIG) build verify-tool -Doptimize=$(OPT)
+
+verify-harness: ## Build the checks the gates run (zig-out/bin/verify-harness)
+	$(ZIG) build verify-harness -Doptimize=$(OPT)
 
 verify-validate: verify-tool ## Validate every verify.zon manifest against the tree (no model; passes with none yet)
 	$(VERIFY) --validate
@@ -319,28 +283,6 @@ agent-eval: _build ## The agent's task list against the playground: make agent-e
 
 playground: ## Generate the agent's scratch project under .zig-cache/playground/ and print its path
 	python3 scripts/app/playground.py
-
-api-check: _build ## nuclis serve's OpenAI-compatible routes against a real model (not a gate): make api-check ARGS='--model gemma-4-e4b-qat'
-	python3 scripts/app/api-check.py --binary $(BIN) $(ARGS)
-
-# The gates read .reference/ under the tree they run in, so a worktree links
-# the main checkout's folder unless it has its own. Fetched, never committed.
-link_reference = @[ -e .reference/$(1) ] || { mkdir -p .reference && ln -sfn "$(MAIN_ROOT)/.reference/$(1)" .reference/$(1); }
-
-EVAL_DIR := $(MAIN_ROOT)/.reference/eval
-EVAL_TEXT := $(EVAL_DIR)/wikitext-2-raw/wiki.test.raw
-eval-corpus: ## Fetch wikitext-2-raw (the perplexity gates' text) into the main checkout's .reference/eval and check its SHA-256
-	@mkdir -p $(EVAL_DIR)
-	$(call link_reference,eval)
-	@test -f $(EVAL_TEXT) || (curl -fsSL -o $(EVAL_DIR)/wikitext-2-raw-v1.zip \
-	  https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip && \
-	  unzip -o -q $(EVAL_DIR)/wikitext-2-raw-v1.zip -d $(EVAL_DIR))
-	@echo "173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08  $(EVAL_TEXT)" | shasum -a 256 -c -
-
-speech-corpus: ## Fetch the speech corpus into the main checkout's .reference/speech and check every clip's SHA-256
-	@mkdir -p $(MAIN_ROOT)/.reference/speech
-	$(call link_reference,speech)
-	python3 scripts/fixtures/speech-corpus.py fetch
 
 index: _build ## Write app/catalog.json, the index as data for the gate runner and the bench scripts
 	$(BIN) __index > app/catalog.json

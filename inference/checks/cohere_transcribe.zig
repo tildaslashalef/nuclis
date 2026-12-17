@@ -38,7 +38,7 @@
 //! default). Results: docs/benchmarks/record/cohere-transcribe.md.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 const audio = inference.audio;
 const mel = audio.mel;
 const cohere = audio.cohere;
@@ -251,13 +251,13 @@ const stages = [_]struct { trace: []const u8, shown: []const u8, width: usize }{
     .{ .trace = "projector", .shown = "projector", .width = cohere.decoder_width },
 };
 
-pub fn main(init: std.process.Init) !void {
+/// The `cohere-transcribe` subcommand; `args[0]` is its name, the arguments follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     const gpa = init.gpa;
     const io = init.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const args = try init.minimal.args.toSlice(arena);
     var positional: std.ArrayList([]const u8) = .empty;
     var mode: enum { check, bench, compare, batch } = .check;
     var part: Part = .all;

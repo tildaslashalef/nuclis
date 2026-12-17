@@ -638,7 +638,7 @@ def rules(files):
         (ROOT / "Makefile").read_text(),
         files,
         load_json("docs/facts.json", {}),
-        load_json("gates.json", {}),
+        load_json("gates.json", {"models": {}, "gates": []}),
         load_json("workloads.json", {}),
         load_json("app/catalog.json", {}),
     )

@@ -1,8 +1,7 @@
-// Laya's gates. The comment above each gate names its gates.json
-// counterpart; that registry's `verify` tier is `fast` here. Each command is
-// that gate's own, its build placeholder expanded as the registry expands it
-// (`{zig-cpu}` is a ReleaseFast build, `{zig-metal}` a `-Dmetal=true`
-// ReleaseSafe one). The model is the checkpoint directory, not one file.
+// Laya's gates. The comment above each gate names the gate it was in the
+// retired registry, whose `verify` tier is `fast` here. Each runs a
+// `verify-harness` check (`{harness}`). The model is the checkpoint
+// directory, not one file.
 .{
     .family = "laya",
     .models = .{
@@ -10,10 +9,10 @@
     },
     .gates = .{
         // laya-vocabulary
-        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "laya", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "{model}" } },
+        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "laya", .command = .{ "{harness}", "vocabulary", "{model}" } },
         // laya-cpu: the forward against the oracle's fixtures on the CPU.
-        .{ .template = .exact, .executor = .cpu, .model = "laya", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-laya", "--", "{model}" } },
+        .{ .template = .exact, .executor = .cpu, .model = "laya", .command = .{ "{harness}", "laya", "{model}" } },
         // laya-metal: the same fixtures through the Metal plan.
-        .{ .template = .exact, .representative = true, .model = "laya", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-laya", "--", "{model}", "--backend", "metal" } },
+        .{ .template = .exact, .representative = true, .model = "laya", .command = .{ "{harness}", "laya", "{model}", "--backend", "metal" } },
     },
 }

@@ -1,12 +1,11 @@
 // Cohere Transcribe 2.0 Nano's deterministic gates. The comment above each
-// gate names its gates.json counterpart; that registry's `verify` tier is
-// `fast` here and its `verify-cpu` tier `full`. Each command is that gate's
-// own, its build placeholder expanded as the registry expands it
-// (`{zig-cpu}` is a ReleaseFast build, `{zig-metal}` a `-Dmetal=true`
-// ReleaseSafe one); a command that runs the nuclis CLI takes the index entry
-// by name. A gate that reads the speech corpus (`make speech-corpus`) names
-// its listing as its fixture. Not here, and kept in gates.json until
-// `bench/` takes them: cohere-transcribe-wer-cpu,
+// gate names the gate it was in the retired registry, whose `verify` tier is
+// `fast` here and its `verify-cpu` tier `full`. A check runs as
+// `verify-harness cohere-transcribe` (`{harness}`); a command that runs the
+// nuclis CLI takes the index entry by name. A gate that reads the speech
+// corpus names its listing as its fixture, and finds the clips under
+// `{data}/speech`, which nuclis-verify fetches. Not here, and left for
+// `bench/`: cohere-transcribe-wer-cpu,
 // cohere-transcribe-arabic-wer-cpu and cohere-transcribe-wer-metal (word
 // error rates) and cohere-transcribe-long (word error rates and peak
 // memory).
@@ -19,33 +18,33 @@
         // cohere-transcribe-encoder-cpu: the Q8_0 file's front end and
         // encoder stages on the CPU against the pinned trace (three clips),
         // within 5e-2, which allows for the file's requantization.
-        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "encoder", .model = "cohere_transcribe_q8_0", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-cohere-transcribe", "--", "{model}", "--part", "encoder" } },
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "encoder", .model = "cohere_transcribe_q8_0", .command = .{ "{harness}", "cohere-transcribe", "{model}", "--part", "encoder" } },
         // cohere-transcribe-trace-cpu: greedy decoding on the CPU, every
         // token the trace's, and each step's largest logits within 2e-5 of
         // the file's own pinned CPU run.
-        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "trace", .model = "cohere_transcribe_q8_0", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-cohere-transcribe", "--", "{model}", "--part", "decoder" } },
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "trace", .model = "cohere_transcribe_q8_0", .command = .{ "{harness}", "cohere-transcribe", "{model}", "--part", "decoder" } },
         // cohere-transcribe-times-cpu: word times against the authors'
         // alignment, every start and end theirs and the pinned run's.
-        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "times", .model = "cohere_transcribe_q8_0", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-cohere-transcribe", "--", "{model}", "--part", "times" } },
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "times", .model = "cohere_transcribe_q8_0", .command = .{ "{harness}", "cohere-transcribe", "{model}", "--part", "times" } },
         // cohere-transcribe-trace-metal: the encoder and the greedy decoder
         // on Metal against the trace and within 2e-4 of the CPU reference,
         // every token the trace's; a full 35 s chunk's tokens the CPU's.
-        .{ .template = .exact, .representative = true, .variant = "trace", .model = "cohere_transcribe_q8_0", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-cohere-transcribe", "--", "{model}", "--metal" } },
+        .{ .template = .exact, .representative = true, .variant = "trace", .model = "cohere_transcribe_q8_0", .command = .{ "{harness}", "cohere-transcribe", "{model}", "--metal" } },
         // cohere-transcribe-times-metal: word times from a chunk encoded on
         // Metal, every start and end the CPU gate's.
-        .{ .template = .exact, .variant = "times", .model = "cohere_transcribe_q8_0", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-cohere-transcribe", "--", "{model}", "--part", "times", "--metal" } },
+        .{ .template = .exact, .variant = "times", .model = "cohere_transcribe_q8_0", .command = .{ "{harness}", "cohere-transcribe", "{model}", "--part", "times", "--metal" } },
         // cohere-transcribe-times-batch: the corpus and a 10-minute
         // recording in groups of 2, 4 and 8, every word and time the one
         // its chunk gives alone.
-        .{ .template = .exact, .variant = "times-batch", .model = "cohere_transcribe_q8_0", .fixture = "tests/fixtures/speech-corpus.json", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-cohere-transcribe", "--", "{model}", "--batch", "--part", "times", "--clips", ".reference/speech/librispeech", "--clips", ".reference/speech/fleurs/de_de", "--clips", ".reference/speech/fleurs/fr_fr", "--clips", ".reference/speech/fleurs/es_419", "--clips", ".reference/speech/fleurs/ar_eg", "--minutes", "10" } },
+        .{ .template = .exact, .variant = "times-batch", .model = "cohere_transcribe_q8_0", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "{harness}", "cohere-transcribe", "{model}", "--batch", "--part", "times", "--clips", "{data}/speech/librispeech", "--clips", "{data}/speech/fleurs/de_de", "--clips", "{data}/speech/fleurs/fr_fr", "--clips", "{data}/speech/fleurs/es_419", "--clips", "{data}/speech/fleurs/ar_eg", "--minutes", "10" } },
         // cohere-transcribe-batch: the corpus and a 30-minute recording
         // decoded alone and in groups of 2, 4 and 8, every chunk's tokens,
         // end and largest logits the ones it gives alone.
-        .{ .template = .exact, .variant = "batch", .model = "cohere_transcribe_q8_0", .fixture = "tests/fixtures/speech-corpus.json", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-cohere-transcribe", "--", "{model}", "--batch", "--clips", ".reference/speech/librispeech", "--clips", ".reference/speech/fleurs/de_de", "--clips", ".reference/speech/fleurs/fr_fr", "--clips", ".reference/speech/fleurs/es_419", "--clips", ".reference/speech/fleurs/ar_eg", "--minutes", "30" } },
+        .{ .template = .exact, .variant = "batch", .model = "cohere_transcribe_q8_0", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "{harness}", "cohere-transcribe", "{model}", "--batch", "--clips", "{data}/speech/librispeech", "--clips", "{data}/speech/fleurs/de_de", "--clips", "{data}/speech/fleurs/fr_fr", "--clips", "{data}/speech/fleurs/es_419", "--clips", "{data}/speech/fleurs/ar_eg", "--minutes", "30" } },
         // cohere-transcribe-file-route: every corpus clip in the model's 14
         // languages through POST /v1/audio/transcriptions equal to nuclis
         // transcribe --json byte for byte, and srt, vtt, verbose_json and
         // the stream's events the command's.
-        .{ .template = .exact, .variant = "file-route", .model = "cohere_transcribe_q8_0", .fixture = "tests/fixtures/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model}" } },
+        .{ .template = .exact, .variant = "file-route", .model = "cohere_transcribe_q8_0", .fixture = "fixtures/corpora/speech-corpus.json", .command = .{ "python3", "scripts/gate/transcription-check.py", "route", "--nuclis", "{nuclis}", "--model", "{model}" } },
     },
 }

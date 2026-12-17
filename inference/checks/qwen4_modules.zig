@@ -499,8 +499,8 @@ fn checkMtp(ctx: Context) !void {
     report("hc_head read", ours[3], t[6]);
 }
 
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+/// The `qwen4-modules` subcommand; `args[0]` is its name, the arguments follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     if (args.len < 2 or args.len > 3) {
         std.debug.print("usage: qwen4-modules-check MODEL_SHARD_1 [FIXTURES_DIR]\n", .{});
         return error.InvalidArguments;

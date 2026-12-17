@@ -3,7 +3,7 @@
 //! A gate with a `command` runs it; any other is planned from its template:
 //! `trace` and `perplexity` run `verify-harness`, then a trace is compared
 //! in process (`compare.zig`); `generation`, `speculative`, `media`, and
-//! `depth` run `generation-check`. A remembered pass under the same key
+//! `depth` run `verify-harness generation`. A remembered pass under the same key
 //! covers a gate, and each run's seconds are recorded, both under the main
 //! checkout's `.zig-cache/gates/`. `--strict` makes a skip fail; a fast gate
 //! over a minute is named, because it belongs in `verify-all`.
@@ -27,17 +27,22 @@ pub const fast_budget_seconds = 60.0;
 /// The binaries the gates run, relative to the repository root.
 pub const nuclis_binary = "zig-out/bin/nuclis";
 pub const harness_binary = "zig-out/bin/verify-harness";
-pub const generation_check_binary = "zig-out/bin/generation-check";
 /// Each trace gate's scratch, `<scratch_root>/<gate>/`, under the root;
 /// removed when the gate passes, kept for a look when it fails.
 pub const scratch_root = ".zig-cache/verify-tmp";
 /// The depth gates' shared prefix cache, under the main checkout.
 pub const prefix_cache = ".zig-cache/speed/prefix";
+/// Downloaded corpora, under the main checkout; `{data}` in a command.
+pub const data_root = ".zig-cache/data";
 /// Where WikiText-2's test split may be, under the main checkout or the root.
 pub const text_paths = [_][]const u8{
-    ".reference/eval/wikitext-2-raw/wiki.test.raw",
     ".zig-cache/data/eval/wikitext-2-raw/wiki.test.raw",
 };
+/// The fetchers, run once a session when a selected gate needs their corpus.
+pub const eval_fetch = [_][]const u8{ "python3", "scripts/fixtures/eval-corpus.py", "fetch" };
+pub const speech_fetch = [_][]const u8{ "python3", "scripts/fixtures/speech-corpus.py", "fetch" };
+/// The speech corpus's manifest, the fixture of the gates that read it.
+pub const speech_corpus = "fixtures/corpora/speech-corpus.json";
 const prompt_tokens_name = "prompt-tokens.json";
 
 /// `planned` is a gate `--dry-run` would have run.
@@ -195,7 +200,7 @@ pub const Plan = union(enum) {
 /// The gate's work; pure but for listing a media fixture's clips.
 pub fn plan(arena: Allocator, io: std.Io, gate: *const Gate, models: *const Models, env: Env) !Plan {
     const spec = gate.spec;
-    if (spec.command.len > 0) return .{ .run = .{ .argv = try expand(arena, gate, models) } };
+    if (spec.command.len > 0) return .{ .run = .{ .argv = try expand(arena, gate, models, env) } };
     const model = models.model orelse return switch (spec.template) {
         .exact => .{ .skip = "an exact gate without a command has nothing to run" },
         else => .{ .skip = "no model" },
@@ -239,10 +244,11 @@ fn promptTokens(arena: Allocator, fixture: []const u8, scratch: []const u8) Allo
     return .{ .path = try std.fs.path.join(arena, &.{ fixture, prompt_tokens_name }), .extract = null };
 }
 
-/// `generation-check MODEL [--metal]`, to which each template adds its flags.
+/// `verify-harness generation MODEL [--metal]`, to which each template adds
+/// its flags.
 fn checkBase(arena: Allocator, spec: *const manifest.GateSpec, model: *const Resolved) Allocator.Error!std.ArrayList([]const u8) {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ generation_check_binary, model.path });
+    try argv.appendSlice(arena, &.{ harness_binary, "generation", model.path });
     if (spec.executor == .metal) try argv.append(arena, "--metal");
     return argv;
 }
@@ -252,7 +258,7 @@ fn traceStep(arena: Allocator, gate: *const Gate, model: *const Resolved, scratc
     const fixture = spec.fixture orelse return .{ .skip = "a trace gate needs its fixture" };
     const tokens = try promptTokens(arena, fixture, scratch);
     // The long-history fixture is a session restored into the CPU reference
-    // at depth, which generation-check runs and compares itself.
+    // at depth, which the generation check runs and compares itself.
     if (std.mem.eql(u8, spec.variant orelse "", "long-history")) {
         if (spec.executor != .metal) return .{ .skip = "the long-history check runs on Metal only" };
         var argv = try checkBase(arena, spec, model);
@@ -281,7 +287,7 @@ fn traceStep(arena: Allocator, gate: *const Gate, model: *const Resolved, scratc
 fn perplexityStep(arena: Allocator, gate: *const Gate, model: *const Resolved, env: Env) !Plan {
     const spec = gate.spec;
     const reference = spec.fixture orelse return .{ .skip = "a perplexity gate needs its reference fixture" };
-    const text = env.text orelse return .{ .skip = "wikitext-2 is not on disk (make eval-corpus)" };
+    const text = env.text orelse return .{ .skip = "wikitext-2 is not on disk (python3 scripts/fixtures/eval-corpus.py fetch)" };
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ harness_binary, "perplexity", "--model", model.path, "--backend", backendOf(spec), "--kv", @tagName(cacheOf(spec)), "--text", text, "--reference", reference });
     if (spec.windows) |n| try argv.appendSlice(arena, &.{ "--windows", try arena.print("{d}", .{n}) });
@@ -293,7 +299,7 @@ fn perplexityStep(arena: Allocator, gate: *const Gate, model: *const Resolved, e
 fn generationStep(arena: Allocator, gate: *const Gate, model: *const Resolved) !Plan {
     const spec = gate.spec;
     if (spec.cache != null or spec.expected != null or spec.max_tokens != null) {
-        return .{ .skip = "generation-check runs its own protocol; it takes no cache, expected text, or token budget" };
+        return .{ .skip = "the generation check runs its own protocol; it takes no cache, expected text, or token budget" };
     }
     return .{ .run = .{ .argv = (try checkBase(arena, spec, model)).items } };
 }
@@ -373,20 +379,39 @@ fn wavClips(arena: Allocator, io: std.Io, fixture: []const u8) ![]const []const 
     return clips.items;
 }
 
-/// True when some argument of the command runs the nuclis CLI.
-fn runsNuclis(gate: *const Gate) bool {
+/// True when some argument of the command contains `needle`.
+fn commandMentions(gate: *const Gate, needle: []const u8) bool {
     for (gate.spec.command) |arg| {
-        if (std.mem.indexOf(u8, arg, "{nuclis}") != null) return true;
+        if (std.mem.indexOf(u8, arg, needle) != null) return true;
     }
     return false;
+}
+
+/// True when some argument of the command runs the nuclis CLI.
+fn runsNuclis(gate: *const Gate) bool {
+    return commandMentions(gate, "{nuclis}");
+}
+
+/// True when the gate reads WikiText-2.
+pub fn needsText(gate: *const Gate) bool {
+    return gate.spec.command.len == 0 and gate.spec.template == .perplexity;
+}
+
+/// True when the gate reads the speech corpus.
+pub fn needsSpeech(gate: *const Gate) bool {
+    if (gate.spec.fixture) |f| if (std.mem.eql(u8, f, speech_corpus)) return true;
+    return commandMentions(gate, "{data}/speech");
 }
 
 /// `{name}` placeholders a command may use, replaced by `expand`. `{model}`
 /// is the file, except in a command that runs the nuclis CLI, which takes an
 /// index entry by name and finds its companions (the projector) itself;
-/// `{entry}` is always the name.
-fn placeholderValue(gate: *const Gate, models: *const Models, name: []const u8) ?[]const u8 {
+/// `{entry}` is always the name. `{harness}` is `verify-harness`; `{data}`
+/// the main checkout's corpora.
+fn placeholderValue(arena: Allocator, gate: *const Gate, models: *const Models, env: Env, name: []const u8) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, name, "nuclis")) return nuclis_binary;
+    if (std.mem.eql(u8, name, "harness")) return harness_binary;
+    if (std.mem.eql(u8, name, "data")) return try std.fs.path.join(arena, &.{ env.main_root, data_root });
     if (std.mem.eql(u8, name, "fixture")) return gate.spec.fixture;
     if (std.mem.eql(u8, name, "family")) return gate.family;
     if (std.mem.eql(u8, name, "gate")) return gate.name;
@@ -403,7 +428,7 @@ fn placeholderValue(gate: *const Gate, models: *const Models, name: []const u8) 
 
 /// The gate's command with every known `{placeholder}` replaced; an unknown
 /// one stays as written, so the command fails visibly rather than silently.
-pub fn expand(arena: Allocator, gate: *const Gate, models: *const Models) Allocator.Error![]const []const u8 {
+pub fn expand(arena: Allocator, gate: *const Gate, models: *const Models, env: Env) Allocator.Error![]const []const u8 {
     const argv = try arena.alloc([]const u8, gate.spec.command.len);
     for (gate.spec.command, argv) |arg, *out| {
         var text: std.ArrayList(u8) = .empty;
@@ -411,7 +436,7 @@ pub fn expand(arena: Allocator, gate: *const Gate, models: *const Models) Alloca
         while (i < arg.len) {
             if (arg[i] == '{') {
                 if (std.mem.indexOfScalarPos(u8, arg, i + 1, '}')) |close| {
-                    if (placeholderValue(gate, models, arg[i + 1 .. close])) |value| {
+                    if (try placeholderValue(arena, gate, models, env, arg[i + 1 .. close])) |value| {
                         try text.appendSlice(arena, value);
                         i = close + 1;
                         continue;
@@ -492,6 +517,7 @@ pub const Session = struct {
             break :blk null;
         };
         s.text = try findText(s.arena, s.io, s.main_root, s.root);
+        if (!s.options.dry_run) try s.fetchCorpora(gates);
         var passes = try cache.Passes.load(s.arena, s.io, s.store);
         const times = try cache.TimesFile.load(s.arena, s.io, s.store);
         var tally: Tally = .{};
@@ -538,7 +564,7 @@ pub const Session = struct {
             return .planned;
         }
         if (std.mem.startsWith(u8, step.argv[0], "zig-out/bin/") and !catalog.exists(s.io, step.argv[0])) {
-            try s.out.print("{s}: FAILED ({s} is not built: zig build check-tools verify-harness)\n", .{ gate.name, step.argv[0] });
+            try s.out.print("{s}: FAILED ({s} is not built: {s})\n", .{ gate.name, step.argv[0], buildHint(step.argv[0]) });
             return .failed;
         }
         try s.out.print("{s}: {s}\n", .{ gate.name, command });
@@ -564,6 +590,30 @@ pub const Session = struct {
         try passes.put(s.arena, &key, .{ .gate = gate.name, .revision = s.revision, .seconds = seconds });
         try passes.save(s.arena, s.io);
         return .passed;
+    }
+
+    /// Fetches WikiText-2 when a selected perplexity gate needs it and it is
+    /// absent, and checks the speech corpus (fetching what is missing) when a
+    /// selected gate reads it. A failed fetch leaves those gates to skip or fail.
+    fn fetchCorpora(s: *Session, gates: []const *const Gate) !void {
+        var text = false;
+        var speech = false;
+        for (gates) |gate| {
+            text = text or needsText(gate);
+            speech = speech or needsSpeech(gate);
+        }
+        if (text and s.text == null) {
+            try s.out.print("verify: fetching wikitext-2: {s}\n", .{try std.mem.join(s.arena, " ", &eval_fetch)});
+            try s.out.flush();
+            if (!(s.spawn(&eval_fetch) catch false)) try s.err.writeAll("note: the wikitext-2 fetch failed; perplexity gates will skip\n");
+            s.text = try findText(s.arena, s.io, s.main_root, s.root);
+        }
+        if (speech) {
+            try s.out.print("verify: checking the speech corpus: {s}\n", .{try std.mem.join(s.arena, " ", &speech_fetch)});
+            try s.out.flush();
+            if (!(s.spawn(&speech_fetch) catch false)) try s.err.writeAll("note: the speech corpus fetch failed; its gates may fail\n");
+        }
+        try s.err.flush();
     }
 
     /// Prepares the scratch, runs the command, and compares its trace; true
@@ -600,6 +650,12 @@ pub const Session = struct {
         };
     }
 };
+
+/// The build command that makes `binary`.
+fn buildHint(binary: []const u8) []const u8 {
+    if (std.mem.eql(u8, binary, harness_binary)) return "zig build verify-harness";
+    return "zig build";
+}
 
 /// Writes the container's `prompt-tokens.json` to `e.to`, its digest checked.
 fn extractPromptTokens(gpa: Allocator, io: std.Io, e: Extract) !void {
@@ -663,14 +719,16 @@ test "placeholders expand to the fixture and the resolved models; unknown ones s
     const spec: manifest.GateSpec = .{
         .template = .exact,
         .fixture = "fx/a",
-        .command = &.{ "check", "--model={model}", "{draft_model}", "{fixture}/x", "{bogus}", "{", "{mmproj}", "{entry}" },
+        .command = &.{ "check", "--model={model}", "{draft_model}", "{fixture}/x", "{bogus}", "{", "{mmproj}", "{entry}", "{harness}", "{data}/speech/x" },
     };
     const gate = testGate(&spec, "t-exact");
     const models: Models = .{
         .model = .{ .alias = "m", .path = "/h/models/m.gguf", .entry = "tiny-1b", .present = true },
         .draft_model = present("d", "/h/models/d.gguf"),
     };
-    try expectArgv(&.{ "check", "--model=/h/models/m.gguf", "/h/models/d.gguf", "fx/a/x", "{bogus}", "{", "{mmproj}", "tiny-1b" }, try expand(a, &gate, &models));
+    try expectArgv(&.{ "check", "--model=/h/models/m.gguf", "/h/models/d.gguf", "fx/a/x", "{bogus}", "{", "{mmproj}", "tiny-1b", harness_binary, "/main/.zig-cache/data/speech/x" }, try expand(a, &gate, &models, .{ .main_root = "/main" }));
+    try testing.expect(needsSpeech(&gate));
+    try testing.expect(!needsText(&gate));
 }
 
 test "exact commands: a check binary takes the file, the nuclis CLI the entry" {
@@ -681,9 +739,10 @@ test "exact commands: a check binary takes the file, the nuclis CLI the entry" {
         .model = .{ .alias = "gemma4_e4b", .path = "/n/models/unsloth/g/g.gguf", .entry = "gemma-4-e4b-qat", .present = true },
         .mmproj = present("gemma4_e4b_mmproj", "/n/models/unsloth/g/mmproj-BF16.gguf"),
     };
-    const vocabulary: manifest.GateSpec = .{ .template = .exact, .executor = .none, .variant = "vocabulary", .command = &.{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "{model}" } };
-    try expectArgv(&.{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "/n/models/unsloth/g/g.gguf" }, (try planned(a, &vocabulary, "gemma4-exact-vocabulary", &models, .{})).argv);
-    const asr: manifest.GateSpec = .{ .template = .media, .variant = "asr", .fixture = "tests/fixtures/speech-corpus.json", .command = &.{ "python3", "scripts/gate/wer.py", "--nuclis", "{nuclis}", "--chat", "--model", "{model}", "--backend", "metal" } };
+    const vocabulary: manifest.GateSpec = .{ .template = .exact, .executor = .none, .variant = "vocabulary", .command = &.{ "{harness}", "vocabulary", "{model}" } };
+    try expectArgv(&.{ harness_binary, "vocabulary", "/n/models/unsloth/g/g.gguf" }, (try planned(a, &vocabulary, "gemma4-exact-vocabulary", &models, .{})).argv);
+    const asr: manifest.GateSpec = .{ .template = .media, .variant = "asr", .fixture = speech_corpus, .command = &.{ "python3", "scripts/gate/wer.py", "--nuclis", "{nuclis}", "--chat", "--model", "{model}", "--backend", "metal" } };
+    try testing.expect(needsSpeech(&testGate(&asr, "a")));
     const step = try planned(a, &asr, "gemma4-media-metal-asr", &models, .{});
     try expectArgv(&.{ "python3", "scripts/gate/wer.py", "--nuclis", nuclis_binary, "--chat", "--model", "gemma-4-e4b-qat", "--backend", "metal" }, step.argv);
     try testing.expect(step.check == null and step.scratch == null);
@@ -734,10 +793,10 @@ test "trace plans run the harness, then compare layers against the fixture" {
     try testing.expectEqualStrings("fx/t.nutr", nutr_step.check.?.reference);
     try testing.expect(std.mem.startsWith(u8, try describe(a, &nutr_step), "extract fx/t.nutr:prompt-tokens.json to "));
 
-    // Qwen4's long history is generation-check's own comparison.
+    // Qwen4's long history is the generation check's own comparison.
     const long: manifest.GateSpec = .{ .template = .trace, .cache = .f32, .variant = "long-history", .model = "qwen4", .fixture = "tests/fixtures/qwen4-long", .positions = 3, .embedding = 8192, .layers = 40, .vocab = 248320 };
     const long_step = try planned(a, &long, "qwen4-trace-metal-f32-long-history", &models, .{});
-    try expectArgv(&.{ generation_check_binary, "/m/g.gguf", "--metal", "--long-history", "tests/fixtures/qwen4-long/prompt-tokens.json" }, long_step.argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--long-history", "tests/fixtures/qwen4-long/prompt-tokens.json" }, long_step.argv);
     try testing.expect(long_step.check == null and long_step.scratch == null);
 }
 
@@ -747,13 +806,14 @@ test "perplexity plans run the harness over the text, or skip without it" {
     const a = state.allocator();
     const models: Models = .{ .model = present("inkling2", "/m/i.gguf") };
     const spec: manifest.GateSpec = .{ .template = .perplexity, .model = "inkling2", .fixture = "tests/fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json", .ctx_size = 512, .windows = 2 };
-    const env: Env = .{ .main_root = "/main", .text = "/main/.reference/eval/wikitext-2-raw/wiki.test.raw" };
+    try testing.expect(needsText(&testGate(&spec, "p")));
+    const env: Env = .{ .main_root = "/main", .text = "/main/.zig-cache/data/eval/wikitext-2-raw/wiki.test.raw" };
     try expectArgv(&.{
         harness_binary, "perplexity",
         "--model",      "/m/i.gguf",
         "--backend",    "metal",
         "--kv",         "f16",
-        "--text",       "/main/.reference/eval/wikitext-2-raw/wiki.test.raw",
+        "--text",       "/main/.zig-cache/data/eval/wikitext-2-raw/wiki.test.raw",
         "--reference",  "tests/fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json",
         "--windows",    "2",
         "--ctx-size",   "512",
@@ -766,19 +826,19 @@ test "perplexity plans run the harness over the text, or skip without it" {
     try testing.expectEqualStrings("f32", step.argv[7]);
     try testing.expectEqualStrings("--max-delta", step.argv[step.argv.len - 2]);
     try testing.expectEqualStrings("0.05", step.argv[step.argv.len - 1]);
-    try testing.expect(std.mem.indexOf(u8, try skipped(a, &spec, &models, .{}), "make eval-corpus") != null);
+    try testing.expect(std.mem.indexOf(u8, try skipped(a, &spec, &models, .{}), "eval-corpus.py fetch") != null);
 }
 
-test "generation plans run generation-check, on Metal or the CPU" {
+test "generation plans run the harness's generation check, on Metal or the CPU" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const a = state.allocator();
     const models: Models = .{ .model = present("qwen4", "/m/q.gguf") };
     const metal: manifest.GateSpec = .{ .template = .generation, .model = "qwen4" };
-    try expectArgv(&.{ generation_check_binary, "/m/q.gguf", "--metal" }, (try planned(a, &metal, "qwen4-generation-metal", &models, .{})).argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf", "--metal" }, (try planned(a, &metal, "qwen4-generation-metal", &models, .{})).argv);
     const cpu: manifest.GateSpec = .{ .template = .generation, .executor = .cpu, .model = "qwen4" };
-    try expectArgv(&.{ generation_check_binary, "/m/q.gguf" }, (try planned(a, &cpu, "qwen4-generation-cpu", &models, .{})).argv);
-    // What generation-check cannot express is refused, never dropped.
+    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf" }, (try planned(a, &cpu, "qwen4-generation-cpu", &models, .{})).argv);
+    // What the generation check cannot express is refused, never dropped.
     const cached: manifest.GateSpec = .{ .template = .generation, .cache = .f16, .model = "qwen4", .expected = "Hello", .max_tokens = 8 };
     try testing.expect(std.mem.indexOf(u8, try skipped(a, &cached, &models, .{}), "no cache") != null);
 }
@@ -790,7 +850,7 @@ test "speculative plans: each variant's mode, the draft file, and the draft comp
     const gemma: Models = .{ .model = present("gemma4_e4b", "/m/g.gguf"), .draft_model = present("gemma4_e4b_draft", "/m/MTP/mtp.gguf") };
     const draft_trace: manifest.GateSpec = .{ .template = .speculative, .variant = "draft-trace", .model = "gemma4_e4b", .draft_model = "gemma4_e4b_draft", .fixture = "inference/src/models/fixtures/gemma4-mtp-e4b" };
     const gemma_step = try planned(a, &draft_trace, "gemma4-speculative-metal-draft-trace", &gemma, .{});
-    try expectArgv(&.{ generation_check_binary, "/m/g.gguf", "--metal", "--draft-trace", ".zig-cache/verify-tmp/gemma4-speculative-metal-draft-trace/trace", "--draft-model", "/m/MTP/mtp.gguf" }, gemma_step.argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--draft-trace", ".zig-cache/verify-tmp/gemma4-speculative-metal-draft-trace/trace", "--draft-model", "/m/MTP/mtp.gguf" }, gemma_step.argv);
     // No positions: the check compares its rows against its fixture itself.
     try testing.expect(gemma_step.check == null);
     try testing.expectEqualStrings(".zig-cache/verify-tmp/gemma4-speculative-metal-draft-trace", gemma_step.scratch.?);
@@ -800,29 +860,29 @@ test "speculative plans: each variant's mode, the draft file, and the draft comp
     const qwen: Models = .{ .model = present("qwen4", "/m/q.gguf"), .draft_model = present("qwen4", "/m/q.gguf") };
     const block: manifest.GateSpec = .{ .template = .speculative, .executor = .cpu, .variant = "draft-trace", .model = "qwen4", .draft_model = "qwen4", .fixture = "inference/src/models/fixtures/qwen4-mtp", .positions = 2, .embedding = 2048, .max_abs = 0.002, .rel_rms = 1e-4 };
     const qwen_step = try planned(a, &block, "qwen4-speculative-cpu-draft-trace", &qwen, .{});
-    try expectArgv(&.{ generation_check_binary, "/m/q.gguf", "--draft-trace", ".zig-cache/verify-tmp/qwen4-speculative-cpu-draft-trace/trace" }, qwen_step.argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf", "--draft-trace", ".zig-cache/verify-tmp/qwen4-speculative-cpu-draft-trace/trace" }, qwen_step.argv);
     const check = qwen_step.check.?;
     try testing.expectEqual(compare.Mode.draft, check.options.mode);
     try testing.expectEqual(@as(u32, 2), check.options.positions);
     try testing.expectEqual(@as(u32, 2048), check.options.embedding);
     try testing.expectEqualStrings("inference/src/models/fixtures/qwen4-mtp", check.reference);
     const speculative: manifest.GateSpec = .{ .template = .speculative, .model = "qwen4", .draft_model = "qwen4" };
-    try expectArgv(&.{ generation_check_binary, "/m/q.gguf", "--metal", "--speculative-check" }, (try planned(a, &speculative, "qwen4-speculative-metal", &qwen, .{})).argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf", "--metal", "--speculative-check" }, (try planned(a, &speculative, "qwen4-speculative-metal", &qwen, .{})).argv);
     const stats: manifest.GateSpec = .{ .template = .speculative, .tier = .full, .variant = "draft-stats", .model = "qwen4", .draft_model = "qwen4" };
-    try expectArgv(&.{ generation_check_binary, "/m/q.gguf", "--metal", "--draft-stats" }, (try planned(a, &stats, "qwen4-speculative-metal-draft-stats", &qwen, .{})).argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf", "--metal", "--draft-stats" }, (try planned(a, &stats, "qwen4-speculative-metal-draft-stats", &qwen, .{})).argv);
 
     // Inkling 2's DSpark drafter: the flash trace, plain and generic, and the loop.
     const inkling: Models = .{ .model = present("inkling2", "/m/i.gguf"), .draft_model = present("inkling2_dspark", "/m/dspark.gguf") };
     const generic: manifest.GateSpec = .{ .template = .speculative, .variant = "dspark-trace-generic", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "tests/fixtures/inkling2-dspark", .positions = 8, .embedding = 2304, .max_abs = 0.002, .rel_rms = 1e-4 };
     const generic_step = try planned(a, &generic, "inkling2-speculative-metal-dspark-trace-generic", &inkling, .{});
-    try expectArgv(&.{ generation_check_binary, "/m/i.gguf", "--metal", "--generic-kernels", "--flash-trace", ".zig-cache/verify-tmp/inkling2-speculative-metal-dspark-trace-generic/trace", "--draft-model", "/m/dspark.gguf" }, generic_step.argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/i.gguf", "--metal", "--generic-kernels", "--flash-trace", ".zig-cache/verify-tmp/inkling2-speculative-metal-dspark-trace-generic/trace", "--draft-model", "/m/dspark.gguf" }, generic_step.argv);
     try testing.expectEqual(@as(u32, 8), generic_step.check.?.options.positions);
     const flash: manifest.GateSpec = .{ .template = .speculative, .variant = "dspark-trace", .model = "inkling2", .draft_model = "inkling2_dspark", .fixture = "tests/fixtures/inkling2-dspark", .positions = 8, .embedding = 2304, .max_abs = 0.05, .rel_rms = 0.008 };
     const flash_step = try planned(a, &flash, "inkling2-speculative-metal-dspark-trace", &inkling, .{});
-    try expectArgv(&.{ generation_check_binary, "/m/i.gguf", "--metal", "--flash-trace", ".zig-cache/verify-tmp/inkling2-speculative-metal-dspark-trace/trace", "--draft-model", "/m/dspark.gguf" }, flash_step.argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/i.gguf", "--metal", "--flash-trace", ".zig-cache/verify-tmp/inkling2-speculative-metal-dspark-trace/trace", "--draft-model", "/m/dspark.gguf" }, flash_step.argv);
     try testing.expectEqual(@as(f64, 0.05), flash_step.check.?.options.max_absolute);
     const loop: manifest.GateSpec = .{ .template = .speculative, .variant = "dspark", .model = "inkling2", .draft_model = "inkling2_dspark" };
-    try expectArgv(&.{ generation_check_binary, "/m/i.gguf", "--metal", "--speculative-check", "--draft-model", "/m/dspark.gguf" }, (try planned(a, &loop, "inkling2-speculative-metal-dspark", &inkling, .{})).argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/i.gguf", "--metal", "--speculative-check", "--draft-model", "/m/dspark.gguf" }, (try planned(a, &loop, "inkling2-speculative-metal-dspark", &inkling, .{})).argv);
 }
 
 test "media plans: vision, and audio with its twin and the fixture's clips in order" {
@@ -841,7 +901,7 @@ test "media plans: vision, and audio with its twin and the fixture's clips in or
         .twin = present("embeddinggemma_mmproj", "/m/eg/mmproj-BF16.gguf"),
     };
     const vision: manifest.GateSpec = .{ .template = .media, .executor = .cpu, .variant = "vision", .model = "gemma4_e4b", .mmproj = "gemma4_e4b_mmproj" };
-    try expectArgv(&.{ generation_check_binary, "/m/g.gguf", "--vision-check", "/m/mmproj-BF16.gguf" }, (try planned(a, &vision, "gemma4-media-cpu-vision", &models, .{})).argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--vision-check", "/m/mmproj-BF16.gguf" }, (try planned(a, &vision, "gemma4-media-cpu-vision", &models, .{})).argv);
     const audio: manifest.GateSpec = .{ .template = .media, .variant = "audio", .model = "gemma4_e4b", .mmproj = "gemma4_e4b_mmproj", .fixture = fixture };
     const argv = (try planned(a, &audio, "gemma4-media-metal-audio", &models, .{})).argv;
     const clips = [_][]const u8{
@@ -849,7 +909,7 @@ test "media plans: vision, and audio with its twin and the fixture's clips in or
         try a.print("{s}/speech-2.wav", .{fixture}),
         try a.print("{s}/tone-1khz.wav", .{fixture}),
     };
-    try expectArgv(&.{ generation_check_binary, "/m/g.gguf", "--metal", "--audio-check", "/m/mmproj-BF16.gguf", "--audio-twin", "/m/eg/mmproj-BF16.gguf", "--audio-clip", clips[0], "--audio-clip", clips[1], "--audio-clip", clips[2] }, argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--audio-check", "/m/mmproj-BF16.gguf", "--audio-twin", "/m/eg/mmproj-BF16.gguf", "--audio-clip", clips[0], "--audio-clip", clips[1], "--audio-clip", clips[2] }, argv);
     const bare: Models = .{ .model = present("gemma4_e4b", "/m/g.gguf") };
     try testing.expect(std.mem.indexOf(u8, try skipped(a, &vision, &bare, .{}), "projector") != null);
 }
@@ -860,10 +920,10 @@ test "depth plans run verify-depth on Metal with the shared prefix cache" {
     const a = state.allocator();
     const gemma: Models = .{ .model = present("gemma4_e4b", "/m/g.gguf"), .draft_model = present("gemma4_e4b_draft", "/m/MTP/mtp.gguf") };
     const deep: manifest.GateSpec = .{ .template = .depth, .tier = .full, .variant = "64k", .model = "gemma4_e4b", .draft_model = "gemma4_e4b_draft", .fixture = "tests/fixtures/run-2026-10-04-gemma4-e4b/prompt-65407.json", .depth_tokens = 65407, .ctx_size = 65536 };
-    try expectArgv(&.{ generation_check_binary, "/m/g.gguf", "--metal", "--draft-model", "/m/MTP/mtp.gguf", "--verify-depth", "tests/fixtures/run-2026-10-04-gemma4-e4b/prompt-65407.json", "--prefix-cache", "/main/.zig-cache/speed/prefix", "--capacity", "65536" }, (try planned(a, &deep, "gemma4-depth-metal-64k", &gemma, .{ .main_root = "/main" })).argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/g.gguf", "--metal", "--draft-model", "/m/MTP/mtp.gguf", "--verify-depth", "tests/fixtures/run-2026-10-04-gemma4-e4b/prompt-65407.json", "--prefix-cache", "/main/.zig-cache/speed/prefix", "--capacity", "65536" }, (try planned(a, &deep, "gemma4-depth-metal-64k", &gemma, .{ .main_root = "/main" })).argv);
     const qwen: Models = .{ .model = present("qwen4", "/m/q.gguf") };
     const shallow: manifest.GateSpec = .{ .template = .depth, .variant = "512", .model = "qwen4", .fixture = "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json", .depth_tokens = 512 };
-    try expectArgv(&.{ generation_check_binary, "/m/q.gguf", "--metal", "--verify-depth", "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json", "--prefix-cache", "./.zig-cache/speed/prefix" }, (try planned(a, &shallow, "qwen4-depth-metal-512", &qwen, .{})).argv);
+    try expectArgv(&.{ harness_binary, "generation", "/m/q.gguf", "--metal", "--verify-depth", "tests/fixtures/run-2026-12-15-qwen4/prompt-512.json", "--prefix-cache", "./.zig-cache/speed/prefix" }, (try planned(a, &shallow, "qwen4-depth-metal-512", &qwen, .{})).argv);
     var cpu = shallow;
     cpu.executor = .cpu;
     try testing.expect(std.mem.indexOf(u8, try skipped(a, &cpu, &qwen, .{}), "Metal only") != null);
@@ -951,7 +1011,7 @@ test "the text is found under the main checkout, then the root" {
     const root = try std.fs.path.join(a, &.{ base, "wt" });
     try testing.expect(try findText(a, testing.io, main_root, root) == null);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "wt/.zig-cache/data/eval/wikitext-2-raw/wiki.test.raw", .data = "text" });
-    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, text_paths[1] }), (try findText(a, testing.io, main_root, root)).?);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, text_paths[0] }), (try findText(a, testing.io, main_root, root)).?);
 }
 
 test "a skip fails only under strict, a failure always" {

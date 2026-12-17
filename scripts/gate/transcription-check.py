@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """`POST /v1/audio/transcriptions` against `nuclis transcribe`, and long
-recordings through it. The gates (gates.json) of both transcription models
+recordings through it. The gates (verify.zon) of both transcription models
 and the measurements of docs/benchmarks/record/api.md § File transcription:
 
     transcription-check.py route --model PATH  # the corpus: route text == CLI text, per clip
@@ -11,7 +11,8 @@ Each run starts a fresh `nuclis serve` (`--nuclis`, default the fresh
 ./zig-out/bin/nuclis) under a temporary NUCLIS_HOME whose registry names
 the model at PATH `transcription-check` (with `--chat`, the user's
 own home and catalogue names instead), so the user's configuration is not
-read; `--backend` is the server's and the command's. The corpus is `make speech-corpus` (`.reference/speech/`).
+read; `--backend` is the server's and the command's. The corpus is fetched by
+`scripts/fixtures/speech-corpus.py fetch` into the main checkout's `.zig-cache/data/speech/`.
 
 `route`: every clip goes through the route (`response_format=json`,
 `language` its locale) and through `nuclis transcribe --json --language`
@@ -241,7 +242,7 @@ def corpus(speech: pathlib.Path) -> list[Json]:
     clips = cast(list[Json], json.loads(wer.CORPUS.read_text())["clips"])
     for clip in clips:
         if not (speech / clip["file"]).is_file():
-            raise Failure(f"{speech / clip['file']}: missing; run make speech-corpus")
+            raise Failure(f"{speech / clip['file']}: missing; run python3 scripts/fixtures/speech-corpus.py fetch")
     return clips
 
 

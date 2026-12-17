@@ -1,6 +1,6 @@
 // Inkling 2 Mini's gates and its DSpark drafter's. The comment above each
-// gate names its gates.json counterpart; that registry's `verify` tier is
-// `fast` here, and its `verify-cpu` tier is `full`.
+// gate names the gate it was in the retired registry, whose `verify` tier
+// is `fast` here, and its `verify-cpu` tier is `full`.
 .{
     .family = "inkling2",
     .models = .{
@@ -10,7 +10,7 @@
     },
     .gates = .{
         // inkling2-vocabulary
-        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "inkling2", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-vocabulary", "--", "{model}" } },
+        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .model = "inkling2", .command = .{ "{harness}", "vocabulary", "{model}" } },
         // inkling2-trace-cpu
         .{ .template = .trace, .executor = .cpu, .tier = .full, .model = "inkling2", .fixture = "tests/fixtures/inkling2-quick-brown", .positions = 8, .embedding = 2304, .layers = 48, .vocab = 200058, .max_abs = 0.002, .rel_rms = 1e-4 },
         // inkling2-trace-cpu-f16

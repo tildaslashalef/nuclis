@@ -32,7 +32,7 @@
 //! FIXTURES_DIR defaults to `tests/fixtures`, read at run time.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 const embed = inference.embed;
 
 /// Per stage: the largest difference over the largest reference value, and
@@ -559,11 +559,11 @@ fn isLiteral(id: []const u8) bool {
     return false;
 }
 
-pub fn main(init: std.process.Init) !void {
+/// The `embeddinggemma` subcommand; `args[0]` is its name, the arguments follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
     const usage = "usage: embeddinggemma-check MODEL.gguf traces|vectors|google|images|audio|bench [--backend cpu|metal] [--mmproj MMPROJ.gguf] [--only CASE] [FIXTURES_DIR]\n";
     if (args.len < 3) {
         std.debug.print(usage, .{});

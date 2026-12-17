@@ -14,7 +14,7 @@
 //! GPU decoders to.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 
 const usage = "usage: cross-encoding-check <new.gguf> <validated.gguf> [--rows n] [--min-mean ENC=x]...\n";
 
@@ -30,9 +30,9 @@ const Stats = struct {
 
 const Worst = struct { name: []const u8, new: u32, validated: u32, cosine: f64 };
 
-pub fn main(init: std.process.Init) !void {
+/// The `cross-encoding` subcommand; `args[0]` is its name, the arguments follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
     if (args.len == 4 and std.mem.eql(u8, args[1], "--fixture")) return writeFixture(init, args[2], args[3]);
     if (args.len < 3) {
         std.debug.print(usage, .{});

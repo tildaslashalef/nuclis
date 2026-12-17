@@ -75,6 +75,7 @@ pub fn keyRoots(arena: Allocator, gate: *const Gate) Allocator.Error![]const []c
 pub fn keyFiles(arena: Allocator, io: std.Io, root: []const u8, gate: *const Gate) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     try listShallow(arena, io, root, "verify", ".zig", &files);
+    try listShallow(arena, io, root, "inference/checks", ".zig", &files);
     try listShallow(arena, io, root, "scripts/lib", ".py", &files);
     for (try keyRoots(arena, gate)) |entry| {
         const trimmed = if (std.mem.endsWith(u8, entry, "/")) entry[0 .. entry.len - 1] else entry;

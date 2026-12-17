@@ -1,0 +1,7 @@
+{
+ "$comment": "WikiText-2's raw test split, the perplexity gates' text: scripts/fixtures/eval-corpus.py fetches the archive, extracts the member into the main checkout's .zig-cache/data/eval/ as file, and refuses it unless its SHA-256 is this one. WikiText (Merity, Xiong, Bradbury, Socher, 2016), CC BY-SA 3.0.",
+ "url": "https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip",
+ "member": "wikitext-2-raw/wiki.test.raw",
+ "file": "wikitext-2-raw/wiki.test.raw",
+ "sha256": "173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08"
+}

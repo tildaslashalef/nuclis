@@ -6,7 +6,7 @@
 //! recorded tolerances differ.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("checks/check_stats.zig");
+const check_stats = @import("check_stats.zig");
 const Observer = inference.observer.Observer;
 
 /// What the protocol needs from a family: its adapter types, two pinned
@@ -105,9 +105,9 @@ const qwen4_spec: Spec = .{
         .greedy = .{ 55173, 110867 },
         .hidden = inference.models.qwen4.hidden,
         .commit = inference.models.qwen4.residual,
-        .p0_h = @embedFile("src/models/fixtures/qwen4-mtp/p0-h.f32"),
-        .p1_h = @embedFile("src/models/fixtures/qwen4-mtp/p1-h.f32"),
-        .p1_hprev = @embedFile("src/models/fixtures/qwen4-mtp/p1-residual.f32"),
+        .p0_h = @embedFile("../src/models/fixtures/qwen4-mtp/p0-h.f32"),
+        .p1_h = @embedFile("../src/models/fixtures/qwen4-mtp/p1-h.f32"),
+        .p1_hprev = @embedFile("../src/models/fixtures/qwen4-mtp/p1-residual.f32"),
     },
 };
 
@@ -124,9 +124,9 @@ fn cancelCheck(context: *anyopaque) !void {
     if (boundaries.* == 4) return error.Cancelled;
 }
 
-pub fn main(init: std.process.Init) !void {
+/// The `generation` subcommand; `args[0]` is its name, the flags follow.
+pub fn execute(init: std.process.Init, args: []const []const u8) !void {
     const alloc = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
     var use_metal = false;
     var draft_stats = false;
     var speculative_check = false;
@@ -2007,8 +2007,8 @@ fn compareDraft(label: []const u8, expected: []const u8, actual: []const f32, ma
 const GemmaDraftFixture = struct { greedy: [2]u32, hprev: [2][]const u8, h: [2][]const u8 };
 const gemma_draft_e4b: GemmaDraftFixture = .{
     .greedy = .{ 26352, 236764 },
-    .hprev = .{ @embedFile("src/models/fixtures/gemma4-mtp-e4b/token-1-mtp-hprev.f32"), @embedFile("src/models/fixtures/gemma4-mtp-e4b/token-2-mtp-hprev.f32") },
-    .h = .{ @embedFile("src/models/fixtures/gemma4-mtp-e4b/token-1-mtp-h.f32"), @embedFile("src/models/fixtures/gemma4-mtp-e4b/token-2-mtp-h.f32") },
+    .hprev = .{ @embedFile("../src/models/fixtures/gemma4-mtp-e4b/token-1-mtp-hprev.f32"), @embedFile("../src/models/fixtures/gemma4-mtp-e4b/token-2-mtp-hprev.f32") },
+    .h = .{ @embedFile("../src/models/fixtures/gemma4-mtp-e4b/token-1-mtp-h.f32"), @embedFile("../src/models/fixtures/gemma4-mtp-e4b/token-2-mtp-h.f32") },
 };
 fn gemmaDraftTrace(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, draft_path: []const u8, use_metal: bool, directory: []const u8) !void {
     const Family = inference.models.gemma4.family;
@@ -2411,18 +2411,18 @@ fn visionFixture(projector: *const inference.vision.Projector) VisionFixture {
         // nuclis's own CPU rows and greedy tokens (`--vision-pin`); decode
         // after the image against one prefill is Qwen4's chunk-against-step
         // spread (`qwen4_spec.bounds`).
-        .qwen3vl => .{ .features = @embedFile("src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-5, .rel_rms = 1e-5 },
+        .qwen3vl => .{ .features = @embedFile("../src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("../src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-5, .rel_rms = 1e-5 },
         // `--image-min-tokens 4`: 3×2 tokens. A file that records its gate is
         // MedGemma 2's: nuclis's own CPU rows and greedy tokens at that tanh
         // gate (`--vision-pin`), as the oracle's are the E4B's.
         .gemma4 => |b| if (b.net.siglip.gate_recorded)
-            .{ .features = @embedFile("src/vision/fixtures/medgemma2v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/medgemma2v-synthetic/greedy.txt"), .min_tokens = 4, .max_abs = medgemma_rows_max_abs, .rel_rms = medgemma_rows_rel_rms }
+            .{ .features = @embedFile("../src/vision/fixtures/medgemma2v-synthetic/features.f32"), .greedy = @embedFile("../src/vision/fixtures/medgemma2v-synthetic/greedy.txt"), .min_tokens = 4, .max_abs = medgemma_rows_max_abs, .rel_rms = medgemma_rows_rel_rms }
         else
-            .{ .features = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.1, .max_abs = 0.2, .rel_rms = 2.5e-2 },
+            .{ .features = @embedFile("../src/vision/fixtures/gemma4v-e4b-synthetic/features.f32"), .greedy = @embedFile("../src/vision/fixtures/gemma4v-e4b-synthetic/greedy.txt"), .prompt_tokens = @embedFile("../src/vision/fixtures/gemma4v-e4b-synthetic/prompt-tokens.json"), .top_logits = @embedFile("../src/vision/fixtures/gemma4v-e4b-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.1, .max_abs = 0.2, .rel_rms = 2.5e-2 },
         // nuclis's own CPU rows and greedy tokens; the Metal plan differs
         // by 2.5e-6 relative RMS. Its prefill tiles and step matvecs differ
         // as on text (`inkling2_spec.bounds.chunk_max_abs`).
-        .inkling => .{ .features = @embedFile("src/vision/fixtures/inkling2v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/inkling2v-synthetic/greedy.txt"), .decode_max_abs = 5e-1, .max_abs = 1e-4, .rel_rms = 1e-4 },
+        .inkling => .{ .features = @embedFile("../src/vision/fixtures/inkling2v-synthetic/features.f32"), .greedy = @embedFile("../src/vision/fixtures/inkling2v-synthetic/greedy.txt"), .decode_max_abs = 5e-1, .max_abs = 1e-4, .rel_rms = 1e-4 },
     };
 }
 
@@ -2532,7 +2532,7 @@ fn visionCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, pro
         },
         else => {},
     }
-    var source = try vision.image.decodePpm(alloc, @embedFile("src/media/fixtures/synthetic-96x64.ppm"));
+    var source = try vision.image.decodePpm(alloc, @embedFile("../src/media/fixtures/synthetic-96x64.ppm"));
     defer source.deinit(alloc);
     const grid = loaded.projector.grid(.{ .width = source.width, .height = source.height });
     const width = loaded.projector.outputWidth();

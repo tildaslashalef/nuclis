@@ -1,4 +1,4 @@
-// The server's gate: `scripts/app/api-check.py` (`make api-check`) against a
+// The server's gate: `scripts/app/api-check.py` against a
 // freshly started `nuclis serve`, the OpenAI-compatible routes end to end on
 // a real model. Selected when `server/` or `app/` changes. The language and
 // image checks run on `chat`; embeddings use the server's `embed.model`.

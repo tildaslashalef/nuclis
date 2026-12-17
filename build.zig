@@ -166,22 +166,9 @@ pub fn build(b: *std.Build) void {
     // The package's standalone binary, installed on request only (`make hf-downloader`).
     b.step("hf-downloader", "Install the standalone Hugging Face downloader (zig-out/bin/hf-downloader)").dependOn(&b.addInstallArtifact(huggingface.artifact("hf-downloader"), .{}).step);
 
-    // The gate runner stands apart from the engine: it imports nothing of
-    // `inference`, and it calls `zig build` itself, so nothing here runs it.
-    const gates_tool = b.addExecutable(.{
-        .name = "nuclis-gates",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/gates/main.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    b.step("gates-tool", "Install the gate runner (zig-out/bin/nuclis-gates)").dependOn(&b.addInstallArtifact(gates_tool, .{}).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gates_tool.root_module })).step);
-
     // The manifest gate runner and trace tools: no imports of ours at all
-    // (verify/ stands apart from every package), and like the gate runner it
-    // calls `zig build` and the gates itself, so nothing here runs it.
+    // (verify/ stands apart from every package), and it calls `zig build`
+    // and the gates itself, so nothing here runs it.
     const verify_tool = b.addExecutable(.{
         .name = "nuclis-verify",
         .root_module = b.createModule(.{
@@ -198,43 +185,12 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run nuclis").dependOn(&run.step);
 
-    const vocabulary_check = b.addRunArtifact(inference.artifact("vocabulary-check"));
-    vocabulary_check.addPassthruArgs();
-    b.step("test-vocabulary", "Check the pinned vocabulary and tokenizer (-- MODEL_PATH)").dependOn(&vocabulary_check.step);
-    const laya_check = b.addRunArtifact(inference.artifact("laya-check"));
-    laya_check.addPassthruArgs();
-    b.step("test-laya", "Check Laya's forward against the oracle's fixtures (-- LAYA_DIR [--backend cpu|metal] [--profile])").dependOn(&laya_check.step);
-    const embeddinggemma_check = b.addRunArtifact(inference.artifact("embeddinggemma-check"));
-    embeddinggemma_check.addPassthruArgs();
-    b.step("test-embeddinggemma", "Check EmbeddingGemma 2 against the oracles, or time it (-- MODEL traces|vectors|google|images|audio|bench [--backend cpu|metal] [--mmproj MMPROJ] [--only CASE])").dependOn(&embeddinggemma_check.step);
-    const qwen3_tts_check = b.addRunArtifact(inference.artifact("qwen3-tts-check"));
-    qwen3_tts_check.addPassthruArgs();
-    b.step("test-qwen3-tts", "Check Qwen3-TTS against the authors' trace (-- MODEL_DIR codec|codec-metal|talker|talker-metal|clone)").dependOn(&qwen3_tts_check.step);
-    const nemotron_asr_check = b.addRunArtifact(inference.artifact("nemotron-asr-check"));
-    nemotron_asr_check.addPassthruArgs();
-    b.step("test-nemotron-asr", "Check Nemotron ASR against the pinned trace, or time it (-- MODEL.gguf [FIXTURES] [--metal] [--bench] [--clip FILE]... [--agree] [--pin])").dependOn(&nemotron_asr_check.step);
-    const cohere_transcribe_check = b.addRunArtifact(inference.artifact("cohere-transcribe-check"));
-    cohere_transcribe_check.addPassthruArgs();
-    b.step("test-cohere-transcribe", "Check Cohere Transcribe against the pinned trace and the Q8_0 file's pinned CPU run, or time it (-- MODEL.gguf [FIXTURES] [--metal] [--part encoder|decoder|times] [--bench] [--compare] [--batch] [--pin])").dependOn(&cohere_transcribe_check.step);
-    const generation_check = b.addRunArtifact(inference.artifact("generation-check"));
-    generation_check.addPassthruArgs();
-    b.step("test-generation", "Check a model's sessions, drafts, vision, and audio on the CPU or Metal (-- MODEL_PATH [--metal] [--draft-model F] [--vision-check MMPROJ] ...)").dependOn(&generation_check.step);
-    const qwen4_modules_check = b.addRunArtifact(inference.artifact("qwen4-modules-check"));
-    qwen4_modules_check.addPassthruArgs();
-    b.step("test-qwen4-modules", "Check Qwen4's new modules against the fixtures pinned from the authors' code (-- MODEL_SHARD_1 [FIXTURES_DIR])").dependOn(&qwen4_modules_check.step);
-    const cross_encoding_check = b.addRunArtifact(inference.artifact("cross-encoding-check"));
-    cross_encoding_check.addPassthruArgs();
-    b.step("test-cross-encoding", "Compare one model's matrices across two files' encodings (-- NEW VALIDATED [--rows n] [--min-mean ENC=x])").dependOn(&cross_encoding_check.step);
     const dump_tensor = b.addRunArtifact(inference.artifact("tensor-dump"));
     dump_tensor.addPassthruArgs();
     b.step("dump-tensor", "Decode GGUF tensors (or selected rows) to little-endian F32 (-- MODEL.gguf --tensor NAME --out FILE [--rows ...]|--manifest FILE)").dependOn(&dump_tensor.step);
-    // Compiles the check tools without running them, so the gate runner
-    // can time the build apart from the checks.
-    const check_tools = b.step("check-tools", "Install the vocabulary, Laya, EmbeddingGemma, Qwen3-TTS, Nemotron ASR, generation, cross-encoding, and Qwen4 module check tools, and the verification harness");
-    for ([_][]const u8{ "vocabulary-check", "laya-check", "embeddinggemma-check", "qwen3-tts-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check", "qwen4-modules-check", "verify-harness" }) |name|
-        check_tools.dependOn(&b.addInstallArtifact(inference.artifact(name), .{}).step);
-    // The engine side of the chat gate templates, which nuclis-verify runs.
-    b.step("verify-harness", "Install the verification harness, the chat gates' trace and perplexity runner (zig-out/bin/verify-harness)").dependOn(&b.addInstallArtifact(inference.artifact("verify-harness"), .{}).step);
+    // The engine side of the gates, which nuclis-verify runs: the chat
+    // templates' trace and perplexity, and every family check.
+    b.step("verify-harness", "Install the verification harness: trace, perplexity, and the family checks (zig-out/bin/verify-harness)").dependOn(&b.addInstallArtifact(inference.artifact("verify-harness"), .{}).step);
     const metal_check = b.addRunArtifact(inference.artifact("metal-check"));
     metal_check.addPassthruArgs();
     b.step("test-metal", "Explicit Metal fixture checks (-Dmetal=true; -- --wide-rows ID: one encoding's matvec rows)").dependOn(&metal_check.step);

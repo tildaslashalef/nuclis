@@ -4,7 +4,9 @@
 //! layer outputs and the last position's logits in the layout `nuclis
 //! generate --trace-dir` writes, for `compare.zig` to hold against a fixture.
 //! `perplexity` runs `nuclis eval`'s method over a text and holds the result
-//! to a pinned reference. It reaches the engine only through its public root.
+//! to a pinned reference. The family checks (`generation`, `laya`, ...) are
+//! the full-model checks, one module each beside this one, run as
+//! subcommands. It reaches the engine only through its public root.
 //! Exit status: 0 passed, 1 failed, 2 a command line it cannot run.
 const std = @import("std");
 const inference = @import("inference");
@@ -17,6 +19,18 @@ const usage =
     \\       verify-harness perplexity --model PATH --backend cpu|metal [--kv f32|f16|q8_0]
     \\                            --text PATH --reference JSON [--windows N] [--ctx-size N]
     \\                            [--max-delta F]
+    \\       verify-harness generation MODEL [--metal] [--draft-model F] [--vision-check MMPROJ] ...
+    \\       verify-harness vocabulary MODEL|LAYA_DIR
+    \\       verify-harness laya LAYA_DIR [--backend cpu|metal [--profile]]
+    \\       verify-harness embeddinggemma MODEL traces|vectors|google|images|audio|bench
+    \\                            [--backend cpu|metal] [--mmproj MMPROJ] [--only CASE] [FIXTURES_DIR]
+    \\       verify-harness qwen3-tts MODEL_DIR codec|codec-metal|talker|talker-metal|clone ...
+    \\       verify-harness nemotron-asr MODEL [FIXTURES] [--metal] [--bench] [--clip FILE]...
+    \\                            [--agree] [--pin]
+    \\       verify-harness cohere-transcribe MODEL [FIXTURES] [--metal] [--part encoder|decoder|times]
+    \\                            [--bench] [--compare] [--batch] [--pin]
+    \\       verify-harness qwen4-modules MODEL_SHARD_1 [FIXTURES_DIR]
+    \\       verify-harness cross-encoding NEW VALIDATED [--rows N] [--min-mean ENC=X]...
     \\       verify-harness help
     \\
     \\trace       steps the token array (a JSON file, or a trace directory holding
@@ -25,6 +39,9 @@ const usage =
     \\perplexity  sliding-window perplexity over the text, as nuclis eval computes
     \\            it, against the reference: within F absolute with --max-delta,
     \\            else within the reference's relative tolerance (default 0.5 %)
+    \\
+    \\The family checks hold one model's forward, sessions, or tokenizer against
+    \\its pinned fixtures; each module's doc comment gives its full arguments.
     \\
     \\--kv defaults to f32 on the CPU and f16 on Metal, as the configuration does.
     \\
@@ -492,9 +509,36 @@ fn dispatch(init: std.process.Init, args: []const []const u8, out: *std.Io.Write
         };
         return if (passed) 0 else 1;
     }
+    inline for (family_checks) |entry| {
+        if (std.mem.eql(u8, name, entry.name)) {
+            // A check writes through its own handles; what is buffered here goes first.
+            try out.flush();
+            try err.flush();
+            entry.module.execute(init, args) catch |e| {
+                try err.print("error: {s}: {s}\n", .{ entry.name, @errorName(e) });
+                return 1;
+            };
+            return 0;
+        }
+    }
     try err.print("error: unknown subcommand {s}\n{s}", .{ name, usage });
     return 2;
 }
+
+/// The family checks by subcommand. Each module's `execute` takes the
+/// command line from the subcommand's name on, as its standalone `main` read
+/// `argv`, so `args[1..]` are its arguments.
+const family_checks = .{
+    .{ .name = "generation", .module = @import("generation.zig") },
+    .{ .name = "vocabulary", .module = @import("vocabulary.zig") },
+    .{ .name = "laya", .module = @import("laya.zig") },
+    .{ .name = "embeddinggemma", .module = @import("embeddinggemma.zig") },
+    .{ .name = "qwen3-tts", .module = @import("qwen3_tts.zig") },
+    .{ .name = "nemotron-asr", .module = @import("nemotron_asr.zig") },
+    .{ .name = "cohere-transcribe", .module = @import("cohere_transcribe.zig") },
+    .{ .name = "qwen4-modules", .module = @import("qwen4_modules.zig") },
+    .{ .name = "cross-encoding", .module = @import("cross_encoding.zig") },
+};
 
 pub fn main(init: std.process.Init) void {
     var out_buffer: [4096]u8 = undefined;
@@ -517,6 +561,11 @@ pub fn main(init: std.process.Init) void {
 }
 
 const testing = std.testing;
+
+test {
+    // Analyse every subcommand, the family checks included, without a model.
+    _ = &dispatch;
+}
 
 test "trace flags parse, and what trace cannot run is refused" {
     var diag: Diagnostic = .{};
