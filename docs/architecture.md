@@ -1,380 +1,193 @@
 <!-- kind: reference -->
-# nuclis architecture guide
+# Architecture
 
-The map of the engine: what the pieces are, how a token flows through them,
-and where each idea lives so you can read the code next. Sections are short
-by design and end with **Read** pointers; the reasoning behind the design,
-with its measurements, is in [llm-guide.md](llm-guide.md), and the facts
-per component are in the documents [README.md](README.md) lists.
+How nuclis is put together: the package graph and its rules, the three
+kinds of memory a model run touches, the two executors every family
+writes, one layer followed through both, and the shared application state
+above the engine. Scope and guarantees are [spec.md](spec.md); each
+application package has its own page under `app/`.
 
-nuclis has two components: the engine library under `inference/`, and the
-executable under `src/`, which embeds the `generate`/`bench` CLI and the
-`nuclis agent` surface on top of the engine. This guide follows the engine;
-the agent appears where it touches the same interfaces. The paths beside
-the token loop (decisions, embeddings, the HTTP API) are
-[architecture-paths.md](architecture-paths.md); how correctness is
-established, the Zig constructs the code leans on, how a model is added,
-and the structural facts the code relies on are
-[architecture-rules.md](architecture-rules.md).
+## The package graph
 
-1. [What happens when you run `nuclis generate`](#1-what-happens-when-you-run-nuclis-generate)
-2. [The repository as layers](#2-the-repository-as-layers)
-3. [Three kinds of memory](#3-three-kinds-of-memory)
-4. [One Qwen layer](#4-one-qwen-layer)
-5. [The KV cache, end to end](#5-the-kv-cache-end-to-end)
-6. [Two executors, one schedule](#6-two-executors-one-schedule)
-7. [Metal for a Zig programmer](#7-metal-for-a-zig-programmer)
-8. [Where performance goes](#8-where-performance-goes)
+One package per directory, every module created once in the root
+`build.zig` and given exactly the imports below. An import outside the
+table fails to compile.
 
-## 1. What happens when you run `nuclis generate`
-
-```mermaid
-sequenceDiagram
-    participant CLI as src/cli.zig + generate.zig
-    participant Eng as inference/src/engine.zig
-    participant Tok as tokenizer + profile
-    participant Model as Model (CPU Runtime | GPU Plan)
-    participant Samp as sampling
-    CLI->>Eng: Engine.open(model path, backend, capacity)
-    Eng->>Eng: mmap GGUF, bind the family's tensors, load vocabulary, allocate session
-    CLI->>Tok: render chat template, encode -> token IDs
-    CLI->>Model: prefill(prompt tokens) — chunks of 256 on the GPU (512 on the expert configuration)
-    Note over Model: the CPU reference and --trace-dir step token by token
-    loop decode: until EOS / budget / context / Ctrl-C
-        CLI->>Samp: select(logits, history) — or GPU argmax/top-k when eligible
-        Samp-->>CLI: next token
-        CLI->>CLI: decode token to UTF-8, stream to stdout
-        CLI->>Model: step(token, logits)
-    end
-```
-
-- **Prefill** consumes the prompt in chunks through batched kernels; only
-  the last token needs logits. **Decode** feeds each generated token back
-  through `step`. The session state (§3) is what makes the second token
-  depend on the first.
-- **Speculative decoding** replaces the step with a batch: a draft source
-  proposes `k` tokens, one `verify` forward scores them all, the accepted
-  prefix is kept and the session recovered to it. The switch is per
-  catalogue entry ([engine/speculative-decoding.md](engine/speculative-decoding.md)).
-- The CLI owns presentation, files, timing, and cancellation, never
-  weights or math. The loop, `Engine`, and the `Model` union live in the
-  library so `generate`, `bench`, and the agent share one API; the
-  executable reaches in through `Hooks`, the layer `Observer`, and the
-  Metal backend's `tick`.
-- A token is an integer id into the vocabulary; text exists only at the
-  edges (`tokenizer/encode.zig` in, `tokenizer/stream.zig` out).
-
-**Read:** `inference/src/engine.zig` (`runLoop`, `speculativeBatch`),
-[engine/sampling.md](engine/sampling.md).
-
-## 2. The repository as layers
-
-```mermaid
-flowchart TB
-    subgraph exe [src — executable]
-        cli[cli.zig parse + dispatch]
-        completion[completion.zig command table + shell completion]
-        config[config.zig nuclis.json + models registry]
-        tui[tui/ terminal surface — no inference import]
-        agent[agent/ loop, tools, session log, print mode]
-        engine[engine.zig re-exports + prompt sources]
-        gen[generate.zig / bench.zig]
-        model[model.zig pull / ls / inspect + catalog.zig]
-        decidecli[decide.zig nuclis decide: request tiers, ranked view]
-        wire[decision/ request + response wire format, model names]
-        api[api/ nuclis serve: http, router, GPU executor, services]
-    end
-    subgraph hfpkg [huggingface — Hub downloads]
-        hf[Client: catalog, Xet transfer, atomic publish]
-    end
-    subgraph models [inference/src/models — one adapter per family]
-        bind[qwen35 / gemma4 / muse_glimmer: bind + validate]
-        rt[*_runtime.zig: CPU schedule]
-        plan[*_metal.zig: GPU schedule]
-        draft[gemma4_assistant / dflash: draft companions]
-    end
-    subgraph shared [inference/src — model-agnostic]
-        gguf[formats/gguf.zig]
-        st[formats/safetensors.zig]
-        quant[quant/decode.zig + tensor/encoding.zig]
-        tok[tokenizer/*  profiles/*]
-        sess[runtime/session.zig  weights.zig  draft.zig]
-        eng[engine.zig  Engine, Model, runLoop]
-        dec[decide.zig  Decider: Laya or clef over profiles/* + models/*]
-        emb[embed.zig  Embedder: EmbeddingGemma 2 over models/* + vision/* + audio/*]
-        media[vision/*  audio/*  companion encoders: images and clips into rows]
-        samp[sampling/root.zig]
-        cpu[backends/cpu/*  reference math; dense.zig for encoders]
-        metal[backends/metal/*  bridge + kernels]
-    end
-    cli --> config
-    cli --> engine
-    cli --> agent
-    cli --> model
-    cli --> completion
-    cli --> decidecli
-    cli --> api
-    decidecli --> wire
-    api --> wire
-    wire --> dec
-    api --> dec
-    api --> emb
-    cli --> emb
-    emb --> media
-    emb --> metal
-    dec --> tok
-    dec --> st
-    dec --> cpu
-    model --> hf
-    model --> gguf
-    cli --> st
-    agent --> engine
-    agent --> tui
-    engine --> gen
-    engine --> eng
-    eng --> bind
-    eng --> rt
-    eng --> plan
-    eng --> draft
-    eng --> tok
-    eng --> samp
-    bind --> gguf
-    rt --> cpu
-    rt --> sess
-    plan --> metal
-    plan --> sess
-    metal --> quant
-    cpu --> quant
-```
-
-**Arrows only point down.** Shared modules never import an adapter;
-adapters never import the executable. `models/` is the one place that knows
-a family by name; `src/` is the one place that knows files, terminals,
-signals, and the network.
-
-| Layer | Knows about | Must not know about |
-| --- | --- | --- |
-| `formats/gguf` | bytes, offsets, metadata types | what a tensor name means |
-| `formats/safetensors` | the JSON header, dtypes, the tiled byte buffer, a shard index ([reference](engine/safetensors.md)) | what a tensor name means; Laya's loader (`models/laya.zig`) binds it |
-| `quant`, `tensor` | block layouts, decode equations | which tensor is which |
-| `tokenizer`, `profiles` | vocabularies, merges, the chat template, tool grammar | layers, kernels |
-| `runtime/session` | "a layer has KV rows" or "recurrent state" | how big, or why |
-| `runtime/draft` | that a family can propose tokens and advance over committed ones | how it predicts |
-| `backends/cpu`, `backends/metal` | one operation at a time, shapes as parameters | layer order |
-| `models/*` | everything above, composed in one family's order | terminals, files |
-| `engine` | composing adapters, backends, tokenizer, sampler into `open`/`step`/`runLoop` | files, terminals, signals |
-| `decide` | picking a decision family by the checkpoint's files and composing its tokenizer, profile (contract, calibration), and model into `open`/`parseQuestion`/`decide` | files beyond its location (directory, backbone, projector), terminals, the text engine |
-| `src` | arguments, configuration, stdout, Ctrl-C, presentation, downloads | equations |
-| `src/decision` | the decision request and response JSON, resolving a decision model's name | HTTP, terminals |
-| `src/api` transport and router (`http.zig`, `router.zig`) | connections, HTTP/1.1, routes, the error body | models, `inference` |
-| `src/api` services (`decisions/`, `chat/`) | validating a request, waiting for the GPU, rendering the answer | sockets; a model except through the GPU executor |
-| `src/web` | the search service's v1 contract, its HTTP client, the web tools' definitions and the text their results become, for the agent and `chat/` | models, terminals, the GPU |
-| `huggingface` | the Hub API, Xet reconstruction, digests, atomic publication | what a GGUF means |
-
-**Read:** [spec.md § Extension rules](spec.md#57-extension-rules),
-[development.md](development.md).
-
-The decision path, the embedding path, and the API layer:
-[architecture-paths.md](architecture-paths.md).
-
-## 3. Three kinds of memory
-
-```mermaid
-flowchart LR
-    subgraph W [Weights — immutable]
-        file[GGUF file, memory-mapped read-only]
-    end
-    subgraph S [Session state — mutable, per conversation]
-        kv[attention layers: KV rows per token]
-        rec[recurrent layers: conv history + state matrix]
-    end
-    subgraph A [Activations — scratch, per token]
-        x[x, normalized, projected, gate, up, q, k, v, ...]
-    end
-    file -. read .-> A
-    S <-. read + write .-> A
-```
-
-| Kind | Where | Owner | Lifetime | Zig type |
-| --- | --- | --- | --- | --- |
-| Weights | the file, mapped by `runtime/weights.zig` | `Mapped` | the process | `[]const u8` views, never expanded |
-| Session state | one page-aligned block, `runtime/session.zig` | `Session` | until `reset()` | `Rows` (F32 or F16 KV rows), `[]f32` recurrent state; a draft source's cache is one more layout |
-| Activations | arena (CPU) or GPU buffers (Metal) | the executor | one `step` | scratch |
-
-- **Weights stay quantized.** A kernel decodes each block on the way into
-  the multiply; there is never a floating-point copy of the model.
-- **Session state is not only a KV cache.** Recurrent layers hold a matrix
-  overwritten in place every token; it cannot be rewound by truncating a
-  length. The session offers `snapshot`/`restore` and, inside a speculative
-  batch, `checkpoint`/`rewind`/`truncate`.
-- **The session is a state machine**: `ready → updating → ready`, or
-  `failed` until `reset()`, so a half-finished token is never mistaken for
-  committed state.
-
-**Read:** [engine/session.md](engine/session.md),
-`runtime/session.zig`, `runtime/weights.zig`.
-
-## 4. One Qwen layer
-
-```mermaid
-flowchart TB
-    xin[x in] --> n1[RMSNorm × attention_norm]
-    n1 --> mixer{layer % 4 == 3 ?}
-    mixer -- yes --> attn[Full attention]
-    mixer -- no --> delta[Gated DeltaNet]
-    attn --> add1[x += projected]
-    delta --> add1
-    add1 --> n2[RMSNorm × post_attention_norm]
-    n2 --> ffn[gate = W_gate·n, up = W_up·n\ngate = silu(gate) · up\nprojected = W_down · gate]
-    ffn --> add2[x += projected] --> xout[x out]
-```
-
-- **Full attention** (16 of 64 layers): project q with its gate, k, v;
-  norm and RoPE q and k; write k/v at the current position; attend over
-  the visible prefix with 6 query heads per KV head; gate; project out.
-- **Gated DeltaNet** (48 layers): project qkv, z, β, α; a causal
-  convolution over the last 4 inputs; L2-normalize q and k; per head,
-  update a 128 × 128 matrix (`S ← a·S; S += β·(v − S·k)·kᵀ; out = S·q`);
-  norm × `silu(z)`; project out.
-- In prefill both mixers are batched over a chunk: attention as a causal
-  tile, DeltaNet through its chunkwise form.
-
-The other families on the same wrapper:
-
-| Family | Layers | Mixers | What is different |
+| Package | Root | Imports of ours | Holds |
 | --- | --- | --- | --- |
-| Gemma 4 12B | 48 | sliding-window attention (1,024) and global attention with 512-wide heads | tanh GELU, RoPE factors, scaled residuals, capped logits ([models/gemma4.md](models/gemma4.md)) |
-| Gemma 4 26B-A4B | 30 | as the 12B | the feed-forward is 128 experts, 8 active per token ([models/gemma4.md § 26B-A4B](models/gemma4.md#the-26b-a4bs-expert-layer)) |
-| Muse Glimmer 30B | 52 | 39 windowed (2,048), 13 global | dense; the `llama4` tokenizer splitter ([models/muse-glimmer.md](models/muse-glimmer.md)) |
-| Bonsai 2 27B | 64 | Qwen's | ternary weights in a Hadamard-rotated basis ([models/bonsai.md](models/bonsai.md)) |
+| `inference` | `inference/src/root.zig` (path dependency) | none (`fixtures` for tests) | the engine: formats, quantization, tokenizer, profiles, sampling, session, families, CPU reference, Metal backend |
+| `huggingface` | `huggingface/src/root.zig` (path dependency) | none | Hub downloads over Xet |
+| `term` | `term/root.zig` | none | the terminal toolkit and command-output kit ([app/terminal.md](app/terminal.md)) |
+| `app` | `app/root.zig` | `inference` | shared application state (below) |
+| `agent` | `agent/root.zig` | `app`, `inference` | the headless agent ([app/agent.md](app/agent.md)) |
+| `server` | `server/root.zig` | `app`, `inference`, `term` | `nuclis serve` ([app/server.md](app/server.md)) |
+| `cli` | `cli/main.zig`, the `nuclis` executable | all of the above | arguments, commands, the chat screen ([app/cli.md](app/cli.md)) |
+| `verify` | `verify/main.zig`, `nuclis-verify` | none | the gate runner over `verify.zon` manifests |
+| `bench` | `bench/main.zig`, `nuclis-bench` | none | the benchmark driver over `bench/workloads.zon` |
+| `fixtures` | `fixtures/root.zig` | none | small attributable test data, importable by any package's tests |
 
-**Read:** [engine/cpu-reference.md](engine/cpu-reference.md) (the
-equations and tolerances), `models/qwen35_runtime.zig` (`fullAttention`,
-`linearAttention`), [llm-guide.md § 9](llm-guide.md#9-attention-reads-deltanet-writes).
-
-## 5. The KV cache, end to end
-
-The cache is not a module. It is a storage contract in the session,
-written by each adapter's two schedules, read by the attention kernels.
-
-```mermaid
-flowchart LR
-    proj[k, v projections\nnorm + RoPE on k] -- write row P --> rows[(Rows: capacity × row\nF32, F16 or Q8_0, in the session block)]
-    rows -- read rows 0..P --> attn[attention\ndecode: nu_attention_decode\nprefill: nu_attention_chunk\nCPU: cpu.attention.apply]
-    rows -. rewind by position .-> pos[Session.position]
+```text
+cli ──► agent ──► app ──► inference
+ │                 ▲          ▲
+ ├──► server ──────┘──────────┘   server ──► term
+ ├──► term
+ └──► huggingface                 (cli also imports app and inference)
 ```
 
-| Step | Where |
+Rules beyond the table: `inference` and `huggingface` never import
+anything of ours; `huggingface` is imported by `cli` only; `agent` never
+imports `term` or `server`; `server` never imports `agent` or `cli`.
+Above `inference`, packages reach it through its public root, never a
+family's, vision's, or audio's internals: `make arch-check` (part of `make
+check`) fails on any `inference.models.`, `inference.families.`,
+`inference.audio.`, or `inference.vision.` named in `cli/`, `term/`,
+`app/`, `agent/`, or `server/`. `verify` and `bench` call `zig build` and
+the built binaries themselves, so nothing in the build runs them.
+
+Each package is its own test compilation unit: `zig build test` runs the
+executable's tests, each application package's, `fixtures`', `verify`'s,
+`bench`'s, and the two path dependencies' own `test` steps; `zig build
+check` compiles them all without emitting binaries.
+
+## The engine inside `inference/`
+
+| Directory | Holds |
 | --- | --- |
-| Declared | `Layout.attention { key_row, value_row, precision }` per layer; the session carves `capacity` key rows and value rows from the block (`runtime/session.zig`) |
-| Viewed | `Rows.range(first, count)`: the byte range a GPU binds; `Rows.floats(first, count)`: the F32 view the CPU reads (asserts F32) |
-| Written | after the key norm and RoPE, at row `position`: `fullAttention` on the CPU; the Metal plan projects into the slot (F32) or through scratch and `Backend.storeRows` (`nu_pack_half`, `nu_pack_q8_0`); prefill writes a chunk of rows |
-| Read | rows `[0, position + 1)`, or a window's suffix: `nu_attention_decode` (each row once per KV head group, online softmax in registers), `nu_attention_chunk` (a chunk tiled against the visible rows; a Q8_0 cache is expanded to F16 for it first), `cpu.attention.apply` |
-| Rewound | by position: rows past it are never read, so `Session.truncate` is a number, not a copy; recurrent layers cannot do this |
+| `core/` | `backend.zig` (`Backend`), `encoding.zig`, `formats/` (GGUF, safetensors), `quant/` (decode, encode), `runtime/` (`session.zig`, `weights.zig`, `draft.zig`, `prefix_cache.zig`, `observer.zig`) |
+| `text/` | `tokenizer/`, `profiles/` (prompt contracts and stream decoders), `sampling/` |
+| `kinds/` | one contract per model kind (`chat`, `decision`, `embedding`, `speech`, `transcription`) and the registry built over it |
+| `families/` | one folder per family: `model.zig` (validation and binding), `cpu.zig` (`Runtime`), `gpu.zig` (`Plan`), `profile.zig`, `verify.zon` |
+| `families.zig` | the family table per kind; `Adapter` and `engine.Executors` derive from `chat` |
+| `cpu/` | architecture-neutral F32 reference operations (`attention`, `experts`, `recurrent`, `depth`, `hyper`, `sparse`, `engram`, `rope`, `dense`) |
+| `gpu/metal/` | `root.zig` (`Backend`), `bridge.m`, `kernels/*.metal`, `ops/*.zig` |
+| `engine/` | `open.zig` (`Engine.open`), `model.zig` (`Model`), `loop.zig` (`runLoop`, `complete`), `speculative.zig`, `media.zig`, `bench.zig` |
+| `vision/`, `audio/`, `media/`, `blocks/` | image and audio encoders, preprocessing, shared building blocks |
 
-The precision is `engine.kv_precision`, F16 by default on the GPU: half
-the block and half the bytes each decode step streams, at a rounding the
-trace gates bound per mode. `--kv q8_0` takes about half again (blocks of
-32 values with an F16 scale); `--kv f32` is for numerical work.
+`Engine.open` maps the file, selects the family from `general.architecture`
+through `families.chat`, binds its weights, chooses the profile by
+template digest, and builds the executor for the requested `Backend`.
+Every `Model` method is an `inline else` switch over `Executors`, so the
+per-token path never compares a string.
 
-**Read:** [engine/session.md](engine/session.md),
-[llm-guide.md § 20](llm-guide.md#20-half-the-bytes-the-f16-cache) and
-[§ 21](llm-guide.md#21-flash-decoding), `Backend.attentionDecode` and
-`attentionChunk` in `backends/metal/ops/attention.zig`.
+## Three kinds of memory
 
-## 6. Two executors, one schedule
+| Memory | Lifetime | Owner | Rule |
+| --- | --- | --- | --- |
+| **Weights** | the open model | `core/runtime/weights.zig`: read-only `mmap` of a file or shard set | Immutable and shared; tensors stay in their file's encoding; the mapping outlives every submitted GPU command that reads it. |
+| **Attention state** | one session | `core/runtime/session.zig` `Session`, `Layout.attention` | Rows per position at a `Precision` (`f32` on the CPU reference, `f16` by default on Metal, `q8_0` on request); a sliding layer keeps a window plus `room`. Rewindable by position. |
+| **Recurrent state** | one session | the same block, `Layout.recurrent` | Fixed-size per layer: Gated DeltaNet matrices (Qwen4) or short-convolution histories (Inkling 2). Kept in F32. Carries no history, so it cannot be rewound by truncating the attention length; `truncate` and `rewindTo` refuse on a hybrid session. |
 
-```mermaid
-flowchart LR
-    sched[one family's schedule\nwritten twice] --> cpu[*_runtime.zig\ncalls cpu.* functions\nF64 accumulation\n~18 s / token]
-    sched --> gpu[*_metal.zig\nrecords Backend encoders\nF32, one command buffer / token\n~95 ms / token]
-    cpu -- compare traces --> gpu
-    fx[pinned trace fixtures] -- compare --> cpu
-    fx -- compare --> gpu
-```
+Both kinds of session state live in one page-aligned byte block, so Metal
+wraps it once as a shared buffer and layers borrow typed views. A family
+declares its layouts (Inkling 2's `cpu.zig` `layouts`: attention layers
+`[0, 48)`, recurrent layers `[48, 96)`); the session knows nothing of the
+architecture. Rollback is `snapshot`/`restore`, which copy the used extent
+behind a digest of layouts and capacity, and inside a verify batch
+`checkpoint`/`rewind` (`saveRecurrent`/`restoreRecurrent`). A failed step
+calls `fail` and poisons the session until `reset`. The CPU never reads or
+resets session memory while a command buffer that writes it is in flight;
+the Metal backend's `commit` waits, which makes that true by construction
+([engine/session.md](engine/session.md)).
 
-- `*_runtime.zig` is the **reference**: plain loops, F64 sums, every
-  operation a pure function in `backends/cpu/` with its own tests. Slow on
-  purpose; when the two disagree it is presumed right. The exception is
-  `modernbert_runtime.zig`, Laya's encoder: its F32 forward is the product
-  path on the CPU (SIMD, split across `Io` tasks, `backends/cpu/dense.zig`),
-  and the F32 fixtures pinned from the `laya` package are its reference
-  ([laya.md](models/laya.md)).
-- `*_metal.zig` is the **engine**: the same schedule, each line recording
-  a dispatch; nothing runs until `commit()`. The files are deliberately
-  parallel so they can be read side by side.
-- `engine.zig` wraps both in a `Model` union with `step`, `prefill`,
-  `prefillRows` (every row's logits, for `eval`), `verify`, and `reset`,
-  so callers never care which is underneath.
-- The schedule is written twice by decision. Three families showed that
-  what varies between them is parameters and instantiations of existing
-  kernels, not operation order, so a shared op list was not extracted.
+Per-step scratch (the residual, projections, logits) is each executor's
+workspace, never session state.
 
-**Read:** [engine/metal-backend.md § Execution model](engine/metal-backend.md#execution-model),
-[engine/sampling.md § Numerical traces](engine/sampling.md#numerical-traces).
+## Two executors
 
-## 7. Metal for a Zig programmer
+Every family writes its forward twice:
 
-```mermaid
-flowchart LR
-    dev[MTLDevice] --> q[MTLCommandQueue]
-    dev --> lib[MTLLibrary\ncompiled .metal source]
-    lib --> pso[MTLComputePipelineState\none per kernel]
-    dev --> buf[MTLBuffer\nbytes both sides see]
-    q --> cb[MTLCommandBuffer\none token of work]
-    cb --> enc[MTLComputeCommandEncoder\nrecords dispatches]
-```
+- **The CPU reference** (`families/<family>/cpu.zig` `Runtime`, over
+  `inference/src/cpu/`): F32 arithmetic, obvious and slow by design, whose
+  `matvec` splits rows across `Io` tasks without changing any sum, so its
+  results are the same bits on one core or many. It is the oracle
+  ([engine/cpu-reference.md](engine/cpu-reference.md)).
+- **The Metal plan** (`families/<family>/gpu.zig` `Plan`, over
+  `inference/src/gpu/metal/`): records the whole step into one command
+  buffer through `Backend`'s typed encoders, between `begin()` and
+  `commit()`. The bridge (`bridge.m`) owns device handles behind opaque
+  pointers with matched create/destroy pairs; Zig owns the plan
+  ([engine/metal.md](engine/metal.md), [engine/metal-kernels.md](engine/metal-kernels.md)).
 
-| Metal object | Our name | Where |
-| --- | --- | --- |
-| device, queue, library, pipelines, buffers, the current command buffer and encoder | `NuMetal` | `bridge.m` |
-| `nu_metal_create` / `_destroy` | `Backend.init` / `deinit` | `root.zig` |
-| `nu_metal_pipeline(name)` | compiled once per kernel at init | `root.zig` `kernel_names` |
-| `nu_metal_buffer_create` / `_wrap` | `Backend.create` / `wrap` → `Buffer{id, offset, len, host}` | `root.zig` |
-| `nu_metal_begin` / `_dispatch` / `_commit` | `Backend.begin` / typed encoders / `commit` | `root.zig` |
+`core/backend.zig` `Backend` (`cpu`, `metal`) is the one type every kind
+and family takes, so a caller picks a backend once. `-Dmetal` defaults on for
+macOS aarch64 only, so a Linux build offers `cpu` alone. Both executors expose
+the same surface to `engine.Model`: `step`, `prefill`, `prefillVision`,
+`verify`, `verifyGreedy`, `reset`, and a `drafter`.
 
-- **A kernel is a function run by many threads at once.** Zig chooses the
-  grid and thread count and holds the constants the kernels assume; only
-  `backends/metal/kernels/` names a lane or a SIMD group. The three kernel shapes
-  (reductions, tiles on the matrix unit, elementwise) and every kernel's
-  geometry are tabulated in [engine/metal-kernels.md § Kernel geometry](engine/metal-kernels.md#kernel-geometry).
-- **Unified memory.** The GPU addresses the mapped file and the session
-  block directly through `newBufferWithBytesNoCopy`, page-aligned, with no
-  copy. The mapping must outlive the backend.
-- **Synchronization is a cost like bandwidth.** One command buffer per
-  token; the CPU may touch session memory only after `commit()` returns.
-  The wait is a semaphore with a 100 ms timeout that calls the backend's
-  optional `tick`, which is how the agent repaints during a long prefill
-  chunk at no cost to a decode step.
-- Objective-C appears only in `bridge.m`, without automatic reference
-  counting, so every retain and release is explicit.
+## One layer, both executors: Inkling 2 Mini
 
-**Read:** [engine/metal-backend.md](engine/metal-backend.md),
-[llm-guide.md § 11–§ 13](llm-guide.md#11-crossing-the-bridge), `bridge.m`,
-then `kernels/rowwise.metal` (`nu_add`, `nu_rmsnorm`) before `kernels/matvec.metal`.
+Inkling 2 Mini (`families/inkling2/`, [models/inkling2.md](models/inkling2.md))
+is a looped decoder: 24 stored blocks applied 48 times, the core (stored
+6–17) three times over. `model.storedBlock` maps an application to the
+block whose weights it reads, and `model.isGlobal` makes every sixth
+application global, the rest sliding over a 1,024-row window. One step of
+the CPU reference (`cpu.zig` `Runtime.stepRow`) for application `il`:
 
-## 8. Where performance goes
+1. **Depth mix.** The input to the block is not the last residual but a
+   learned mix over the closed blocks' states (`mixWithCur`, `cpu.depth`);
+   on the core's second and third passes, the loop's message controllers
+   (`model.Loop`, `cpu.depth.control`) gate the q, k, v, and FFN inputs.
+2. **Attention** (`Runtime.attention`): RMS norm (one on a sliding block, a
+   norm per projection on a global one); the Q, K, V, relative, gate, and
+   sink projections; K and V pass through a four-tap **short convolution**
+   (`cpu.recurrent.shortConvolution`) whose history is the layer's
+   recurrent state, with input-dependent taps on global blocks; L2 clip of
+   queries and keys, an RMS norm of values, a log-position scale on global
+   blocks; the K and V rows are rounded as the cache stores them
+   (`roundRow`) and written at the session's position; attention over the
+   window (or everything) with a relative-position bias table and sinks
+   (`cpu.attention.apply`); a sigmoid output gate, the output projection,
+   and a post-convolution.
+3. **Residual.** Every sixth stored block closes a residual span: its state
+   is banked for later depth mixes; otherwise the projection adds to the
+   residual.
+4. **Experts** (`Runtime.feedForward`): another depth mix, norm, a
+   128-way biased router choosing 8 (`cpu.experts.routeBiased`), the
+   gathered expert FFN with its activation (`cpu.experts.ffn`), and a
+   post-convolution.
+5. After the last application, a final mix and norm, the output matrix,
+   and a soft cap of 30 on the logits; every value is checked finite.
 
-Decode is bound by reading weights: 16.1 GB per token over a 273 GB/s bus
-is about 59 ms, a ceiling near 17 tok/s.
+The Metal plan (`gpu.zig` `Plan`) computes the same stages for a batch of
+rows in one command buffer: a decode step is one row on the decode
+kernels; a prompt chunk or a verify batch uses tiled matmuls, gathered
+experts, and materialized attention. The session is the CPU runtime's
+layout wrapped whole, so snapshots and resets are the session's; the
+residual bookkeeping is host integers, identical for every row. A verify
+batch leaves the convolution histories at its start, and `replayRows`
+shifts in only the accepted rows, the history being a pure shift register
+of its inputs. Bound weights are F32, Q8_0, BF16, and NVFP4
+(`model.executableEncoding`); anything else is refused at bind.
 
-The milestones that took decode from 2.3 tok/s to the current rates, and
-the 2026-10-04 comparison with the pinned llama.cpp, are in
-[the record](benchmarks/record/architecture.md#the-decode-and-prefill-milestones-2026-10-04);
-the current rates are the README's [Results](../README.md#results).
+The test-only `tiny_models` build shrinks depth, widths, windows, experts,
+and vocabulary while keeping the schedule's shape, so `make check-gpu`
+compares the plan against the reference with no download.
 
-Levers that were built, measured, and kept out, each with its table in the
-record: a multi-row matvec that wins only at 2–3 rows, a wider small-batch
-tile, a split-K matvec, register-reuse prefill attention (shipped only for
-chunks of 17–64 rows; verify batches of up to 16 take the split pass of
-[few-query verify attention](engine/metal-attention.md#few-query-verify-attention)), fused decode norms (shipped
-for the dispatch count, not for speed), and speculation on the 26B-A4B,
-whose verify grows with every drafted row (each row routes to its own
-experts) until it costs more than the accepted drafts save. The other
-entries speculate by default.
+## Shared application state: `app/`
 
-**Read:** [benchmarks](benchmarks/README.md),
-[engine/metal-backend.md](engine/metal-backend.md),
-[engine/apple-gpu.md](engine/apple-gpu.md) (the GPU's counters on our kernels),
-[llm-guide.md § 13](llm-guide.md#13-the-matvec-that-reads-16-gb) and
-[§ 23](llm-guide.md#23-guessing-ahead-and-paying-to-check).
+| Module | Role |
+| --- | --- |
+| `config.zig` | `nuclis.json`: the sparse file, `Config`, the six precedence layers (`Source`), `resolve`, `set`, `register`, `writeSparse` |
+| `catalog.zig`, `catalog.json` | the catalogue: `artifacts`, each with its `Role` and `Support`, comptime-checked |
+| `catalogue_pick.zig` | what `model pull --full-catalogue` chooses from, grouped by kind, and the `statvfs` free-space check |
+| `registry.zig` | the on-disk registry: the `<file>.nuclis.json` sidecar (`Sidecar`) beside every verified file, and `list` |
+| `paths.zig` | the data root (`root`, `NUCLIS_HOME`), `configPath`, `agentPath`, `prefixCachePath`, `voicesPath`, `modelPath` |
+| `completer.zig`, `completer/cache.zig` | the completion side of a conversation: renders through the profile, continues the live session when the render extends it, else restores the longest saved state, else prefills; used by the agent and the server's chat service |
+| `engine.zig` | the executable-side view of `inference.engine` |
+| `web/` | the web search and fetch client and tool definitions shared by the agent and the server |
+| `decision/`, `embedding/`, `audio/` | per-kind request and response wire formats, catalogues, voices, WAV |
+| `memory.zig`, `layout.zig`, `inventory.zig` | `inspect --context` memory at a context length, `inspect --layout` block schedule, adapter-neutral inventories and their diff; all pure |
+| `theme.zig`, `timing.zig`, `interrupt.zig`, `errors.zig`, `input.zig` | theme names as configured, timings, the interrupt flag, error text, bounded reads of a named file or stdin |
+
+## Key decisions
+
+- **Graph in one file.** Layering is a compile error from `build.zig`,
+  not review; `make arch-check` closes the gap a public re-export leaves.
+- **Schedules written twice.** The CPU reference and the Metal plan are
+  separate code; no shared operation list.
+- **One session block.** Attention and recurrent state share one
+  page-aligned allocation so the GPU wraps it once and snapshots are one copy.
+- **Hybrid sessions never truncate.** Recurrent layers keep no history; a
+  rewind is a restore.
+- **Tooling stands apart.** `verify` and `bench` import nothing of ours and
+  drive the built binaries, so neither can bend the code it measures.

@@ -1,206 +1,230 @@
-<!-- kind: card -->
+<!-- kind: reference -->
 # Inkling 2 Mini
 
-Thinking Machines' looped mixture of experts (`general.architecture =
-inkling2_loop`): 24 stored blocks run as 48 layer applications, 128 experts
-(top 8) per block, sliding and global attention without RoPE, a learned
-relative-position bias, short convolutions, and attention over the depth
-in place of a plain residual stream. The file is Unsloth's
-`Inkling-2-Mini-UD-Q4_K_XL.gguf` (17.6 GB), with a [vision
-projector](../engine/vision.md#inkling-2s-projector) (`mmproj-F16.gguf`)
-and a DSpark drafter (architecture `dflash`); commits and digests in
-[the record](../benchmarks/record/catalogue.md#pinned-commits-and-digests-2026-09-11),
-header facts in `inference/src/models/fixtures/inkling2-q4_k_xl.json`. The
-CPU reference ([inkling2_runtime.zig](../../inference/src/models/inkling2_runtime.zig))
-and the Metal plan ([§ Metal](#metal)) run it. Catalogue entry `inkling-2-mini`, a chat `extra`, `verified` since 2026-11-27.
+Thinking Machines' looped mixture of experts, kind `chat`, and nuclis's
+**default chat model**: catalogue entry `inkling-2-mini` (role `default`,
+support `verified`). 24 stored blocks run as 48 layer applications, 128
+experts (top 8) per block, sliding and global attention without RoPE, a
+learned relative-position bias, short convolutions, and attention over the
+depth in place of a plain residual stream.
+
+| Pinned file | Role | Encoding | Size |
+| --- | --- | --- | ---: |
+| `Inkling-2-Mini-UD-Q4_K_XL.gguf` | main | F32, Q8_0, NVFP4, BF16 | 17,629,760,736 B |
+| `mmproj-F16.gguf` | mmproj (image input) | F16 | 639,348,160 B |
+| `dspark-Inkling-2-Mini-Q8_0.gguf` | draft, variant `dspark` | Q8_0 | 503,889,952 B |
+
+All three come from `unsloth/Inkling-2-Mini-GGUF` at commit `8078d149`;
+`app/catalog.zig` holds the digests ([catalogue.md](catalogue.md)) and
+forces the `inkling2` profile, effort `medium`, and a 2,048-token thinking
+budget. `nuclis model pull inkling-2-mini --all` fetches all three.
 
 ## Architecture
 
-From the file's 36 `inkling2_loop.*` keys (per-block arrays are 24 long, one per stored block):
+From the file's `inkling2_loop.*` keys, each checked against the constants
+in `model.zig` (`bind` rejects any other value with
+`UnsupportedConfiguration`):
 
 | Fact | Value |
 | --- | --- |
-| Width | 2,304; every norm RMS with ε 1e-6 |
-| Attention | 24 query over 8 KV heads of 128 on every application; no RoPE (`rope.dimension_count` 0) |
-| Layout | 48 applications, sliding window 1,024; global at `il mod 6 = 5` (5, 11, …, 47) |
-| Loop | `loop.count` 3 over stored `loop.start` 6 to `loop.end` 18 (exclusive), controller rank 64; `loop.varying` false (every pass the same weights) |
-| Application → stored | `il < 6` → `il`; `6 ≤ il < 42` → `6 + (il − 6) mod 12`; `il ≥ 42` → `il − 24`; the global applications land on stored 5, 11, 17, 23 |
-| Depth mix | blocks of `attn_res.block_size` 6 |
-| Relative bias | 16 coefficients a head, extent 1,024 on both kinds; clip 8 |
+| Width | 2,304 (`embedding`); every norm RMS with ε 1e-6 |
+| Attention | 24 query over 8 KV heads of 128 on every application; no RoPE |
+| Layout | 48 applications (`block_count`); sliding window 1,024; global where `il mod 6 = 5` (`isGlobal`) |
+| Loop | the core, stored 6 to 17 (`core_start`, `core_end`), runs `loops` = 3 times; controller rank 64 (`gate_rank`) |
+| Application → stored | `il < 6` → `il`; `6 ≤ il < 42` → `6 + (il − 6) mod 12`; `il ≥ 42` → `il − 24` (`storedBlock`) |
+| Depth mix | blocks of 6 (`residual_span`) |
+| Relative bias | 16 coefficients a head (`relative_length`), extent 1,024; clip 8 |
 | Clips, scales | `qk_clip` 22.627 (16√2); log scale floor 8,192, α 0.1 |
-| Short convolution | kernel 4 (`shortconv.l_cache`), history 3 rows |
-| Experts | 128, top 8, 1,152 wide; router F32, sigmoid gating with a selection bias; weights scale 8 |
+| Short convolution | 4 taps (`conv_taps`), history 3 rows |
+| Experts | 128, top 8, 1,152 wide; F32 router, sigmoid gating with a selection bias; weights scale 8 |
 | Activation | SITU, β 4, linear β 25 |
-| Head | untied `output`, soft cap 30; 201,024 rows, of which the first 200,058 are the vocabulary |
-| Context | 1,048,576 declared |
+| Head | untied `output`, soft cap 30; 201,024 rows (`padded_vocabulary`), the first 200,058 the vocabulary |
+| Context | 1,048,576 declared (`context_length`) |
 
-## Forward pass
+### Forward pass
 
 Notation: `rms(x) = x / √(mean(x²) + 1e-6)`; `σ` the logistic function;
-`c = 1/√128`. A stored block's tensors are `blk.<ip>.*`, `ip` the stored
-index of application `il`.
+`c = 1/√128`. Application `il` reads stored block `ip = storedBlock(il)`.
 
 1. **Embedding.** `x = rms(E[t]) · token_embd_norm` for a token row; an
-   image row enters as is. No √width factor.
-2. **Depth mix.** `mix(S, Q)` attends over the list of states `S` (the
-   closed blocks, then the current partial `cur`): keys and values are
-   `K = rms(S)` (no gain), and each query row `q` of `Q` gives
-   `Σ_s softmax_s(q·K_s / √2304) · K_s`. `Q` is one row, or three
-   (q, k, v inputs) on a global layer's `attn_res_query`.
+   image row enters as the projector's feature row. No √width factor.
+2. **Depth mix.** `mix(S, Q)` attends over the closed blocks and the
+   current partial `cur`: keys and values `K = rms(S)` (no gain); each
+   query row `q` gives `Σ_s softmax_s(q·K_s / √2304) · K_s`.
 3. **Attention inputs.** For `il > 0`, `in = mix(blocks ∪ {cur},
-   attn_res_query)` (`blk.0` has no query: its inputs are `cur`). In
-   passes 2 and 3 of the core, each input first goes through the loop
-   controller (item 6). Norms: a sliding layer applies `attn_norm` to its
-   one input, or to each of its three when the controller produced
-   three; a global layer applies `attn_{q,k,v}_inp_norm`.
-4. **Attention.** With `in_q, in_k, in_v` the normed inputs:
-   - `q = Wq in_q`, `k = conv(Wk in_k)`, `v = conv(Wv in_v)`,
-     `r = Wrel in_q` (24 × 16), `g = Wgate in_q`, `t = Wsink in_q` (24).
-     A global layer adds dynamic taps `δk = Wk_conv_proj in_k` and
-     `δv = Wv_conv_proj in_v` (8 heads × 4).
-   - **Short convolution**, per channel over the token's own sequence:
-     `conv(x)[τ] = (x[τ] + Σ_{i=0}^{3} w[i]·x[τ−3+i] + Σ_{j=0}^{3}
-     δ[h][j]·x[τ−j]) / √(n + 1)`, `n` = 4 without dynamic taps, 8 with
-     them. The static taps run oldest first (`w[3]` multiplies the current
-     row), the dynamic taps newest first; `h` is the channel's KV head.
-     Rows before the sequence's first are zero.
-   - **Clips**, per head row: `clip(x, a) = x · min(1, a / (‖x‖ + 1e-6))`.
-     `q ← clip(q ⊙ attn_q_clip[h], 22.627)`, `k ← clip(k, 22.627)`,
-     `r ← clip(r ⊙ attn_rel_clip[h], 8)`. Then `v ← rms(v)` per head, no
-     gain.
-   - **Log scale**, global layers only: `λ = 1 + 0.1·ln(max(1, (pos +
-     1)/8192))` at the query's position; `q ← λq`, `r ← λr`.
-   - **Scores**: `s = c·q·k + b`, `b = r·B[:, d]` for `d = pos_q −
-     pos_k` with `0 ≤ d < 1024`, else `b = 0`; `B` is `attn_rel_bias`
-     (16 × 1,024). Causal; a sliding layer also masks `d ≥ 1024`.
-   - **Softmax with a sink**: `p = exp(s) / (exp(t_h) + Σ exp(s))`; the
-     sink takes probability mass and contributes no value.
-   - **Output**: `o = (p·V) ⊙ σ(g)`; `a = convpost(Wo o)` with
-     `attn_post_conv` (static taps only).
-5. **Residuals.** At a block start (`ip mod 6 = 0`) the layer's input
-   `cur` is appended to `blocks` and `cur ← a`; otherwise `cur ← cur + a`.
-   The FFN input is `f = rms(mix(blocks ∪ {cur}, ffn_res_query)) ·
-   ffn_norm`, with the ffn controller applied to the mix before the norm
-   in passes 2 and 3. Then `cur ← cur + convffn(moe(f))` with
-   `ffn_post_conv`.
-6. **The loop.** Passes run the core (stored 6–17) three times. Before
-   each pass after the first, the bank is the previous pass's `blocks`
-   past the prelude and its first core block (one state: the block opened
-   at stored 12), and `bank_last` its final `cur`; then `blocks` and
-   `cur` return to the prelude's (as they were entering stored 6). For
-   core block `j = ip − 6` the messages are `mix(bank ∪ {bank_last},
-   q)` for each row `q` of its `loop_msg_query` [2,304 × 4], one per
-   module in the order (q, k, v, ffn). The controller `loop_m_ctrl_*` of
-   module `m`: `h = Wdown [rms(x); rms(msg)]` (4,608 → 64), `x ← (1 −
-   tanh(Wforget h)) ⊙ x + tanh(Wgain h) ⊙ msg`.
-7. **Experts.** Router logits `z = W_gate_inp f` in F32; select the top 8
-   of `σ(z) + exp_probs_b`; weights `σ(z_e)` of the chosen, divided by
-   their sum plus 1e-20, times 8. Expert `e`: `[gate; up] =
-   W_gate_up[e] f · s_gu[e]` (rows 0–1,151 gate, 1,152–2,303 up; one
-   scale for both), `y_e = W_down[e] SITU(gate, up) · s_down[e]`, with
-   `SITU(g, u) = 4·tanh(g/4)·σ(g) · 25·tanh(u/25)`. The scales
-   `ffn_*_exps.scale` exist on stored 0–19 only and are 1 elsewhere.
-8. **Head.** `y = rms(mix(blocks ∪ {cur}, output_res_query)) ·
-   output_norm`; logits `30·tanh((Wout y)/30)`, the first 200,058 kept.
+   attn_res_query)` (one row, or three on a global block); `blk.0` reads
+   `cur`. In loop passes 2 and 3 each input first passes the loop
+   controller (item 6). A sliding block applies `attn_norm`, a global one
+   `attn_{q,k,v}_inp_norm`.
+4. **Attention.** `q = Wq in_q`, `k = conv(Wk in_k)`, `v = conv(Wv in_v)`,
+   `r = Wrel in_q`, `g = Wgate in_q`, `t = Wsink in_q`; a global block adds
+   input-dependent taps `Wk_conv_proj`, `Wv_conv_proj` (8 heads × 4).
+   - Short convolution per channel: `(x[τ] + Σ w[i]·x[τ−3+i] + Σ
+     δ[h][j]·x[τ−j]) / √(n + 1)`, `n` = 4 static taps, 8 with dynamic ones.
+   - Clips: `clip(x, a) = x · min(1, a / (‖x‖ + 1e-6))` on `q ⊙
+     attn_q_clip` and `k` at 22.627, on `r ⊙ attn_rel_clip` at 8; then
+     `v ← rms(v)` per head.
+   - Global blocks scale `q` and `r` by `1 + 0.1·ln(max(1, (pos + 1)/8192))`.
+   - Scores `c·q·k + r·B[:, d]` for distance `0 ≤ d < 1024`; causal; a
+     sliding block also masks `d ≥ 1024`. The softmax has a sink, `exp(t_h)`
+     in its denominator, which takes mass and contributes no value.
+   - Output `(p·V) ⊙ σ(g)`, then `Wo` and the post-convolution.
+5. **Residuals.** At a block start (`ip mod 6 = 0`) `cur` joins `blocks`
+   and `cur ← a`; otherwise `cur ← cur + a`. The FFN input is `rms(mix(…,
+   ffn_res_query)) · ffn_norm`, and its output passes `ffn_post_conv`.
+6. **The loop.** Before passes 2 and 3 the previous pass's core blocks
+   form a bank; `blocks` and `cur` return to the prelude's. Each core block
+   reads four messages (q, k, v, ffn) by mixing the bank with its
+   `loop_msg_query` rows (`loopQueries`), and its controller computes
+   `h = Wdown [rms(x); rms(msg)]`, `x ← (1 − tanh(Wforget h)) ⊙ x +
+   tanh(Wgain h) ⊙ msg`.
+7. **Experts.** Top 8 of `σ(z) + exp_probs_b`; weights `σ(z_e)` over their
+   sum plus 1e-20, times 8. Each expert: `SITU(g, u) = 4·tanh(g/4)·σ(g) ·
+   25·tanh(u/25)` over the stacked gate and up rows, then down; stored 0–19
+   carry per-expert F32 scales.
+8. **Head.** `rms(mix(…, output_res_query)) · output_norm`, then
+   `30·tanh(Wout y / 30)`, the first 200,058 logits kept.
 
 ### Session state
 
-- 48 KV caches, one per application: 8 full, 40 windowed at 1,024; F16 K and V take 4 KiB a token per application (1 GiB at 32,768 tokens).
-- Per application, a convolution history of 3 rows × 6,656 F32 channels (K, V, attention output 2,048–4,351, FFN output 4,352–6,655; 3.7 MiB for the 48).
-- That history is recurrent, so the session is hybrid ([spec § 5.4](../spec.md#54-session-contract)):
-  a rewind restores a checkpoint, verify recovers from the Metal plan's
-  tape with a drafter, else by rewind and replay; `truncate` and `rewindTo` refuse. Attention layer `il`, recurrent
-  `48 + il` (a one-value matrix region); the depth residual is rebuilt from each token.
-
-### Readings confirmed
-
-On the real file each alternative reading (taps reversed, bias and sink
-inside `c`, the sink's sign, up before gate) moved all 48 layers an order
-of magnitude further from the format's graph. The sliding bias table has
-the window's columns; `relative_extent` is the same 1,024.
+- 48 KV caches, one per application: 8 full, 40 windowed at 1,024.
+- Per application a recurrent region: the convolution history, 3 rows of
+  6,656 F32 channels (K, V, attention output, FFN output; `cpu.layouts`).
+  Attention layer `il`, recurrent layer `48 + il`.
+- The session is hybrid ([spec.md](../spec.md)): `truncate` and `rewindTo`
+  refuse; a rewind restores a checkpoint. The depth residual is rebuilt
+  from each token and is never session state.
 
 ## Files and encodings
 
-744 tensors, none Q4_K despite the name. By encoding:
+744 tensors; `executableEncoding` accepts F32, Q8_0, BF16, and NVFP4
+(type id 40), none Q4_K despite the file name:
 
-| Encoding | Tensors | What |
-| --- | ---: | --- |
-| F32 | 518 | norms, router, depth queries, the core's loop queries (`loop_msg_query`), conv taps, relative tables and clips, loop controllers, expert scales |
-| Q8_0 | 154 | every projection, `token_embd`, `output`, and the experts of stored 20–23 |
-| NVFP4 (type id 40) | 40 | the experts of stored 0–19, each with a per-expert F32 `ffn_{gate_up,down}_exps.scale [128]` |
-| BF16 | 32 | `attn_sink_proj`, `attn_{k,v}_conv_proj` |
+| Encoding | What |
+| --- | --- |
+| F32 | norms, router, depth and loop queries, conv taps, relative tables and clips, loop controllers, expert scales |
+| Q8_0 | every projection, `token_embd`, `output`, the experts of stored 20–23 |
+| NVFP4 | the experts of stored 0–19, each with an F32 `ffn_{gate_up,down}_exps.scale` |
+| BF16 | `attn_sink_proj`, `attn_{k,v}_conv_proj` |
 
-- **NVFP4 block**: 64 values in 36 bytes, four UE4M3 scales then 32 bytes
-  of E2M1 codes ([quantization.md](../engine/quantization.md)); no scale
-  byte is `0x00`, `0x7F`, or has bit 7 set. Trained in NVFP4 (MXFP8 on the
-  last four blocks), the rest is the converter's Q8_0 requantization, so
-  nuclis validates the file against its own CPU reference only.
-- **Binding** ([inkling2.zig](../../inference/src/models/inkling2.zig)):
-  every tensor by name, shape, and encoding; block 0 has no
-  `attn_res_query`, the core alone has loop controllers, and a block has
-  both expert scales or neither.
+An NVFP4 block is 64 values in 36 bytes: four UE4M3 scales, then 32 bytes
+of E2M1 codes ([quantization.md](../engine/quantization.md)).
 
-## Tokenizer
+**Tokenizer.** `gpt2` with `pre = inkling2`: 200,058 tokens, EOS and EOT
+200006, padding 199999, no BOS. The splitter is the checkpoint's own
+expression with Unicode letter classes
+(`inference/src/text/tokenizer/o200k.zig`;
+[tokenizer.md](../engine/tokenizer.md)).
 
-The `gpt2` model with `pre = inkling2`: 200,058 tokens (60 control),
-424,413 merges, EOS and EOT 200006, padding 199999, no BOS. The splitter,
-[o200k.zig](../../inference/src/tokenizer/o200k.zig), is the checkpoint's
-own expression with Unicode's letter classes
-([tokenizer.md § Full text encoding](../engine/tokenizer.md#full-text-encoding)),
-not `llama4`'s folded rewrite: `ÇA` is one token (118428)
-([record](../benchmarks/record/prompt-profile.md#inkling-2s-tokenizer-and-template-2026-11-26)).
+**Prompt profile** (`profile.zig`, template digest `53a9035f…`). Messages
+are `<role><content-type>…<|end_message|>`; a model turn ends with
+`<|content_model_end_sampling|>`. There is no generation prompt: the
+model writes `<|message_model|>` before each segment and the content type
+routes it. Effort is a system message first (`effortLevel`: off `0`, low
+`0.2`, medium `0.7`, high `0.9`, xhigh `0.99`). Tools are one JSON array in
+a system message; a call is `<|content_invoke_tool_json|>` JSON with sorted
+keys. An image is one `<|unused_200054|>` per merged row. Sampling:
+temperature 1, top-k 0, top-p 1, min-p 0.
 
-## Prompt profile
+## The DSpark drafter
 
-[inkling2.zig](../../inference/src/profiles/inkling2.zig), for the
-template `53a9035f…` (6,868 bytes): messages `ROLE CONTENT-TYPE text
-<|end_message|>` (`<|message_{user,model,system,tool}|>`, `<|content_{text,
-thinking,invoke_tool_json,xml,image}|>`); a model turn ends with the stop
-token `<|content_model_end_sampling|>` (200006).
+`draft.zig` binds the companion (recognised by its Markov head, by
+content, `isDspark`, not by its header's architecture name) onto the
+target through `attachDraft`; any other draft file is
+`DraftSourceMismatch`.
 
-- **Effort**: a system message `Thinking effort level: X` first (off `0`,
-  low `0.2`, medium `0.7`, high `0.9`, xhigh `0.99`; default `0.9`), so
-  part of `prefix`; a developer message renders as a system one.
-- **No generation prompt**: the model writes `<|message_model|>` before
-  each segment, and the channel grammar routes each body by its content
-  type at every effort; a reasoning budget cuts with `<|end_message|>`.
-- **Tools**: JSON in messages of their own
-  ([tool-calling.md § Inkling 2](../engine/tool-calling.md#inkling-2-json-calls-in-their-own-messages)).
-  **Images**: a `<|content_image|>` user message each, one
-  `<|unused_200054|>` per merged row, before the text.
-- **Sampling**: temperature 1, top-k 0, top-p 1, min-p 0. Fixtures:
-  `inkling2-{text,tools,media}.json` (9 prompts with ids and 11 strings, 5, 2).
+- Three blocks at width 2,304, FFN 9,216, 24 over 8 heads of 128, RoPE base
+  1e6; blocks 0 and 2 slide over 1,025 rows, block 1 is global.
+- Context taps: the target's `cur` entering applications 5, 23, and 41,
+  and the head's normed input (`target_layers`), mixed by `mixTaps`.
+- An 8-row block `[anchor, mask × 7]` gives up to 7 proposals; a gated
+  recurrent Markov head (rank 256, `markovStep`) adds a full-vocabulary
+  bias per position, chained from the token chosen before it.
+- It shares the target's token embedding and output head; its three
+  caches are session layouts after the target's, so a rewind covers them.
 
-## Metal
+The verdict in `app/catalog.zig`: on, 3 drafts, the chain stops when the
+product of draft probabilities falls under 0.4, up to 32,768 context
+tokens. `nuclis generate --speculative off` turns it off. Equations:
+[speculative-decoding.md](../engine/speculative-decoding.md).
 
-[inkling2_metal.zig](../../inference/src/models/inkling2_metal.zig) runs a step (805 dispatches), 1,024-row chunk, and verify batch via fused `GROUP = 3` decode/row-folded verify attention (inline `l2_clip`, log scale, `r · B[d]` bias, gated sink merge; no `bias_table`), merged projections (`nu_matvec_multi{,_rows}`), batched loop controllers, NVFP4/Q8_0 decode and distinct-expert verify kernels, 3-bucket `64×64`/`64×32`/`64×16` expert tiles, and `32×128` half-MMA chunk attention ([record](../benchmarks/record/inkling2.md#decode-attention-distinct-expert-verify-and-dspark-chain-2026-11-28)). Traces vs CPU: F32 4.6e-5 / 7.0e-7, F16 3.0e-3 / 1.3e-4, Q8_0 6.3e-2 / 2.6e-3.
+## Code map
 
-## Numbers
+All under `inference/src/families/inkling2/` (`root.zig` re-exports each):
 
-CPU reference meets the format's definition to 5 % relative RMS. WikiText-2, 8 × 512, Metal, F16: perplexity 7.6582 ± 0.43, CPU 0.137 % below ([record](../benchmarks/record/inkling2.md#the-pinned-main-file-2026-11-27)). Decode 44.95–31.76 tok/s (`T=1` within 0.4 %), prefill 459.41–298.90 (512–65,407 tokens), 3.40 GiB peak RSS at 32K ([acceptance](../benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)); agent tasks 34/36 at medium ([record](../benchmarks/record/agent.md#inkling-2-mini-by-effort-2026-11-27)).
+| File | Holds |
+| --- | --- |
+| `model.zig` | the constants, `storedBlock`, `isGlobal`, `bind`, `Binding`, `attachDraft`, `family` (the chat registry entry) |
+| `cpu.zig` | `Runtime`, the CPU reference: `step`, `prefill`, `prefillVision`, `verify`, `verifyGreedy`, `layouts` |
+| `gpu.zig` | `Plan`, the Metal plan: one command buffer per step or chunk of 1,024 rows (`preferredChunk`), `replayRows`, `recoverCommitPropose` |
+| `draft.zig`, `draft_cpu.zig`, `draft_gpu.zig` | the DSpark binding, its CPU reference `Draft`, and its Metal `Draft` |
+| `profile.zig` | the prompt profile: `render`, `prefix`, `parseTool`, `samplingDefaults` |
+| `vision.zig`, `vision_gpu.zig` | the `inkling2v` projector: `bind`, `Runtime`, `Plan` |
 
-<!-- gen:gates-for:inkling2 -->
-| Gate | Tier | Model | Evidence |
+A Metal verify batch tapes its rows' convolution inputs for `replayRows`
+([session.md](../engine/session.md), [metal-kernels.md](../engine/metal-kernels.md)).
+
+**The projector** (`clip.projector_type = inkling2v`, separate from
+[Qwen3-VL](qwen3vl.md), whose binder types it reuses): 23 pre-LayerNorm
+blocks at width 1,024 (16 heads of 64, FFN 4,096) over 20-pixel patches,
+a class token, a 32×32 learned position table resized to the grid, 2D
+RoPE, layer scale on both branches, then a 2×2 merge into a two-layer MLP
+at 2,304. Images are padded, never resized, to a multiple of 40 pixels,
+1 to 4,096 tokens ([vision.md](../engine/vision.md)).
+
+## Verification
+
+<!-- gen:gates:inkling2 -->
+| Gate | Tier | Model | Fixture |
 | --- | --- | --- | --- |
-| `inkling2-vocabulary` | `verify` | inkling2 | [inkling2.md § prompt-profile](inkling2.md#prompt-profile) |
-| `inkling2-trace-cpu` | `verify-cpu` | inkling2 | [inkling2.md](inkling2.md) |
-| `inkling2-dspark-trace-cpu` | `verify-cpu` | inkling2 | [speculative-decoding.md § inkling-2s-dspark-drafter](../engine/speculative-decoding.md#inkling-2s-dspark-drafter) |
-| `inkling2-dspark-speculative-cpu` | `verify-cpu` | inkling2 | [speculative-decoding.md § inkling-2s-dspark-drafter](../engine/speculative-decoding.md#inkling-2s-dspark-drafter) |
-| `inkling2-dspark-trace-metal` | `verify` | inkling2 | [inkling2.md § the-dspark-drafter-on-metal-2026-11-27](../benchmarks/record/inkling2.md#the-dspark-drafter-on-metal-2026-11-27) |
-| `inkling2-dspark-trace-metal-generic` | `verify` | inkling2 | [inkling2.md § the-dspark-drafter-on-metal-2026-11-27](../benchmarks/record/inkling2.md#the-dspark-drafter-on-metal-2026-11-27) |
-| `inkling2-dspark-speculative-metal` | `verify` | inkling2 | [inkling2.md § the-dspark-drafter-on-metal-2026-11-27](../benchmarks/record/inkling2.md#the-dspark-drafter-on-metal-2026-11-27) |
-| `inkling2-trace-cpu-f16` | `verify-cpu` | inkling2 | [inkling2.md § metal](inkling2.md#metal) |
-| `inkling2-trace-cpu-q8_0` | `verify-cpu` | inkling2 | [inkling2.md § metal](inkling2.md#metal) |
-| `inkling2-trace-f32` | `verify` | inkling2 | [inkling2.md § metal](inkling2.md#metal) |
-| `inkling2-trace-f16` | `verify` | inkling2 | [inkling2.md § metal](inkling2.md#metal) |
-| `inkling2-trace-q8_0` | `verify` | inkling2 | [inkling2.md § metal](inkling2.md#metal) |
-| `inkling2-generation-metal` | `verify` | inkling2 | [inkling2.md § metal](inkling2.md#metal) |
-| `inkling2-perplexity` | `verify` | inkling2 | [inkling2.md § numbers](inkling2.md#numbers) |
-| `inkling2-vision-metal` | `verify` | inkling2 | [vision.md § inkling-2s-projector](../engine/vision.md#inkling-2s-projector) |
-| `inkling2-vision-cpu` | `verify-cpu` | inkling2 | [vision.md § inkling-2s-projector](../engine/vision.md#inkling-2s-projector) |
+| `inkling2-exact-vocabulary` | `fast` | `inkling-2-mini` | |
+| `inkling2-trace-cpu` | `full` | `inkling-2-mini` | `fixtures/inkling2/quick-brown.nutr` |
+| `inkling2-trace-cpu-f16` | `full` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-f16.nutr` |
+| `inkling2-trace-cpu-q8_0` | `full` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-q8_0.nutr` |
+| `inkling2-trace-metal-f32` | `fast` | `inkling-2-mini` | `fixtures/inkling2/quick-brown.nutr` |
+| `inkling2-trace-metal-f16` | `fast` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-f16.nutr` |
+| `inkling2-trace-metal-q8_0` | `fast` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-q8_0.nutr` |
+| `inkling2-speculative-cpu-dspark-trace` | `full` | `inkling-2-mini` | `fixtures/inkling2/dspark.nutr` |
+| `inkling2-speculative-metal-dspark-trace` | `fast` | `inkling-2-mini` | `fixtures/inkling2/dspark.nutr` |
+| `inkling2-speculative-metal-dspark-trace-generic` | `fast` | `inkling-2-mini` | `fixtures/inkling2/dspark.nutr` |
+| `inkling2-speculative-cpu-dspark` | `full` | `inkling-2-mini` | |
+| `inkling2-speculative-metal-dspark` | `fast` | `inkling-2-mini` | |
+| `inkling2-generation-metal` | `fast` | `inkling-2-mini` | |
+| `inkling2-perplexity-metal` | `fast` | `inkling-2-mini` | `fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json` |
+| `inkling2-media-metal-vision` | `fast` | `inkling-2-mini` | |
+| `inkling2-media-cpu-vision` | `full` | `inkling-2-mini` | |
 <!-- /gen -->
 
-## Known limits
+Run them with `make verify NAME=inkling2-*`; `make verify-all` runs the
+full tier too. The manifest is `inference/src/families/inkling2/verify.zon`;
+the speculative gates take the DSpark file and the media gates
+`mmproj-F16.gguf` by path. `inkling2-trace-metal-q8_0` is the
+representative gate a shared-engine change selects.
 
-- Only `inkling2_loop` binds; the Hub's first encoding (`inkling2`, 48 applications in the header) is refused.
-- The entry drafts by default with its DSpark drafter ([speculative-decoding.md](../engine/speculative-decoding.md#inkling-2s-dspark-drafter)), 3 drafts and the chain-product stop 0.4, up to 32,768 prompt tokens. In an agent session its file writes kept 90 % of drafts at 46.40 tok/s ([record](../benchmarks/record/inkling2.md#drafting-in-agent-sessions-2026-11-29)); greedy decode reaches 51.35 tok/s at 512 (1.15×) and 60.30 on code (1.34×), while sampled `--raw` benchmarks span 0.87 to 1.07× ([record](../benchmarks/record/inkling2.md#combined-stack-acceptance-2026-11-28)); `--speculative off` turns it off.
+- The trace fixtures are the CPU reference's own runs, 8 positions of 48
+  layers at width 2,304: F32, and with its cache rounded to F16 and to
+  Q8_0, so each Metal cache precision is held to the CPU rounded alike
+  (the Q8_0 bound is wider, 0.5 / 1e-2: a last-place difference flips a
+  code at application 11).
+- Profile fixtures beside the code: `inkling2-text.json`,
+  `inkling2-tools.json`, `inkling2-media.json`; header inventories
+  `inkling2-q4_k_xl.json`, `inkling2-mmproj.json`,
+  `dspark-inkling2-q8_0.json`, all in the family's own `fixtures`
+  directory.
+- The tiny build (`tiny_models`) keeps the schedule's shape at 24
+  applications over 18 stored blocks; `make test-tiny` holds Metal to the
+  CPU on it with no download.
+
+Speed and memory: [benchmarks.md](../benchmarks.md).
+
+## Key decisions and known limits
+
+- **Only `inkling2_loop` binds.** The Hub's first encoding (`inkling2`, 48
+  applications stored flat) is refused.
+- **nuclis is its own reference.** The file was trained in NVFP4 and the
+  rest requantized to Q8_0 by the converter, so it is validated against the
+  CPU reference, not an external one.
+- **The drafter stops at 32,768 tokens**: deeper, agent sessions measured
+  no gain. The verdict lives in the catalogue, not the code.
+- **Context.** The file declares 1,048,576 tokens; the KV cache costs 4 KiB
+  a token per application at F16, so the Mac's memory bounds it first.

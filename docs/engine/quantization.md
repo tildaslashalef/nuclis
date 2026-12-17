@@ -1,14 +1,15 @@
 <!-- kind: reference -->
-# CPU quantization decoding
+# Quantized encodings
 
-The inference library exposes `quant.row(id, bytes, output)` through
-[root.zig](../../inference/src/root.zig). It reconstructs one contiguous GGUF
-row into caller-owned `f32` storage: the numerical reference the CPU
-executor computes with and the Metal decoders are held to.
-
-[encoding.zig](../../inference/src/tensor/encoding.zig) sizes, and `quant.row`
-decodes, <!-- gen:encodings-count -->25<!-- /gen --> encodings, PQ2_0 and
-PTQ1_0 from the PrismML fork:
+A GGUF tensor stores its values in an encoding: a block of a fixed number
+of values in a fixed number of bytes. nuclis sizes
+<!-- gen:encodings-count -->14<!-- /gen --> encodings, decodes thirteen of
+them on the CPU, and writes one (Q8_0) at run time. The layouts live in
+`inference/src/core/encoding.zig`; the CPU decoders, the Q8_0 encoder, and
+the codebooks live in `inference/src/core/quant/`. The decoders are the
+numerical reference: every Metal decoder and every CPU matrix product is
+held to them ([cpu-reference.md](cpu-reference.md),
+[metal-kernels.md](metal-kernels.md)).
 
 <!-- gen:encodings -->
 | ID | Encoding | Values per block | Bytes per block |
@@ -16,236 +17,182 @@ PTQ1_0 from the PrismML fork:
 | 0 | `F32` | 1 | 4 |
 | 1 | `F16` | 1 | 2 |
 | 2 | `Q4_0` | 32 | 18 |
-| 6 | `Q5_0` | 32 | 22 |
-| 7 | `Q5_1` | 32 | 24 |
 | 8 | `Q8_0` | 32 | 34 |
 | 10 | `Q2_K` | 256 | 84 |
-| 11 | `Q3_K` | 256 | 110 |
 | 12 | `Q4_K` | 256 | 144 |
 | 13 | `Q5_K` | 256 | 176 |
 | 14 | `Q6_K` | 256 | 210 |
-| 16 | `IQ2_XXS` | 256 | 66 |
-| 17 | `IQ2_XS` | 256 | 74 |
 | 18 | `IQ3_XXS` | 256 | 98 |
-| 19 | `IQ1_S` | 256 | 50 |
 | 20 | `IQ4_NL` | 32 | 18 |
 | 21 | `IQ3_S` | 256 | 110 |
-| 22 | `IQ2_S` | 256 | 82 |
 | 23 | `IQ4_XS` | 256 | 136 |
-| 27 | `I64` | 1 | 8 |
-| 29 | `IQ1_M` | 256 | 56 |
 | 30 | `BF16` | 1 | 2 |
 | 40 | `NVFP4` | 64 | 36 |
-| 142 | `PQ2_0` | 128 | 34 |
-| 143 | `PTQ1_0` | 128 | 28 |
 <!-- /gen -->
 
-Any other ID is rejected before a tensor span is exposed. A
-[CPU matrix-vector reference](cpu-reference.md) consumes these rows.
+Any other ID has no layout, so a GGUF file holding one is rejected when its
+directory is parsed, with the tensor named ([formats.md](formats.md)).
+Q2_K is sized but never decoded: MedGemma 2 E4B stores its 36 shared-KV
+tensors in Q2_K, which no graph reads, and binding must still size every
+tensor. That file's other low-bit matrices are IQ3_XXS, which is decoded.
 
-## Interface and ownership
+## Code map
 
-[decode.zig](../../inference/src/quant/decode.zig) takes borrowed input bytes
-and an independently owned output slice; they must not overlap. The call retains
-neither. It performs no allocation or I/O, so no allocator or Io parameter is
-needed. Callers choose a bounded scratch size and supply one complete row.
+| File | Entry symbols | Role |
+| --- | --- | --- |
+| [encoding.zig](../../inference/src/core/encoding.zig) | `layout(id)`, `Layout.byteCount(dims)` | block sizes; the only list of known IDs |
+| [quant/decode.zig](../../inference/src/core/quant/decode.zig) | `row(id, bytes, out)`, `validateRow(id, bytes, elements)`, `ue4m3`, `e2m1_values` | CPU row decoders |
+| [quant/encode.zig](../../inference/src/core/quant/encode.zig) | `q8_0Row(input, output)` | the Q8_0 encoder of the attention cache |
+| [quant/iq3-grid.zig](../../inference/src/core/quant/iq3-grid.zig) | `values` (512 entries) | the IQ3_S codebook |
+| [quant/iq-codebooks.zig](../../inference/src/core/quant/iq-codebooks.zig) | `iq3_xxs` (256 entries) | the IQ3_XXS codebook |
+| [quant/sample.zig](../../inference/src/core/quant/sample.zig) | `row(id, random, rms, bytes)` | seeded legal blocks for generated test models |
 
-The output length specifies the number of elements. A nonempty row must contain
-whole storage blocks, and the input must contain exactly the corresponding
-bytes. Unsupported IDs, partial blocks, truncated bytes, extra bytes, and
-mismatched output lengths return typed errors before modifying output. Size
-checks use division instead of potentially overflowing multiplication.
-`quant.validateRow(id, byte_count, element_count)` exposes the same checks
-without touching buffers, allowing numerical callers to validate complete
-operations before writing their results.
+The public names are `inference.encoding`, `inference.quant` (the decoder),
+and `inference.quant_encode`.
 
-Bytes are read explicitly as little-endian integers; an unaligned source is
-valid. Zig's `@bitCast` interprets those bits as a floating-point number or signed
-integer without changing them. `@floatCast` widens an F16 value to F32, while
-`@floatFromInt` converts a signed quantized integer to its numerical F32 value.
-IEEE nonfinite values are preserved or propagated; successful decoding is not
-model-weight validation.
+## Contracts
 
-## Equations and evidence
+`Layout.byteCount(dimensions)` requires dimension 0 (the contiguous row) to
+hold whole blocks: divisibility of the whole tensor is not enough. Every
+product is overflow-checked.
 
-Q8_0 stores an F16 scale followed by 32 signed bytes: each reconstructed value
-is the scale multiplied by the signed byte. It is also the one format nuclis
-writes at run time, as the `q8_0` attention cache: `quant/encode.zig`
-`q8_0Row` sets `d = f16(max |x| / 127)` and `q = clamp(round(x / d), -127,
-127)` per block, the arithmetic Metal's `nu_pack_q8_0` repeats bit for bit
-([metal-attention.md § Q8_0 KV cache](metal-attention.md#q8_0-kv-cache)). IQ4_NL stores an F16 scale and 16
-bytes containing 32 four-bit lookup indices. The low nibbles describe the first
-16 values, and the high nibbles describe the next 16. The lookup values are
-nonuniform: treating IQ4_NL as ordinary signed four-bit integers is incorrect.
-Q4_0 is that ordinary case: the same 18-byte block and nibble order, and the
-value is `d * (q - 8)` for the four-bit code `q`, no table.
+`quant.row(id, bytes, output)` decodes one nonempty contiguous row into
+caller-owned F32. `output.len` is the element count; `bytes` must be exactly
+that row's size. Both are borrowed for the call and must not overlap; the
+decoder allocates nothing, performs no I/O, and retains nothing. Every check
+runs first (`validateRow`): an unsupported ID is `UnsupportedTensorEncoding`,
+a partial block `InvalidRowLength`, a byte count that does not match
+`InvalidByteLength`. Lengths are compared by quotient, never by multiplying
+a caller-supplied count. On error the output is untouched.
 
-Q5_0 (22 bytes) and Q5_1 (24 bytes) add a fifth bit to Q4_0's 32 values: an
-F16 `d` (Q5_1 then an F16 `m`), a little-endian 32-bit plane `qh`, and Q4_0's
-sixteen nibble bytes. Value `j` below 16 is the low nibble of byte `j` with
-bit `j` of `qh` as its fifth bit; value `j + 16` the high nibble with bit
-`j + 16`. Q5_0 is `d * (q - 16)`, Q5_1 `d * q + m`, for the five-bit code
-`q`. They reach nuclis through K-quant files: a K-quant row is a multiple of
-256 values, and llama.cpp's quantizer stores a tensor whose rows are not in
-a 32-value block of similar size instead (Q4_K becomes Q5_0, Q5_K Q5_1, Q6_K
-Q8_0, IQ4_XS IQ4_NL). Gemma 4 26B-A4B's `ffn_down` rows (2,112 dense, 704
-per expert) are such tensors, so its Q4_K_M and Q4_K_S files carry Q5_0 and
-its Q5_K files Q5_1.
+Bytes are read as explicit little-endian integers, so unaligned spans in a
+mapped file are valid input and no host-endian aliasing occurs. F16 and
+BF16 widen exactly; IEEE infinities and NaNs propagate. A successful decode
+validates storage, not the fitness of the weights.
 
-Q4_K and Q5_K store 256 values in eight groups of 32. Each group reconstructs
-`value = (d * scale) * q - (dmin * minimum)`, where `d` and `dmin` are F16
-block coefficients and `scale` and `minimum` are unsigned six-bit group
-coefficients. All sixteen group coefficients fit into twelve bytes. The first
-four groups use the low six bits of separate bytes; the later groups combine
-nibbles with the high bits left over in those bytes.
+## Layouts and equations
 
-Q4_K uses 128 bytes of four-bit values. Each 32-byte span holds one group's
-values in its low nibbles and the next group's values in its high nibbles.
-Q5_K adds 32 high-bit bytes before that payload. Each high-bit byte supplies
-one bit to the same column in all eight groups. These layouts share a private
-`kBlock(comptime fifth_bit, ...)` implementation; the compile-time argument
-selects storage offsets while keeping their common equations together.
+| Encoding | Block | Value |
+| --- | --- | --- |
+| F32, F16 | one value | the IEEE value; F16 widened by `@floatCast` |
+| BF16 | one value | the high half of an F32: `bits << 16`, never rounded |
+| Q8_0 | F16 `d`, 32 signed bytes | `d · q` |
+| Q4_0 | F16 `d`, 16 bytes of nibbles | `d · (q − 8)` |
+| IQ4_NL | F16 `d`, 16 bytes of nibbles | `d · table[q]`, a fixed nonuniform 16-entry table |
+| Q4_K, Q5_K | F16 `d`, F16 `dmin`, 12 bytes of 6-bit scales and minimums, payload | `d · scale_g · q − dmin · min_g`, 8 groups of 32 |
+| Q6_K | 128 low-nibble bytes, 64 high-bit bytes, 16 signed byte scales, F16 `d` | `d · scale_g · (q − 32)`, 16 groups of 16 |
+| IQ4_XS | F16 `d`, 16-bit high scale bits, 4 bytes of low scale nibbles, 128 code bytes | `d · (s_g − 32) · table[q]`, 8 groups of 32 |
+| IQ3_S | F16 `d`, 64 index bytes, 8 high-bit bytes, 32 sign bytes, 4 scale bytes | `d · (1 + 2 s_g) · ±grid[i]`, 9-bit index to four magnitudes |
+| IQ3_XXS | F16 `d`, 64 index bytes, 8 words of signs and scale | `d · (0.5 + s) / 2 · ±grid[i]`, 8-bit index to four magnitudes |
+| NVFP4 | 4 UE4M3 scale bytes, 32 code bytes | `e2m1(q) · ue4m3(d_s)`, 4 sub-blocks of 16 |
 
-Q3_K and Q6_K use sixteen groups of sixteen values per 256-value block,
-with a shared F16 multiplier and signed group scales. Q3_K packs six-bit
-scale codes biased by 32 into twelve bytes, alongside two-bit value planes
-and an inverted sign mask: a clear mask bit subtracts four from the value.
-Q6_K stores signed byte scales directly; its four low bits and two high bits
-reconstruct a code biased by 32. The F16 multiplier comes last in both layouts.
-The byte-indexed helpers avoid dependence on host endianness or aligned loads.
+Details that the table does not carry:
 
-IQ4_XS reuses the IQ4_NL nonlinear values in eight 32-value groups, each with
-a six-bit scale biased by 32. Scale low nibbles occupy four bytes; their upper
-two bits occupy a little-endian 16-bit field. IQ3_S uses a 512-entry codebook:
-each nine-bit index selects four positive magnitudes, then separate per-value
-sign bits and a group multiplier `d * (1 + 2 * scale)` reconstruct the values.
-Eight groups of 32 values have four-bit scales. Its codebook is fixed format
-data, not learned model weights. The attributed
-[table](../../inference/src/quant/iq3-grid.zig) was written from the pinned
-reference header; integer shifts extract components without host-endian aliasing.
+- **Nibble order.** Q4_0, IQ4_NL, and IQ4_XS put a 32-value group's first
+  16 values in the low nibbles and the next 16 in the high nibbles: adjacent
+  nibbles are not adjacent values. Q4_0 and IQ4_NL share the 18-byte block
+  and this order; only the code-to-value map differs.
+- **K scales.** In Q4_K and Q5_K the first four groups take scale and
+  minimum from the low six bits of separate bytes; the last four join a
+  nibble with the two high bits left over in those bytes. Q5_K's 32
+  high-bit bytes give each of the eight groups one bit of the same column.
+  Both share `kBlock(comptime fifth_bit, …)`.
+- **Q6_K quarters.** Within each 128-value half, low nibbles pair quarters
+  0/2 and 1/3, and one high-bit byte packs two bits for all four quarters.
+- **IQ3_XXS signs.** Each 32-bit word holds four 7-bit sign indices and a
+  4-bit scale in its top bits. The eighth sign of each octet is the parity
+  of the seven, so every eight values carry an even number of negatives.
+- **NVFP4.** In sub-block `s`, byte `j` holds value `j` (low nibble) and
+  value `j + 8` (high nibble). E2M1 is a sign bit over the magnitudes
+  {0, 0.5, 1, 1.5, 2, 3, 4, 6}; code 8 decodes to +0. All 256 UE4M3 bytes
+  are defined: `0x00` and `0x7F` are 0, otherwise bit 7 is ignored and the
+  low seven bits are a 4-bit exponent (bias 7) over a 3-bit mantissa,
+  `man · 2⁻⁹` at exponent 0. Every product has at most six significant
+  bits, so the decode is exact in F32. The per-expert F32 `.scale` tensors
+  beside NVFP4 experts are not part of the block; the expert FFN applies
+  them (`cpu.experts.Ffn`).
 
-PQ2_0 and PTQ1_0 (ids 142 and 143) are the PrismML fork's group-128 ternary
-blocks for Bonsai 2 27B: `w = d * t` with `t` in {-1, 0, +1} and one F16
-scale per 128 weights. PQ2_0 stores the scale then 32 bytes of four two-bit
-codes each, low bits first, value `d * (q - 1)` (code 3 decodes to +2 as
-the reference does). PTQ1_0 stores 24 base-3 bytes, two four-trit tail
-bytes, then the scale: digit `n` of a byte is `((byte * 3^n mod 256) * 3)
->> 8`, the 24 bytes are runs of 16 and 8 emitted digit-major, and the tail
-bytes hold four trits at the leading positions. BF16 (id 30) widens the
-high half of a single. The contracts, the fork's revision, and the
-rotation these files also need are in [bonsai.md](../models/bonsai.md#encodings-from-the-forks-ggml-commonh-and-ggml-quantsc).
+### Q8_0 written at run time
 
-NVFP4 (id 40) stores 64 values in 36 bytes: four UE4M3 scale bytes, one per
-16-value sub-block, then 32 bytes of E2M1 codes. In sub-block `s`, byte `j`
-(0–7) holds value `j` in its low nibble and value `j + 8` in its high
-nibble, and each value is `e2m1(code) · ue4m3(d[s])`. E2M1 is a sign (bit
-3) over the magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}; code 8 decodes to +0,
-as the format's own decoder computes it. UE4M3 has a 4-bit exponent with
-bias 7 over a 3-bit mantissa, `man · 2⁻⁹` at exponent 0. All 256 scale
-bytes are defined: `0x00` and `0x7F` are 0, and otherwise bit 7 is
-ignored, so `0x78`–`0x7E` are 256–448, `0x80` is 0 and `0xFF` is 480. Every
-product has at most six significant bits, so the decode is exact in F32.
-The per-expert F32 `.scale` tensors a file carries beside NVFP4 experts
-are not part of the block: the adapter applies them
-(`cpu.experts.Ffn.gate_up_scale` and `down_scale`). The GPU decoder
-(`nu_dequant_nvfp4`) matches this one bit for bit on all 256 scale bytes
-under all 16 codes ([metal-kernels.md](metal-kernels.md#specialized-matvec)).
-The [NVFP4 fixture](../../inference/src/quant/fixtures/nvfp4.json) (18
-blocks, an Inkling expert's down row, written by
-`scripts/fixtures/nvfp4-fixture.py` from these equations: every code in both
-nibble orders under the edge-case scale bytes, then random codes under the
-scale bytes the Inkling file uses) is the row `metal-check` tiles its
-NVFP4 matrices from.
+`quant_encode.q8_0Row` is the one encoder, used by the `q8_0` attention
+cache ([session.md](session.md)). Per block, `d = f16(max |x| / 127)` and
+`q = clamp(round(x / d), −127, 127)`, rounding half away from zero. A block
+whose `d` is zero or not finite stores zero codes, and a NaN codes as zero.
+Metal's `nu_pack_q8_0` computes the same arithmetic and is held bit-identical
+to it under `make check-gpu`; `quant.row` reads the blocks back.
 
-The block layouts and equations are facts of the GGML storage formats, learned
-from the pinned llama.cpp
-[decoder source](https://github.com/ggml-org/llama.cpp/blob/7620399f58aebfd2196b74021f9581bcf7218cb9/ggml/src/ggml-quants.c)
-and [block definitions](https://github.com/ggml-org/llama.cpp/blob/7620399f58aebfd2196b74021f9581bcf7218cb9/ggml/src/ggml-common.h)
-and implemented independently here; the ternary blocks from the PrismML
-fork's at `5d80cff0b8cb9f2bf823cfc4e71e3abb97f290d6` the same way. The two
-lookup tables (IQ3_S codebook, IQ4_NL values) are format constants whose
-provenance is recorded in [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
+## Where each encoding is used
 
-Colocated tests cover hand-calculated blocks, signed extremes, every IQ4 lookup
-index, half-row ordering, independent block scales, F16 subnormals/signed zero/
-infinity/NaN, little-endian F32 values, and invalid inputs. A small committed
-[fixture](../../inference/src/quant/fixtures/simple.json) contains eight Q8_0,
-eight IQ4_NL, and (since 2026-09-12) eight Q4_0 blocks with outputs from the pinned
-C CPU decoders. The Zig results match exactly; these simple equations do not
-require a tolerance. The Q8 fixture covers all 256 byte representations; the
-Q4_0 and IQ4_NL payloads are the same bytes, so the two decoders are pinned
-against each other's ordering as well. Scales include zero, negative values,
-the smallest positive F16 subnormal, and the largest finite F16.
+| Family binder | Weight encodings it executes |
+| --- | --- |
+| Gemma 4 (Gemma 4 E4B QAT, MedGemma 2 E4B) | F32, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS; BF16 for `per_layer_model_proj` only; Q2_K sized, never read |
+| Qwen4 | F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16 |
+| Inkling 2 | F32, Q8_0, BF16, NVFP4 (experts of blocks 0–19, with per-expert F32 scales; Q8_0 experts after) |
+| EmbeddingGemma 2, Nemotron ASR, Cohere Transcribe | Q8_0 files |
 
-The separate [K-format fixture](../../inference/src/quant/fixtures/k-affine.json)
-contains four blocks each of Q4_K and Q5_K, generated from packed coefficient
-bytes and nonuniform payloads. It checks exact agreement with the pinned C
-functions across multiple blocks, including negative, zero, and subnormal block
-scales. Independent hand-calculated tests check all eight groups' six-bit scale
-and minimum fields, affine subtraction, nibble order, and every Q5_K high-bit
-position. Invalid-size tests apply to both new formats and leave output intact.
+A family's binder states which encodings each tensor may use (for Gemma 4,
+`matrixEncoding` and `executableEncoding` in
+`inference/src/families/gemma4/model.zig`; Qwen4's and Inkling 2's
+`model.zig` have their own) and refuses any other with a typed error.
+nuclis never requantizes a weight to make a file fit.
 
-The [signed K-format fixture](../../inference/src/quant/fixtures/k-signed.json)
-adds five blocks each of Q3_K and Q6_K with exact pinned CPU outputs. Independent
-tests exercise biased scale packing, Q3_K's inverted sign mask and all two-bit
-planes, Q6_K's quarter ordering, and signed byte scale extremes. Both formats
-share the invalid-input tests, including extra complete blocks and partial rows.
+## How it is verified
 
-The [IQ fixture](../../inference/src/quant/fixtures/iq.json) covers every one
-of IQ3_S's 512 grid entries with nonzero scales, plus mixed high-index bits and
-a zero-scale block. IQ4_XS
-has five varied blocks. Both match pinned CPU outputs exactly. Hand-calculated
-tests isolate IQ3_S component/sign ordering and odd scales, and IQ4_XS six-bit
-scales and half-row order. All fixture comparisons use deliberately offset byte
-slices to exercise unaligned input; invalid-size tests cover both new encodings.
+The decoders are pinned by `test` blocks in `quant/decode.zig`, run by
+`zig build test` and `make check`, with no model, checkout, or GPU:
 
-The [ternary fixture](../../inference/src/quant/fixtures/ternary.json) is
-produced by the fork's own `dequantize_row_pq2_0` and `dequantize_row_ptq1_0`
-(the retired `quant-fixtures.py --prism-checkout`, at tag `v0.11.0`; its
-`revision` the fork's pin): eight blocks of each with arbitrary payload bytes and the eight scales
-above, so non-canonical codes reproduce the reference's fixed-point
-arithmetic too, plus all-zero and all-one blocks, an every-code PQ2_0 block,
-and a canonically packed PTQ1_0 block. Hand-calculated tests cover PQ2_0's
-code order within bytes and the +2 code, PTQ1_0's digit-major runs and
-four-trit tail from a canonical packing, and BF16's widening of a subnormal,
-signed zero, infinity, and NaN.
+- **Fixtures pinned from the format's reference decoders**:
+  [simple.json](../../inference/src/core/quant/fixtures/simple.json) (Q8_0
+  over all 256 byte values, IQ4_NL, and Q4_0 on the same payloads),
+  [k-affine.json](../../inference/src/core/quant/fixtures/k-affine.json)
+  (Q4_K, Q5_K), [k-signed.json](../../inference/src/core/quant/fixtures/k-signed.json)
+  (Q6_K), and [iq.json](../../inference/src/core/quant/fixtures/iq.json)
+  (every one of IQ3_S's 512 grid entries, IQ4_XS). The Zig output matches
+  exactly; no tolerance is needed. Comparisons use deliberately offset
+  slices to exercise unaligned input.
+- **Fixtures nuclis made itself**:
+  [nvfp4.json](../../inference/src/core/quant/fixtures/nvfp4.json) (18
+  blocks from the format's equations by
+  `scripts/fixtures/nvfp4-fixture.py`: every code in both nibble orders
+  under the edge-case scale bytes, then random codes) and
+  [codebook.json](../../inference/src/core/quant/fixtures/codebook.json)
+  (two real IQ3_XXS blocks with the values of the decoder that the
+  cross-encoding check validated).
+- **Hand-calculated blocks** for every field: signed extremes and
+  independent block scales, every IQ4 index, half-row ordering, each K
+  group's six-bit fields and Q5_K's high-bit plane, Q6_K's quarter order,
+  IQ3_S component and sign order, IQ3_XXS sign parity and grid pairing,
+  all 256 NVFP4 scale bytes times all 16 codes, BF16 and F16 subnormals,
+  signed zero, infinity, and NaN.
+- **Refusals**: for every decoded ID, empty rows, short and long byte
+  counts, and partial blocks return the typed error with the output
+  untouched; Q2_K is refused even at its exact block size.
+- **Encoder**: the Q8_0 round trip is within half a step per value; zero
+  blocks, extremes, and refusals are tested.
+- **A new decoder without an external oracle**: `verify-harness
+  cross-encoding NEW VALIDATED` decodes the same model's matrices from two
+  files and compares sampled rows by cosine and relative RMS against a
+  negative control, the method of
+  [models § 4](../models/README.md#4-validate-against-nuclis-itself).
+- **Metal**: `make check-gpu` (`zig build test-metal`) tiles these same
+  fixture rows into matrices and holds every GPU decode path (matvec,
+  batched matmul, gathered experts) to the CPU decoder, exactly
+  where the arithmetic allows ([metal-kernels.md](metal-kernels.md)).
 
-Q2_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, and IQ3_XXS (2026-10-14) were
-validated without an external decoder: hand-calculated tests pin every field
-of each block (scale and minimum nibbles, grid indices and their high bits,
-the 7-bit sign indices with parity as the eighth sign, the IQ1 shift of ±1/8
-and its sign, IQ1_M's scale rebuilt from four nibbles), and the
-cross-encoding check compares whole models' rows with an already-validated
-encoding of the same weights ([saluki.md § Validation](../benchmarks/record/saluki.md#validation-without-an-external-reference-2026-10-14)).
-Their codebooks were written by the retired `iq-codebooks.py` (at tag `v0.11.0`). The
-[codebook fixture](../../inference/src/quant/fixtures/codebook.json) holds
-two real blocks of each from Saluki 27B, written by `zig build
-test-cross-encoding -- --fixture <out> <saluki.gguf>` with the CPU
-decoders' values: a regression pin for the CPU and the rows `metal-check`
-holds the GPU decoders to, bit for bit.
+## Key decisions
 
-Q5_0 and Q5_1 (2026-10-28) were validated without an external decoder and
-without the cross-encoding check. Hand-calculated tests pin both halves of
-the plane, every code on each half-row, the bias of 16 and Q5_1's offset.
-The [five-bit fixture](../../inference/src/quant/fixtures/five-bit.json)
-(eight blocks of each, written by `scripts/fixtures/five-bit-fixtures.py` from the
-equations above, with negative, subnormal and large scales) holds the CPU
-decoder and `metal-check` holds the GPU to it: exact decode through every
-matvec and matmul path, and the 26B-A4B expert chains with a Q5_0 or Q5_1
-down projection against the F64 CPU reference. End to end, a Gemma 4
-26B-A4B Q4_K_M file with 32 Q5_0 `ffn_down` tensors gave the same greedy
-text on Metal and the CPU, and the same top five after a 368-token prefill
-(final logits max abs 5.2e-2, relative RMS 1.9e-3, inside the family's
-chunked-prefill bounds).
-
-Default tests consume only the committed fixtures and need no external checkout or model:
-
-```sh
-zig build test
-```
-
-The llama.cpp-made fixtures were written by the retired `quant-fixtures.py`
-(at tag `v0.11.0`), which checked the pinned checkout's revision and called
-its built `libggml-base` CPU functions through Python `ctypes`, loading no
-model. A re-pinned file's fixtures are made by nuclis
-([models § Which executor makes which fixture](../models/README.md#which-executor-makes-which-fixture)).
+- **One list of IDs.** `encoding.layout` is the only place an encoding
+  becomes known; parse, decode, Metal, and the generated docs all read it.
+- **Decode rows, never whole models.** The CPU reference decodes one row
+  into bounded scratch; weights stay encoded in the mapping.
+- **Exact or refused.** A decoder either matches its pinned fixture bit for
+  bit or the encoding is not in the table. Encodings no kept model stores
+  were removed with their kernels.
+- **Sized is not supported.** An encoding may have a layout so a file
+  binds (Q2_K) without a decoder; reading it is a typed error.
+- **Codebooks are format constants**, written once from the format's
+  definition with their provenance in
+  [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md); the Metal
+  backend emits the same IQ3_S table into its shader.
+- **Q8_0 is the only run-time encoding**, because the attention cache needs
+  one compact layout whose CPU and GPU encoders agree bit for bit.

@@ -1,225 +1,235 @@
 <!-- kind: reference -->
-# Session state: layouts, the byte block, and snapshots
+# Session state: layouts, windows, checkpoints, and saved prefixes
 
-`inference/src/runtime/session.zig` owns every mutable byte of an inference
-session and nothing else: no weights, no activations, no model knowledge.
-Model adapters describe what they need as `Layout`s; the session allocates
-one block, carves typed views, and enforces the one rule the spec insists
-on: recurrent state is never rewound by changing a length.
+`inference/src/core/runtime/session.zig` owns every mutable byte of an
+inference session and nothing else: no weights, no activations, no model
+knowledge. A family's executor describes what it needs as `Layout`s; the
+session allocates one block, carves typed views, and enforces the rule
+[spec § 5.4](../spec.md#54-session-contract) insists on: recurrent state is
+never rewound by changing a length. `prefix_cache.zig` beside it puts a
+snapshot on disk.
+
+## Code map
+
+| File | Entry symbols | Role |
+| --- | --- | --- |
+| `inference/src/core/runtime/session.zig` | `Session`, `Layout`, `Precision`, `Rows`, `Layer`, `Snapshot`, `Recurrent`, `PositionSpan` | the block, its views, the state machine, every copy and rewind |
+| `inference/src/core/runtime/prefix_cache.zig` | `Key`, `save`, `load`, `modelDigest`, `tokenDigest`, `fileName` | a snapshot on disk, keyed by model, tokens, and layout |
+| `inference/src/core/runtime/draft.zig` | `Drafter.carried` | what a drafter keeps outside the session, copied with it |
+| `inference/src/core/runtime/observer.zig` | `Observer`, `Phase` | layer-boundary callbacks; an error from one fails the step |
+| `inference/src/engine/model.zig` | `Model.snapshot`, `restore`, `saveRecurrent`, `restoreRecurrent`, `checkpoint`, `recover`, `rewindTo`, `hold`, `abandon` | the session's operations on both executors, with the drafter's carried row |
+| `inference/src/engine/loop.zig` | `rewindSession`, `runLoop` | the loop's resets, cancels, and rewinds |
+
+Each family's CPU `Runtime` and Metal `Plan` own one `Session` (`state`);
+`Executor.session()` reaches it on either.
 
 ## Layouts and views
 
 | Layout | Regions | View the layer sees |
 | --- | --- | --- |
-| `attention { key_row, value_row, precision, window, room }` | `capacity` key rows and `capacity` value rows, or `windowRows` of each with a `window`, stored as F32, F16, or Q8_0 blocks (`precision`) | `Rows`: `range(first, count)` is a byte range for a GPU binding, `first` a logical row at or past `base`; `floats(first, count)` is the F32 view the CPU reference reads (asserts `f32`); a `q8_0` row is a whole number of 32-value blocks (`Precision.bytes`) |
+| `attention { key_row, value_row, precision, window, room }` | `capacity` key rows and `capacity` value rows, or `windowRows(window, room, capacity)` of each with a `window`, stored as F32, F16, or Q8_0 (`Precision`) | `Rows`: `range(first, count)` is the byte range a GPU binds, `first` a logical row at or past `base`; `floats(first, count)` is the F32 view the CPU reference reads (asserts `f32`) |
 | `recurrent { history, matrix }` | that many F32 values each, whole | `[]f32` |
 
-`Session.memory` is one page-aligned byte block (`[]align(16384) u8`), so a
-GPU backend wraps it once with no copy; every region starts on a 16-byte
-boundary and each view is exact (padding belongs to nobody).
-`Session.bytes()` is the block, page padding included: 2.15 GiB at 32,768
-tokens with the F16 cache, 4.15 with F32, and about 1.2 with Q8_0
-(1,088 MiB of attention rows), of which 150 MB is recurrent state. A session built with a checkpoint region adds another 150 MB on
-Qwen (`checkpoint_region`, below). `layout_digest` hashes the layouts and
-the capacity; equal digests mean byte-compatible state.
-A windowed layer (Gemma 4's sliding layers, `window` set by the plan)
-holds `window + window_margin + rewind_rows + max(room_rows, room)` rows,
-16 + 8,192 + 1,024 past its window, whose slot 0 is logical row `base`.
-When a chunk would overflow the region, `beginChunk` compacts: rows from
-the lowest of the position, the hold, and the checkpoint, less the window
-and the margin, move to slot 0 and `base` follows. `hold(position)` (the
-completer's mark) asks compactions to keep that position in reach and is
-dropped when it no longer fits, and so then is a checkpoint, which a live
-verify keeps at its batch's start and only an earlier step's lies so far
-behind; `rewindTo` and `truncate` past the reach
-are `RewindOutOfRange`. A snapshot packs a windowed layer's window and up
-to `window_margin` rows below it (`Snapshot.margin`), and `restore` sets
-`base` from them. On the 26B-A4B at 32,768 tokens the F16 session is
-2.77 GB where every row kept was 7.38
-([record, 2026-11-19](../benchmarks/record/gemma4.md#sliding-layers-keep-their-window-2026-11-19)).
-Inkling 2 is the first layout with both kinds: 48 attention layers, 40 of
-them windowed, and 48 recurrent ones holding only short-convolution
-history (a matrix region of one unread value: `init` refuses an empty one). Its
-windows compact as Gemma's do, `truncate` and `rewindTo` refuse, and a
-checkpoint copies the 48 histories
-([inkling2.md § Session state](../models/inkling2.md#session-state)).
+- **One block.** `Session.memory` is one page-aligned byte block
+  (`[]align(16384) u8`, `page`), so the Metal backend wraps it once with no
+  copy (`offsetOf` gives a region's byte offset). Every region starts on a
+  16-byte boundary; padding belongs to nobody. Past `max_bytes` (16 GiB)
+  `init` is `SessionTooLarge`.
+- **Precision.** `Precision.bytes(n)`: 4n for F32, 2n for F16, and for
+  Q8_0 `n / 32 × 34` (an F16 scale and 32 `i8` codes,
+  [quantization.md](quantization.md)), so a Q8_0 row is whole blocks
+  (`Precision.fits`). The CPU reference stores F32; a runtime with
+  `cache_rounding` rounds each row as a lossy cache would, for the cache
+  gates. Recurrent state is always F32. Qwen4's plan refuses a Q8_0 cache
+  (`UnsupportedConfiguration`).
+- **Keys-only.** `value_row = 0` carves an empty values view: Qwen4's
+  sparse-attention indexer keeps index keys and no values. It holds no
+  bytes, reports its keys' `slots()` so ranges stay bounded, and costs
+  nothing to compact, rewind, or restore. `key_row = 0` is `InvalidShape`.
+- **Digest.** `layout_digest` hashes the layouts and the capacity; equal
+  digests mean byte-compatible state, which every restore requires.
+- **Capacity.** `max_capacity` is 131,072 unless `zig build
+  -Dmax-context=<n>` sets another; `supported_context` (65,536) is the
+  longest context the gates cover.
 
-An attention layout may be **keys-only**, `value_row = 0`: Qwen4's
-sparse-attention indexer keeps one 128-value key row per token per layer
-and no values. The values view is empty, holds no bytes in the block or a
-snapshot, and costs nothing to compact, rewind, or restore; it reports the
-keys' `slots()` so ranges stay bounded, and its `range` is an empty slice.
-`key_row = 0` is still `InvalidShape`.
+### Windowed regions
 
-`max_capacity` is 131,072 in a release build and `supported_context`
-65,536, the length the gates cover; `zig build -Dmax-context=<n>` changes
-the ceiling ([spec § 8](../spec.md#8-performance-requirements)).
+A windowed layer (Gemma 4's and Inkling 2's sliding layers) holds
+`window + window_margin + rewind_rows + max(room_rows, room)` rows, that is
+the window plus 16, 8,192, and at least 1,024, capped at the capacity. Slot
+0 holds logical row `base`. When a chunk would overflow the region,
+`beginChunk` compacts: rows from the lowest of the position, the hold, and
+the checkpoint, less the window and the margin, move to slot 0 and `base`
+follows. `hold(position)` (the completer's mark) asks compactions to keep
+that position in reach and is dropped when it no longer fits; then so is a
+checkpoint, which a live verify keeps at its batch's start. A chunk that
+still does not fit is `ContextFull`; `truncate`, `rewindTo`, and
+`restoreRecurrent` past a window's reach are `RewindOutOfRange`.
+
+### Position spans
+
+An image under multi-axis RoPE occupies more rows than it advances the
+text position. `addSpan` records a `PositionSpan { row, count, advance,
+columns }` before its rows commit (at most `max_spans`, 64, in row order,
+never overlapping). `ropePosition(row)` subtracts the rows earlier spans did
+not advance; `ropeTriple(row)` gives `(t, t + i / columns, t + i % columns)`
+inside a span. Spans travel with snapshots and checkpoints, and a rewind
+that would split one is `SpanStraddlesPosition`.
 
 ## The state machine
 
 ```text
 ready --begin/beginChunk--> updating --commit/commitChunk--> ready
                               |
-                             fail  -->  failed --reset--> ready
+                         fail/abandon --> failed --reset/restore*--> ready
 ```
 
-A step admits its positions (`ContextFull` if they do not fit), writes, and
-commits `position += count`. A failure between the two leaves the session
-`failed`: DeltaNet updates are in place and nontransactional, so partially
-updated state must never be mistaken for committed state. Only `reset()`
-(a memset of the whole block) leaves that state.
+`beginChunk(count)` admits the whole chunk or nothing (`ContextFull`), then
+compacts windows; `commitChunk` advances `position`. A failure between the
+two leaves the session `failed`: recurrent updates are in place and
+nontransactional, so partial state must never pass for committed state.
+`abandon` ends a cancelled forward: an attention-only session is ready as
+it stood (its rows lie past the position), a recurrent one stays failed
+until `restoreRecurrent`, `restore`, or `reset` (a memset of the block).
 
-**GPU invariant.** `reset`, `fail`, `snapshot`, `restore`, and any CPU read
-of a view are valid only while no submitted GPU work can still write the
-block. The synchronous Metal backend waits on every command buffer, so
-these are always valid between steps; an asynchronous backend would have to
-fence first.
+**GPU invariant.** `reset`, `fail`, `snapshot`, `restore`, every copy, and
+any CPU read of a view are valid only while no submitted GPU work can still
+write the block. The Metal backend waits on every command buffer, so they
+hold between steps.
 
 ## Snapshot and restore
 
 `Session.snapshot(gpa)` copies the **used** extent into a caller-owned
-`Snapshot`: each attention layer's rows `[0, position)` (keys then values,
-at the layout's precision) and each recurrent layer's history and matrix
-whole, packed in layer order with the position, capacity, and layout
-digest. It is refused on an updating or failed session (`SessionNotReady`):
-there is no committed state to keep. Its size is 150 MB plus the cache up
-to the position (64 KiB per token with F16), never the capacity.
+`Snapshot`: each attention layer's rows `[0, position)` (a windowed layer's
+window plus up to `window_margin` rows below it, `Snapshot.margin`), and each
+recurrent layer's history and matrix whole, in layer order, with the spans,
+position, capacity, and digest. Its size follows the position, never the
+capacity. An updating or failed session is `SessionNotReady`.
 
-`Session.restore(&snap)` copies the bytes back and sets the position. It
-requires a ready session (reset a failed one first) of the same capacity
-and layout digest and a snapshot whose byte count matches its position;
-anything else is `SnapshotMismatch` with the session untouched. Rows past
-the restored position are not cleared, and nothing reads them: attention
-sees `[0, position + 1)` after its own write, recurrent state is whole.
+`Session.restore(&snap)` requires a ready session of the same capacity and
+digest and a byte count that matches; anything else is `SnapshotMismatch`
+with the session untouched. It sets windowed bases from the margin; rows
+past the position are not cleared, and nothing reads them.
 
-The agent keeps snapshots at turn boundaries and restores the longest one
-a render starts with, in memory and on disk: see
-[app/agent.md § 12](../app/agent.md#12-the-agents-token-cache).
+`Session.saveRecurrent` copies only the recurrent layers (`Recurrent`): a
+hybrid model's way back to a prompt's end in megabytes while its attention
+rows stand. Only the latest copy restores (`serial`), and only while no row
+below it was written again (`recurrent_low`); otherwise `RewindOutOfRange`.
 
-Why copy instead of rewind: 48 of the 64 layers are recurrent, and their
-matrix after token *n* is a function of every token before it. Truncating a
-KV length would leave those matrices at token *n* while attention believed
-it was at *m < n*. A snapshot is the only rewind that exists, and it is
-explicit about its cost.
-
-`engine.Model.snapshot`/`restore` expose the pair on both executors; the
-agent's token cache is their caller. The model's pair also carries what a loaded
-drafter keeps outside the session (`Drafter.carried`: an MTP head's
-pending target hidden row, 20 KB for Qwen), in `Snapshot.carried`, and
-refuses a snapshot whose carried length differs before touching the
-session: without it a restored prefix proposed its first draft from a
-zeroed row. `bench --prefix-cache` writes the model's snapshot to disk
-([benchmarks § The speed loop](../benchmarks/README.md#the-speed-loop)).
-
-The round trip's checks: [record, 2026-09-10](../benchmarks/record/session.md#snapshot-and-restore-evidence-2026-09-10).
+`Model.snapshot`, `restore`, `saveRecurrent`, and `restoreRecurrent` also
+carry what a loaded drafter keeps outside the session (`Drafter.carried`:
+an MTP head's pending hidden row, DSpark's context feature) and refuse a
+copy whose carried length differs before touching the session.
 
 ## Checkpoint and rewind
 
-A snapshot copies at `snapshot()` time whatever the caller then holds in
-the heap; the recovery of a speculative verify batch cannot pay that: it
-must be taken and undone inside one decode step, and the batch is fed
-before the accept decision. `Session.init`'s `checkpoint` flag therefore
-reserves one **page-aligned region inside the block**, after the layer
-regions, holding one copy of every recurrent layer's history and matrix in
-layer order (F32, on the same 16-byte boundaries the layer views use).
-Attention-only layouts reserve zero bytes. The region is not part of
-`layout_digest` and is never packed into a `Snapshot`; `bytes()` includes
-it, and a GPU binds it with the rest of the shared block, no second
-binding.
+A speculative verify must be undone inside one decode step, after the batch
+is fed. `Session.init(…, want_checkpoint)` therefore reserves one
+page-aligned **checkpoint region** after the layer regions: one copy of
+every recurrent layer, F32, on the layer views' boundaries. Attention-only
+layouts reserve zero bytes. The region is outside `layout_digest`, never in
+a snapshot, and bound with the rest of the block.
 
 | Call | Effect |
 | --- | --- |
-| `checkpoint()` | `SessionNotReady` unless ready; `NoCheckpointRegion` if the session was built without one; else copies the recurrent state into the region and records the position. A no-op copy on attention-only layouts, but the position is still recorded. |
-| `rewind()` | Returns to the recorded checkpoint: restores the recurrent copy and sets the position. `NoCheckpoint` without one; `SessionNotReady` on an updating or failed session. |
-| `truncate(position)` | Moves the position back without touching layer memory. Allowed only when no layer is recurrent (`RecurrentStateNotRewindable`) and only within `[checkpoint_position, position]` (`RewindOutOfRange`). |
-| `rewindTo(position)` | The same move to any earlier position, clearing the checkpoint; refused on a recurrent layout. The token cache's way back to a prompt's end (`engine.rewindSession`, which re-feeds a loaded drafter the last token: its pending row lies outside the session). |
+| `checkpoint()` | copies the recurrent state into the region and records the position and span count; `SessionNotReady`, `ReplayPending`, or `NoCheckpointRegion` otherwise |
+| `checkpointPositionOnly()` | records the position alone, for a taped verify that leaves the recurrent layers untouched |
+| `rewind()` | back to the checkpoint: restores the copy (or checks the tape kept the state) and sets the position; `NoCheckpoint` without one |
+| `truncate(position)` | moves the position back within `[checkpoint, position]` without touching memory; refused with a recurrent layer (`RecurrentStateNotRewindable`) |
+| `rewindTo(position)` | the same to any earlier position, clearing the checkpoint; attention-only layouts alone |
 
-Two state kinds, two rewinds. Attention rows `[0, position)` are
-independent of later rows, so a verify batch writes `[P, P + k + 1)` and
-accepting `a` drafts costs `truncate(P + a + 1)` and nothing else; rows
-past the position are left as they are, exactly as `restore` documents.
-Recurrent state is a function of every token fed, so `rewind` restores the
-copy and the accepted prefix is then **replayed** through `prefill` — the
-batch's rows are rewritten by the same forward, and never by truncating a
-position alone. Qwen's Metal plan avoids both the rewind and the forward:
-its verify leaves the recurrent state at the batch's start and keeps a
-tape that replays the accepted rows
-([§ Pending rows and the verify tape](#pending-rows-and-the-verify-tape)).
+Attention rows `[0, position)` never depend on later rows, so accepting
+`a` drafts of a batch at `P` is `truncate(P + a + 1)`. Recurrent state is a
+function of every token fed, so it is rewound and the accepted prefix
+replayed, or replayed from a tape. `Model.recover(accepted)` picks: tape
+replay when rows are pending, nothing when every row was kept, else
+`rewind` then a `step` (one row) or `prefill`; `truncate` on an
+attention-only model. `engine.rewindSession` re-feeds a loaded drafter the
+last token after `rewindTo`, since its pending row lies outside the session.
 
-`reset()` and `restore()` clear the recorded position: both rewrite the
-state, so the region's bytes are stale and are only read after a fresh
-`checkpoint()`. `engine.Model.checkpoint/rewind/truncate` forward on both
-executors, and `engine.Model.recover(accepted)` is the accepted-prefix
-operation used by the loop: the tape replay when the batch kept one, else
-rewind then `prefill(accepted)` on a recurrent model, and
-`truncate(checkpoint + accepted.len)` on an attention-only one.
-
-A model with an embedded draft block (Qwen's `blk.64`) adds the
-block's attention cache as **one more layout in the same session** while the
-drafter is loaded, so the checkpoint/rewind/truncate contract above covers
-it with no second mechanism: the block's rows are rewritten by `commit`
-after a rewind, and `reset` memsets them with the rest.
-
-The region is 156,893,184 bytes on Qwen and zero on attention-only
-layouts; its costs and the recovery check: [record, 2026-09-19](../benchmarks/record/session.md#checkpoint-and-rewind-costs-2026-09-19).
+A drafter's own caches (Qwen4's block 40, DSpark's three blocks) are more
+layouts in the same session, so checkpoint, rewind, truncate, and reset
+cover them with no second mechanism.
 
 ## Pending rows and the verify tape
 
-A verify batch of at most `max_draft_rows` (8) on Qwen's Metal plan does
-not advance the recurrent layers. Per DeltaNet layer it copies the rows'
-convolution inputs to the plan's tape, skips the history shift, and runs
-`nu_delta_rows` (`Backend.deltaRows`): `nu_delta`'s per-token arithmetic
-with each state row in registers, reading the state once and never writing
-it. Each row also writes its normalized keys, decays, and corrections to the
-tape. The plan then calls `Session.deferRows(count)`, and
-`Session.pending_rows` says the recurrent layers still hold the state at
-`position - pending_rows`.
+A Metal plan that declares `verify_uses_tape` (Qwen4 and Inkling 2, with a
+drafter) does not advance its recurrent layers in a verify batch. It copies
+each row's convolution inputs (and, for DeltaNet, its normalized keys,
+decays, and corrections) to a tape in plan memory and calls
+`Session.deferRows(count)`: `pending_rows` says the recurrent layers still
+hold the state at `position - pending_rows`.
 
-`Plan.replayRows(kept)` applies the kept prefix in one command buffer,
-`nu_convolution_history` over the taped inputs and `nu_delta_replay` per
-layer, and `Session.settleRows(kept)` drops the rest of the batch from the
-position. `engine.Model.recover` calls it when rows are pending; every other
-plan entry (`step`, the prefills, `verify*`, `propose`, `commit`) and
-`Model.snapshot`/`checkpoint` first replay all pending rows, so a caller
-that never recovers still sees the batch applied. While rows are pending,
-`begin`/`beginChunk`, `checkpoint`, `snapshot`, and `truncate` refuse with
-`ReplayPending`; `rewind`, `reset`, and `restore` drop the rows with the
-rest of the state they rewrite.
+`Plan.replayRows(kept)` applies the kept prefix in one command buffer
+(`convolutionHistory` and `deltaReplay` per DeltaNet layer on Qwen4,
+`convolutionHistoryBatch` over all 48 histories on Inkling 2) and
+`Session.settleRows(kept)` drops the rest. Every other plan entry, and
+`Model.snapshot`, `checkpoint`, and `rewindTo`, first replays all pending
+rows. While rows are pending, `beginChunk`, `checkpoint`, `snapshot`,
+`saveRecurrent`, `truncate`, and `rewindTo` refuse with `ReplayPending`;
+`rewind`, `reset`, and `restore` drop them.
 
-The tape is plan memory, not session memory: per DeltaNet layer 8 × 10,240
-convolution inputs, 8 × (16 × 128 keys + 48 decays), and 8 × 6,144
-corrections, 591,360 bytes; 28,385,280 bytes for Qwen's 48 layers, only
-with a drafter. A batch past 8 rows updates the state in place
-(`nu_delta_chunk`) and recovery rewinds and replays. The replayed state is
-bit-identical to the same rows stepped through `nu_delta` (`make
-test-metal`); `make gate NAME=qwen38-generation-metal` checks the recovery
-at every accepted length of a 4- and an 8-row batch against sequential
-steps and exercises the refusals.
+| Plan | Tape rows | Per row | Tape bytes |
+| --- | --- | --- | --- |
+| Qwen4 | `max_draft_rows` (8) | 30 DeltaNet layers × (8,192 inputs + 6,176 update floats), and the engram's 8,192 inputs and prior ids | 14,055,424 |
+| Inkling 2 | `max_verify_rows` (16) | 48 applications × 6,656 convolution inputs (K, V, attention output, FFN output) | 20,447,232 |
 
-Inkling 2's Metal plan keeps a tape for its convolution histories while a
-drafter is loaded. A verify batch of at most `max_verify_rows` (16) copies
-each application's 6,656 convolution inputs (K, V, attention output, FFN
-output) to the tape instead of shifting the history, and
-`Plan.replayRows(kept)` shifts the kept rows in, one
-`nu_convolution_history` per application in one command buffer; the
-pending rows, the settle points, and the refusals are Qwen's. The tape is
-48 × 16 × 6,656 floats, 20,447,232 bytes. Recovery at every accepted
-length of a 4- and an 8-row batch meets sequential F32 steps within the
-family's bounds, 5.1e-5 on the generic tiles (`make gate
-NAME=inkling2-generation-metal`).
+## Saved prefixes
 
-Qwen4's Metal plan tapes its 30 DeltaNet layers as Qwen3.8's does, in 8
-rows of 8,192 convolution inputs and 6,176 update floats a layer, and after
-them the engram's 8 rows of 8,192 convolution inputs; the batch convolves
-over a copy of the engram's history, and the plan keeps the prior token ids
-after each row. `replayRows` shifts the kept rows into both kinds of
-history, replays the matrices, and stores the ids of the last kept row. The
-tape is 14,055,424 bytes, only with the drafter.
+`prefix_cache.zig` writes a model's snapshot to disk so a long-context
+benchmark (`nuclis bench --prefix-cache`) or a long verify gate restores
+its prompt in seconds instead of prefilling it. The file is
+`<model>-<tokens>-<layout>.snap` (16 hex digits each): `Key.model` is
+`modelDigest` over each file's size and first MiB (every shard of a set,
+and the draft companion), `Key.tokens` the prefix's Wyhash, `Key.layout`
+the session digest. The file holds a `Header` (`NUCLSNAP`, version 3), the
+spans, the session bytes, and the carried floats, written through an
+atomic rename in pieces of at most 1 GiB.
 
-The tape replaced per-row recurrent checkpoints ([record, 2026-10-01](../benchmarks/record/session.md#the-row-checkpoints-the-tape-replaced-2026-10-01)).
+`load` returns null when no file exists, `PrefixMismatch` for a header,
+key, size, or span set that does not match (spans must pass `validSpans`),
+and `PrefixCorrupt` when the content digest differs. Files stay private to
+the machine that wrote them and are never committed. A numerical change to
+prefill leaves a saved prefix valid to time or compare from; a layout change
+misses by digest.
 
 ## The agent's token cache
 
-The snapshots the agent keeps at turn boundaries, in memory and on disk,
-are an application design:
+The agent keeps snapshots and recurrent copies at turn boundaries, in
+memory and on disk, and restores the longest one a render starts with: an
+application design on top of this contract,
 [app/agent.md § 12](../app/agent.md#12-the-agents-token-cache).
+
+## How it is verified
+
+- **Unit tests** in `session.zig` (`zig build test`, `make check`): snapshot
+  round trips and refusals, precisions and whole Q8_0 blocks, chunk
+  admission, checkpoint and rewind against the state machine, truncation
+  refused on recurrent state, pending rows refused until settled, recurrent
+  copies and abandoned forwards, windowed compaction with holds and
+  checkpoints, keys-only regions, spans, and the byte limit.
+  `prefix_cache.zig` tests round trips, changed sizes and contents, spans,
+  an older version, and a changed second shard.
+- **Generation gates** (`inference/checks/generation.zig`, run through
+  `nuclis-verify`): reset and isolation, failure until reset, cancellation,
+  snapshot and restore, and `recoveryCheck` at every accepted length against
+  sequential steps on both executors, for every family; `make verify
+  NAME='*-generation-*'`.
+- **Long-context gates**: Qwen4's `long-history` gate prefills on Metal,
+  restores the session into the CPU reference, and steps both; the
+  `verify-depth` gates run a verify batch at depth up to 65,536.
+  `make verify-all` runs every tier.
+
+## Key decisions
+
+- **One block, bytes not floats:** one GPU buffer covers all state, and an
+  attention layer may store F16 or Q8_0 while recurrent state stays F32.
+- **Copy, never truncate, recurrent state:** a recurrent matrix after token
+  *n* depends on every token before it, so a snapshot or a tape replay is
+  the only rewind.
+- **Checkpoint region inside the block:** a verify's undo costs no
+  allocation and no second binding.
+- **Windows keep a margin and a rewind budget:** compaction keeps 8,192 rows
+  behind the window so a step's own output stays in reach of a rewind.
+- **Saved prefixes key on the file heads, not the weights:** the catalogue
+  pins files by SHA-256, and hashing 1 MiB per shard keeps the key cheap.

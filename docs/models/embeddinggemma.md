@@ -1,54 +1,60 @@
-<!-- kind: card -->
+<!-- kind: reference -->
 # EmbeddingGemma 2
 
-[EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2)
-(Google DeepMind, Apache-2.0) maps text, images, audio, and mixtures of them
-in one input to a single 768-dimensional, L2-normalized vector. It decodes
-nothing: it is the embedding kind beside the language and decision models.
-Catalogue entry `embeddinggemma-2`; `nuclis embed` and `POST /v1/embeddings`
-([api-embeddings.md](../guide/api-embeddings.md)) run it. The binding is
-[inference/src/models/embeddinggemma.zig](../../inference/src/models/embeddinggemma.zig),
-the forward `embeddinggemma_runtime.zig` and `embeddinggemma_metal.zig`, the
-input handling [inference/src/embed.zig](../../inference/src/embed.zig).
-How every fact here was read and checked is in
-[the record](../benchmarks/record/embeddinggemma.md).
+[EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) (Google
+DeepMind, Apache-2.0) is the `embedding` family: it maps text, images,
+audio, and mixtures of them in one input to a single 768-dimensional,
+L2-normalized vector. It decodes nothing. Its catalogue entry is
+`embeddinggemma-2`, the default of its kind, so `embed.model` names it
+unless the configuration overrides it ([catalogue.md](catalogue.md));
+`nuclis embed` and `POST /v1/embeddings`
+([api-embeddings.md](../guide/api-embeddings.md)) run it. A GGUF whose
+header says `gemma-embedding2` registers as `"kind": "embedding"` through
+`nuclis model pull <owner/repo> --register <name>`.
 
-## Architecture
+## Architecture and numerical contract
 
 A 24-block Gemma 4–style text model with bidirectional attention; the
-vision and audio encoders are Gemma 4's, in one mmproj file.
+vision and audio encoders are Gemma 4's, in one mmproj file
+([gemma4.md](gemma4.md)). `model.Config` is the pinned file's shape, and
+`validateMetadata` holds every `gemma-embedding2.*` key to it: any other
+value, an unknown key, or a causal file is `UnsupportedConfiguration`.
 
-| Fact | EmbeddingGemma 2 | Unlike Gemma 4 |
+| Fact | Value (`model.zig`) | Unlike Gemma 4 |
 | --- | --- | --- |
-| Blocks (sliding / global) | 24 (20 / 4; global at 5, 11, 17, 23) | |
-| Width, FFN, output | 512, 2,048, 768 | an `output.weight` projection, not a tied head |
-| Heads | 4 query; KV 2 (sliding, 256 wide) / 1 (global, 512 wide) | global layers have their own `attn_v` |
-| Attention | bidirectional, no cache; sliding layers see `\|i − j\| ≤ 512` | a symmetric window (`sliding_window` 1,024 is its full width) |
+| Blocks (sliding / global) | 24 (20 / 4; global at 5, 11, 17, 23, from `sliding_window_pattern`) | |
+| Width, FFN, output | 512, 2,048, 768 (`embedding`, `feed_forward`, `embedding_out`) | an `output.weight` projection, not a tied head |
+| Heads | 4 query; KV 2 × 256 (sliding) / 1 × 512 (global) (`Kind.kvHeads`, `Kind.headSize`) | global layers have their own `attn_v` |
+| Attention | bidirectional, no cache; sliding layers see `\|i − j\| ≤ 512` (`half_window`) | a symmetric window (`sliding_window` 1,024 is its full width) |
 | Per-layer inputs | 512 wide, from `per_layer_model_proj` alone | no token table, no `/√2` |
-| RoPE | NeoX over the whole head, base 1e6 global / 1e4 sliding | no `rope_freqs` |
-| Pooling | mean over every row (BOS, prefix, EOS included), then L2 | no logits, no soft-cap |
-| Context | 8,192 tokens per input, every modality together | |
+| RoPE | NeoX over the whole head, base 1e6 global / 1e4 sliding (`Kind.ropeBase`) | no `rope_freqs` |
+| Norm epsilon | 1e-6 (`rms_epsilon`) | |
+| Pooling | mean over every row (BOS, prefix, EOS included), then L2 (`cpu.pool`) | no logits, no soft-cap |
+| Vocabulary | 262,144 (Gemma 4's) | |
+| Context | 8,192 tokens per input, every modality together (`max_tokens`) | the header's `context_length` is the base model's and is not read |
 
 Per block, as Gemma 4: raw-weight RMS norms, Q/K norms, a weightless V norm,
 attention scale 1.0, a tanh-GELU gated FFN, then the per-layer input
 `x += rmsnorm_w(proj · (gelu(inp_gate · x) ⊙ ple[l]), post_norm)` and the
-per-layer output scale. Token rows are scaled by √512; projector rows are
-taken as they are.
+per-layer output scale (`layer_output_scale`, one F32 scalar). Token rows
+are scaled by √512; projector rows are taken as they are.
 
-## Files and encodings
+**Precision: F32 only.** The activations exceed F16's range (Google's card
+warns against float16), so residuals, activations, and attention stay F32.
+`model.executableEncoding` admits F32, Q8_0, and BF16 matrices only (a
+K-quant is `UnsupportedTensorEncoding`: its prefill tiles hold activations
+as half), and Metal runs each of them on the generic F32 tile; no
+half-operand tile runs this family.
 
-The catalogue pins the Q8_0 text file (310 MB) and the BF16 mmproj (982 MB,
-both encoders); text needs only the first. Q8_0 because embedding is one
-prefill-only pass, so weight bandwidth barely matters, while stored vectors
-pay quantization noise forever; the mmproj stays the original BF16. The
-BF16 text file (558 MB, not catalogued) is what the `embeddinggemma-google-*`
-gates measure the claim on.
+### Files and encodings
 
-**Precision: F32 only.** The activations exceed f16's range (the card warns
-against float16), so residuals, activations, and attention stay F32, and
-Metal runs every matrix (Q8_0, BF16, F32) on the generic tile with F32
-operands; no half-operand tile runs this family. Why not bf16 either:
-[record, 2026-10-09](../benchmarks/record/embeddinggemma.md#the-f16-hazard-2026-10-09).
+The catalogue pins the Q8_0 text file (309,855,520 B, 413 tensors, its
+`per_layer_model_proj` kept BF16) and the BF16 mmproj (982,074,880 B, both
+encoders); text needs only the first, images and audio take it with
+`--with mmproj`. Q8_0 because embedding is one prefill-only pass, so weight
+bandwidth barely matters, while stored vectors pay quantization noise
+forever. The unpinned BF16 text file is what the `google`, `images`, and
+`audio` gates measure the accuracy claim on.
 
 ## Tokenizer and task prefixes
 
@@ -59,7 +65,7 @@ order of the parts, so content cannot change an input's framing.
 
 No task is implied. With `--task` (or the API's `task`), the prefix opens
 the input, before any media part (`Task.prefix` in
-`src/embedding/request.zig`):
+`app/embedding/request.zig`):
 
 | Task | Prefix |
 | --- | --- |
@@ -68,85 +74,114 @@ the input, before any media part (`Task.prefix` in
 | `document` | `title: {title or none} \| text: ` |
 
 **Widths.** The leading 768, 512, 256, or 128 values, renormalized, are
-trained embeddings (`embed.widths`); others are refused. Vectors of
-different widths or files are not comparable, and each response names its
-space (`embeddinggemma-2@6f1bd4ac6c5d/768` for the catalogue's file).
+trained embeddings (`embedding.widths`, `embedding.truncate`); others are
+`UnsupportedDimensions`. Vectors of different widths or files are not
+comparable, and each response names its space
+(`embeddinggemma-2@6f1bd4ac6c5d/768` for the catalogue's file).
 
 ## The input contract
 
 One input is an ordered list of parts and gives one vector, in one pass of
-at most 8,192 tokens. An input over the limit is refused unless the request
-truncates, which keeps the final EOS and reports the cut.
+at most 8,192 tokens (`Embedder.prepare`). An input over the limit is
+refused unless the request truncates, which keeps the final EOS and reports
+the cut.
 
 | Part | Becomes | Budget |
 | --- | --- | --- |
 | Text | its tokens | 1 per subword |
 | Image | `<\|image>`, the projector rows, `<image\|>` | 70, 140, 280 (default), 560, or 1120 |
-| Audio | `<\|audio>`, the projector rows, `<audio\|>` | 25 per second, at most 30 s (750) |
+| Audio | `<\|audio>`, the projector rows, `<audio\|>` | 25 per second, at most 30 s (`max_audio_seconds`) |
 
-Inputs pack into Metal batches of at most 8,192 rows; packing changes
-timing, never a vector, bit for bit.
-
-## Images
-
-Images follow Google's `Gemma4ImageProcessor`, not the chat path's
-pipeline: the stored 8-bit values (alpha dropped, no colour management),
-the largest 48-pixel grid of the image's ratio within the budget
-(`gemma4.googleGrid`), torchvision's antialiased bicubic
+**Images** follow Google's `Gemma4ImageProcessor`, not the chat path's
+pipeline (`Embedder.encodeImage`): the stored 8-bit values (alpha dropped,
+no colour management), the largest 48-pixel grid of the image's ratio within
+the budget (`gemma4v.googleGrid`), torchvision's antialiased bicubic
 (`preprocess.resizeWith(…, .torchvision)`), F32 patches `2x − 1`, and
-`gelu_pytorch_tanh` in the encoder's FFN. The vision encoder (`gemma4v`, 16
-blocks of 768, no clipped linears) is built on the first image and holds
-918 MB on Metal.
+`gelu_pytorch_tanh` in the encoder's FFN. The vision encoder is built on the
+first image.
 
-## Audio
+**Audio** is 16 kHz mono, Google's log-mel frames, and the Gemma 4
+conformer ([audio.md](../engine/audio.md)), whose layer-norm epsilon is read
+from this file's header (1e-6) (`Embedder.encodeAudio`). The encoder is
+built on the first clip. A 16 kHz mono 16-bit WAV is read exactly; other
+formats go through the platform's resampler.
 
-16 kHz mono, Google's log-mel frames, and the `gemma4a` conformer
-([audio.md](../engine/audio.md)), whose layer-norm epsilon is read from this
-file's header (1e-6). The encoder is built on the first clip and holds
-658 MB on Metal. A 16 kHz mono 16-bit WAV is read exactly; other formats go
-through AudioToolbox's resampler.
+## Code map
 
-## What is verified
+| File | Holds |
+| --- | --- |
+| `inference/src/families/embeddinggemma/root.zig` | the family's surface: `model`, `cpu`, `gpu` |
+| `inference/src/families/embeddinggemma/model.zig` | `architecture`, `Config`, `Kind`, `executableEncoding`, `Binding`, `bind`, `inventoryDocument` |
+| `inference/src/families/embeddinggemma/cpu.zig` | `Runtime.init`, `Runtime.embed`, `inputRows`, `pool`: the F32 CPU reference, no resident F32 copy (each matrix decoded into one reused scratch before its matmul) |
+| `inference/src/families/embeddinggemma/gpu.zig` | `Plan.create`, `Plan.run`, `Plan.destroy`, `max_rows`, `batchRows`: the Metal plan |
+| `inference/src/families/embeddinggemma/fixtures/` | the pinned files' tensor inventories (`embeddinggemma-2-q8_0.json`, `embeddinggemma-2-mmproj.json`), bound by the default tests with no download |
+| `inference/src/kinds/embedding.zig` | `Embedder` (open, prepare, embed, embedBatch, the media encoders), `widths`, `truncate`: the kind's contract |
+| `app/embedding/` | the request shape (`Task`, `Part`, `Input`) the command and the server share |
+| `inference/checks/embeddinggemma.zig` | the `verify-harness` check every gate runs |
 
-<!-- gen:gates-for:embeddinggemma -->
-| Gate | Tier | Model | Evidence |
+**On Metal** (`gpu.Plan`) inputs sit back to back in batches of at most
+8,192 rows, each starting on an 8-row boundary (`batchRows`); padding rows
+are a zero-input segment of their own. Attention reads each row's
+`[begin, end)` from a bounds buffer, its query tiles never mix inputs, and a
+global layer's scores run in chunks of at most 128 MB. Token rows are
+decoded and pooling done on the host with the CPU's own functions, so a
+vector does not depend on what it is packed with, bit for bit.
+
+## Verification
+
+<!-- gen:gates:embeddinggemma -->
+| Gate | Tier | Model | Fixture |
 | --- | --- | --- | --- |
-| `embeddinggemma-trace-cpu` | `verify-cpu` | embeddinggemma | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-vectors-cpu` | `verify-cpu` | embeddinggemma | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-google-cpu` | `verify-cpu` | embeddinggemma_bf16 | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-image-cpu` | `verify-cpu` | embeddinggemma_bf16 | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-audio-cpu` | `verify-cpu` | embeddinggemma_bf16 | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-vectors-metal` | `verify` | embeddinggemma | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-google-metal` | `verify` | embeddinggemma_bf16 | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-image-metal` | `verify` | embeddinggemma_bf16 | [embeddinggemma.md](embeddinggemma.md) |
-| `embeddinggemma-audio-metal` | `verify` | embeddinggemma_bf16 | [embeddinggemma.md](embeddinggemma.md) |
+| `embeddinggemma-exact-cpu-traces` | `full` | `embeddinggemma-2` | |
+| `embeddinggemma-exact-cpu-vectors` | `full` | `embeddinggemma-2` | |
+| `embeddinggemma-exact-cpu-google` | `full` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
+| `embeddinggemma-exact-cpu-images` | `full` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
+| `embeddinggemma-exact-cpu-audio` | `full` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
+| `embeddinggemma-exact-metal-vectors` | `fast` | `embeddinggemma-2` | |
+| `embeddinggemma-exact-metal-google` | `fast` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
+| `embeddinggemma-exact-metal-images` | `fast` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
+| `embeddinggemma-exact-metal-audio` | `fast` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
 <!-- /gen -->
+
+The image and audio gates also take the pinned mmproj. Every gate runs
+`verify-harness embeddinggemma`, which reads its recorded oracles from
+`fixtures/embeddinggemma/` (inputs, vectors, image and audio cases; their
+provenance is `fixtures/provenance.zon`). `embeddinggemma-exact-metal-vectors`
+is the family's representative gate. Run them with
+`make verify NAME=embeddinggemma-*`; the `full` (CPU) tier runs under
+`make verify-all` ([gates.md](../guide/gates.md)).
+
+| Variant | Holds |
+| --- | --- |
+| `traces` | every stage of two texts against a recorded F32 pass over the same weights |
+| `vectors` | 97 texts on the Q8_0 file, cosine ≥ 0.99999; on Metal, packed batches equal one at a time bit for bit |
+| `google` | 97 texts on the BF16 file against Google's float32 vectors, cosine ≥ 0.9999999 |
+| `images` | the vision encoder against recorded projector rows, then images through Google's pipeline, cosine ≥ 0.9999999 |
+| `audio` | log-mel frames within 1e-4 of Google's extractor, the encoder against recorded rows, every clip, cosine ≥ 0.9999999 |
 
 The accuracy claim is the BF16 file against Google's float32 pipeline:
 `1 − cos` about 4e-12 on text, images, and audio, the size of summation
-order. The Q8_0 file costs about 5e-5 of cosine on text.
+order. The Q8_0 file costs about 5e-5 of cosine on text. Speed is recorded
+in [benchmarks.md](../benchmarks.md).
 
-## Numbers
+## Key decisions
 
-| Workload | Result | Record |
-| --- | --- | --- |
-| Metal, Q8_0, 64 inputs × 256 tokens | 1,671 ms, 38.3 inputs/s | [2026-10-09](../benchmarks/record/embeddinggemma.md#the-metal-plan-2026-10-09) |
-| Metal, Q8_0, one 512-token input | 59.2 ms | same |
-| Metal, Q8_0, one 8,192-token input | 1,754 ms | same |
-| One image at 280 tokens (decode, resize, encode) | about 460 ms | [2026-10-09](../benchmarks/record/embeddinggemma.md#images-2026-10-09) |
-| One 4.8 s clip (decode, mel, encode) | 130 ms | [2026-10-09](../benchmarks/record/embeddinggemma.md#audio-2026-10-09) |
-| Linux CPU, 4 vCPU, `serve`, 32 texts of 17,788 tokens | 49.6 s, 359 tokens/s | [2026-10-31](../benchmarks/record/embeddinggemma.md#every-core-on-linux-2026-10-31) |
-
-M4 Pro 48 GB unless noted. About 80 % of a Metal batch is F32 matmul at the
-generic tile's ceiling.
+- **Q8_0 text, BF16 projector.** Weight bandwidth is cheap in one pass;
+  quantization noise in stored vectors is not.
+- **F32 operands throughout.** The F16 hazard rules out every half-operand
+  tile, so the family pays the 20–25 % such a tile would save.
+- **Literal text.** Framing comes from the parts, never from text a
+  document carries.
+- **Google's processor for media**, not the chat path's, so vectors match
+  Google's.
 
 ## Known limits
 
 - Video is not embedded.
-- F32 operands cost the 20–25 % a half-operand tile would save.
 - On Linux, images and audio are refused (`unsupported_feature`): the
   decoders are the macOS bridges.
 - A text containing a control token's spelling differs from Google's
   vector, which parses it.
 - Image budgets are the five Google's processor takes; a clip over 30 s is
   refused unless truncated.
+- The binding is narrow: only the pinned shape opens.

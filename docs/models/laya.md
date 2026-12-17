@@ -1,46 +1,44 @@
-<!-- kind: card -->
+<!-- kind: reference -->
 # Laya
 
-Laya (`convaiinnovations/laya`, Apache-2.0) is a decision model: a
-ModernBERT encoder with a typed-decision head. It answers a typed question
-(`choice`, `score`, or `noul`, a yes/no probability) about a state (text,
-or a JSON document) in one forward pass, with no decoding. Catalogue
-entries: `laya`, the English root checkpoint (ModernBERT-large), and
-`laya-multilingual`, the same head on an mmBERT-base encoder
-([below](#the-multilingual-checkpoint)), both from commit `55cf4c4e` and run
-by the same code: `inference/src/models/modernbert.zig`,
-`modernbert_runtime.zig`, `laya.zig`, `laya_metal.zig`, the input contract
-in `inference/src/profiles/laya.zig`, the `Decider` in
-`inference/src/decide.zig`, and the command in `src/decide.zig`. The
-measurements are in [the record](../benchmarks/record/laya.md).
+Laya (`convaiinnovations/laya`, Apache-2.0) is the `decision` family: a
+ModernBERT encoder under a typed-decision head. It answers a typed question
+(`choice`, `score`, or `noul`, a yes/no probability) about a state (text, or
+a JSON document) in one forward pass, with no decoding. Its catalogue entry
+is `laya`, the English root checkpoint (ModernBERT-large) at commit
+`55cf4c4e`, the default of its kind: `decide.model` names it unless the
+configuration overrides it ([catalogue.md](catalogue.md)).
 
-**Why it is worth having beside a language model.** Every question
-re-reads its state (the encoder is bidirectional, so nothing is shared
-between questions), and a language model must spend decode tokens writing
-each question, so delegating one decision it could make itself saves
-nothing. It pays as a **filter**: one question fanned out over many states
-the language model never reads (search hits, log sections, diff hunks),
-where the language model's prefill is the cost avoided: each 512-token
-state Qwen3.8-27B skips saves about 5.4 s of prefill (the README's
-[Results](../../README.md#results)), against about 0.2 s for Laya to judge
-it on Metal.
+**Where it pays beside a language model.** Every question re-reads its
+state (the encoder is bidirectional, so nothing is shared between
+questions), and a language model spends decode tokens writing each
+question, so handing over one decision it could make itself saves nothing.
+It pays as a **filter**: one question fanned out over many states the
+language model never reads (search hits, log sections, diff hunks), where
+the language model's prefill is the cost avoided.
 
-## Architecture
+## Architecture and numerical contract
 
-| Fact | `laya` | `laya-multilingual` |
-| --- | --- | --- |
-| Encoder layers, hidden, heads | 28, 1,024, 16 of 64 | 22, 768, 12 of 64 |
-| Intermediate (GeGLU) | 2,624 | 1,152 |
-| Vocabulary | 50,368 (byte-level BPE) | 256,000 (Gemma's, Metaspace) |
-| Attention | global where `i % 3 == 0`, else `\|i − j\| ≤ 64` | the same |
-| RoPE theta, global / local | 160,000 / 10,000 | 160,000 / 160,000 |
-| Sequence and head budgets | 512, 192 | 1,024, 256 |
-| Special tokens | `[CLS]`, `[SEP]`, `[MASK]` | `<bos>`, `<eos>`, `<mask>` |
+The shapes come from the checkpoint's `encoder/config.json`;
+`encoder.parseConfig` reads the Transformers 4.x and 5.x spellings
+(`layer_types` or `global_attn_every_n_layers`; `rope_parameters` or
+`global_rope_theta`/`local_rope_theta`).
 
-**The encoder**, from `encoder/config.json` (`modernbert.parseConfig` reads
-the Transformers 4.x and 5.x spellings and rejects biases, an activation
-other than exact GELU, head widths not a multiple of 8, and other layer
-types). No biases; LayerNorm eps 1e-5 with a weight and no bias:
+| Fact | `laya` |
+| --- | --- |
+| Encoder layers, hidden, heads | 28, 1,024, 16 of 64 |
+| Intermediate (GeGLU) | 2,624 |
+| Vocabulary | 50,368 (byte-level BPE) |
+| Attention | global where `i % 3 == 0`, else `\|i − j\| ≤ 64` (half of `local_attention`) |
+| RoPE theta, global / local | 160,000 / 10,000 |
+| Sequence and head budgets | 512, 192 (`profile.Budget`) |
+| Special tokens | `[CLS]`, `[SEP]`, `[MASK]` |
+
+**The encoder.** No biases; LayerNorm eps from the config (1e-5) with a
+weight and no bias. `parseConfig` rejects a `model_type` other than
+`modernbert`, any bias, an activation other than exact GELU, a head width
+not a multiple of 8, more than 256 layers, and an unknown layer type
+(`UnsupportedConfiguration` or `InvalidConfig`).
 
 ```
 x = LayerNorm(embed[ids])
@@ -50,67 +48,76 @@ x = LayerNorm_final(x)
 ```
 
 `Wqkv` rows are q, k, v, each `[heads][64]`. RoPE is split-half (pairs `d`
-and `d + 32`), each angle rounded to F32 before its cosine and sine, as
-the reference forms it. Attention is bidirectional, scale 1/8. GELU is the
-exact erf form.
+and `d + 32`), each angle rounded to F32 before its cosine and sine, as the
+reference forms it (`encoder_cpu.Rope`). Attention is bidirectional, scale
+1/8. GELU is the exact erf form.
 
-**The head** (`model.safetensors`, unprefixed): `type_emb.weight [3,1024]`
-added to every row (choice 0, score 1, noul 2); two PyTorch
-`TransformerEncoderLayer`s (`d=1024`, 16 heads, feed-forward 4096,
-`norm_first`, ReLU, LayerNorm eps 1e-5 with bias, every linear with bias).
-At each option's `[MASK]` row the scorer gives the option's logit:
-`LayerNorm → Linear → GELU → Linear(→ 1)`. `act_head.*` and `temperature`
-are known and unused; `Laya.open` rejects any other tensor, and any
-missing or misshapen one.
+**The head** (`model.safetensors`, unprefixed; `model.HeadRefs.bind`):
+`type_emb.weight [3, hidden]` added to every row (choice 0, score 1, noul
+2); then as many `head.layers.N.*` PyTorch `TransformerEncoderLayer`s as
+the checkpoint holds (two in `laya`; at most 16 are probed), each
+`norm_first`, heads of 64, ReLU, LayerNorm eps 1e-5 with bias, every linear
+with bias, feed-forward width read from `linear1` (4,096). At each option's
+`[MASK]` row the scorer gives the option's logit: `LayerNorm → Linear →
+GELU → Linear(→ 1)` (`scorer.0`, `scorer.1`, `scorer.3`). `act_head.*` and
+`temperature` are known and unused; `Laya.open` rejects any other tensor
+(`UnexpectedTensor`) and any missing or misshapen one.
 
-## Files and encodings
+### Files and encodings
 
-A directory: `encoder/config.json`, `tokenizer.json` and
-`tokenizer_config.json` ([tokenizer.md § Hugging Face `tokenizer.json`](../engine/tokenizer.md#hugging-face-tokenizerjson)),
-`rl_agent_config.json`, and `model.safetensors` in F16 (root set
-842,609,210 B, multilingual 643,835,514 B). The CPU decodes every matrix
-but the embedding table to F32 at open (about 1.5 GB for the root set);
-Metal wraps the F16 or F32 bytes in place for the generic F32 tile and
-refuses BF16.
+A checkpoint directory: `encoder/config.json`, `tokenizer/tokenizer.json`
+and `tokenizer/tokenizer_config.json`
+([tokenizer.md](../engine/tokenizer.md)), `rl_agent_config.json`, and
+`model.safetensors` in F16 (842,609,210 B). `nuclis model pull laya`
+fetches the weights and those support files at the pinned commit.
 
-**On the CPU** the kernels are `backends/cpu/dense.zig`, each output summed
-by one task in a fixed order, so results do not depend on the core count.
-**On Metal** (`laya_metal.zig` `Plan`) sequences pack back to back into
-batches of at most 2,048 rows with no padding; a bounds buffer gives each
-row its sequence, `attentionSegments` restricts it to that sequence's keys
-(and the window), and `Decider.decide` hands every question about every
-state to one `Laya.logitsBatch`. A logit is bit-identical alone or packed.
+- **CPU** (`encoder_cpu.Model`, `model.Head`): decodes every matrix but the
+  embedding table to F32 at open (about 1.4 GB); embedding rows decode from
+  the mapped checkpoint as ids need them, so the checkpoint outlives the
+  model. Kernels are `cpu/dense.zig`, each output summed by one task in a
+  fixed order, so results do not depend on the core count.
+- **Metal** (`gpu.Plan`): matrices are the mapping's F16 or F32 bytes
+  wrapped in place for the generic F32 matmul tile; vectors decode to F32
+  buffers; BF16 is refused. Sequences pack back to back into batches of at
+  most `gpu.max_rows` (2,048) rows with no padding: a bounds buffer gives
+  each row its sequence's `[begin, end)` keys (and the window), a per-row
+  table its RoPE position. A logit is bit-identical alone or packed.
 
 ## The input contract
 
-As the `laya` 0.3.20 package defines it, in `profiles/laya.zig`:
+As the `laya` 0.3.20 package defines it, in `profile.zig` (pure: no file
+reads, no model):
 
-- **Questions.** `{"type", "instructions", "criteria", "labels"}`. `choice`
-  takes criteria as an object of key → description or a list of keys;
-  `score` a non-empty list of levels, lowest first; `noul` an optional
-  object keyed only `true`/`false` (case-insensitive), with optional
-  `labels` (two distinct non-empty strings) that word the options without
-  changing which is true. Every failure names the question.
+- **Questions** (`profile.parseQuestion`). `{"type", "instructions",
+  "criteria", "labels"}`. `choice` takes criteria as an object of key →
+  description or a list of keys; `score` a non-empty list of levels, lowest
+  first; `noul` an optional object keyed only `true`/`false`
+  (case-insensitive), with optional `labels` (two distinct non-empty
+  strings) that word the options without changing which is true. Every
+  failure names the question.
 - **Options.** choice `"key: description"` (or `"key"`); score
-  `"level i: text"`; noul `"<false label>: <text or 'no, the statement does
-  not hold'>"` then the true one. Structured values render as Python's
-  `json.dumps(…, ensure_ascii=False)`.
-- **The sequence.** `[CLS] tok("<type> question: <instructions>") [SEP]`,
-  then per option `[MASK] tok(" " + text)` (first 48 tokens), `[SEP]`, the
-  state's tokens, `[SEP]`, with the checkpoint's own three special tokens;
-  the mask token spelled in any text becomes a space first. If the options
-  leave under 16 of the head budget, each is cut to
+  `"level i: text"`; noul the false option, then the true one. Structured
+  values render as Python's `json.dumps(…, ensure_ascii=False)`
+  (`pythonJson`), since the model read that text in training.
+- **The sequence** (`profile.prepare`, `profile.assemble`).
+  `[CLS] tok("<type> question: <instructions>") [SEP]`, then per option
+  `[MASK] tok(" " + text)` (first 48 tokens), `[SEP]`, the state's tokens,
+  `[SEP]`, with the special tokens `tokenizer_config.json` names
+  (`Specials.find`); the mask's spelling in any text becomes a space. If
+  the options leave under 16 of the head budget, each is cut to
   `max(4, (head − 16) / count)`; the question keeps `max(8, what remains)`;
-  the state gets the rest, cut at its tail, or at its head for a list state
-  (a conversation, newest last). Options that still do not fit are
+  the state gets the rest of 512, cut at its tail, or at its head for a list
+  state (a conversation, newest last). Options that still do not fit are
   `OptionsExceedBudget`.
 
 ## Calibration and answers
 
-`p = softmax(logits / T)` in F32. `T` comes from `rl_agent_config.json`:
-`temperature_by_options` by bucket `"<type>:<2|3-5|6-10|11+>"`, else
-`temperature[type]`, **clamped to [0.5, 5.0]** (a non-number applies as
-1.0); `--uncalibrated` uses T = 1.
+`p = softmax(logits / T)` in F32 (`profile.calibrate`). `T` comes from
+`rl_agent_config.json` (`parseAgentConfig`): `temperature_by_options` by
+bucket `"<type>:<2|3-5|6-10|11+>"`, else `temperature[type]`, **clamped to
+[0.5, 5.0]** (`clampTemperature`; a non-number applies as 1.0); the same
+file may set `max_len` (at most 8,192) and `head_max_len`. `--uncalibrated`
+uses T = 1.
 
 | Type | Value | `confidence` | `answer_confidence` |
 | --- | --- | --- | --- |
@@ -119,7 +126,8 @@ As the `laya` 0.3.20 package defines it, in `profiles/laya.zig`:
 | noul | `p[1]` = P(true) | `max(p1, 1 − p1)` | `max(p)` |
 
 `answer_confidence` is the one temperature scaling fits, so the terminal
-view shows it. Numbers are rounded to 4 places as Python's `round` does.
+view shows it. Numbers are rounded to 4 places as Python's `round` does
+(`round4`).
 
 ## `nuclis decide`
 
@@ -137,72 +145,77 @@ nuclis decide <inline questions> <states> [flags]
 `--request` takes Jev's shape (`{"questions": {id: definition}, "state":
 …}`, plus `"states": [...]` and `{"file": path}` states). One state renders
 every answer with its distribution; several render ranked by the first
-question, a cut state flagged. `--explain` shows each sequence decoded,
-its budget split, bucket, and logits; `--truncate head|tail` picks the end
-of a long state that is cut; `--backend cpu|metal` (default metal in a
-Metal build). `--json` gives `{schema_version, model, repo, revision,
-timings_ms, results}`, each result a complete Jev response whose answers
-carry exactly the fields TypeSafe documents, everything else under a
-`nuclis` object. The checkpoint is `--model` or `decide.model` (default
-`laya`): a registry entry of kind `decision`, a catalogue entry
-([catalogue.md § The catalogue](catalogue.md#the-catalogue)), or a
-directory. `nuclis serve` answers the same request as `POST /v1/decisions`
-and Jev's `POST /v1/systemone`
+question, a cut state flagged. `--explain` shows each sequence decoded, its
+budget split, bucket, and logits; `--truncate` picks the end of a long state
+that is cut; `--backend` picks `cpu` or `metal` (default metal in a Metal
+build). `--json` gives one result per state, each a complete Jev response,
+nuclis's own fields under a `nuclis` object. The checkpoint is `--model` or
+`decide.model`: a registry entry of kind `decision`, the catalogue entry, or
+a directory. `nuclis serve` answers the same request as
+`POST /v1/decisions` and Jev's `POST /v1/systemone`
 ([api-decisions.md](../guide/api-decisions.md)).
 
-## The multilingual checkpoint
+## Code map
 
-`multilingual/` in the same repository and commit, with the root set's
-tensor names (169 F16 tensors and the F32 `temperature`) and temperatures
-of 1. Nothing in the model code differs; what does is outside it: the
-Metaspace tokenizer (byte fallback, 580,604 merges, numbers split to single
-digits, so an English log line is about 40 % more tokens), the special
-tokens `tokenizer_config.json` names (`<mask>` in a text becomes a space,
-`[MASK]` stays text), and the 1,024-token budget. It reads decisions in
-French, German, Spanish, Arabic, Chinese, and Hindi where the root set
-cannot ([record](../benchmarks/record/laya.md#the-multilingual-checkpoint-checked-2026-09-29)).
+| File | Holds |
+| --- | --- |
+| `inference/src/families/laya/root.zig` | the family's public surface: `encoder`, `encoder_cpu`, `model`, `gpu`, `profile`, `Backend` |
+| `inference/src/families/laya/encoder.zig` | `Config`, `parseConfig`, `Weights`, `bind`, `Binder`: the ModernBERT config and tensor binding, pure |
+| `inference/src/families/laya/encoder_cpu.zig` | `Model.load`, `Model.forward`, `Rope`: the F32 CPU encoder |
+| `inference/src/families/laya/model.zig` | `Laya.open`, `Laya.logits`, `Laya.logitsBatch`, `HeadRefs`, `Head`, `Sequence`, `writeTiny` |
+| `inference/src/families/laya/gpu.zig` | `Plan.create`, `Plan.run`, `Plan.destroy`, `max_rows`: the Metal plan |
+| `inference/src/families/laya/profile.zig` | `parseQuestion`, `prepare`, `assemble`, `Budget`, `Specials`, `parseAgentConfig`, `calibrate`, `round4` |
+| `inference/src/kinds/decision.zig` | `Decider`, the `decision` kind's contract the family implements |
+| `inference/checks/laya.zig` | the `verify-harness` check: the forward against the oracle's recorded requests and activations |
+| `cli/decide.zig`, `app/decision/` | the command, its request and response shapes |
 
-## What is verified
+`model.writeTiny` writes a tiny checkpoint in Laya's layout (hidden 64, two
+encoder layers of eight heads of eight) that the default tests open on both
+backends, so no download is needed to test the code.
 
-<!-- gen:gates-for:laya -->
-| Gate | Tier | Model | Evidence |
+## Verification
+
+<!-- gen:gates:laya -->
+| Gate | Tier | Model | Fixture |
 | --- | --- | --- | --- |
-| `laya-vocabulary` | `verify` | laya | [tokenizer.md](../engine/tokenizer.md) |
-| `laya-cpu` | `verify` | laya | [laya.md](laya.md) |
-| `laya-metal` | `verify` | laya | [laya.md](laya.md) |
+| `laya-exact-vocabulary` | `fast` | `~/.nuclis/models/convaiinnovations/laya` | |
+| `laya-exact-cpu` | `fast` | `~/.nuclis/models/convaiinnovations/laya` | |
+| `laya-exact-metal` | `fast` | `~/.nuclis/models/convaiinnovations/laya` | |
 <!-- /gen -->
 
-Bounds are relative, because the pre-norm residual carries outliers up to
-1.65·10⁴: per tensor, the largest difference and the difference's RMS over
-the reference's at most 1e-5; per logit, at most 1e-4 of max(1, |logit|).
+The model is the checkpoint directory, not one file. `laya-exact-metal` is
+the family's representative gate. Run them with `make verify NAME=laya-*`;
+`make verify-all` runs every family strict
+([gates.md](../guide/gates.md)).
 
-## Numbers
+The fixtures are the oracle's requests and per-stage activations, embedded
+in the `verify-harness` check. Bounds are relative, because the pre-norm
+residual carries outliers up to about 1.65·10⁴: per tensor, the largest
+difference and the difference's RMS over the reference's at most 1e-5; per
+logit, at most 1e-4 of max(1, |logit|). The Metal check also holds that one
+packed batch of every request gives exactly the logits of one at a time.
 
-One noul question over synthetic log states, Metal, encode time (M4 Pro,
-ReleaseSafe, 2026-09-29; [record](../benchmarks/record/laya.md#time-per-call-2026-09-29)):
+Speed is recorded in [benchmarks.md](../benchmarks.md).
 
-| States × tokens | `laya` | `laya` tokens/s | `laya-multilingual` | tokens/s |
-| --- | ---: | ---: | ---: | ---: |
-| 1 × about 60 | 39 ms | 2,440 | 31 ms | 3,950 |
-| 50 × about 60 | 1,344 ms | 3,500 | 577 ms | 8,660 |
-| 1 × about 500 | 207 ms | 2,470 | 108 ms | 4,790 |
-| 50 × about 500 | 9,801 ms | 2,610 | 4,143 ms | 5,970 |
+## Key decisions
 
-Metal is 8–20× the CPU. Opening takes about 75 ms on Metal for the root
-set and 0.4 s for the multilingual one.
+- **F32 everywhere.** Half-operand tiles would round the residual's
+  outliers to F16 and break the bounds, so Metal reads F16 weights into an
+  F32 tile.
+- **Packed, never padded.** Every question about every state goes to one
+  `logitsBatch`; rows of one sequence attend only to that sequence.
+- **No router.** The caller picks the checkpoint.
 
 ## Known limits
 
-- Metal's attention is a scalar per-(row, head) kernel, 45 % of a
-  512-token forward, its cost growing with the sequence. The matmuls are
-  the generic F32 tile (about 3.5 TFLOP/s): half-operand tiles would round
-  the outliers to F16 and break the bounds.
-- A batch holds at most 2,048 rows, which also bounds one sequence on Metal.
-- On Metal Laya shares the GPU with a language model in the same process;
+- Metal's attention is a scalar per-(row, head) kernel; its share of a
+  forward grows with the sequence.
+- A batch holds at most 2,048 rows, which also bounds one sequence on Metal
+  (`SequenceTooLong`).
+- On Metal, Laya shares the GPU with a language model in the same process;
   a decision delays the model's next step by its encode time.
-- Opening the multilingual set spends most of its 0.4 s parsing its 34 MB
-  `tokenizer.json`; `nuclis serve` pays it once.
-- Neither checkpoint identifies a sentence's language reliably.
+- The checkpoint does not identify a sentence's language reliably; it
+  reads English.
 - `action.act_probability`, the package's language-specific temperatures,
-  and its `Router` are absent: the caller picks the checkpoint.
+  and its `Router` are absent.
 - `decide --model` completes directories, not decision entry names.

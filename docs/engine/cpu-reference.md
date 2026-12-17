@@ -1,400 +1,184 @@
 <!-- kind: reference -->
-# CPU numerical references
+# The CPU reference
 
-The inference library exposes `cpu.Matrix` and `cpu.matvec(matrix, input,
-output, scratch)` from [the CPU module](../../inference/src/backends/cpu/root.zig).
-It also exposes `rmsNorm`, `l2Norm`, `l2Clip`, `logPositionScale`,
-`softmax`, `sigmoid`, `silu`, the GELU variants, `softplus`, `situ`, and
-`rope.apply`, `attention.apply`, `recurrent.convolution`,
-`recurrent.shortConvolution`, `recurrent.delta`, `depth.mix`/`depth.control`,
-`experts.route`/`experts.routeBiased`/`experts.ffn` over `cpu.ExpertMatrix`,
-the multi-stream residual's `hyper`, the hashed n-gram `engram`, and the
-block indexer's `sparse` ([qwen4.md](../models/qwen4.md#cpu-reference)). These
-are architecture-neutral: they load no model and run no layers. Each family's `*_runtime.zig` composes them into
-the CPU executor ([§ Full-model composition](#full-model-composition)).
+nuclis is its own oracle. The CPU reference in `inference/src/cpu/` is a
+set of architecture-neutral numerical primitives (matrix-vector products,
+norms, activations, RoPE, attention, recurrences, expert routing) written
+for explicit arithmetic rather than speed. Each family composes them into a
+full CPU forward (`inference/src/families/<family>/cpu.zig`), selected with
+`Backend.cpu` (`inference/src/core/backend.zig`). Metal is validated
+against that forward, and a new encoding of a model against the encoding
+already validated
+([models § 4](../models/README.md#4-validate-against-nuclis-itself)).
 
-## Matrix-vector contract
+The reference runs on any target Zig builds: it is the only backend of the
+Linux build (`make build-linux`: x86-64 with AVX2, glibc 2.35 or newer).
 
-For a matrix with `rows` output features and `columns` input features:
+## Code map
 
-```text
-output[r] = sum over c of weights[r,c] * input[c]
-```
-
-`Matrix` is a borrowed descriptor containing an encoding ID, dimensions, and
-contiguous encoded bytes. Each row must hold complete quantization blocks,
-without padding. GGUF dimension 0 corresponds to `columns`, and dimension 1
-to `rows`. Constructing a descriptor does not validate it; each call does.
-
-Input must have exactly `columns` F32 values and output exactly `rows` values.
-Both dimensions must be nonzero. Scratch needs at least `columns` F32 values;
-only that prefix is modified. Output and scratch must not overlap each other
-or either input buffer. The function retains no slices, performs no I/O, and
-allocates nothing. The caller can reuse one row of scratch across a large matrix.
-
-Validation rejects inconsistent dimensions, insufficient scratch, unsupported
-encodings, partial rows, and mismatched byte counts before modifying writable
-buffers. It divides the total byte length by the row count after checking exact
-divisibility, avoiding potentially overflowing products of dimensions. The
-quantization module's `validateRow` centralizes encoding support and block-size
-rules and is also used by `quant.row` itself.
-
-Each row is decoded to F32 using the [row decoders](quantization.md). The
-operation widens both weights and inputs to F64 before multiplying, sums from
-the first column to the last, then converts the result to F32. This reduces
-reference accumulation error; it is not a promise of bit-identical results from
-parallel GPU reductions, whose per-operation tolerances against it are in
-[metal-evidence.md](metal-evidence.md). NaNs and infinities propagate; a finite F64 sum that
-exceeds F32 range can become infinity in the output.
-
-## Normalization, probabilities, and activations
-
-[vector.zig](../../inference/src/backends/cpu/vector.zig) uses F32 inputs and
-outputs with F64 intermediate arithmetic. It performs no allocation or I/O.
-The vector functions require nonempty, equally sized input/output slices. Exact
-in-place use is supported; partial overlap is forbidden. They validate all
-expected error conditions before changing output.
-
-| Function | Equation | Domain and failure behavior |
+| File | Entry symbols | Contract |
 | --- | --- | --- |
-| `rmsNorm(input, output, epsilon)` | `x / sqrt(mean(x*x) + epsilon)` | Finite input; finite positive epsilon; typed error otherwise |
-| `l2Norm(input, output, epsilon)` | `x / max(sqrt(sum(x*x)), epsilon)` | Finite input; finite positive epsilon; zero vectors stay zero |
-| `l2Clip(input, scale, threshold, output)` | `v · min(1, threshold / (‖v‖ + 1e-6))`, `v = x ⊙ scale` (or `x`) | Finite input and scale; finite positive threshold |
-| `logPositionScale(position, floor, alpha)` | `1 + alpha · ln(max(1, (position + 1) / floor))` | Scalar; positive floor |
-| `softmax(input, output)` | `exp(x-max(x)) / sum(exp(x-max(x)))` | Negative infinity masks an entry; NaN/+infinity rejected; all-masked returns `EmptySupport` |
-| `sigmoid(x)` | `1 / (1 + exp(-x))` | Scalar; -/+infinity map to 0/1; NaN propagates |
-| `silu(x)` | `x * sigmoid(x)` | Scalar; -infinity maps to negative zero; +infinity preserved; NaN propagates |
-| `softplus(x)` | `log(1 + exp(x))` | Scalar; -infinity maps to zero; +infinity preserved; NaN propagates |
+| [root.zig](../../inference/src/cpu/root.zig) | `Matrix`, `matvec`, `matvecScratch`, re-exports | encoded matrix times F32 vector, F64 sums |
+| [vector.zig](../../inference/src/cpu/vector.zig) | `rmsNorm`, `l2Norm`, `l2Clip`, `softmax`, `sigmoid`, `silu`, `gelu`, `geluQuick`, `geluErf`, `softplus`, `situ`, `logPositionScale` | F32 in and out, F64 inside |
+| [rope.zig](../../inference/src/cpu/rope.zig) | `apply`, `applyMultiAxis`, `Options`, `Pairing` | unscaled rotary embedding of one head |
+| [attention.zig](../../inference/src/cpu/attention.zig) | `apply`, `Input`, `Bias` | one query position of grouped-query attention |
+| [sparse.zig](../../inference/src/cpu/sparse.zig) | `pool`, `scores`, `select` | index-selected sparse attention's block choice |
+| [recurrent.zig](../../inference/src/cpu/recurrent.zig) | `convolution`, `shortConvolution`, `delta`, `deltaChunk` | causal convolution and DeltaNet state |
+| [experts.zig](../../inference/src/cpu/experts.zig) | `ExpertMatrix`, `route`, `routeBiased`, `ffn` | mixture-of-experts routing and gathered FFN |
+| [depth.zig](../../inference/src/cpu/depth.zig) | `mix`, `control` | attention over the depth, gated message controller |
+| [hyper.zig](../../inference/src/cpu/hyper.zig) | `read`, `write`, `groupedNorm` | multi-stream gated residual |
+| [engram.zig](../../inference/src/cpu/engram.zig) | `rows`, `advance`, `gather`, `block` | hashed n-gram embedding |
+| [dense.zig](../../inference/src/cpu/dense.zig) | `matmul`, `product`, `layerNorm`, `attention` | F32 SIMD encoder kernels (not the oracle) |
 
-L2 normalization uses the sum of squares and clamps the norm after taking the
-square root. It does not add epsilon inside the root or average the squares.
-For `[3,4]`, epsilon 10 gives `[0.3,0.4]`; epsilon below 5 gives `[0.6,0.8]`.
-F64 squaring also preserves tiny F32 inputs and avoids F32 square overflow.
+The decoders the matrix products read are in `inference/src/core/quant/`
+([quantization.md](quantization.md)). Fixtures pinned for these primitives
+are under `inference/src/cpu/fixtures/`.
 
-RMSNorm has no learned weight, gating, or weight offset; adapters apply those.
-It squares in F64, so large finite inputs cannot overflow. Softmax subtracts in
-F64 before exponentiation, finishes its maximum and sum before writing, and
-recomputes exponentials rather than allocating an F64 temporary.
+## Arithmetic rules
 
-Sigmoid splits its computation by input sign to avoid exponential overflow.
-Softplus uses `max(x,0) + log1p(exp(-abs(x)))`; `log1p` preserves the small
-negative-input tail that `log(1 + tiny)` can lose to rounding.
+These rules are what make the reference an oracle rather than a second
+implementation with its own rounding:
 
-The test blocks check exact normalization and clip examples, zeros and large
-inputs, softmax probabilities and translation invariance, masks and all-masked
-errors, in-place operation, activations' finite values and nonfinite limits,
-and invalid inputs without partial writes. The nontrivial constants were
-checked with Python `decimal` at 80 digits. F32 transcendental results use
-absolute tolerance `1e-7`, relative `1e-6` for the tiny softplus tail; these
-are not the GPU acceptance tolerances.
+- **F64 inside, F32 at the edges.** Inputs and outputs are F32; every
+  intermediate (dot products, squares, exponentials, sums, rotations) is
+  F64, rounded once to F32 when written. A large finite dot product never
+  narrows to infinity before a softmax; squaring a large F32 cannot
+  overflow.
+- **Fixed summation order.** `matvec` decodes each row to F32, widens
+  weights and inputs to F64, and sums from column 0 to the last. Rows may
+  run on several `Io` tasks (`matvecScratch(columns)` gives each core a
+  decode row), but each row is still one sum in column order, so the
+  result is the same bits on one core or many: a test holds it.
+- **Validate, then write.** Every expected error (shape, scratch size,
+  encoding, nonfinite input, invalid parameter) is checked before any
+  output or scratch is modified; a failure leaves every writable buffer
+  as it was. Recurrent updates are transactional across channels.
+- **No hidden policy.** Primitives take an explicit scale, epsilon,
+  rotary width, visible prefix, and head mapping. Learned norm weights,
+  gating, causal masks, sliding windows, and which layer runs where belong
+  to the family's adapter.
+- **Borrowed buffers, no allocation, no I/O.** Exact aliasing of input and
+  output is allowed where documented (`vector`, `rope`, `delta`'s state);
+  partial overlap is forbidden. Scratch is caller-sized and only its
+  documented prefix changes.
+- **Nonfinite values propagate** through `matvec` and the activations;
+  primitives that need finite input (norms, softmax over unmasked entries,
+  attention) refuse it with `NonFiniteInput`.
 
-## Unscaled text RoPE
+### The primitives
 
-[rope.zig](../../inference/src/backends/cpu/rope.zig) exposes
-`cpu.rope.apply(input, output, options)` for one head. Options explicitly supply
-an even, nonzero `dimensions` no larger than the head width, a finite frequency
-`base >= 1`, and an `i32` token `position`. Let `half = dimensions/2`:
+**Matrix-vector.** `Matrix` is a borrowed descriptor (`encoding`, `rows`,
+`columns`, contiguous `bytes`); GGUF dimension 0 is `columns`. `matvec`
+divides the byte length by the row count after checking exact divisibility,
+then `quant.validateRow` checks one row: no product of dimensions can
+overflow. Matrices under 65,536 weights stay on the calling thread.
 
-```text
-theta[i] = position * base^(-i/half) / factor[i]
-y[i]      = x[i] * cos(theta[i]) - x[i+half] * sin(theta[i])
-y[i+half] = x[i] * sin(theta[i]) + x[i+half] * cos(theta[i])
-```
+**Vector functions.** `rmsNorm` is `x / sqrt(mean(x²) + ε)` with no learned
+weight. `l2Norm` clamps the norm after the root, `x / max(‖x‖, ε)`.
+`softmax` subtracts the maximum in F64; −∞ masks an entry and an all-masked
+input is `EmptySupport`. `sigmoid` splits by sign to avoid overflow;
+`softplus` is `max(x, 0) + log1p(exp(−|x|))`. Constants in their tests were
+checked at 80 decimal digits.
 
-Only the rotary prefix changes; the tail is copied unchanged. Position zero
-preserves all bits; negative positions invert the rotation up to rounding.
-Slices are equal and nonempty, inputs finite, exact alias allowed; checks
-finish before writes. Arithmetic is F64 with final F32 rounding, so extreme
-finite inputs can overflow F32 to infinity.
+**RoPE.** `rope.apply` rotates the leading `dimensions` channels of one head
+by `θᵢ = position · base^(−2i/dimensions) / factorᵢ`, pairing split-half
+(`i`, `i + d/2`) or adjacent (`2i`, `2i + 1`); the tail is copied. A factor
+of 1e30 leaves a pair unrotated within one ulp. `applyMultiAxis` takes three
+position streams over sections for multimodal positions.
 
-Qwen's unscaled text MRoPE (64 of 256 channels, base 10,000,000, one index
-on every stream) reduces to this split-half rotation. `pairing` selects
-split-half or adjacent `(2i, 2i + 1)` pairs (Muse Glimmer), and the optional
-per-pair `factors` (`dimensions/2` finite positive values, all ones when
-absent) divide each pair's angle: Gemma 4's checkpoints store 1e30 to leave a
-pair unrotated. No multimodal positions, frequency scaling, or YaRN; the
-adapter supplies positions and traverses the heads.
+**Attention.** `attention.apply` computes, for each query head,
+`softmax(scale · q·k + bias) · V` over the first `visible_tokens` rows, with
+`kv_head = query_head / (query_heads / kv_heads)`. Queries are
+`[head][channel]`, keys and values `[token][kv_head][channel]`. An optional
+distance bias (`Bias`, by rows back from the query's own row) and optional
+per-head sinks (a logit in the denominator, no value) cover the families
+that use them; without either, the arithmetic is bit-identical to the plain
+softmax. Scratch is `visible_tokens` F64. The reference's KV cache is F32:
+`session.Rows.floats` asserts an `f32` region, and the CPU forward never
+asks for F16 or Q8_0, which are GPU layouts held to it
+([session.md](session.md)).
 
-Synthetic tests cover hand-calculated angles, the inverse, pair norms, alias,
-tails, identity, overflow, and invalid inputs (absolute `5e-7` on the angle
-example, relative `2e-7` on norms).
+**Recurrences.** `convolution` is a depthwise causal convolution whose
+history drops its oldest sample after a successful step;
+`shortConvolution` adds the residual, optional per-head dynamic taps, and
+the `1/√n` scale. `delta` is one scalar-gated DeltaNet head: the prediction
+reads the decayed state, the output reads the updated one; state rounds to
+F32 between steps. `deltaChunk` computes `C` steps at once in the WY form
+(a strictly lower-triangular solve over key inner products), the shape a
+GPU kernel batches; it matches F64 sequential steps bit for bit after the
+F32 cast.
 
-## Pinned vector fixtures
+**Experts.** `route` takes the top-k logits (value descending, index
+ascending) and renormalizes their softmax, the sum floored at the smallest
+F16 normal; `routeBiased` selects on `σ(logit) + bias` and weights by the
+gate alone. `ffn` sums each chosen expert's gated FFN (GELU or SITU) in F64,
+with optional per-expert scales; at most 1,024 experts.
 
-The committed [fixtures](../../inference/src/backends/cpu/fixtures/vector.json)
-were pinned from llama.cpp `7620399f58aebfd2196b74021f9581bcf7218cb9` on one
-CPU thread ([record](../benchmarks/record/cpu-reference.md#pinned-vector-fixtures-generator-2026-09-15));
-a re-pinned file's fixtures are made by nuclis
-([models § Which executor makes which fixture](../models/README.md#which-executor-makes-which-fixture)).
-Four L2 cases cover a 3–4 vector, denominator clamping, zero, and tiny
-values. Four RoPE cases use a synthetic 256-channel head at positions 0, 1,
-127, and 32,767, with rotary width 64, base 10,000,000, and IMRoPE mode 40
-with sections `[11,11,10,0]` and positions `[p,p,p,0]`.
+**Depth, hyper-connections, engram, sparse.** `depth.mix` and
+`depth.control`, `hyper.read`/`write`, the engram's exact integer row
+hashing, and `sparse`'s block pooling, ReLU scores, and budgeted
+selection (ties to the lower index) are the neutral pieces of Qwen4 and
+Inkling 2; their equations are in the family cards
+([qwen4.md](../models/qwen4.md), [inkling2.md](../models/inkling2.md)).
 
-L2 fixtures use absolute tolerance `1e-7`. RoPE's rotated channels use `5e-6`
-through position 127 and `1e-3` at 32,767 (largest seen `9.4e-4`); tails match
-exactly. The reference advances F32 angles by repeated multiplication where
-ours evaluates each frequency in F64, so differences grow with position; these
-are not GPU tolerances. The fixtures avoid the extremes where the reference's
-F32 squaring overflows and our F64 L2 does not.
+### `dense.zig` is not the oracle
 
-## Single-position grouped-query attention
-
-[attention.zig](../../inference/src/backends/cpu/attention.zig) exposes
-`cpu.attention.apply(input, output, scratch)` for one query position. Its input
-records dimensions, explicit positive finite score scale, borrowed arrays, and
-the number of visible KV tokens. The operation computes:
-
-```text
-kv_head = query_head / (query_heads / kv_heads)
-score[t] = scale * dot(query[query_head], key[t, kv_head]) + bias[query_head][d]
-probability[t] = exp(score[t]) / (exp(sink[query_head]) + sum_u exp(score[u]))
-output[query_head, c] = sum(probability[t] * value[t, kv_head, c])
-```
-
-`d = visible_tokens − 1 − t` counts rows back from the last visible key,
-which is the query's own row; the optional `bias` table is
-`[query_head][extent]` and adds nothing at `d ≥ extent`. The optional
-`sinks` (one logit a query head) take mass and carry no value. Without
-either the arithmetic is the plain softmax's, bit for bit (a test holds it).
-
-Queries use `[query_head][key_channel]` order. Keys and values use
-`[token][kv_head][channel]` order; output uses `[query_head][value_channel]`.
-Query heads must be a positive multiple of KV heads, with consecutive query
-head groups sharing one KV head. Key and value widths may differ. The
-primitive chooses neither scale nor model equations: the adapter does.
-
-Only the leading `visible_tokens` KV entries participate. The caller can choose
-a different prefix for each prefill position or expose the full current cache
-for decode. A zero visible prefix returns `EmptySupport`; a prefix longer than
-storage is invalid. `tokens` counts initialized records, not unused cache capacity.
-This operation does not create or append a cache and does
-not infer a causal position; arbitrary masks and sliding windows are the
-caller's choice of visible rows.
-
-All dimensions must be nonzero, all buffers must have their exact declared
-sizes, and products are overflow-checked. Every Q/K/V value, including masked
-storage, must be finite. Validation finishes before output or scratch changes.
-The scratch buffer holds at least `visible_tokens` F64 values; its unused suffix
-is untouched. It is reused across heads. Writable buffers must not overlap each
-other or any input. No allocation or I/O occurs; the function borrows all buffers.
-
-Dot products, scaled scores, exponentials, and weighted sums remain F64, so a
-large finite dot product never narrows to F32 infinity before the softmax.
-The reference's cache is F32 by decision: `Session.Rows.floats` asserts
-an `f32` layout, the CPU runtime never asks for another, and an `f16`
-request on `--backend cpu` runs F32 and reports it. The F16 cache is a GPU
-layout whose tolerance against this reference is recorded in
-[metal-attention.md § F16 KV cache](metal-attention.md#f16-kv-cache).
-Subtracting the maximum (the sink's logit included) makes exponentials at most
-one; values accumulate with these unnormalized weights and divide by their sum
-before the final F32 conversion.
-
-Eight test blocks cover analytical probabilities and scaling, visible-prefix
-masking, distinct GQA groups and channels, the distance bias and the sink by
-hand, scores beyond F32 range, malformed shapes, overflow, masked nonfinite
-storage, and validation before writes.
-The [attention fixtures](../../inference/src/backends/cpu/fixtures/attention.json)
-pin six one-thread CPU graphs (`ggml_mul_mat`, `ggml_soft_max_ext`,
-`ggml_mul_mat` over the visible prefix): four query/two KV heads or three/one,
-key width three, value width two, prefixes one, two, or four, within `2e-6`
-absolute, a bound for these small cases only. They need no model or GPU.
-
-### Index-selected attention
-
-`sparse.pool`, `sparse.scores`, and `sparse.select` are a block indexer's
-pieces: the mean of a block's raw keys, `Σ_h ReLU(q_h · k_b) / √width` over
-equal-weight heads, and the budget's best blocks with ties to the lower index,
-returned ascending. The family gathers the chosen rows for `attention.apply`
-([qwen4.md](../models/qwen4.md#cpu-reference)).
-
-## Causal convolution and DeltaNet state
-
-[recurrent.zig](../../inference/src/backends/cpu/recurrent.zig) provides two
-single-step references with caller-owned F32 state and F64 calculations.
-Neither allocates memory nor performs I/O. The caller supplies sequence order,
-initial state (normally zeros), head mapping, and any checkpoint copies.
-
-`recurrent.convolution(input, weights, history, output, kernel)` is depthwise:
-each channel has independent weights and history. Weights are `[channel][tap]`,
-oldest tap first and current-input tap last. History is `[channel][kernel-1]`,
-oldest first. After computing a successful output, history drops the oldest
-sample and appends the current input. Kernel one needs no history. No bias or
-SiLU is included. Buffers must be disjoint. A validation pass and a numerical
-check pass ensure every failure leaves both history and output unchanged.
-
-`recurrent.shortConvolution(input, weights, dynamic, history, output, kernel,
-scratch)` adds a residual and a scale around it: `(x + conv(x) + dyn(x)) / √n`,
-`n = kernel + 1`, or `2·kernel + 1` with `dynamic` taps. Those are per head,
-`[head][lag]` newest first (lag 0 the input), over the same window as the
-static taps; a channel's head is `channel / (channels / heads)`. They read
-the oldest sample the update drops, so their sums wait in `scratch`
-(`input.len` F64), and every result is checked before the history moves.
-
-`recurrent.delta(parameters, state, next_state, output, scratch)` handles one
-scalar-gated head. State uses `[value_channel][key_channel]` order, permitting
-rectangular matrices. The supplied query/key vectors have equal width; value
-and output widths match the number of state rows. With `a = exp(log_decay)`:
-
-```text
-D[j,i]    = a * state[j,i]
-error[j]  = value[j] - sum_i(D[j,i] * key[i])
-next[j,i] = D[j,i] + beta * error[j] * key[i]
-output[j] = scale * sum_i(next[j,i] * query[i])
-```
-
-The prediction uses the **decayed** state, and output reads the **updated**
-state. `log_decay` must be finite and nonpositive, `beta` finite in `[0,1]`, and
-query scale finite and positive. Q/K normalization, sigmoid beta, log-decay
-preparation, and output normalization/gating are caller responsibilities. KDA
-per-channel decay and automatic head broadcasting are not implemented here;
-the chunkwise form is `deltaChunk` below. The pinned fused reference maps repeated Q/K heads
-with modulo indexing, and so does the Qwen adapter (`h % 16`), not
-attention's consecutive GQA grouping (the pinned model has 16 Q/K and 48 value heads).
-
-`next_state` may exactly alias `state`; other overlap is forbidden. Scratch
-requires `state.len + value.len` F64 elements, its suffix untouched. Shape,
-gate, and nonfinite-input errors modify no buffers; unrepresentable F32 results
-return `NonFiniteResult` with state and output unchanged (scratch may change).
-State rounds to F32 between steps, with F64 calculations within each step.
-
-Fifteen test blocks cover convolution orientation and independent channels,
-updated history, kernel one, the short convolution's residual, scale, and
-dynamic taps by hand, the DeltaNet equations, beta/decay extremes, rectangular
-state, checkpoint replay, and transactional failure. Three consecutive convolution and
-DeltaNet steps are checked against [pinned fixtures](../../inference/src/backends/cpu/fixtures/recurrent.json),
-carrying our own state between steps. DeltaNet outputs and updated matrices use
-absolute tolerance `1e-6`; the exactly representable convolution examples and
-history shifts match exactly. No model or GPU is needed to run them.
-
-### Chunkwise DeltaNet
-
-`recurrent.deltaChunk(chunk, state, next_state, output, scratch)` computes
-`C` consecutive steps of the same head without stepping the matrix per
-token. With `a_t = exp(log_decay_t)`, `γ_t = Π_{r≤t} a_r`, and
-`r(t,s) = γ_t / γ_s` (computed as `exp(L_t − L_s)` from cumulative log
-decays so long chunks never divide by an underflowed product), the
-sequential update `S_t = a_t S_{t−1} + u_t k_tᵀ` with
-`u_t = β_t (v_t − a_t S_{t−1} k_t)` unrolls to
-`S_t = γ_t S_0 + Σ_{s≤t} r(t,s) u_s k_sᵀ`. Substituting that into `u_t`
-gives a strictly lower triangular system, the WY form:
-
-```text
-A[t,s] = β_t · r(t,s) · (k_s · k_t)          for s < t
-B[t]   = β_t · (v_t − γ_t · S_0 k_t)
-(I + A) U = B                                 forward substitution: u_t = B_t − Σ_{s<t} A[t,s] u_s
-o_t    = scale · (γ_t · S_0 q_t + Σ_{s≤t} r(t,s) · (k_s · q_t) · u_s)
-S_C    = γ_C · S_0 + Σ_s r(C,s) · u_s k_sᵀ
-```
-
-Each `u_t` depends on earlier `u_s` only through inner products of keys,
-never through the matrix, which is what a GPU kernel can batch. Inputs are
-`[token][channel]` rows plus per-token log decays and betas; the same
-validation rules as `delta` apply per token, everything inside the chunk is
-F64, `state`/`next_state` are F32 like the session (`next_state` may alias
-`state`), and validation or overflow leaves both outputs untouched. Scratch
-is `2C² + 3CV + VK + C` F64 elements (`deltaChunkScratch`).
-
-Four test blocks check it: against an F64-state sequential loop on a
-model-shaped chunk (C = 64, 128×128 state, random gates in the model's
-ranges) the outputs and carry are bit-identical after the F32 cast (bound
-1e-9); against the production `delta`, which rounds state to F32 per step,
-one chunk of 64 and two chunks of 40 + 24 with the state carried agree
-within 1e-4; the three pinned sequential fixture steps run as one chunk
-reproduce the pinned outputs and final state to 1e-6; validation failures
-and the single-token case match `delta` exactly. The Metal kernel
-(`nu_delta_chunk`) is checked against this function and against the
-sequential steps.
-
-A checkpoint test demonstrates buffer restoration at the primitive level.
-Session rollback must restore convolution history and DeltaNet matrices
-along with attention KV and token position; the session does that
-([session.md § Checkpoint and rewind](session.md#checkpoint-and-rewind)),
-and the full model composed from these primitives generates text
-([§ Full-model composition](#full-model-composition)).
-
-## Mixture-of-experts routing and the gathered FFN
-
-[experts.zig](../../inference/src/backends/cpu/experts.zig) is the reference
-for a mixture-of-experts layer's routing and expert projections; the chain
-before the router logits and after the sum belongs to the adapter.
-`ExpertMatrix` is a borrowed 3-D encoded tensor `[experts][rows][columns]`
-(GGUF dimension 2 is the expert); `expert(index)` returns one as a `Matrix`
-after validating that the bytes divide into whole rows of whole blocks.
-
-- `route(logits, indices, weights)` takes the largest **logits** (value
-  desc, index asc), then their softmax probabilities renormalized to sum
-  one, the sum clamped below at the smallest F16 normal
-  (`weight_sum_floor`). Comparing logits, not probabilities, keeps a
-  kernel that rounds `exp` differently on the same set; the GPU router's
-  indices are checked exact against it.
-- `routeBiased(logits, bias, scale, indices, weights)` selects on the F32
-  value `σ(logit) + bias` (a tie at F32 precision to the lower index) and
-  weights each chosen expert by its gate `σ(logit)` over the chosen gates'
-  sum plus `1e-20`, times `scale`; the bias steers the choice only.
-- Logits must be finite; at most `max_experts` (1,024).
-
-`ffn(spec, input, indices, weights, output, scratch, accumulator)` is the
-gathered gated FFN of one token: for each slot `s`, `gate_up[e_s] · input`
-(gate rows then up rows) times the optional `gate_up_scale[e_s]`, the
-activation (`gelu(gate) ⊙ up`, or `situ(gate, up, β, λ) = β·tanh(g/β)·σ(g)
-· λ·tanh(u/λ)`), `down[e_s] ·` that times the optional `down_scale[e_s]`,
-times `weights[s]`, summed over the slots in F64. Scratch is
-`Ffn.scratchLen()` floats plus one F64 per output. The Metal decode chain is
-checked against it in `test-metal`
-([metal-kernels.md § Gathered expert kernels](metal-kernels.md#gathered-expert-kernels)).
-
-## Attention over the depth
-
-[depth.zig](../../inference/src/backends/cpu/depth.zig): `mix(states,
-queries, width, epsilon, output, scratch)` gives each query row `q`
-`Σ_s softmax_s(q·K_s/√width)·K_s` over the state rows, `K_s = rms(S_s)`
-without gain (`2·states` F64 scratch). `control(io, controller, current,
-message, epsilon, output, scratch)` is the gated blend `(1 − tanh(F h)) ⊙ x
-+ tanh(G h) ⊙ m` with `h = D [rms(x); rms(m)]`, each half normed alone.
-
-## The Hadamard rotation's activation side
-
-[hadamard.zig](../../inference/src/backends/cpu/hadamard.zig) is the
-reference for the transform a Hadamard-folded file (Bonsai 2 27B,
-[bonsai.md](../models/bonsai.md#rotation-prismhadamard-as-the-forks-loader-reads-it))
-needs on every projection input: `forward(x, signs, block)` multiplies each
-element by its ±1 sign and then applies the normalized Sylvester
-Walsh-Hadamard transform in place to every `block` consecutive elements
-(`H[r][c] = (-1)^popcount(r & c) / sqrt(block)`, ten butterfly stages in
-F64 scratch for a 1024 block); `inverse` is the same butterflies followed
-by the signs, `(H S)^-1 = S H`, which is what an embedding row stored in
-the rotated basis needs after lookup. Blocks must be powers of two up to
-1024 and divide the width; the sign vector has the width's length.
-Tests check the butterflies against the parity-defined matrix for blocks
-1, 2, 8, and 1024, the round trip, a constant and a delta block by hand, and
-that rejected shapes leave the input untouched. Which activations
-take it, and the value-head regathering before `ssm_out`, are the
-adapter's runtime's business ([bonsai.md](../benchmarks/record/bonsai.md#cpu-reference-against-the-fork-2026-09-18)).
-
-## Validation and limits
-
-Five matrix-vector test blocks cover hand-calculated F32 and F16 examples
-(summation, signs, unused scratch); cancellation that tells F64 accumulation
-from F32; independently scaled Q8_0 blocks in two rows; invalid dimensions,
-short buffers, malformed storage, and unsupported formats, with output and
-scratch unchanged on error; and basis vectors selecting first, interior, and
-last columns from pinned C decoder fixtures for every quantized encoding
-(orientation and row offsets). Default tests need no checkout, model, or GPU:
-
-```sh
-zig build test
-```
-
-`nuclis validate --json` reports `validation: structure_only` and
-`inference_available: true` for a binding an executor runs, with
-`metal_available: false` when only the CPU reference does (Qwen4);
-`inference_available: false` for a family that binds and has none.
+`dense.zig` runs encoders (audio, vision, speech codecs) at usable speed:
+8-lane `@Vector(8, f32)` sums, matmul and attention split across `Io`
+tasks, a direct Q8_0 and F16 path for few rows. Its results match an F32
+reference to rounding, not bit for bit. `product` is bit-identical to a
+matmul over the decoded weights, which a test holds.
 
 ## Full-model composition
 
-These primitives execute every family's full schedule on the CPU through its
-`models/*_runtime.zig`. See [generation](sampling.md) for CLI usage,
-full-layer/logit comparisons, and explicit session isolation/reset checks.
-This executor is the reference Metal is held to
-([metal-evidence.md](metal-evidence.md)).
+Each family's CPU forward composes these primitives and the session's F32
+cache: `families/gemma4/cpu.zig`, `families/qwen4/cpu.zig`,
+`families/inkling2/cpu.zig` (and `draft_cpu.zig`),
+`families/embeddinggemma/cpu.zig`, `families/qwen3_tts/cpu.zig`,
+`families/laya/encoder_cpu.zig`, and the vision encoder's
+`blocks/vision/rows_cpu.zig`. The engine selects it with `Backend.cpu`
+(`--backend cpu` on the commands that run a model). It is slow by design:
+it exists to be right and to produce the fixtures Metal is held to.
+
+## How it is verified
+
+- **Unit tests** beside each primitive, under `zig build test` and
+  `make check`: hand-calculated cases, nonfinite limits, aliasing,
+  malformed shapes and overflow, and validation before writes. `matvec`
+  has basis-vector tests selecting first, interior, and last columns of
+  every quantized encoding's pinned rows, a cancellation case that tells
+  F64 accumulation from F32, and the one-thread-versus-many test.
+- **Pinned fixtures** in `inference/src/cpu/fixtures/`:
+  [vector.json](../../inference/src/cpu/fixtures/vector.json) (L2 and RoPE,
+  `1e-7` and `5e-6` through position 127, `1e-3` at 32,767, where the
+  fixture's F32 angle recurrence drifts from the F64 direct power),
+  [attention.json](../../inference/src/cpu/fixtures/attention.json) (six
+  small GQA graphs within `2e-6`), and
+  [recurrent.json](../../inference/src/cpu/fixtures/recurrent.json) (three
+  convolution and DeltaNet steps, `1e-6`). They were pinned once from an
+  external CPU graph and stay as regression pins.
+- **Generated tiny models**: `make check-gpu` runs `zig build test-tiny`,
+  which writes seeded models in every layout (`quant/sample.zig`,
+  `formats/gguf_writer.zig`) and holds Metal to this forward, with no
+  download.
+- **Full-model gates**: the `cpu`-executor gates in each family's
+  `verify.zon` (traces of every layer and the logits, media, draft traces)
+  are in the full tier, run by `make verify-all` or by name with
+  `nuclis-verify --gate '*-cpu'`.
+- **Linux**: `make build-linux` compiles the CPU-only build, and
+  `make test-linux` runs its tests on a Linux machine, which covers the
+  `@Vector` paths and the `Io` task splits on another ISA and OS.
+
+## Key decisions
+
+- **The CPU is the oracle, not a product backend.** Every primitive
+  favors explicit F64 arithmetic over throughput; Metal tolerances are
+  stated against it, never the reverse.
+- **Parallel without changing a bit.** Rows split across cores, sums do
+  not, so a reference result never depends on the machine.
+- **F32 cache only.** Reduced-precision caches are GPU layouts measured
+  against this one, so the reference has one layout to be right about.
+- **Neutral primitives, family composition.** Nothing in `cpu/` knows a
+  layer schedule; adapters own the order, the weights, and the masks.
+- **Fast kernels are labelled.** The only F32-SIMD code lives in
+  `dense.zig`, outside the oracle's rules, so the two are never confused.
