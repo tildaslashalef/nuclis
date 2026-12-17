@@ -4,11 +4,11 @@
 //! engine and the checks hold this value instead of naming an adapter; its
 //! methods are the contract of docs/engine/vision.md § The contract.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const metal = @import("../backends/metal/root.zig");
-const image = @import("image.zig");
-const preprocess = @import("preprocess.zig");
+const image = @import("../media/image.zig");
+const preprocess = @import("../media/preprocess.zig");
 const qwen3vl = @import("qwen3vl.zig");
 const gemma4 = @import("gemma4.zig");
 const inkling = @import("inkling2v.zig");

@@ -5,9 +5,9 @@
 //! calls at once (a server batching its requests). Limits are host
 //! constants, never the caller's. Contract: docs/models/laya.md.
 const std = @import("std");
-const hf = @import("tokenizer/hf_json.zig");
-const profile = @import("profiles/laya.zig");
-const decision = @import("profiles/decision.zig");
+const hf = @import("text/tokenizer/hf_json.zig");
+const profile = @import("text/profiles/laya.zig");
+const decision = @import("text/profiles/decision.zig");
 const laya = @import("models/laya.zig");
 
 pub const max_states = 64;

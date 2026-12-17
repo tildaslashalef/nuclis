@@ -2313,7 +2313,7 @@ test "a binding with its own block is asked for it; one without is not" {
 }
 
 test "a file's declared context length is read under its architecture" {
-    const writer = @import("formats/gguf_writer.zig");
+    const writer = @import("core/formats/gguf_writer.zig");
     const head = try writer.directory(std.testing.allocator, &.{
         .{ .key = "general.architecture", .value = .{ .string = "gemma4" } },
         .{ .key = "gemma4.context_length", .value = .{ .uint32 = 131072 } },

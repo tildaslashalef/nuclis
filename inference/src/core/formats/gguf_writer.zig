@@ -4,7 +4,7 @@
 //! tiny model's file is a few megabytes, not a checkpoint.
 const std = @import("std");
 const gguf = @import("gguf.zig");
-const encoding = @import("../tensor/encoding.zig");
+const encoding = @import("../encoding.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Value = union(enum) {
@@ -290,7 +290,7 @@ test "an image with no tensors and a refused layout" {
 }
 
 test "an image survives allocation failure without leaks" {
-    const alloc_check = @import("../alloc_check.zig");
+    const alloc_check = @import("../../alloc_check.zig");
     try alloc_check.checkAll(std.testing.allocator, struct {
         fn check(alloc: Allocator) !void {
             const bytes = try image(alloc, &.{.{ .key = "k", .value = .{ .string = "v" } }}, &.{.{ .name = "a", .dimensions = &.{ 4, 4 }, .encoding = 0 }}, {}, counting);

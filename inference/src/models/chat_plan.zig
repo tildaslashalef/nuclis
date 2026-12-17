@@ -10,7 +10,7 @@
 //! Its argmax and top-k scratch is free between steps, and a drafter may
 //! borrow it for its own selection (Qwen's prediction block does).
 const std = @import("std");
-const sampling = @import("../sampling/root.zig");
+const sampling = @import("../text/sampling/root.zig");
 const metal = @import("../backends/metal/root.zig");
 const Buffer = metal.Buffer;
 const TopKBuffers = metal.Backend.TopKBuffers;

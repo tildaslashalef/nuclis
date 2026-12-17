@@ -30,13 +30,13 @@ FILES = (
     "src/tui/keys.zig",
     "src/tui/terminal.zig",
     "src/tui/markdown.zig",
-    "inference/src/formats/**/*.zig",
-    "inference/src/profiles/stream.zig",
-    "inference/src/audio/audio.zig",
-    "inference/src/vision/image.zig",
+    "inference/src/core/formats/**/*.zig",
+    "inference/src/text/profiles/stream.zig",
+    "inference/src/media/audio.zig",
+    "inference/src/media/image.zig",
 )
 # Writes a file, never reads one.
-EXCLUDED = ("inference/src/formats/gguf_writer.zig",)
+EXCLUDED = ("inference/src/core/formats/gguf_writer.zig",)
 
 PATTERNS = (
     ("catch unreachable", re.compile(r"\bcatch\s+unreachable\b")),

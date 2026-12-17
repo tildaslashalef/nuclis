@@ -6,7 +6,7 @@
 //! backend and are released with it.
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const Tensor = @import("../formats/gguf.zig").Tensor;
+const Tensor = @import("../core/formats/gguf.zig").Tensor;
 
 const Buffer = metal.Buffer;
 

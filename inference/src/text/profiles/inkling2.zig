@@ -14,7 +14,7 @@
 //! message. Fixtures under `fixtures/inkling2-*.json` are written from the
 //! template's text. It owns no tokenizer or model equations.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 const sampling = @import("../sampling/root.zig");
 
 /// Exact GGUF template this profile implements (`tokenizer.chat_template`,
@@ -738,7 +738,7 @@ const Sink = struct {
         self.thinking.deinit();
         self.answer.deinit();
     }
-    pub fn send(self: *Sink, e: @import("../events.zig").Event) !void {
+    pub fn send(self: *Sink, e: @import("../../events.zig").Event) !void {
         switch (e) {
             .thinking => |t| try self.thinking.writer.writeAll(t),
             .answer => |t| try self.answer.writer.writeAll(t),
@@ -780,7 +780,7 @@ test "the decoder routes each segment by its content type at every effort" {
     const alloc = std.testing.allocator;
     var vocab = try testVocabulary(alloc);
     defer vocab.deinit();
-    const outcome: @import("../engine.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
+    const outcome: @import("../../engine.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
     // The stream a greedy reference produced at effort 0.2, and the same at
     // effort off, which the model card says does not stop reasoning.
     for (efforts) |effort| {
@@ -812,7 +812,7 @@ test "the decoder delivers a call named in its header and releases a malformed o
     const alloc = std.testing.allocator;
     var vocab = try testVocabulary(alloc);
     defer vocab.deinit();
-    const outcome: @import("../engine.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
+    const outcome: @import("../../engine.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
     var sink = Sink.init(alloc);
     defer sink.deinit();
     var d = try profiles.Profile.inkling2.decoder(alloc, &vocab, .high, &.{});
@@ -857,11 +857,11 @@ test "diagnoseTool extracts the tool name from a truncated JSON call body" {
     const alloc = std.testing.allocator;
     const d = try diagnoseTool(alloc, "{\"name\":\"write_file\",\"args\":{\"path\":\"index.html\",\"content\":\"cut off");
     try std.testing.expectEqualStrings("write_file", d.name);
-    try std.testing.expectEqual(@import("../events.zig").CutReason.malformed, d.reason);
+    try std.testing.expectEqual(@import("../../events.zig").CutReason.malformed, d.reason);
 
     const no_name = try diagnoseTool(alloc, "not json");
     try std.testing.expectEqualStrings("", no_name.name);
-    try std.testing.expectEqual(@import("../events.zig").CutReason.no_name, no_name.reason);
+    try std.testing.expectEqual(@import("../../events.zig").CutReason.no_name, no_name.reason);
 }
 
 test "parseTool repairs minor JSON slips and marks repaired while refusing truncated bodies" {

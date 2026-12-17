@@ -3,7 +3,7 @@
 
 Usage: python3 scripts/fixtures/nvfp4-fixture.py
 
-Writes inference/src/quant/fixtures/nvfp4.json: one 1,152-value row (18
+Writes inference/src/core/quant/fixtures/nvfp4.json: one 1,152-value row (18
 blocks of 64, an Inkling 2 expert's down row) of NVFP4, ggml id 40. The
 first two blocks hold every code in every sub-block, in both nibble orders;
 their scale bytes are the format's edge cases (0x00, 0x7F, bit 7, subnormal,
@@ -61,7 +61,7 @@ def main():
         data += more
         values += decoded
     rows = [{"encoding": 40, "bytes": list(data), "values": values}]
-    out = root / "inference/src/quant/fixtures/nvfp4.json"
+    out = root / "inference/src/core/quant/fixtures/nvfp4.json"
     out.write_text(json.dumps({"revision": REVISION, "rows": rows}, indent=2) + "\n")
     print(f"wrote {out.relative_to(root)}")
 

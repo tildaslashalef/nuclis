@@ -19,9 +19,9 @@
 //! same shape and shrinks the vocabulary.
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const models = @import("root.zig");
-const weights = @import("../runtime/weights.zig");
+const weights = @import("../core/runtime/weights.zig");
 const gemma4_assistant = @import("gemma4_assistant.zig");
 const tiny_models = @import("build_options").tiny_models;
 const Tensor = gguf.Tensor;

@@ -11,12 +11,12 @@
 //! `stt.cohere_v2.ctc.vocab` the decoder also has, its merges the decoder's
 //! among those. docs/benchmarks/record/cohere-transcribe.md § Word times.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const vocabulary = @import("../tokenizer/vocabulary.zig");
-const bpe = @import("../tokenizer/bpe.zig");
-const nfc = @import("../tokenizer/nfc.zig");
-const pre = @import("../tokenizer/pre.zig");
-const case = @import("../tokenizer/fold.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const vocabulary = @import("../text/tokenizer/vocabulary.zig");
+const bpe = @import("../text/tokenizer/bpe.zig");
+const nfc = @import("../text/tokenizer/nfc.zig");
+const pre = @import("../text/tokenizer/pre.zig");
+const case = @import("../text/tokenizer/fold.zig");
 const cohere = @import("cohere.zig");
 
 const Allocator = std.mem.Allocator;

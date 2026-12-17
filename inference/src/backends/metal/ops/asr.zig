@@ -7,7 +7,7 @@ const Backend = root.Backend;
 const Buffer = root.Buffer;
 const perElement = Backend.perElement;
 const Matrix = @import("../../cpu/root.zig").Matrix;
-const quant = @import("../../../quant/decode.zig");
+const quant = @import("../../../core/quant/decode.zig");
 
 pub const AsrConvParams = extern struct { rows: u32, next: u32, first: u32, count: u32, width_in: u32, width_out: u32, channels: u32, in_channels: u32, activation: u32, pad: u32 };
 /// What `asrConv2d` computes: outputs `next … next + rows − 1` from input

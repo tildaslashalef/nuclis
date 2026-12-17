@@ -16,8 +16,8 @@
 //! (no key). Tensors are `[name, dimensions, encoding_id]` (single file) or
 //! `[name, dimensions, encoding_id, shard]` (shard set, 0-based shard index).
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const encoding = @import("../tensor/encoding.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const encoding = @import("../core/encoding.zig");
 
 pub fn document(gpa: std.mem.Allocator, json_text: []const u8) !gguf.Document {
     var arena = std.heap.ArenaAllocator.init(gpa);

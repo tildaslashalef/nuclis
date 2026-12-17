@@ -12,10 +12,10 @@
 //! rows `dense.product`; attention is the F64
 //! reference `cpu.attention.apply`.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const quant = @import("../quant/decode.zig");
+const quant = @import("../core/quant/decode.zig");
 const cohere = @import("cohere.zig");
 
 const Tensor = gguf.Tensor;

@@ -7,9 +7,9 @@
 //! qwen3_tts_runtime.zig; the codec decoder audio/qwen3_codec.zig. Contract:
 //! docs/models/qwen3-tts.md § Architecture and § Voice cloning (the Base).
 const std = @import("std");
-const safetensors = @import("../formats/safetensors.zig");
-const hf_json = @import("../tokenizer/hf_json.zig");
-const vocab_merges = @import("../tokenizer/vocab_merges.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
+const hf_json = @import("../text/tokenizer/hf_json.zig");
+const vocab_merges = @import("../text/tokenizer/vocab_merges.zig");
 
 const Allocator = std.mem.Allocator;
 const Ref = safetensors.Ref;

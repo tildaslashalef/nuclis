@@ -13,9 +13,9 @@
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const quant = @import("../quant/decode.zig");
-const tensor_encoding = @import("../tensor/encoding.zig");
-const mel = @import("mel.zig");
+const quant = @import("../core/quant/decode.zig");
+const tensor_encoding = @import("../core/encoding.zig");
+const mel = @import("../media/mel.zig");
 const encoder = @import("nemotron_encoder.zig");
 const rnnt = @import("nemotron_rnnt.zig");
 

@@ -8,7 +8,7 @@
 //! queue so it costs O(n log n), and a test holds the two to the same order.
 //! A byte-work budget bounds the pair lookups.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 const Vocabulary = @import("vocabulary.zig").Vocabulary;
 
 pub const Limits = struct {

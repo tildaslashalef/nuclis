@@ -95,12 +95,12 @@ fn configure(b: *std.Build, mod: *std.Build.Module, metal: bool, variant: Varian
         mod.addCSourceFile(.{ .file = b.path("src/backends/metal/bridge.m"), .flags = &.{"-fno-objc-arc"} });
         mod.linkFramework("Foundation", .{});
         mod.linkFramework("Metal", .{});
-        // The image decoder is the other macOS bridge (vision/image.zig).
-        mod.addCSourceFile(.{ .file = b.path("src/vision/image_bridge.m"), .flags = &.{"-fno-objc-arc"} });
+        // The image decoder is the other macOS bridge (media/image.zig).
+        mod.addCSourceFile(.{ .file = b.path("src/media/image_bridge.m"), .flags = &.{"-fno-objc-arc"} });
         mod.linkFramework("CoreGraphics", .{});
         mod.linkFramework("ImageIO", .{});
-        // And the audio decoder (audio/audio.zig).
-        mod.addCSourceFile(.{ .file = b.path("src/audio/audio_bridge.m"), .flags = &.{"-fno-objc-arc"} });
+        // And the audio decoder (media/audio.zig).
+        mod.addCSourceFile(.{ .file = b.path("src/media/audio_bridge.m"), .flags = &.{"-fno-objc-arc"} });
         mod.linkFramework("AudioToolbox", .{});
         mod.link_libc = true;
     }

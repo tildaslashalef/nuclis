@@ -32,7 +32,7 @@ pub const ExpertMatrix = struct {
         if (self.bytes.len % self.experts != 0) return error.InvalidByteLength;
         const per_expert = self.bytes.len / self.experts;
         if (per_expert % self.rows != 0) return error.InvalidByteLength;
-        try @import("../../quant/decode.zig").validateRow(self.encoding, per_expert / self.rows, self.columns);
+        try @import("../../core/quant/decode.zig").validateRow(self.encoding, per_expert / self.rows, self.columns);
         return per_expert;
     }
     /// The `rows × columns` matrix of expert `index`.

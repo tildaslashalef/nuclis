@@ -9,7 +9,7 @@ const engine = @import("engine.zig");
 /// need not serialize, `name` selects the tool, and `arguments` is a complete
 /// JSON object the profile normalizes from native syntax. The agent still
 /// validates its fields against the registered tool.
-pub const ToolCall = @import("profiles/root.zig").ToolCall;
+pub const ToolCall = @import("text/profiles/root.zig").ToolCall;
 
 pub const Event = union(enum) {
     thinking: []const u8,

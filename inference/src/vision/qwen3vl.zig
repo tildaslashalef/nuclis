@@ -6,10 +6,10 @@
 //! patch kernel) are shared with the Metal plan. Facts, provenance, and the
 //! trace: docs/engine/vision.md § The Qwen3-VL projector.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const preprocess = @import("preprocess.zig");
+const preprocess = @import("../media/preprocess.zig");
 const inventory = @import("../models/inventory.zig");
 
 const Tensor = gguf.Tensor;

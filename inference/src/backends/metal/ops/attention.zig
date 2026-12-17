@@ -3,14 +3,14 @@
 const std = @import("std");
 const root = @import("../root.zig");
 const cpu = @import("../../cpu/root.zig");
-const quant = @import("../../../quant/decode.zig");
+const quant = @import("../../../core/quant/decode.zig");
 const Backend = root.Backend;
 const Buffer = root.Buffer;
 const Kernel = root.Kernel;
 const Precision = root.Precision;
 const enabled = root.enabled;
 const Shape = @import("../profile.zig").Shape;
-const max_capacity = @import("../../../runtime/session.zig").max_capacity;
+const max_capacity = @import("../../../core/runtime/session.zig").max_capacity;
 const perElement = Backend.perElement;
 
 pub const AttentionParams = extern struct { query_heads: u32, kv_heads: u32, key_width: u32, value_width: u32, visible: u32, scale: f32 };

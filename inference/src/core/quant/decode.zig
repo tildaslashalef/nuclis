@@ -12,7 +12,7 @@
 //! sub-blocks of E2M1 codes (docs/engine/quantization.md). Q2_K has a layout
 //! but no decoder: no graph reads it.
 const std = @import("std");
-const encoding = @import("../tensor/encoding.zig");
+const encoding = @import("../encoding.zig");
 const iq3_grid = @import("iq3-grid.zig").values;
 const codebooks = @import("iq-codebooks.zig");
 

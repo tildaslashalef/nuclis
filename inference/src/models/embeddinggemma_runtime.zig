@@ -11,11 +11,11 @@
 //! |i − j| ≤ 512 on a sliding one.
 const std = @import("std");
 const model = @import("embeddinggemma.zig");
-const weights = @import("../runtime/weights.zig");
+const weights = @import("../core/runtime/weights.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const dense = cpu.dense;
-const quant = @import("../quant/decode.zig");
-const gguf = @import("../formats/gguf.zig");
+const quant = @import("../core/quant/decode.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const Span = @import("../vision/root.zig").Span;
 const Tensor = gguf.Tensor;
 

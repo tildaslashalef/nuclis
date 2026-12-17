@@ -109,8 +109,8 @@
     "inference/tts-metal-check.zig",
     "inference/check_stats.zig",
     "inference/src/backends/**",
-    "inference/src/quant/**",
-    "inference/src/tensor/**"
+    "inference/src/core/quant/**",
+    "inference/src/core/encoding.zig"
    ]
   },
   {
@@ -172,12 +172,12 @@
    "paths": [
     "inference/src/backends/cpu/**",
     "inference/src/models/*_runtime.zig",
-    "inference/src/quant/**",
+    "inference/src/core/quant/**",
     "inference/src/vision/gemma4.zig",
     "inference/src/vision/inkling2v.zig",
     "inference/src/vision/qwen3vl.zig",
     "inference/src/vision/rows_cpu.zig",
-    "inference/src/audio/mel.zig"
+    "inference/src/media/mel.zig"
    ],
    "reason": "may change what the CPU reference computes; not required for an addition nothing calls yet or a refactor a unit test pins (AGENTS.md, Validation and definition of done)"
   },
@@ -190,7 +190,7 @@
     "inference/src/backends/metal/kernels.zig",
     "inference/src/backends/metal/ops/*.zig",
     "inference/src/backends/metal/profile.zig",
-    "inference/src/runtime/session.zig",
+    "inference/src/core/runtime/session.zig",
     "inference/src/models/gemma4*.zig"
    ],
    "reason": "required when the change touches attention, the KV cache, or a windowed schedule; these files hold them among other things, so judge the diff"
@@ -203,7 +203,7 @@
    "inference/src/models/gemma4*.zig",
    "inference/src/audio/gemma4a*.zig",
    "inference/src/vision/gemma4*.zig",
-   "inference/src/profiles/gemma4*.zig",
+   "inference/src/text/profiles/gemma4*.zig",
    "tests/fixtures/perplexity/gemma4-*.json"
   ],
   "laya": [
@@ -211,8 +211,8 @@
    "inference/vocabulary-check.zig",
    "inference/src/models/laya*.zig",
    "inference/src/models/modernbert*.zig",
-   "inference/src/profiles/laya.zig",
-   "inference/src/profiles/decision.zig",
+   "inference/src/text/profiles/laya.zig",
+   "inference/src/text/profiles/decision.zig",
    "inference/src/models/fixtures/laya/**"
   ],
   "embeddinggemma": [
@@ -221,9 +221,9 @@
    "inference/src/models/embeddinggemma*.zig",
    "inference/src/audio/gemma4a*.zig",
    "inference/src/vision/gemma4*.zig",
-   "inference/src/vision/image.zig",
-   "inference/src/vision/image_bridge.m",
-   "inference/src/vision/preprocess.zig",
+   "inference/src/media/image.zig",
+   "inference/src/media/image_bridge.m",
+   "inference/src/media/preprocess.zig",
    "tests/fixtures/embeddinggemma-*/**"
   ],
   "qwen3-tts": [
@@ -244,14 +244,14 @@
    "inference/src/backends/metal/ops/asr.zig",
    "tests/fixtures/nemotron-asr/**",
    "tests/fixtures/speech-corpus.json",
-   "inference/src/tokenizer/pieces.zig"
+   "inference/src/text/tokenizer/pieces.zig"
   ],
   "inkling2": [
    "inference/vocabulary-check.zig",
-   "inference/src/profiles/inkling2.zig",
-   "inference/src/profiles/fixtures/inkling2-*.json",
-   "inference/src/tokenizer/o200k.zig",
-   "inference/src/tokenizer/case_table.zig",
+   "inference/src/text/profiles/inkling2.zig",
+   "inference/src/text/profiles/fixtures/inkling2-*.json",
+   "inference/src/text/tokenizer/o200k.zig",
+   "inference/src/text/tokenizer/case_table.zig",
    "inference/src/models/inkling2*.zig",
    "inference/src/models/dspark*.zig",
    "inference/src/models/fixtures/inkling2-*.json",
@@ -272,15 +272,15 @@
    "inference/src/backends/metal/kernels/asr.metal",
    "inference/src/backends/metal/ops/asr.zig",
    "tests/fixtures/cohere-transcribe/**",
-   "inference/src/tokenizer/pieces.zig",
-   "inference/src/tokenizer/fold*.zig",
+   "inference/src/text/tokenizer/pieces.zig",
+   "inference/src/text/tokenizer/fold*.zig",
    "scripts/gate/wer.py",
    "tests/fixtures/speech-corpus.json"
   ],
   "qwen4": [
    "inference/vocabulary-check.zig",
-   "inference/src/profiles/qwen4.zig",
-   "inference/src/profiles/fixtures/qwen4-*.json",
+   "inference/src/text/profiles/qwen4.zig",
+   "inference/src/text/profiles/fixtures/qwen4-*.json",
    "inference/src/models/fixtures/qwen4*.json",
    "inference/src/models/fixtures/qwen4-mtp/**",
    "inference/src/vision/fixtures/qwen4*/**",
@@ -298,13 +298,16 @@
  },
  "aggregators": [
   "inference/src/root.zig",
+  "inference/src/core/root.zig",
+  "inference/src/text/root.zig",
+  "inference/src/media/root.zig",
   "inference/src/engine.zig",
   "inference/src/models/registry.zig",
   "inference/src/models/root.zig",
   "inference/src/audio/root.zig",
   "inference/src/vision/root.zig",
   "inference/src/vision/projector.zig",
-  "inference/src/profiles/root.zig"
+  "inference/src/text/profiles/root.zig"
  ],
  "family_cutoff": 4,
  "canaries": [

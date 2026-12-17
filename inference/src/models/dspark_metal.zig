@@ -9,12 +9,12 @@
 //! the previous position's argmax wrote, so the drafts need no host round
 //! trip (docs/engine/speculative-decoding.md § Inkling 2's DSpark drafter).
 const std = @import("std");
-const DraftStop = @import("../runtime/draft.zig").Stop;
+const DraftStop = @import("../core/runtime/draft.zig").Stop;
 const dspark = @import("dspark.zig");
-const session = @import("../runtime/session.zig");
+const session = @import("../core/runtime/session.zig");
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const Tensor = @import("../formats/gguf.zig").Tensor;
+const Tensor = @import("../core/formats/gguf.zig").Tensor;
 const Buffer = metal.Buffer;
 
 const E = dspark.embedding;

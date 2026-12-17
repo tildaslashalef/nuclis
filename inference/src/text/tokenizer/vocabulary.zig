@@ -8,8 +8,8 @@
 //! An arena owns strings, entries, and lookup tables, so the input Document and
 //! directory image can be released as soon as load returns.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
-const gguf = @import("../formats/gguf.zig");
+const alloc_check = @import("../../alloc_check.zig");
+const gguf = @import("../../core/formats/gguf.zig");
 const table = @import("table.zig");
 
 pub const TokenType = enum(i32) { normal = 1, unknown = 2, control = 3, user_defined = 4, unused = 5, byte = 6 };

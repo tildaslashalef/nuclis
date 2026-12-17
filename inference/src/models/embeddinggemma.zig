@@ -9,7 +9,7 @@
 //! activations overflow f16, and every kernel that runs these three keeps
 //! activations in F32. `embeddinggemma_runtime.zig` executes this binding.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const models = @import("root.zig");
 const Tensor = gguf.Tensor;
 

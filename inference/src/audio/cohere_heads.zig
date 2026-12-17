@@ -7,10 +7,10 @@
 //! the features of the chunk being encoded, so the words can be timed once
 //! the text is decoded. docs/models/cohere-transcribe.md § Word times.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const mel = @import("mel.zig");
+const mel = @import("../media/mel.zig");
 const cohere = @import("cohere.zig");
 const alignment = @import("cohere_align.zig");
 const encoder_mod = @import("cohere_encoder.zig");

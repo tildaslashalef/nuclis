@@ -3,7 +3,7 @@
 //! each weight row once, split across `io` tasks without reordering any sum.
 const std = @import("std");
 const cpu = @import("../backends/cpu/root.zig");
-const quant = @import("../quant/decode.zig");
+const quant = @import("../core/quant/decode.zig");
 
 /// `out[t] = W · input[t] (+ bias)` for `n` rows, decoding each weight row
 /// once; F64 accumulation as `cpu.matvec`. Weight rows split across `io`

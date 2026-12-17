@@ -8,7 +8,7 @@
 //! reach every table entry and bit plane, which a fitted block would not.
 const std = @import("std");
 const decode = @import("decode.zig");
-const encoding = @import("../tensor/encoding.zig");
+const encoding = @import("../encoding.zig");
 
 pub const Error = decode.Error;
 

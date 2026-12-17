@@ -5,7 +5,7 @@
 //! its results are the same bits on one core or many. The exception is
 //! dense.zig: F32 kernels that run an encoder at usable speed.
 const std = @import("std");
-const quant = @import("../../quant/decode.zig");
+const quant = @import("../../core/quant/decode.zig");
 const vector = @import("vector.zig");
 pub const rope = @import("rope.zig");
 pub const dense = @import("dense.zig");
@@ -251,15 +251,15 @@ test "basis vectors select pinned reference columns for every quantized encoding
     };
     const alloc = std.testing.allocator;
     for ([_][]const u8{
-        @embedFile("../../quant/fixtures/simple.json"),
-        @embedFile("../../quant/fixtures/k-affine.json"),
-        @embedFile("../../quant/fixtures/k-signed.json"),
-        @embedFile("../../quant/fixtures/iq.json"),
+        @embedFile("../../core/quant/fixtures/simple.json"),
+        @embedFile("../../core/quant/fixtures/k-affine.json"),
+        @embedFile("../../core/quant/fixtures/k-signed.json"),
+        @embedFile("../../core/quant/fixtures/iq.json"),
     }) |json| {
         const fixture = try std.json.parseFromSlice(Fixture, alloc, json, .{});
         defer fixture.deinit();
         for (fixture.value.rows) |sample| {
-            const columns = @import("../../tensor/encoding.zig").layout(sample.encoding).?.elements_per_block;
+            const columns = @import("../../core/encoding.zig").layout(sample.encoding).?.elements_per_block;
             const rows = sample.values.len / columns;
             const output = try alloc.alloc(f32, rows);
             defer alloc.free(output);

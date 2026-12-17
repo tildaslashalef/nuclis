@@ -3,7 +3,7 @@
 //! generated nfc_table.zig (scripts/fixtures/tokenizer-nfc.py); Hangul is algorithmic.
 //! Text with no scalar at or above U+0300 is already NFC and is not copied.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 const table = @import("nfc_table.zig");
 
 pub const Error = std.mem.Allocator.Error || error{InvalidUtf8};

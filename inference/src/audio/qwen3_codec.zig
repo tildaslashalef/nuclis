@@ -8,7 +8,7 @@
 //! output element is summed in an order independent of the piece).
 //! The pipeline and its constants: docs/models/qwen3-tts.md § Architecture.
 const std = @import("std");
-const safetensors = @import("../formats/safetensors.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const alloc_check = @import("../alloc_check.zig");
 const window_attention = @import("codec_attention.zig");

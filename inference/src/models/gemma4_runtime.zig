@@ -29,17 +29,17 @@
 //!   sliding and last global layer, write none, and chain only its `h_next`;
 //!   `commit` is a copy of the last target hidden into `pending_h`.
 const std = @import("std");
-const DraftStop = @import("../runtime/draft.zig").Stop;
+const DraftStop = @import("../core/runtime/draft.zig").Stop;
 const models = @import("root.zig");
 const alloc_check = @import("../alloc_check.zig");
 const model = @import("gemma4.zig");
 const assistant = @import("gemma4_assistant.zig");
-const weights = @import("../runtime/weights.zig");
-const session = @import("../runtime/session.zig");
+const weights = @import("../core/runtime/weights.zig");
+const session = @import("../core/runtime/session.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const Tensor = @import("../formats/gguf.zig").Tensor;
+const Tensor = @import("../core/formats/gguf.zig").Tensor;
 
-pub const Observer = @import("../runtime/observer.zig").Observer;
+pub const Observer = @import("../core/runtime/observer.zig").Observer;
 
 /// Small F32 weights decoded once per layer at init.
 const LayerConstants = struct {
@@ -691,7 +691,7 @@ pub const Runtime = struct {
     }
 
     /// The contract value the engine holds, or null when no head is loaded.
-    pub fn drafter(self: *Runtime) ?@import("../runtime/draft.zig").Drafter {
+    pub fn drafter(self: *Runtime) ?@import("../core/runtime/draft.zig").Drafter {
         if (!self.has_draft) return null;
         const head = &self.draft.?;
         return .{ .host = self, .hidden = head.binding.config.embedding_out, .max_proposals = model.max_draft_proposals, .propose_fn = proposeFn, .commit_fn = commitFn, .reset_fn = resetDraftFn, .carried_fn = carriedDraft, .bytes_fn = draftBytes };

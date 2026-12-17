@@ -14,8 +14,8 @@ fn codebookSource(comptime msl_type: []const u8, comptime suffix: []const u8, co
     }
     return text ++ "};\n";
 }
-const codebooks = @import("../../quant/iq-codebooks.zig");
-const codebook_source = codebookSource("uint", "u", "nu_iq3_grid", @import("../../quant/iq3-grid.zig").values) ++
+const codebooks = @import("../../core/quant/iq-codebooks.zig");
+const codebook_source = codebookSource("uint", "u", "nu_iq3_grid", @import("../../core/quant/iq3-grid.zig").values) ++
     codebookSource("uint", "u", "nu_iq3_xxs_grid", codebooks.iq3_xxs);
 /// The kernels, one file per kind of operation, joined in this order into one
 /// library: later files call helpers defined in earlier ones (`common.metal`

@@ -27,20 +27,20 @@
 //! included (the reference does the same); a ring layout for the windowed
 //! layers is a session-layout change of its own.
 const std = @import("std");
-const DraftStop = @import("../runtime/draft.zig").Stop;
+const DraftStop = @import("../core/runtime/draft.zig").Stop;
 const models = @import("root.zig");
 const model = @import("gemma4.zig");
 const assistant = @import("gemma4_assistant.zig");
-const weights = @import("../runtime/weights.zig");
-const session = @import("../runtime/session.zig");
-const sampling = @import("../sampling/root.zig");
+const weights = @import("../core/runtime/weights.zig");
+const session = @import("../core/runtime/session.zig");
+const sampling = @import("../text/sampling/root.zig");
 const metal = @import("../backends/metal/root.zig");
 const chat_plan = @import("chat_plan.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const Tensor = @import("../formats/gguf.zig").Tensor;
+const Tensor = @import("../core/formats/gguf.zig").Tensor;
 const Buffer = metal.Buffer;
 
-pub const Observer = @import("../runtime/observer.zig").Observer;
+pub const Observer = @import("../core/runtime/observer.zig").Observer;
 
 pub const vocabulary = model.vocabulary;
 /// Rows a verify batch may hold: the adapter's proposal bound plus the seed.
@@ -1161,7 +1161,7 @@ pub const Plan = struct {
     }
 
     /// The contract value the engine holds, or null when no head is loaded.
-    pub fn drafter(self: *Plan) ?@import("../runtime/draft.zig").Drafter {
+    pub fn drafter(self: *Plan) ?@import("../core/runtime/draft.zig").Drafter {
         if (!self.has_draft) return null;
         return .{ .host = self, .hidden = self.hiddenWidth(), .max_proposals = model.max_draft_proposals, .propose_fn = proposeFn, .commit_fn = commitFn, .reset_fn = resetDraftFn, .carried_fn = carriedDraft, .bytes_fn = draftBytes };
     }

@@ -10,8 +10,8 @@
 //! `ParakeetRNNTGenerationMixin`.
 const std = @import("std");
 const cpu = @import("../backends/cpu/root.zig");
-const quant = @import("../quant/decode.zig");
-const mel = @import("mel.zig");
+const quant = @import("../core/quant/decode.zig");
+const mel = @import("../media/mel.zig");
 const boost_mod = @import("boost.zig");
 const encoder = @import("nemotron_encoder.zig");
 

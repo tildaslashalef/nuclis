@@ -2532,7 +2532,7 @@ fn visionCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, pro
         },
         else => {},
     }
-    var source = try vision.image.decodePpm(alloc, @embedFile("src/vision/fixtures/synthetic-96x64.ppm"));
+    var source = try vision.image.decodePpm(alloc, @embedFile("src/media/fixtures/synthetic-96x64.ppm"));
     defer source.deinit(alloc);
     const grid = loaded.projector.grid(.{ .width = source.width, .height = source.height });
     const width = loaded.projector.outputWidth();

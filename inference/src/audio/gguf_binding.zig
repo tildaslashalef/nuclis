@@ -3,7 +3,7 @@
 //! configuration nuclis runs, typed metadata reads, and tensors taken by
 //! name, shape and encoding. A tensor taken borrows the `Document`.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const registry = @import("../models/registry.zig");
 const Tensor = gguf.Tensor;
 

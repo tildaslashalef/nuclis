@@ -9,11 +9,11 @@
 //! reference (F64 accumulation), whose host tables the Metal plan shares.
 //! Facts and provenance: docs/engine/vision.md § Inkling 2's projector.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const preprocess = @import("preprocess.zig");
-const image = @import("image.zig");
+const preprocess = @import("../media/preprocess.zig");
+const image = @import("../media/image.zig");
 const inventory = @import("../models/inventory.zig");
 const qwen3vl = @import("qwen3vl.zig");
 const rowsTimes = @import("rows_cpu.zig").rowsTimes;

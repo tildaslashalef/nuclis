@@ -11,7 +11,7 @@
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const safetensors = @import("../formats/safetensors.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
 const tts = @import("qwen3_tts.zig");
 const runtime = @import("qwen3_tts_runtime.zig");
 

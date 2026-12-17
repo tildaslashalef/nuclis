@@ -14,10 +14,10 @@
 //! Metal plan (`inkling2_metal.zig`).
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const models = @import("root.zig");
-const session = @import("../runtime/session.zig");
-const weights = @import("../runtime/weights.zig");
+const session = @import("../core/runtime/session.zig");
+const weights = @import("../core/runtime/weights.zig");
 const dspark = @import("dspark.zig");
 const tiny_models = @import("build_options").tiny_models;
 const Tensor = gguf.Tensor;
@@ -707,7 +707,7 @@ test "attachDraft takes the DSpark drafter by content and refuses other dflash f
     try std.testing.expectEqual(@as(u32, 58), target.dspark.?.summary.text_tensors);
     // DSpark's architecture id without its Markov head, plain and with a
     // DFlash2 file's selector.
-    const writer = @import("../formats/gguf_writer.zig");
+    const writer = @import("../core/formats/gguf_writer.zig");
     const metadata = [_]writer.Entry{
         .{ .key = "general.architecture", .value = .{ .string = dspark.architecture } },
         .{ .key = "dflash.selector_rank", .value = .{ .uint32 = 256 } },

@@ -8,10 +8,10 @@
 //! document; the runtime reads every tensor through the set's `View`.
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const models = @import("root.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const session = @import("../runtime/session.zig");
+const session = @import("../core/runtime/session.zig");
 const Tensor = gguf.Tensor;
 pub const VisionSpan = @import("../vision/root.zig").Span;
 const tiny_models = @import("build_options").tiny_models;

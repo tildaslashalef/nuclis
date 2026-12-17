@@ -8,12 +8,12 @@
 //! norms, RoPE, and attention keep F64 statistics. The equations:
 //! docs/benchmarks/record/qwen3-tts.md § Forward pass.
 const std = @import("std");
-const safetensors = @import("../formats/safetensors.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const sampling = @import("../sampling/root.zig");
+const sampling = @import("../text/sampling/root.zig");
 const codec = @import("../audio/qwen3_codec.zig");
 const tts = @import("qwen3_tts.zig");
-const hf_json = @import("../tokenizer/hf_json.zig");
+const hf_json = @import("../text/tokenizer/hf_json.zig");
 const metal = @import("../backends/metal/root.zig");
 const tts_metal = @import("qwen3_tts_metal.zig");
 const codec_metal = @import("../audio/qwen3_codec_metal.zig");

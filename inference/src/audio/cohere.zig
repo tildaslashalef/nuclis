@@ -10,7 +10,7 @@
 //! the directory image. Facts: docs/models/cohere-transcribe.md.
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const binding = @import("gguf_binding.zig");
 const inventory = @import("../models/inventory.zig");
 const Tensor = gguf.Tensor;
@@ -697,7 +697,7 @@ test "tensors: missing, misshapen, another encoding, extra, duplicated" {
 }
 
 fn namesFrom(langs: []const []const u8, style_names: []const []const u8, no_space: []const []const u8) !void {
-    const writer = @import("../formats/gguf_writer.zig");
+    const writer = @import("../core/formats/gguf_writer.zig");
     const dir = try writer.directory(std.testing.allocator, &.{
         .{ .key = "stt.cohere_v2.prompt.languages", .value = .{ .strings = langs } },
         .{ .key = "stt.cohere_v2.prompt.transcript_styles", .value = .{ .strings = style_names } },

@@ -9,10 +9,10 @@
 //! reference does. The Embedder lives on the heap because its encoder and
 //! runtimes hold pointers into it.
 const std = @import("std");
-const gguf = @import("formats/gguf.zig");
-const weights = @import("runtime/weights.zig");
-const vocabulary = @import("tokenizer/vocabulary.zig");
-const Encoder = @import("tokenizer/encode.zig").Encoder;
+const gguf = @import("core/formats/gguf.zig");
+const weights = @import("core/runtime/weights.zig");
+const vocabulary = @import("text/tokenizer/vocabulary.zig");
+const Encoder = @import("text/tokenizer/encode.zig").Encoder;
 const model = @import("models/embeddinggemma.zig");
 const runtime = @import("models/embeddinggemma_runtime.zig");
 const metal_plan = @import("models/embeddinggemma_metal.zig");

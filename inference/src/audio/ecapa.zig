@@ -9,8 +9,8 @@
 const std = @import("std");
 const cpu = @import("../backends/cpu/root.zig");
 const tts = @import("../models/qwen3_tts.zig");
-const mel = @import("mel.zig");
-const Fft = @import("fft.zig").Fft;
+const mel = @import("../media/mel.zig");
+const Fft = @import("../media/fft.zig").Fft;
 
 const Allocator = std.mem.Allocator;
 const dense = cpu.dense;
@@ -336,7 +336,7 @@ const Loader = struct {
     arena: Allocator,
     bytes: usize = 0,
 
-    fn floats(self: *Loader, ref: @import("../formats/safetensors.zig").Ref) ![]f32 {
+    fn floats(self: *Loader, ref: @import("../core/formats/safetensors.zig").Ref) ![]f32 {
         const out = try self.arena.alloc(f32, @intCast(ref.tensor.elements));
         try ref.decode(0, out);
         self.bytes += out.len * 4;

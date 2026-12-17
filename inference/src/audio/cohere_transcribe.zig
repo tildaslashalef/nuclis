@@ -10,15 +10,15 @@
 //! `Model` owns the mapped file and the Metal plan; the binding, the names and the piece table
 //! borrow it, so it lives behind a pointer and outlives every `Transcriber`.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
-const pieces = @import("../tokenizer/pieces.zig");
-const mel = @import("mel.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
+const pieces = @import("../text/tokenizer/pieces.zig");
+const mel = @import("../media/mel.zig");
 const cohere = @import("cohere.zig");
 const encoder_mod = @import("cohere_encoder.zig");
 const decoder_mod = @import("cohere_decoder.zig");
 const cohere_metal = @import("cohere_metal.zig");
-const audio = @import("audio.zig");
+const audio = @import("../media/audio.zig");
 const heads_mod = @import("cohere_heads.zig");
 const alignment = @import("cohere_align.zig");
 

@@ -11,7 +11,7 @@
 //! template the profile's fixtures did not verify.
 const std = @import("std");
 const sampling = @import("../sampling/root.zig");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../../core/formats/gguf.zig");
 const vocabulary = @import("../tokenizer/vocabulary.zig");
 const bpe = @import("../tokenizer/bpe.zig");
 pub const stream = @import("stream.zig");
@@ -845,7 +845,7 @@ test "an assistant call re-renders unframed, as the bytes the model generated" {
 }
 
 test "fuzz render: any content, names, arguments, and schemas render or are refused" {
-    const fuzz = @import("../fuzz.zig");
+    const fuzz = @import("../../fuzz.zig");
     const Case = struct {
         /// The first byte picks the profile and effort; the rest splits on
         /// NUL into content, a tool name, call arguments, a schema, and the

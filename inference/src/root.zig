@@ -1,29 +1,35 @@
 //! Reusable inference modules. Container inspection is the first implemented layer.
 //! No CLI, user-directory policy, or architecture-specific behavior belongs here.
-pub const gguf = @import("formats/gguf.zig");
-pub const safetensors = @import("formats/safetensors.zig");
-pub const encoding = @import("tensor/encoding.zig");
-pub const quant = @import("quant/decode.zig");
-pub const quant_encode = @import("quant/encode.zig");
+/// Encodings, quantization, containers, and the shared runtime state.
+pub const core = @import("core/root.zig");
+/// Tokenizers, prompt profiles, and sampling.
+pub const text = @import("text/root.zig");
+/// Image and audio decoding shared by the encoders.
+pub const media = @import("media/root.zig");
+pub const gguf = core.gguf;
+pub const safetensors = core.safetensors;
+pub const encoding = core.encoding;
+pub const quant = core.quant;
+pub const quant_encode = core.quant_encode;
 pub const metal = @import("backends/metal/root.zig");
 pub const cpu = @import("backends/cpu/root.zig");
-pub const profiles = @import("profiles/root.zig");
-pub const vocabulary = @import("tokenizer/vocabulary.zig");
-pub const bpe = @import("tokenizer/bpe.zig");
-pub const text_stream = @import("tokenizer/stream.zig");
-pub const tokenizer = @import("tokenizer/encode.zig");
-pub const hf_tokenizer = @import("tokenizer/hf_json.zig");
+pub const profiles = text.profiles;
+pub const vocabulary = text.vocabulary;
+pub const bpe = text.bpe;
+pub const text_stream = text.text_stream;
+pub const tokenizer = text.tokenizer;
+pub const hf_tokenizer = text.hf_tokenizer;
 pub const models = @import("models/root.zig");
-pub const weights = @import("runtime/weights.zig");
-pub const sampling = @import("sampling/root.zig");
-pub const speculative = @import("sampling/speculative.zig");
-pub const session = @import("runtime/session.zig");
+pub const weights = core.weights;
+pub const sampling = text.sampling;
+pub const speculative = text.speculative;
+pub const session = core.session;
 /// The most tokens a session holds: every context size is checked against it.
 pub const max_capacity = session.max_capacity;
 pub const supported_context = session.supported_context;
-pub const prefix_cache = @import("runtime/prefix_cache.zig");
-pub const draft = @import("runtime/draft.zig");
-pub const observer = @import("runtime/observer.zig");
+pub const prefix_cache = core.prefix_cache;
+pub const draft = core.draft;
+pub const observer = core.observer;
 pub const events = @import("events.zig");
 pub const alloc_check = @import("alloc_check.zig");
 /// Test support: fuzz-test inputs and corpora (`fuzz.zig`).
@@ -38,13 +44,10 @@ pub const audio = @import("audio/root.zig");
 test {
     _ = fuzz;
     _ = audio;
+    _ = core;
+    _ = text;
+    _ = media;
     _ = gguf;
-    // Reached only through the modules that import them; their tests here.
-    _ = @import("formats/gguf_writer.zig");
-    _ = @import("quant/sample.zig");
-    _ = @import("tokenizer/pieces.zig");
-    _ = @import("tokenizer/table.zig");
-    _ = @import("tokenizer/vocab_merges.zig");
     _ = safetensors;
     _ = encoding;
     _ = quant;

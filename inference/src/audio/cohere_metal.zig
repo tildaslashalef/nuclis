@@ -10,12 +10,12 @@
 //! the scratch, so one group of chunks runs at a time; the model's mapping
 //! and binding must outlive it. docs/benchmarks/record/cohere-transcribe.md.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const spans = @import("../vision/attention_metal.zig");
-const mel = @import("mel.zig");
+const mel = @import("../media/mel.zig");
 const cohere = @import("cohere.zig");
 const encoder = @import("cohere_encoder.zig");
 const transcribe = @import("cohere_transcribe.zig");

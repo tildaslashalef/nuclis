@@ -6,10 +6,10 @@
 //! host-side tables are shared with the Metal plan (`gemma4_metal.zig`).
 //! Facts and traces: docs/engine/vision.md § Gemma 4's projectors.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const preprocess = @import("preprocess.zig");
+const preprocess = @import("../media/preprocess.zig");
 const qwen3vl = @import("qwen3vl.zig");
 const inventory = @import("../models/inventory.zig");
 

@@ -15,8 +15,8 @@
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const weights = @import("../runtime/weights.zig");
-const gguf = @import("../formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const model = @import("embeddinggemma.zig");
 const runtime = @import("embeddinggemma_runtime.zig");
 

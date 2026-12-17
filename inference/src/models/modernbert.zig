@@ -4,7 +4,7 @@
 //! name, shape, and dtype. The forward is modernbert_runtime.zig; the shapes
 //! and the forward's contract are in docs/models/laya.md.
 const std = @import("std");
-const safetensors = @import("../formats/safetensors.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
 
 pub const Error = std.mem.Allocator.Error || error{
     InvalidConfig,

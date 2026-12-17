@@ -58,7 +58,7 @@ fn expectations(profile: inference.profiles.Profile) Expect {
             },
             .control_ids = &.{ 248044, 248045, 248046, 248053, 248054, 248056, 248058, 248059, 248066, 248067, 248068, 248069 },
             .no_user_defined = true,
-            .fixture = @embedFile("src/profiles/fixtures/qwen4-text.json"),
+            .fixture = @embedFile("src/text/profiles/fixtures/qwen4-text.json"),
             .byte_level = true,
         },
         .gemma4, .gemma4_e => .{
@@ -68,7 +68,7 @@ fn expectations(profile: inference.profiles.Profile) Expect {
             .eos = &.{ 106, 1 },
             .texts = &.{ "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>", "<eos>", "user", "model", "system", "thought", "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>" },
             .ids = &.{ 105, 106, 100, 101, 98, 1, 2364, 4368, 9731, 45518, 46, 47, 48, 49, 50, 51, 52 },
-            .fixture = if (profile == .gemma4_e) @embedFile("src/profiles/fixtures/gemma4_e-text.json") else @embedFile("src/profiles/fixtures/gemma4-text.json"),
+            .fixture = if (profile == .gemma4_e) @embedFile("src/text/profiles/fixtures/gemma4_e-text.json") else @embedFile("src/text/profiles/fixtures/gemma4-text.json"),
             .byte_level = false,
         },
         .inkling2 => .{
@@ -78,7 +78,7 @@ fn expectations(profile: inference.profiles.Profile) Expect {
             .eos = &.{200006},
             .texts = &.{ "<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_image|>", "<|content_model_end_sampling|>", "<|content_thinking|>", "<|end_message|>", "<|content_xml|>", "<|content_invoke_tool_json|>", "<|unused_200054|>" },
             .ids = &.{ 200000, 200001, 200002, 200003, 200004, 200005, 200006, 200008, 200010, 200024, 200049, 200054 },
-            .fixture = @embedFile("src/profiles/fixtures/inkling2-text.json"),
+            .fixture = @embedFile("src/text/profiles/fixtures/inkling2-text.json"),
             .byte_level = true,
         },
     };

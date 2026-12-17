@@ -9,8 +9,8 @@
 //! columns. Activations are sized for the largest image (16,385 rows).
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
-const weights = @import("../runtime/weights.zig");
-const preprocess = @import("preprocess.zig");
+const weights = @import("../core/runtime/weights.zig");
+const preprocess = @import("../media/preprocess.zig");
 const model = @import("inkling2v.zig");
 const attention = @import("attention_metal.zig");
 const plan = @import("plan_metal.zig");

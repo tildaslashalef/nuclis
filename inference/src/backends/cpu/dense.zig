@@ -4,9 +4,9 @@
 //! these are for speed: sums accumulate in F32 SIMD lanes (so results match
 //! an F32 reference to rounding, not bit for bit) and the matmul and attention
 //! split their work across `Io` tasks. No allocation; buffers must not overlap.
-//! `product` is the matmul over weights in any encoding quant/decode.zig reads.
+//! `product` is the matmul over weights in any encoding core/quant/decode.zig reads.
 const std = @import("std");
-const quant = @import("../../quant/decode.zig");
+const quant = @import("../../core/quant/decode.zig");
 const Matrix = @import("root.zig").Matrix;
 
 pub const Error = error{InvalidShape} || std.Io.Cancelable;

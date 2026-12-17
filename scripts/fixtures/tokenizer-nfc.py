@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate inference/src/tokenizer/nfc_table.zig from a pinned Unicode Character Database.
+"""Generate inference/src/text/tokenizer/nfc_table.zig from a pinned Unicode Character Database.
 
 The table is canonical composition data for NFC (UAX #15): nonzero canonical
 combining classes, full canonical decompositions, and primary composites
@@ -32,7 +32,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument(
     "--ucd-dir", type=Path, default=ROOT / ".reference/ucd" / VERSION, help="where the UCD files are cached/downloaded"
 )
-parser.add_argument("--output", type=Path, default=ROOT / "inference/src/tokenizer/nfc_table.zig")
+parser.add_argument("--output", type=Path, default=ROOT / "inference/src/text/tokenizer/nfc_table.zig")
 parser.add_argument("--offline", action="store_true", help="fail instead of downloading")
 args = parser.parse_args()
 

@@ -35,7 +35,7 @@ BLOCK = re.compile(r"(?<!`)<!-- gen:([\w-]+)(?::([\w.-]+))? -->(.*?)<!-- /gen --
 # Host constants a document states, by the file and declaration that own them.
 LIMITS = [
     ("context ceiling (tokens)", "inference/build.zig", "default_max_context"),
-    ("supported context (tokens)", "inference/src/runtime/session.zig", "supported_context"),
+    ("supported context (tokens)", "inference/src/core/runtime/session.zig", "supported_context"),
     ("output budget (tokens)", "src/config.zig", "max_output_tokens"),
     ("draft length", "inference/src/engine.zig", "max_draft_length"),
     ("prefill chunk (tokens)", "inference/src/engine.zig", "prefill_chunk"),
@@ -144,18 +144,18 @@ def run_help(binary, *args):
 
 def collect(binary):
     """Every fact a block renders from: the source tables and BIN's help pages."""
-    encoding = (ROOT / "inference/src/tensor/encoding.zig").read_text()
+    encoding = (ROOT / "inference/src/core/encoding.zig").read_text()
     encodings = [
         {"id": int(i), "name": n, "elements_per_block": int(e), "bytes_per_block": int(b)}
         for i, n, e, b in LAYOUT.findall(encoding)
     ]
     if not encodings:
-        raise SystemExit("docs-gen: no layouts found in inference/src/tensor/encoding.zig `layout`")
+        raise SystemExit("docs-gen: no layouts found in inference/src/core/encoding.zig `layout`")
     profiles = []
-    root = (ROOT / "inference/src/profiles/root.zig").read_text()
+    root = (ROOT / "inference/src/text/profiles/root.zig").read_text()
     names = re.search(r"pub const Profile = enum \{([^}]*?)\n\n", root)
     for name in re.findall(r"^\s*(\w+),", names[1], re.MULTILINE) if names else []:
-        m = TEMPLATE.search((ROOT / f"inference/src/profiles/{name}.zig").read_text())
+        m = TEMPLATE.search((ROOT / f"inference/src/text/profiles/{name}.zig").read_text())
         profiles.append({"name": name, "template_sha256": m[1] if m else None})
     limits = []
     for label, path, name in LIMITS:

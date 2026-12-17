@@ -6,8 +6,8 @@
 //! reuse. Large metadata arrays retain descriptors, not millions of allocations.
 //! No tensor weights are read. Their complete byte ranges are validated instead.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
-const encoding = @import("../tensor/encoding.zig");
+const alloc_check = @import("../../alloc_check.zig");
+const encoding = @import("../encoding.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Limits = struct {
@@ -1126,7 +1126,7 @@ fn seedBytes(comptime values: anytype) []const u8 {
 }
 
 test "fuzz gguf: any file is a document or a typed error" {
-    const fuzz = @import("../fuzz.zig");
+    const fuzz = @import("../../fuzz.zig");
     const header = comptime seedBytes(.{ "GGUF", @as(u32, 3), @as(u64, 1), @as(u64, 1) });
     const kv = comptime seedBytes(.{ @as(u64, 17), "general.alignment", @as(u32, 4), @as(u32, 32) });
     const info = comptime seedBytes(.{ @as(u64, 1), "w", @as(u32, 1), @as(u64, 4), @as(u32, 0), @as(u64, 0) });

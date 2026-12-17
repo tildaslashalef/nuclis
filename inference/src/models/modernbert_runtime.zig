@@ -6,7 +6,7 @@
 //! backends/cpu/dense.zig; RoPE angles are rounded to F32 before their cosine
 //! and sine, as the reference computes them. Contract: docs/models/laya.md.
 const std = @import("std");
-const safetensors = @import("../formats/safetensors.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
 const dense = @import("../backends/cpu/dense.zig");
 const vector = @import("../backends/cpu/vector.zig");
 const modernbert = @import("modernbert.zig");

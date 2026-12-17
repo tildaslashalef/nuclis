@@ -8,7 +8,7 @@
 //! Offsets need not be aligned, so values are read as unaligned little
 //! endian. Format summary: docs/engine/safetensors.md.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Limits = struct {
@@ -729,7 +729,7 @@ test "an index maps its shards and must agree with them exactly" {
 }
 
 test "fuzz safetensors: any file is a document or a typed error" {
-    const fuzz = @import("../fuzz.zig");
+    const fuzz = @import("../../fuzz.zig");
     const json = "{\"__metadata__\":{\"format\":\"pt\"},\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
     const seed = comptime std.mem.toBytes(std.mem.nativeToLittle(u64, json.len)) ++ json ++ "\x00\x00\x80\x3f";
     const Case = struct {

@@ -3,7 +3,7 @@
 //! must outlive Encoder. No model-layer schedule, conversation format, or
 //! implicit BOS/EOS policy.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 const vocabulary = @import("vocabulary.zig");
 const bpe = @import("bpe.zig");
 pub const pre = @import("pre.zig");
@@ -466,7 +466,7 @@ test "encoder initialization and encoding clean up all allocation failures" {
 }
 
 test "fuzz tokenizer: any bytes encode, and any ids decode and stream, to a value or a typed error" {
-    const fuzz = @import("../fuzz.zig");
+    const fuzz = @import("../../fuzz.zig");
     const Case = struct {
         /// The first byte picks the splitter (bit 0) and special parsing
         /// (bit 1); the rest is encoded as text, then read as token ids.

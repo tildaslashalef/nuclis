@@ -7,7 +7,7 @@
 //! voice, so the F32 CPU path is the only one. Rows are time-major.
 //! docs/models/qwen3-tts.md § Voice cloning (the Base).
 const std = @import("std");
-const safetensors = @import("../formats/safetensors.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
 const cpu = @import("../backends/cpu/root.zig");
 const codec = @import("qwen3_codec.zig");
 const window_attention = @import("codec_attention.zig");

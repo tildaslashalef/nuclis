@@ -9,9 +9,9 @@
 //! whose keys differ from the pinned configuration is rejected with
 //! `UnsupportedConfiguration` rather than run with guessed semantics.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const models = @import("root.zig");
-const weights = @import("../runtime/weights.zig");
+const weights = @import("../core/runtime/weights.zig");
 const tiny_models = @import("build_options").tiny_models;
 const Tensor = gguf.Tensor;
 

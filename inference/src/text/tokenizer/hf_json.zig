@@ -13,7 +13,7 @@
 //! are rejected by name. The post-processor, truncation, and padding are
 //! call-time policy and are ignored: encode never adds tokens.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 const vocabulary = @import("vocabulary.zig");
 const table = @import("table.zig");
 const bpe = @import("bpe.zig");

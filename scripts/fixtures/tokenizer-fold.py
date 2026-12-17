@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate inference/src/tokenizer/fold_table.zig from a pinned Unicode Character Database.
+"""Generate inference/src/text/tokenizer/fold_table.zig from a pinned Unicode Character Database.
 
 The table is full case folding (CaseFolding.txt, statuses C and F), which
 fold.zig applies: single-character folds as runs of equally spaced code
@@ -24,7 +24,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument(
     "--ucd-dir", type=Path, default=ROOT / ".reference/ucd" / VERSION, help="where the UCD files are cached/downloaded"
 )
-parser.add_argument("--output", type=Path, default=ROOT / "inference/src/tokenizer/fold_table.zig")
+parser.add_argument("--output", type=Path, default=ROOT / "inference/src/text/tokenizer/fold_table.zig")
 parser.add_argument("--offline", action="store_true", help="fail instead of downloading")
 args = parser.parse_args()
 

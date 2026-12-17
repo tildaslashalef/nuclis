@@ -13,21 +13,21 @@
 //! attention layers after the target's and reads each step's commit row:
 //! `cur` entering applications 5, 23 and 41, and the head's normed input.
 const std = @import("std");
-const DraftStop = @import("../runtime/draft.zig").Stop;
+const DraftStop = @import("../core/runtime/draft.zig").Stop;
 const alloc_check = @import("../alloc_check.zig");
 const model = @import("inkling2.zig");
 const models = @import("root.zig");
-const weights = @import("../runtime/weights.zig");
-const session = @import("../runtime/session.zig");
+const weights = @import("../core/runtime/weights.zig");
+const session = @import("../core/runtime/session.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const quant_encode = @import("../quant/encode.zig");
-const quant_decode = @import("../quant/decode.zig");
-const Tensor = @import("../formats/gguf.zig").Tensor;
+const quant_encode = @import("../core/quant/encode.zig");
+const quant_decode = @import("../core/quant/decode.zig");
+const Tensor = @import("../core/formats/gguf.zig").Tensor;
 const dspark = @import("dspark.zig");
 const dspark_runtime = @import("dspark_runtime.zig");
-const Drafter = @import("../runtime/draft.zig").Drafter;
+const Drafter = @import("../core/runtime/draft.zig").Drafter;
 
-pub const Observer = @import("../runtime/observer.zig").Observer;
+pub const Observer = @import("../core/runtime/observer.zig").Observer;
 
 const E = model.embedding;
 const hd = model.head_size;

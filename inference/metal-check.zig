@@ -929,7 +929,7 @@ fn matvecBench(alloc: std.mem.Allocator, only: ?[]const u8, only_shape: ?[]const
     const output = try b.create(248320 * 4);
     std.debug.print("{s:<8} {s:<26} {s:>9} {s:>8} {s:>9} {s:>9}  rounds (GB/s)\n", .{ "encoding", "shape", "MB", "path", "best", "mean" });
     inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "nvfp4" }) |fixture_name| {
-        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
+        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
             if (!std.mem.eql(u8, enc.fixture, fixture_name)) continue;
@@ -1079,7 +1079,7 @@ fn matvecSplitBench(alloc: std.mem.Allocator, only: ?[]const u8) !void {
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(6656 * 4);
     const rounds = 3; // measured command buffers
-    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
+    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
     defer fixtures.deinit();
     std.debug.print("{s:<8} {s:<28} {s:>9} {s:>8} {s:>9} {s:>9}  rounds (GB/s)\n", .{ "encoding", "shape", "MB", "path", "best", "mean" });
     for (encodings) |enc| {
@@ -1218,7 +1218,7 @@ fn matmulBench(alloc: std.mem.Allocator, tokens: usize) !void {
     const output = try b.create(Backend.matmulPadded(tokens) * 17408 * 4);
     std.debug.print("{s:<8} {s:<24} {s:<11} {s:>8} {s:>9} {s:>10} {s:>8} {s:>8}  rounds (ms), {d} tokens, {d}/round\n", .{ "encoding", "shape", "tile", "MB", "best ms", "GFLOP/s", "tok/s*", "GB/s", tokens, repeats });
     inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook" }) |fixture_name| {
-        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
+        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
             if (!std.mem.eql(u8, enc.fixture, fixture_name)) continue;
@@ -1358,7 +1358,7 @@ fn matvecRowsBench(alloc: std.mem.Allocator, max_rows: usize, with_head: bool) !
     const output = try b.create(Backend.matmulPadded(max_rows) * (if (with_head) head_shape.rows else 17408) * 4);
     std.debug.print("{s:<8} {s:<13} {s:>5} {s:>10} {s:>8} {s:>10} {s:>8} {s:>10} {s:>8}  ms/dispatch, GB/s ({d} rounds, {d}/round)\n", .{ "encoding", "shape", "rows", "16x8 ms", "16x8 GB/s", "frag ms", "frag GB/s", "rows ms", "rows GB/s", rounds, repeats });
     inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook" }) |fixture_name| {
-        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
+        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
             if (!std.mem.eql(u8, enc.fixture, fixture_name)) continue;
@@ -1413,7 +1413,7 @@ fn denseRowsBench(alloc: std.mem.Allocator, max_rows: usize, inkling: bool) !voi
         .{ .rows = 2560, .columns = 2048, .encoding = 2, .name = "e4b 2560x2048" },
     };
     const shapes: []const Shape = if (inkling) &inkling_shapes else &gemma_shapes;
-    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/simple.json"), .{ .ignore_unknown_fields = true });
+    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/simple.json"), .{ .ignore_unknown_fields = true });
     defer fixtures.deinit();
     const quant_encoding: u32 = if (inkling) 8 else 2;
     var quant_sample: ?[]const u8 = null;
@@ -1642,7 +1642,7 @@ fn fragBench(alloc: std.mem.Allocator, max_rows: usize) !void {
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(Backend.matmulPadded(max_rows) * 17408 * 4);
     for (cases) |case| {
-        const json = if (std.mem.eql(u8, case.fixture, "k-affine")) @embedFile("src/quant/fixtures/k-affine.json") else if (std.mem.eql(u8, case.fixture, "k-signed")) @embedFile("src/quant/fixtures/k-signed.json") else if (std.mem.eql(u8, case.fixture, "iq")) @embedFile("src/quant/fixtures/iq.json") else @embedFile("src/quant/fixtures/simple.json");
+        const json = if (std.mem.eql(u8, case.fixture, "k-affine")) @embedFile("src/core/quant/fixtures/k-affine.json") else if (std.mem.eql(u8, case.fixture, "k-signed")) @embedFile("src/core/quant/fixtures/k-signed.json") else if (std.mem.eql(u8, case.fixture, "iq")) @embedFile("src/core/quant/fixtures/iq.json") else @embedFile("src/core/quant/fixtures/simple.json");
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, json, .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         const frag = Backend.specializedMatmulFrag(case.id, 0, 0, 1) orelse return error.UnknownEncoding;
@@ -2417,7 +2417,7 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
     // Gathered Q4_0 matvec: six experts of 40 × 1,280 (two full 16-row
     // groups plus a partial one), slots [5, 0, 5, 2], shared and per-slot
     // inputs, both kernel paths, then NaN in every unselected expert.
-    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/simple.json"), .{ .ignore_unknown_fields = true });
+    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/simple.json"), .{ .ignore_unknown_fields = true });
     defer fixtures.deinit();
     var q4_0: ?[]const u8 = null;
     for (fixtures.value.rows) |sample| if (sample.encoding == 2) {
@@ -2954,7 +2954,7 @@ fn expertsBench(alloc: std.mem.Allocator, chunk: usize, only: ?[]const u8) !void
         .{ "k-affine", 13, 2048, 512, true, false },
         .{ "k-signed", 14, 2048, 512, true, false },
     }) |g| if (only == null or std.ascii.eqlIgnoreCase(only.?, inference.encoding.layout(g[1]).?.name)) {
-        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ g[0] ++ ".json"), .{ .ignore_unknown_fields = true });
+        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ g[0] ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         var sample: ?[]const u8 = null;
         for (fixtures.value.rows) |row| if (row.encoding == g[1]) {
@@ -3222,7 +3222,7 @@ fn checkTick(alloc: std.mem.Allocator) !void {
     var backend = try openBackend(alloc);
     defer backend.deinit();
     const b = &backend;
-    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/simple.json"), .{ .ignore_unknown_fields = true });
+    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/simple.json"), .{ .ignore_unknown_fields = true });
     defer fixtures.deinit();
     var sample_bytes: ?[]const u8 = null;
     for (fixtures.value.rows) |sample| if (sample.encoding == 2) {
@@ -3290,7 +3290,7 @@ fn checkSegments(alloc: std.mem.Allocator) !void {
     var list: std.ArrayList(Backend.Segment) = .empty;
     defer list.deinit(alloc);
     inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
-        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
+        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         var seen: [256]bool = @splat(false);
         for (fixtures.value.rows) |sample| {
@@ -4848,7 +4848,7 @@ fn checkWideRows(alloc: std.mem.Allocator, io: std.Io, b: *Backend, random: std.
         const decoded = try alloc.alloc(f32, columns);
         defer alloc.free(decoded);
         inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
-            const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
+            const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
             defer fixtures.deinit();
             var seen: [256]bool = @splat(false);
             for (fixtures.value.rows) |sample| {
@@ -5108,7 +5108,7 @@ pub fn main(init: std.process.Init) !void {
     inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
         var backend = try openBackend(alloc);
         defer backend.deinit();
-        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
+        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (fixtures.value.rows) |sample| {
             const region = try uploadBytes(&backend, sample.bytes);
@@ -5182,7 +5182,7 @@ pub fn main(init: std.process.Init) !void {
             defer alloc.free(split_decoded);
             var checked: usize = 0;
             inline for (.{ "k-affine", "k-signed" }) |name| {
-                const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
+                const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
                 defer fixtures.deinit();
                 var seen: [256]bool = @splat(false);
                 for (fixtures.value.rows) |sample| {
@@ -5219,7 +5219,7 @@ pub fn main(init: std.process.Init) !void {
             {
                 const merge_rows = [_]usize{ 4096, 256, 256, 4096 };
                 const total: usize = 8704;
-                const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
+                const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
                 defer fixtures.deinit();
                 var sample_bytes: ?[]const u8 = null;
                 for (fixtures.value.rows) |sample| if (sample.encoding == 12) {
@@ -5284,7 +5284,7 @@ pub fn main(init: std.process.Init) !void {
                 const decoded = try alloc.alloc(f32, columns);
                 defer alloc.free(decoded);
                 inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
-                    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
+                    const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
                     defer fixtures.deinit();
                     var seen: [256]bool = @splat(false);
                     for (fixtures.value.rows) |sample| {
@@ -5413,7 +5413,7 @@ pub fn main(init: std.process.Init) !void {
         // A misaligned weight slice still computes correctly through the fallback:
         // the same Q4_K matrix copied 8 bytes into a larger buffer.
         {
-            const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
+            const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
             defer fixtures.deinit();
             var sample_bytes: ?[]const u8 = null;
             for (fixtures.value.rows) |sample| if (sample.encoding == 12) {
@@ -5455,7 +5455,7 @@ pub fn main(init: std.process.Init) !void {
                     const decoded = try alloc.alloc(f32, columns);
                     defer alloc.free(decoded);
                     inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
-                        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
+                        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
                         defer fixtures.deinit();
                         var seen: [256]bool = @splat(false);
                         for (fixtures.value.rows) |sample| {
@@ -5517,7 +5517,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             // One row is refused by the kernel itself, never silently served.
-            const one_fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
+            const one_fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
             defer one_fixtures.deinit();
             var one_bytes: ?[]const u8 = null;
             for (one_fixtures.value.rows) |sample| if (sample.encoding == 12) {
@@ -6868,7 +6868,7 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
         if (b.enableProfiling(3, &diagnostic)) |_| return error.ProfilingEnabledTwice else |err| if (err != error.MetalAlreadyRecording) return err;
-        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
+        const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/core/quant/fixtures/k-affine.json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         var sample_bytes: ?[]const u8 = null;
         for (fixtures.value.rows) |sample| if (sample.encoding == 12) {

@@ -11,7 +11,7 @@
 //! hands off by emitting `<|tool_response>`, which is therefore a stop token.
 //! It owns no tokenizer or model equations.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 const sampling = @import("../sampling/root.zig");
 
 /// Exact GGUF template this profile implements (`tokenizer.chat_template`,
@@ -1293,7 +1293,7 @@ test "the stream decoder drives the Gemma grammar end to end" {
         answer: std.Io.Writer.Allocating,
         calls: std.ArrayList(profiles.ToolCall) = .empty,
         alloc: std.mem.Allocator,
-        pub fn send(self: *@This(), e: @import("../events.zig").Event) !void {
+        pub fn send(self: *@This(), e: @import("../../events.zig").Event) !void {
             switch (e) {
                 .thinking => |t| try self.thinking.writer.writeAll(t),
                 .answer => |t| try self.answer.writer.writeAll(t),
@@ -1362,18 +1362,18 @@ test "markers inside names, arguments, and schemas are rejected, and a result's 
 test "diagnoseTool names the call and says where and why it broke" {
     const alloc = std.testing.allocator;
     const escape = try diagnoseTool(alloc, "call:bash{command: \"a \\u12zz\"}");
-    try std.testing.expectEqual(@import("../events.zig").CutReason.invalid_escape, escape.reason);
+    try std.testing.expectEqual(@import("../../events.zig").CutReason.invalid_escape, escape.reason);
     try std.testing.expectEqualStrings("bash", escape.name);
     const broken = try diagnoseTool(alloc, " call:write_file{path:<|\"|>a<|\"|> content}");
-    try std.testing.expectEqual(@import("../events.zig").CutReason.malformed, broken.reason);
+    try std.testing.expectEqual(@import("../../events.zig").CutReason.malformed, broken.reason);
     try std.testing.expectEqualStrings("write_file", broken.name);
     try std.testing.expect(broken.at > 1 and broken.at <= 44);
-    try std.testing.expectEqual(@import("../events.zig").CutReason.no_name, (try diagnoseTool(alloc, "{\"a\":1}")).reason);
-    try std.testing.expectEqual(@import("../events.zig").CutReason.no_name, (try diagnoseTool(alloc, "call:{a:1}")).reason);
+    try std.testing.expectEqual(@import("../../events.zig").CutReason.no_name, (try diagnoseTool(alloc, "{\"a\":1}")).reason);
+    try std.testing.expectEqual(@import("../../events.zig").CutReason.no_name, (try diagnoseTool(alloc, "call:{a:1}")).reason);
     // A key written `key=value,` is no key: the read stops at the `=`.
     const glued = "call:read_file{count:200,offset=201,path:<|\"|>a.js<|\"|>}";
     try std.testing.expect(try parseTool(alloc, glued) == null);
     const at_equals = try diagnoseTool(alloc, glued);
-    try std.testing.expectEqual(@import("../events.zig").CutReason.malformed, at_equals.reason);
+    try std.testing.expectEqual(@import("../../events.zig").CutReason.malformed, at_equals.reason);
     try std.testing.expectEqual(std.mem.indexOfScalar(u8, glued, '=').?, at_equals.at);
 }

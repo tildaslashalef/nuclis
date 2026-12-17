@@ -20,9 +20,9 @@
 //! new encoder is its function plus one alias line below.
 const std = @import("std");
 const cpu = @import("../cpu/root.zig");
-const quant = @import("../../quant/decode.zig");
+const quant = @import("../../core/quant/decode.zig");
 /// Storage precision of an attention cache the attention encoders read.
-pub const Precision = @import("../../runtime/session.zig").Precision;
+pub const Precision = @import("../../core/runtime/session.zig").Precision;
 pub const enabled = @import("build_options").metal;
 
 const Binding = extern struct { buffer: u32, offset: usize };

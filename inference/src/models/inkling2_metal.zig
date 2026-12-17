@@ -18,19 +18,19 @@
 //! the forward captures while it records.
 //! docs/models/inkling2.md § Metal says what the plan covers.
 const std = @import("std");
-const DraftStop = @import("../runtime/draft.zig").Stop;
+const DraftStop = @import("../core/runtime/draft.zig").Stop;
 const model = @import("inkling2.zig");
 const models = @import("root.zig");
 const runtime = @import("inkling2_runtime.zig");
-const weights = @import("../runtime/weights.zig");
-const session = @import("../runtime/session.zig");
-const sampling = @import("../sampling/root.zig");
+const weights = @import("../core/runtime/weights.zig");
+const session = @import("../core/runtime/session.zig");
+const sampling = @import("../text/sampling/root.zig");
 const metal = @import("../backends/metal/root.zig");
 const chat_plan = @import("chat_plan.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const Tensor = @import("../formats/gguf.zig").Tensor;
+const Tensor = @import("../core/formats/gguf.zig").Tensor;
 const Buffer = metal.Buffer;
-const observer_types = @import("../runtime/observer.zig");
+const observer_types = @import("../core/runtime/observer.zig");
 const dspark = @import("dspark.zig");
 const dspark_metal = @import("dspark_metal.zig");
 
@@ -1672,7 +1672,7 @@ pub const Plan = struct {
     }
 
     /// The contract value the engine holds, or null when no drafter is loaded.
-    pub fn drafter(self: *Plan) ?@import("../runtime/draft.zig").Drafter {
+    pub fn drafter(self: *Plan) ?@import("../core/runtime/draft.zig").Drafter {
         if (self.spark == null) return null;
         return .{ .host = self, .hidden = dspark.hidden_width, .max_proposals = dspark.max_proposals, .propose_fn = proposeFn, .commit_fn = commitFn, .reset_fn = resetFn, .carried_fn = carriedFn, .bytes_fn = bytesFn };
     }

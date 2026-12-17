@@ -10,7 +10,7 @@ const std = @import("std");
 const cpu = @import("root.zig");
 const hyper = @import("hyper.zig");
 const vector = @import("vector.zig");
-const quant = @import("../../quant/decode.zig");
+const quant = @import("../../core/quant/decode.zig");
 
 pub const Error = hyper.Error || error{InvalidRow};
 

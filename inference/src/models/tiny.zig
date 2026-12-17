@@ -10,10 +10,10 @@
 //! seed and the tensor's name, so a file is a pure function of (variant,
 //! matrix encoding, seed).
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const gguf_writer = @import("../formats/gguf_writer.zig");
-const sample = @import("../quant/sample.zig");
-const layouts = @import("../tensor/encoding.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const gguf_writer = @import("../core/formats/gguf_writer.zig");
+const sample = @import("../core/quant/sample.zig");
+const layouts = @import("../core/encoding.zig");
 const gemma4 = @import("gemma4.zig");
 const inkling2 = @import("inkling2.zig");
 const qwen4 = @import("qwen4.zig");

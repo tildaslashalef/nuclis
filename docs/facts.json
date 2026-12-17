@@ -591,7 +591,7 @@
     {
       "limit": "supported context (tokens)",
       "value": 65536,
-      "source": "inference/src/runtime/session.zig `supported_context`"
+      "source": "inference/src/core/runtime/session.zig `supported_context`"
     },
     {
       "limit": "output budget (tokens)",

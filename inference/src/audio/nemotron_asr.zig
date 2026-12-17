@@ -1,14 +1,14 @@
 //! Nemotron 3.5 ASR assembled from its GGUF (parakeet.zig): the encoder
 //! (nemotron_encoder.zig), the transducer (nemotron_rnnt.zig), the piece
-//! table (tokenizer/pieces.zig) and the language prompts. A `Model` is
+//! table (text/tokenizer/pieces.zig) and the language prompts. A `Model` is
 //! shared and immutable once open (and its Metal plan built); a
 //! `Transcriber` is one utterance stream: samples in, tokens out as each
 //! chunk of rows completes, the text and the detected language read back at
 //! any time, on the CPU reference or on Metal (`nemotron_metal.zig`, once
 //! `Model.openMetal`). docs/models/nemotron-asr.md.
 const std = @import("std");
-const runtime = @import("../runtime/weights.zig");
-const pieces = @import("../tokenizer/pieces.zig");
+const runtime = @import("../core/runtime/weights.zig");
+const pieces = @import("../text/tokenizer/pieces.zig");
 const parakeet = @import("parakeet.zig");
 pub const Refusal = parakeet.Refusal;
 const encoder = @import("nemotron_encoder.zig");
@@ -830,7 +830,7 @@ test "open refuses a directory, another model's file, and one without pieces, by
     const path = try std.fs.path.join(gpa, &.{ directory, "m.gguf" });
     defer gpa.free(path);
 
-    const other = try @import("../formats/gguf_writer.zig").image(gpa, &.{.{ .key = "general.architecture", .value = .{ .string = "cohere_v2" } }}, &.{}, {}, struct {
+    const other = try @import("../core/formats/gguf_writer.zig").image(gpa, &.{.{ .key = "general.architecture", .value = .{ .string = "cohere_v2" } }}, &.{}, {}, struct {
         fn fill(_: void, _: usize, _: []u8) void {}
     }.fill);
     defer gpa.free(other);

@@ -3,8 +3,8 @@
 //! replace an audio span's embedding rows. docs/engine/audio.md. Speech
 //! out: Qwen3-TTS's codec decoder turns codes into 24 kHz samples
 //! (docs/models/qwen3-tts.md).
-pub const audio = @import("audio.zig");
-pub const mel = @import("mel.zig");
+pub const audio = @import("../media/audio.zig");
+pub const mel = @import("../media/mel.zig");
 pub const gemma4a = @import("gemma4a.zig");
 /// Qwen3-TTS's codec decoder: speech out, codes to samples.
 pub const qwen3_codec = @import("qwen3_codec.zig");
@@ -52,7 +52,7 @@ test {
     _ = qwen3_codec_metal;
     _ = codec_attention;
     _ = @import("codec_metal.zig");
-    _ = @import("fft.zig");
+    _ = @import("../media/fft.zig");
     _ = nemotron_encoder;
     _ = nemotron_rnnt;
     _ = boost;
@@ -66,5 +66,5 @@ test {
     _ = cohere_heads;
     _ = cohere_align;
     _ = cohere_heads_metal;
-    _ = @import("../tokenizer/fold.zig");
+    _ = @import("../text/tokenizer/fold.zig");
 }

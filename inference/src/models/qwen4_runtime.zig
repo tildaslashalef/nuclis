@@ -14,16 +14,16 @@
 //! docs/models/qwen4.md § Forward pass.
 const std = @import("std");
 const model = @import("qwen4.zig");
-const weights = @import("../runtime/weights.zig");
-const session = @import("../runtime/session.zig");
+const weights = @import("../core/runtime/weights.zig");
+const session = @import("../core/runtime/session.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const quant_encode = @import("../quant/encode.zig");
-const quant_decode = @import("../quant/decode.zig");
-const Tensor = @import("../formats/gguf.zig").Tensor;
+const quant_encode = @import("../core/quant/encode.zig");
+const quant_decode = @import("../core/quant/decode.zig");
+const Tensor = @import("../core/formats/gguf.zig").Tensor;
 
-const draft_source = @import("../runtime/draft.zig");
+const draft_source = @import("../core/runtime/draft.zig");
 
-pub const Observer = @import("../runtime/observer.zig").Observer;
+pub const Observer = @import("../core/runtime/observer.zig").Observer;
 
 /// The session layout's index of the engram's state, after the 40 layers.
 pub const engram_slot = model.layers;

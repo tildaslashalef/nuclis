@@ -11,7 +11,7 @@
 //! this memory. The synchronous backend guarantees that by waiting on every
 //! command buffer; an asynchronous backend must fence before these.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 
 /// The most token positions a session holds: the context ceiling every
 /// executor, the engine, and the configuration check against. 131,072

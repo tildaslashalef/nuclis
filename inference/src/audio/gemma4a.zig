@@ -9,13 +9,13 @@
 //! `Gemma4AudioModel` (docs/engine/audio.md); `subsample` and
 //! `relativeKeys` are shared with the Metal plan (`gemma4a_metal.zig`).
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
-const weights = @import("../runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const quant = @import("../quant/decode.zig");
+const quant = @import("../core/quant/decode.zig");
 const qwen3vl = @import("../vision/qwen3vl.zig");
 const gemma4v = @import("../vision/gemma4.zig");
-const mel = @import("mel.zig");
+const mel = @import("../media/mel.zig");
 
 const Tensor = gguf.Tensor;
 const dense = cpu.dense;

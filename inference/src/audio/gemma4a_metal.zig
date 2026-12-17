@@ -8,10 +8,10 @@
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
 const cpu = @import("../backends/cpu/root.zig");
-const weights = @import("../runtime/weights.zig");
-const gguf = @import("../formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const model = @import("gemma4a.zig");
-const mel = @import("mel.zig");
+const mel = @import("../media/mel.zig");
 const gemma4v = @import("../vision/gemma4.zig");
 
 const Backend = metal.Backend;

@@ -3,11 +3,11 @@
 //! already built sequence: the encoder, the question type's embedding on every
 //! row, two pre-norm transformer layers, and at each option's marker a scorer
 //! giving that option's logit. Sequence building and calibration are the
-//! profile's (profiles/laya.zig). F32 on the CPU; the head's weights are
+//! profile's (text/profiles/laya.zig). F32 on the CPU; the head's weights are
 //! decoded at open like the encoder's. Contract: docs/models/laya.md.
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
-const safetensors = @import("../formats/safetensors.zig");
+const safetensors = @import("../core/formats/safetensors.zig");
 const dense = @import("../backends/cpu/dense.zig");
 const vector = @import("../backends/cpu/vector.zig");
 const modernbert = @import("modernbert.zig");
@@ -21,7 +21,7 @@ const head_eps = 1e-5;
 const head_width = 64;
 
 /// The question type; its value indexes `type_emb`.
-pub const Kind = @import("../profiles/laya.zig").Kind;
+pub const Kind = @import("../text/profiles/laya.zig").Kind;
 
 /// A stage of the forward, for checks against a reference.
 pub const Stage = union(enum) {

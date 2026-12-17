@@ -16,7 +16,7 @@
 //!   with the step/prefill/reset/session contract the engine's `Executor`
 //!   calls.
 const std = @import("std");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 
 /// What `bind` may report. Shared so `validate` has one typed error set
 /// whatever the family; each adapter narrows what it actually returns.

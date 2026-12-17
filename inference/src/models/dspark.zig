@@ -12,9 +12,9 @@
 //! DFlash and DFlash2 files, which share its architecture id, by content.
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
-const gguf = @import("../formats/gguf.zig");
+const gguf = @import("../core/formats/gguf.zig");
 const models = @import("root.zig");
-const weights = @import("../runtime/weights.zig");
+const weights = @import("../core/runtime/weights.zig");
 const Tensor = gguf.Tensor;
 
 pub const architecture = "dflash";
@@ -389,7 +389,7 @@ test "the pinned DSpark drafter binds: 58 tensors, three blocks with their conte
 }
 
 test "a dflash file without both the Markov codebook and the mask rows is not a DSpark file" {
-    const writer = @import("../formats/gguf_writer.zig");
+    const writer = @import("../core/formats/gguf_writer.zig");
     const gpa = std.testing.allocator;
     const arch: writer.Entry = .{ .key = "general.architecture", .value = .{ .string = architecture } };
     const block: writer.Entry = .{ .key = "dflash.block_size", .value = .{ .uint32 = block_size } };

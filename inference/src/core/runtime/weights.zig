@@ -3,9 +3,9 @@
 //! Files must not change while open.
 const std = @import("std");
 const gguf = @import("../formats/gguf.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const cpu = @import("../../backends/cpu/root.zig");
 const quant = @import("../quant/decode.zig");
-const alloc_check = @import("../alloc_check.zig");
+const alloc_check = @import("../../alloc_check.zig");
 
 /// One shard's mapped bytes and tensor-data offset.
 pub const Shard = struct {
