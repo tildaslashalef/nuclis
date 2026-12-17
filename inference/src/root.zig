@@ -43,9 +43,36 @@ pub const fuzz = @import("fuzz.zig");
 pub const engine = @import("engine/root.zig");
 /// Where a forward runs, for every kind that offers the choice.
 pub const Backend = core.Backend;
+/// The chat families' registry, as the application reaches it: the
+/// adapter a file's `general.architecture` selects and its binding summary.
+pub const chat = struct {
+    pub const registry = models.registry;
+    pub const Adapter = models.Adapter;
+    pub const BindError = models.BindError;
+    pub const LayerKind = models.LayerKind;
+    pub const Summary = models.Summary;
+    pub const known = models.known;
+    pub const adapterFor = models.adapterFor;
+    pub const select = models.select;
+    /// Gemma 4 E4B's decoder blocks, which the catalogue states.
+    pub const gemma4_e4b_layer_count = families.gemma4.model.config_e4b.layer_count;
+    /// Whether a projector file carries the Gemma 4 audio encoder the chat
+    /// path runs.
+    pub const hasAudioEncoder = families.gemma4.audio.present;
+    /// Test support: each family's pinned file directory, without weights.
+    pub const test_inventory = struct {
+        pub const gemma4_e4b = families.gemma4.model.inventoryDocumentE4b;
+        pub const inkling2 = families.inkling2.model.inventoryDocument;
+        pub const qwen4 = families.qwen4.model.inventoryDocument;
+    };
+};
 /// The decision path: a Laya checkpoint answering typed questions.
 pub const decide = kinds.decision;
 pub const embed = kinds.embedding;
+/// Text to speech: Qwen3-TTS's voices and synthesizer.
+pub const speech = kinds.speech;
+/// Speech to text: a streaming recognizer and a whole-file one.
+pub const transcription = kinds.transcription;
 pub const vision = @import("vision/root.zig");
 pub const audio = @import("audio/root.zig");
 
@@ -79,6 +106,8 @@ test {
     _ = engine;
     _ = decide;
     _ = embed;
+    _ = speech;
+    _ = transcription;
     _ = events;
     _ = alloc_check;
     _ = vision;

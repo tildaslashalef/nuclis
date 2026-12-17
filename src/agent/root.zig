@@ -746,7 +746,7 @@ const Ui = struct {
 
     fn buildPreview(self: *Ui, a: std.mem.Allocator, path: []const u8) !tui.event.Preview {
         const bytes = try engine.readImage(a, self.io, path);
-        var decoded = try inference.vision.image.decode(a, bytes);
+        var decoded = try inference.media.image.decode(a, bytes);
         defer decoded.deinit(a);
         var small = try tui.graphics.scaleDown(a, .{ .width = decoded.width, .height = decoded.height, .pixels = decoded.pixels });
         defer small.deinit(a);
@@ -793,11 +793,11 @@ const Ui = struct {
     fn probeClip(self: *Ui, alloc: std.mem.Allocator, resolved: []const u8, size: u64) ?editor.Dropped {
         if (!self.audioAvailable()) return null;
         var sentence: [clip_mod.sentence_bytes]u8 = undefined;
-        if (size > inference.audio.audio.max_bytes) {
+        if (size > inference.media.audio.max_bytes) {
             self.emit(.{ .notice = clip_mod.tooLarge(&sentence, resolved) }) catch {};
             return null;
         }
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, resolved, alloc, .limited(inference.audio.audio.max_bytes)) catch return null;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, resolved, alloc, .limited(inference.media.audio.max_bytes)) catch return null;
         defer alloc.free(bytes);
         switch (clip_mod.measure(bytes)) {
             .fits => return .audio,
@@ -2012,7 +2012,7 @@ fn loadClip(ui: *Ui, path: []const u8) !loop.Image {
     if (!ui.audioAvailable()) return error.NoAudio;
     const resolved = try expandHome(ui.alloc, ui.environ, path);
     errdefer ui.alloc.free(resolved);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(ui.io, resolved, ui.alloc, .limited(inference.audio.audio.max_bytes));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(ui.io, resolved, ui.alloc, .limited(inference.media.audio.max_bytes));
     defer ui.alloc.free(bytes);
     const digest = completer_mod.digestOf(bytes);
     // Encoded while the prompt was typed, when the file is still the same.

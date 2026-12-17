@@ -19,9 +19,9 @@ const speak = @import("speak.zig");
 const kit = @import("ui.zig");
 
 const Allocator = std.mem.Allocator;
-const audio = inference.audio.audio;
-const speech = inference.models.qwen3_tts_runtime;
-pub const Frame = inference.audio.qwen3_codec.Frame;
+const audio = inference.media.audio;
+const speech = inference.speech;
+pub const Frame = speech.Frame;
 /// Codes in one `Frame`.
 const codebooks = @typeInfo(Frame).array.len;
 
@@ -128,7 +128,7 @@ pub const FileEncoders = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "config.json" }), a, .limited(1 << 20));
-        var parsed = try inference.models.qwen3_tts.parseConfig(gpa, bytes, null);
+        var parsed = try speech.parseConfig(gpa, bytes, null);
         defer parsed.deinit();
         if (!parsed.clones()) return error.NotABase;
         return .{ .gpa = gpa, .io = io, .dir = dir, .dim = parsed.talker.hidden };
@@ -166,7 +166,7 @@ pub const Ready = struct {
     /// (x-vector only).
     codes: []u16,
 
-    pub fn clone(self: *const Ready) inference.models.qwen3_tts.Clone {
+    pub fn clone(self: *const Ready) speech.Clone {
         return .{ .embedding = self.embedding, .frames = self.frames() };
     }
 
@@ -351,7 +351,7 @@ pub const Store = struct {
             codes = try alloc.alloc(u16, code_bytes.len / 2);
             for (codes, 0..) |*code, i| {
                 code.* = std.mem.readInt(u16, code_bytes[i * 2 ..][0..2], .little);
-                if (code.* >= inference.models.qwen3_tts.codebook_size) return error.InvalidVoiceRecord;
+                if (code.* >= speech.codebook_size) return error.InvalidVoiceRecord;
             }
         }
         const owned_name = try alloc.dupe(u8, name);

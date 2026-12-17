@@ -1165,7 +1165,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             const document = set.document;
             if (options.command == .validate) {
                 const adapter = try selectAdapter(&document, diag);
-                const summary = try inference.models.registry.validate(adapter, alloc, &document);
+                const summary = try inference.chat.registry.validate(adapter, alloc, &document);
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
                 defer arena_state.deinit();
                 try validation.render(arena_state.allocator(), path, summary, out, options.json, ui);
@@ -1382,7 +1382,7 @@ fn runServe(alloc: std.mem.Allocator, io: std.Io, root: ?[]const u8, config_path
 /// compile time for the adapter diagnostics.
 const known_architectures = blk: {
     var list: []const u8 = "";
-    for (inference.models.known, 0..) |name, i| list = list ++ (if (i > 0) ", " else "") ++ name;
+    for (inference.chat.known, 0..) |name, i| list = list ++ (if (i > 0) ", " else "") ++ name;
     break :blk list;
 };
 
@@ -1400,9 +1400,9 @@ fn readDirectory(arena: std.mem.Allocator, io: std.Io, path: []const u8, documen
     return bytes;
 }
 
-fn selectAdapter(document: *const inference.gguf.Document, diag: *Diagnostic) !inference.models.Adapter {
+fn selectAdapter(document: *const inference.gguf.Document, diag: *Diagnostic) !inference.chat.Adapter {
     const architecture = document.string("general.architecture") orelse "";
-    return inference.models.select(architecture) catch |err| {
+    return inference.chat.select(architecture) catch |err| {
         diag.set("no adapter for architecture \"{s}\"; known: {s}", .{ architecture, known_architectures });
         return err;
     };

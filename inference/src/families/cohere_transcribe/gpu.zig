@@ -2,7 +2,7 @@
 //! projector and the decoder's cross-attention keys and values in one
 //! command buffer (`encode`), then greedy decoding of up to `max_streams`
 //! chunks in step, several tokens a command buffer (`generate`). Each stage
-//! computes what cohere_encoder.zig and cohere_decoder.zig compute, in F32:
+//! computes what encoder.zig and decoder.zig compute, in F32:
 //! every product reads the mapped matrix in its own encoding through a tile
 //! or matvec with F32 operands.
 //!
@@ -10,16 +10,16 @@
 //! the scratch, so one group of chunks runs at a time; the model's mapping
 //! and binding must outlive it. docs/benchmarks/record/cohere-transcribe.md.
 const std = @import("std");
-const gguf = @import("../core/formats/gguf.zig");
-const weights = @import("../core/runtime/weights.zig");
-const metal = @import("../gpu/metal/root.zig");
-const cpu = @import("../cpu/root.zig");
-const spans = @import("../blocks/vision/attention_metal.zig");
-const mel = @import("../media/mel.zig");
-const cohere = @import("cohere.zig");
-const encoder = @import("cohere_encoder.zig");
-const transcribe = @import("cohere_transcribe.zig");
-const heads_metal = @import("cohere_heads_metal.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const weights = @import("../../core/runtime/weights.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cpu = @import("../../cpu/root.zig");
+const spans = @import("../../blocks/vision/attention_metal.zig");
+const mel = @import("../../media/mel.zig");
+const cohere = @import("bind.zig");
+const encoder = @import("encoder.zig");
+const transcribe = @import("model.zig");
+const heads_metal = @import("heads_gpu.zig");
 
 const Tensor = gguf.Tensor;
 const Backend = metal.Backend;

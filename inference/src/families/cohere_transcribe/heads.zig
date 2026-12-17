@@ -1,19 +1,19 @@
 //! Cohere Transcribe's two timestamp heads on the CPU reference, and the word
 //! times they give a chunk's text. The CTC head reads encoder block 8's rows
 //! (80 ms), the boundary head block 18's rows and the mel frames (10 ms);
-//! cohere_align.zig turns their scores into times.
+//! align.zig turns their scores into times.
 //!
 //! `Timing` is what a transcriber holds: it keeps the two blocks' rows and
 //! the features of the chunk being encoded, so the words can be timed once
 //! the text is decoded. docs/models/cohere-transcribe.md § Word times.
 const std = @import("std");
-const gguf = @import("../core/formats/gguf.zig");
-const weights = @import("../core/runtime/weights.zig");
-const cpu = @import("../cpu/root.zig");
-const mel = @import("../media/mel.zig");
-const cohere = @import("cohere.zig");
-const alignment = @import("cohere_align.zig");
-const encoder_mod = @import("cohere_encoder.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const weights = @import("../../core/runtime/weights.zig");
+const cpu = @import("../../cpu/root.zig");
+const mel = @import("../../media/mel.zig");
+const cohere = @import("bind.zig");
+const alignment = @import("align.zig");
+const encoder_mod = @import("encoder.zig");
 
 const Tensor = gguf.Tensor;
 const dense = cpu.dense;

@@ -8,9 +8,9 @@ const std = @import("std");
 const inference = @import("inference");
 const transcript = @import("../../audio/transcript.zig");
 
-const audio = inference.audio.audio;
-const cohere = inference.audio.cohere_transcribe;
-const Timing = inference.audio.cohere_heads.Timing;
+const audio = inference.media.audio;
+const cohere = inference.transcription.file;
+const Timing = cohere.Timing;
 
 /// The longest recording: a small upload can hold far more silence.
 pub const max_hours = 24;

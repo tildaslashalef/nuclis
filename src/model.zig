@@ -1032,7 +1032,7 @@ fn speechCheckpoint(gpa: Allocator, io: std.Io, weights: []const u8, diag: *conf
         else => return err,
     };
     defer if (generation_json) |g| gpa.free(g);
-    var parsed = inference.models.qwen3_tts.parseConfig(gpa, config_json, generation_json) catch |err| switch (err) {
+    var parsed = inference.speech.parseConfig(gpa, config_json, generation_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             diag.set("{s}: {s}; only Laya decision and Qwen3-TTS checkpoints register (the files stay, nothing was registered)", .{ config_path, @errorName(err) });
@@ -1869,7 +1869,7 @@ fn judgeLocal(arena: Allocator, io: std.Io, models: []const u8, path: []const u8
         };
         return .{ .kind = .transcription, .architecture = arch, .runnable = true, .quantization = if (file_type) |t| fileTypeName(t) else null };
     }
-    const adapter = inference.models.adapterFor(arch);
+    const adapter = inference.chat.adapterFor(arch);
     return .{
         .kind = if (adapter != null) .generation else null,
         .architecture = if (arch.len > 0) arch else null,
@@ -2777,7 +2777,7 @@ pub const Verdict = struct {
     /// When the adapter binds the file: the configuration it names and the
     /// decoder's layer kinds.
     binding: ?Binding = null,
-    pub const Binding = struct { profile: []const u8, layers: []const inference.models.LayerKind };
+    pub const Binding = struct { profile: []const u8, layers: []const inference.chat.LayerKind };
 };
 
 /// "profile inkling2_mini: 40 sliding_attention + 8 global_attention".
@@ -3789,21 +3789,21 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
         return .{ .status = .supported, .catalog = a.name, .role = .main, .reason = try arena.print("index entry {s}, run by `{s}` (architecture \"{s}\"); the Hub's digest at this commit equals the pinned one", .{ a.name, catalog.command(a.kind), architecture }) };
     }
     if (audio_catalog.isCohereTranscribe(doc)) {
-        _ = inference.audio.cohere.bind(gpa, doc) catch |err| switch (err) {
+        _ = inference.transcription.file.bind(gpa, doc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); its binding rejects the file: {s}", .{ architecture, @errorName(err) }) },
         };
         return .{ .status = .runnable, .reason = try arena.print("transcription model (architecture \"{s}\"), run by `nuclis transcribe` on the CPU", .{architecture}) };
     }
-    if (std.mem.eql(u8, architecture, inference.audio.parakeet.architecture)) {
-        var refusal: inference.audio.parakeet.Refusal = .{};
-        _ = inference.audio.parakeet.bindDiagnosed(gpa, doc, &refusal) catch |err| switch (err) {
+    if (std.mem.eql(u8, architecture, inference.transcription.stream.architecture)) {
+        var refusal: inference.transcription.stream.Refusal = .{};
+        _ = inference.transcription.stream.bindDiagnosed(gpa, doc, &refusal) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return .{ .status = .not_runnable, .reason = try arena.print("transcription model (architecture \"{s}\"); its binding rejects the file: {s}{s}{s}", .{ architecture, @errorName(err), if (refusal.name() != null) " at " else "", refusal.name() orelse "" }) },
         };
         return .{ .status = .runnable, .reason = try arena.print("transcription model (architecture \"{s}\", Nemotron 3.5 ASR), run by `nuclis transcribe`", .{architecture}) };
     }
-    const adapter = inference.models.adapterFor(architecture) orelse {
+    const adapter = inference.chat.adapterFor(architecture) orelse {
         if (in_catalog and pinned.?.file.role != .main) return .{
             .status = .not_runnable,
             .catalog = pinned.?.artifact.name,
@@ -3815,8 +3815,8 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
             .reason = if (architecture.len == 0) "the file declares no general.architecture" else try arena.print("no adapter for architecture \"{s}\"; `--against <index name>` shows how it differs from a family nuclis runs", .{architecture}),
         };
     };
-    for (doc.tensors) |tensor| if (!inference.models.registry.executableEncoding(adapter, tensor.encoding_id) and
-        !inference.models.registry.unusedTensor(adapter, doc, tensor.name))
+    for (doc.tensors) |tensor| if (!inference.chat.registry.executableEncoding(adapter, tensor.encoding_id) and
+        !inference.chat.registry.unusedTensor(adapter, doc, tensor.name))
     {
         const encoding = try encodingLabel(arena, tensor.encoding_id);
         return .{
@@ -3826,11 +3826,11 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
             .encoding = encoding,
         };
     };
-    const summary = inference.models.registry.validate(adapter, gpa, doc) catch |err| switch (err) {
+    const summary = inference.chat.registry.validate(adapter, gpa, doc) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .status = .not_runnable, .reason = try arena.print("the {s} adapter rejects the file: {s}{s}", .{ @tagName(adapter), @errorName(err), try againstHint(arena, architecture) }) },
     };
-    const layers = try arena.dupe(inference.models.LayerKind, summary.layer_kinds);
+    const layers = try arena.dupe(inference.chat.LayerKind, summary.layer_kinds);
     for (layers) |*l| l.kind = try arena.dupe(u8, l.kind);
     const binding: Verdict.Binding = .{ .profile = try arena.dupe(u8, summary.profile), .layers = layers };
     const bound = try bindingText(arena, binding);
@@ -4152,7 +4152,7 @@ test "another parakeet file is listed as not runnable and not registered, its re
     } else false;
     try std.testing.expect(named);
 
-    var doc = try inference.audio.parakeet.inventoryDocument(gpa);
+    var doc = try inference.transcription.stream.inventoryDocument(gpa);
     defer doc.deinit();
     var diag: config.Diagnostic = .{};
     try std.testing.expectEqual(catalog.ModelKind.transcription, (try audioFile(gpa, &doc, "ears.gguf", &diag)).?);
@@ -4435,7 +4435,7 @@ test "inspect knows Cohere Transcribe from its header and reports its binding" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var doc = try inference.audio.cohere.inventoryDocument(gpa);
+    var doc = try inference.transcription.file.inventoryDocument(gpa);
     defer doc.deinit();
     const id: Identity = .{ .name = null, .repo = "handy-computer/cohere-transcribe-2.0-nano-gguf", .file = "other.gguf", .requested_revision = "main", .revision = "main", .size = doc.file_bytes, .sha256 = "" };
     const accepted = try judge(arena, gpa, &doc, id);
@@ -4453,7 +4453,7 @@ test "inspect knows Nemotron ASR's GGUF from its header and names the key its bi
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var doc = try inference.audio.parakeet.inventoryDocument(gpa);
+    var doc = try inference.transcription.stream.inventoryDocument(gpa);
     defer doc.deinit();
     const id: Identity = .{ .name = null, .repo = "someone/other-gguf", .file = "other.gguf", .requested_revision = "main", .revision = "main", .size = doc.file_bytes, .sha256 = "" };
     const accepted = try judge(arena, gpa, &doc, id);
@@ -4468,7 +4468,7 @@ test "inspect knows Nemotron ASR's GGUF from its header and names the key its bi
 }
 
 fn inspectFixture(arena: Allocator, gpa: Allocator, mutation: Mutation, sha256: []const u8, chunk: usize) !InspectReport {
-    var inventory = try inference.models.inkling2.inventoryDocument(gpa);
+    var inventory = try inference.chat.test_inventory.inkling2(gpa);
     defer inventory.deinit();
     const directory = try serializeDirectory(arena, inventory, mutation);
     var stub: StubRange = .{ .gpa = gpa, .bytes = directory, .chunk = chunk };
@@ -4498,7 +4498,7 @@ test "--register knows a speech checkpoint from its config.json and refuses anot
     const weights = try std.fs.path.join(arena, &.{ root, "model.safetensors" });
     const config_path = try std.fs.path.join(arena, &.{ root, "config.json" });
     const generation_path = try std.fs.path.join(arena, &.{ root, "generation_config.json" });
-    const tts_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, "custom_voice");
+    const tts_json = try inference.speech.testConfigJson(gpa, "1b7", 16, "custom_voice");
     defer gpa.free(tts_json);
     var diag: config.Diagnostic = .{};
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = tts_json });
@@ -4507,15 +4507,15 @@ test "--register knows a speech checkpoint from its config.json and refuses anot
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = generation_path, .data = "{\"do_sample\":false,\"max_new_tokens\":256}" });
     try std.testing.expectEqual(catalog.ModelKind.speech, try speechCheckpoint(gpa, io, weights, &diag));
     // A Base and a VoiceDesign register as speech; another type does not.
-    const base_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, "base");
+    const base_json = try inference.speech.testConfigJson(gpa, "1b7", 16, "base");
     defer gpa.free(base_json);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = base_json });
     try std.testing.expectEqual(catalog.ModelKind.speech, try speechCheckpoint(gpa, io, weights, &diag));
-    const design_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, "voice_design");
+    const design_json = try inference.speech.testConfigJson(gpa, "1b7", 16, "voice_design");
     defer gpa.free(design_json);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = design_json });
     try std.testing.expectEqual(catalog.ModelKind.speech, try speechCheckpoint(gpa, io, weights, &diag));
-    const other_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, "voice_clone");
+    const other_json = try inference.speech.testConfigJson(gpa, "1b7", 16, "voice_clone");
     defer gpa.free(other_json);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = other_json });
     try std.testing.expectError(error.NotRunnable, speechCheckpoint(gpa, io, weights, &diag));
@@ -4541,7 +4541,7 @@ test "a verified file whose encoding this build does not store still gets its ro
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = std.testing.io;
-    var inventory = try inference.models.inkling2.inventoryDocument(gpa);
+    var inventory = try inference.chat.test_inventory.inkling2(gpa);
     defer inventory.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

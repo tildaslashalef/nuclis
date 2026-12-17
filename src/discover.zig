@@ -342,22 +342,22 @@ fn relativeTo(main: []const u8, file: []const u8) []const u8 {
     return if (dir.len > 0 and std.mem.startsWith(u8, file, dir) and file.len > dir.len) file[dir.len + 1 ..] else file;
 }
 
-const Judgement = union(enum) { adapter: inference.models.Adapter, rejected: []const u8 };
+const Judgement = union(enum) { adapter: inference.chat.Adapter, rejected: []const u8 };
 
 /// `model inspect`'s three checks on a local directory: an adapter for the
 /// architecture, every tensor in its executable set, the binding.
 fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, architecture: []const u8) !Judgement {
-    const adapter = inference.models.adapterFor(architecture) orelse return .{ .rejected = if (architecture.len == 0)
+    const adapter = inference.chat.adapterFor(architecture) orelse return .{ .rejected = if (architecture.len == 0)
         "the file declares no general.architecture"
     else
         try arena.print("no adapter for architecture \"{s}\"", .{architecture}) };
-    for (doc.tensors) |tensor| if (!inference.models.registry.executableEncoding(adapter, tensor.encoding_id) and
-        !inference.models.registry.unusedTensor(adapter, doc, tensor.name))
+    for (doc.tensors) |tensor| if (!inference.chat.registry.executableEncoding(adapter, tensor.encoding_id) and
+        !inference.chat.registry.unusedTensor(adapter, doc, tensor.name))
     {
         const layout = inference.encoding.layout(tensor.encoding_id);
         return .{ .rejected = try arena.print("tensor {s} uses encoding {s} (id {d}), outside the {s} adapter's executable set", .{ tensor.name, if (layout) |l| l.name else "?", tensor.encoding_id, @tagName(adapter) }) };
     };
-    const summary = inference.models.registry.validate(adapter, gpa, doc) catch |err| switch (err) {
+    const summary = inference.chat.registry.validate(adapter, gpa, doc) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .rejected = try arena.print("the {s} adapter rejects the file: {s}", .{ @tagName(adapter), @errorName(err) }) },
     };

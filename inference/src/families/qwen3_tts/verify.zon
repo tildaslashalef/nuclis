@@ -1,0 +1,49 @@
+// Qwen3-TTS's gates. The comment above each gate names its gates.json
+// counterpart; that registry's `verify` tier is `fast` here and its
+// `verify-cpu` tier `full`. Each command is that gate's own, its build
+// placeholder expanded as the registry expands it (`{zig-cpu}` is a
+// ReleaseFast build, `{zig-metal}` a `-Dmetal=true` ReleaseSafe one). The
+// checks take the checkpoint directory, not one file; a command that runs
+// the nuclis CLI takes the index entry by name.
+.{
+    .family = "qwen3_tts",
+    .models = .{
+        .{ .alias = "qwen3_tts_17b", .path = "~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice" },
+        .{ .alias = "qwen3_tts_17b_entry", .catalog = "qwen3-tts-1.7b-customvoice" },
+        // Supported by path or `--register`, without an index entry.
+        .{ .alias = "qwen3_tts_17b_base", .path = "~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-Base" },
+        .{ .alias = "qwen3_tts_17b_design", .path = "~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign" },
+    },
+    .gates = .{
+        // qwen3-tts-codec-cpu: the authors' traced codes through the codec
+        // decoder, every stage within relative RMS 2e-5 and the samples
+        // within 1e-5; pieces of 5 frames equal the decode bit for bit.
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "codec", .model = "qwen3_tts_17b", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-qwen3-tts", "--", "{model}", "codec", "--max-relative-rms", "2e-5", "--max-absolute", "1e-5" } },
+        // qwen3-tts-1.7b-trace-cpu: the fox case with and without an
+        // instruction, replayed from the authors' codes; ids and prompt rows
+        // exactly, every stage within relative RMS 1.5e-5.
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "talker", .model = "qwen3_tts_17b", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-qwen3-tts", "--", "{model}", "talker", "--max-relative-rms", "1.5e-5" } },
+        // qwen3-tts-1.7b-trace-metal: the same replay through the Metal
+        // plan, the F32 talker cache within 1.5e-5 and the F16 within 3e-3.
+        .{ .template = .exact, .representative = true, .variant = "talker", .model = "qwen3_tts_17b", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-qwen3-tts", "--", "{model}", "talker-metal", "--kv", "both", "--max-relative-rms", "1.5e-5", "--max-relative-rms-f16", "3e-3" } },
+        // qwen3-tts-codec-metal: every traced case's codes decoded on Metal
+        // against the CPU decode and the trace within 1.5e-5; pieces of 1, 3
+        // and 7 frames equal the whole decode bit for bit.
+        .{ .template = .exact, .variant = "codec", .model = "qwen3_tts_17b", .command = .{ "zig", "build", "-Dmetal=true", "-Doptimize=ReleaseSafe", "test-qwen3-tts", "--", "{model}", "codec-metal", "--max-relative-rms", "1.5e-5", "--max-absolute", "1.5e-5" } },
+        // qwen3-tts-1.7b-roundtrip-metal: the 20 pinned sentences spoken on
+        // Metal and recognized by Nemotron ASR (the registry's baseline,
+        // named here by its index entry), word error rate at most 6 %.
+        .{ .template = .exact, .variant = "roundtrip", .model = "qwen3_tts_17b_entry", .fixture = "tests/fixtures/tts-roundtrip.json", .command = .{ "python3", "scripts/gate/wer.py", "--nuclis", "{nuclis}", "--model", "nemotron-asr-0.6b", "--speak", "{fixture}", "--tts-model", "{model}", "--max-wer", "0.06" } },
+        // No gates.json counterpart: the 1.7B Base's speaker and codec
+        // encoders on its reference case, every stage within relative RMS
+        // 1e-4 (the retired 0.6B Base gate's bound) and the codes equal.
+        // tests/fixtures/qwen3-tts pins only the 0.6B Base's reference case,
+        // so this reports no case until the 1.7B Base's trace is pinned.
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "clone", .model = "qwen3_tts_17b_base", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-qwen3-tts", "--", "{model}", "clone", "--max-relative-rms", "1e-4" } },
+        // No gates.json counterpart: the 1.7B VoiceDesign's
+        // `1.7b-design-keeper-fox` case replayed from the authors' codes,
+        // ids and prompt rows exactly, every stage within relative RMS
+        // 1.5e-5 (first run 2026-10-29: 1.6e-6).
+        .{ .template = .exact, .executor = .cpu, .tier = .full, .variant = "design", .model = "qwen3_tts_17b_design", .command = .{ "zig", "build", "-Doptimize=ReleaseFast", "test-qwen3-tts", "--", "{model}", "talker", "--max-relative-rms", "1.5e-5" } },
+    },
+}

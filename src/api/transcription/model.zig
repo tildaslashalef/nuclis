@@ -6,8 +6,8 @@ const audio_catalog = @import("../../audio/catalog.zig");
 const config = @import("../../config.zig");
 const slot_mod = @import("../slot.zig");
 
-const asr = inference.audio.nemotron_asr;
-const cohere = inference.audio.cohere_transcribe;
+const asr = inference.transcription.stream;
+const cohere = inference.transcription.file;
 
 pub const Slot = slot_mod.Slot(Model, .transcription);
 

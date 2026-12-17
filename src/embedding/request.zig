@@ -17,9 +17,9 @@ pub const max_inputs = 2048;
 /// The most bytes of one input's text, well above what 8192 tokens spell.
 pub const max_text_bytes = 1024 * 1024;
 /// The most bytes of one encoded image (the decoder's own bound).
-pub const max_image_bytes = inference.vision.image.max_bytes;
+pub const max_image_bytes = inference.media.image.max_bytes;
 /// The most bytes of one encoded clip (the decoder's own bound).
-pub const max_audio_bytes = inference.audio.audio.max_bytes;
+pub const max_audio_bytes = inference.media.audio.max_bytes;
 /// The `input_audio` formats taken: OpenAI's two, and what AudioToolbox
 /// also reads. The decoder sniffs the bytes; the name is checked, not trusted.
 pub const audio_formats = [_][]const u8{ "wav", "mp3", "aiff", "flac", "m4a" };

@@ -24,10 +24,10 @@ const router_mod = @import("../router.zig");
 const Service = @import("service.zig").Service;
 const file = @import("file.zig");
 
-const asr = inference.audio.nemotron_asr;
-const boost = inference.audio.boost;
-const mel = inference.audio.mel;
-const lookaheads = inference.audio.nemotron_encoder.lookaheads;
+const asr = inference.transcription.stream;
+const boost = asr.boost;
+const mel = inference.media.mel;
+const lookaheads = asr.lookaheads;
 const Code = websocket.Code;
 
 pub const path = router_mod.prefix ++ "/audio/transcriptions/stream";
@@ -1125,7 +1125,7 @@ const Fixture = struct {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         try self.tmp.dir.createDirPath(io, comptime std.fs.path.dirnamePosix(nemotron_file).?);
-        try inference.audio.parakeet.writeInventory(gpa, io, self.tmp.dir, nemotron_file, &.{"auto"});
+        try inference.transcription.stream.writeInventory(gpa, io, self.tmp.dir, nemotron_file, &.{"auto"});
         self.root = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         self.executor = .init(4);
         self.service = .init(gpa, &self.executor, false, self.root, .{}, "nemotron-asr-0.6b");

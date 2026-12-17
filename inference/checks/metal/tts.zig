@@ -1,5 +1,5 @@
 //! `make test-metal`'s cases for Qwen3-TTS's kernels (`kernels/tts.metal`),
-//! each against the CPU function it replaces (audio/qwen3_codec.zig) or an
+//! each against the CPU function it replaces (families/qwen3_tts/codec.zig) or an
 //! F64 reference, and `--tts-bench`, the BF16 matvec's bandwidth against
 //! the generic matvec on the talker's and predictor's shapes.
 const std = @import("std");

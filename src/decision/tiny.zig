@@ -1,11 +1,11 @@
-//! A whole tiny decision checkpoint for tests: `laya.writeTiny`'s weights
+//! A whole tiny decision checkpoint for tests: `decide.writeTiny`'s weights
 //! with an embedding for a byte-level vocabulary (every byte a token, no
 //! merges, then `[CLS]`, `[SEP]`, `[MASK]`), so any text tokenizes, plus the
 //! tokenizer and agent configs `Decider.open` reads. Every logit is 0.25.
 const std = @import("std");
 const inference = @import("inference");
 
-const laya = inference.models.laya;
+const decide = inference.decide;
 
 pub const vocabulary = 259;
 
@@ -19,7 +19,7 @@ const config =
 /// Writes the checkpoint into `dir`.
 pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
     const embedding = "encoder.embeddings.tok_embeddings.weight";
-    try laya.writeTiny(gpa, io, dir, embedding, .{ .name = embedding, .shape = &.{ vocabulary, 64 } });
+    try decide.writeTiny(gpa, io, dir, embedding, .{ .name = embedding, .shape = &.{ vocabulary, 64 } });
     try dir.writeFile(io, .{ .sub_path = "encoder/config.json", .data = config });
     try dir.writeFile(io, .{ .sub_path = "rl_agent_config.json", .data = "{\"max_len\":256,\"head_max_len\":96}" });
     try dir.createDirPath(io, "tokenizer");

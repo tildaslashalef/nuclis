@@ -161,6 +161,10 @@ pub const Job = struct {
 /// The most rows one Metal pass packs; a batch of jobs is cut to fit it.
 pub const batch_rows = laya_family.gpu.max_rows;
 
+/// Test support: writes Laya's tiny checkpoint into a directory (weights
+/// only; `skip` drops a tensor, `extra` adds one).
+pub const writeTiny = laya.writeTiny;
+
 const Laya = struct {
     storage: std.heap.ArenaAllocator,
     tokenizer: hf.Tokenizer,

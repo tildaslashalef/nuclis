@@ -1,27 +1,27 @@
 //! What a timed chunk needs of Metal, recorded into the encoder's command
-//! buffer (`cohere_metal.Plan.encode` while `timed`): a copy of block 8's
+//! buffer (`gpu.Plan.encode` while `timed`): a copy of block 8's
 //! rows, and the boundary head right after block 18, from the plan's own rows
-//! and mel frames. The boundary head computes what cohere_heads.zig computes,
+//! and mel frames. The boundary head computes what heads.zig computes,
 //! in F32, every product on the F32 tile.
 //!
 //! The CTC head does not run here. The text is known only after decoding, and
 //! a group's chunks are all encoded before the first text is, so each stream
-//! keeps its rows until `cohere_heads.Heads` computes the text's labels from
+//! keeps its rows until `heads.Heads` computes the text's labels from
 //! them on the CPU (`scored`). Buffers belong to the plan's backend.
 const std = @import("std");
-const weights = @import("../core/runtime/weights.zig");
-const metal = @import("../gpu/metal/root.zig");
-const cpu = @import("../cpu/root.zig");
-const gguf = @import("../core/formats/gguf.zig");
-const mel = @import("../media/mel.zig");
-const cohere = @import("cohere.zig");
-const encoder = @import("cohere_encoder.zig");
-const reference = @import("cohere_heads.zig");
+const weights = @import("../../core/runtime/weights.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cpu = @import("../../cpu/root.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const mel = @import("../../media/mel.zig");
+const cohere = @import("bind.zig");
+const encoder = @import("encoder.zig");
+const reference = @import("heads.zig");
 
 const Tensor = gguf.Tensor;
 const Backend = metal.Backend;
 const Buffer = metal.Buffer;
-const Error = @import("cohere_metal.zig").Error;
+const Error = @import("gpu.zig").Error;
 const width = cohere.encoder_width;
 const hidden = cohere.boundary_width;
 const taps = cohere.boundary_kernel;

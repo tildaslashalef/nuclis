@@ -3,14 +3,14 @@
 //! encoder, § Cache-aware streaming): log-mel frames through three causal
 //! stride-2 convolutions (8× fewer rows, one per 80 ms), 24 conformer blocks
 //! whose attention sees its own chunk of `r + 1` rows and `left` rows
-//! before it, then the prompt block. parakeet.zig fills `Weights` from the
+//! before it, then the prompt block. bind.zig fills `Weights` from the
 //! GGUF; `Encoder` holds what every stream shares;
 //! `Stream` turns samples or frames into rows chunk by chunk, and `finish`
 //! ends as a whole-clip pass ends, so a whole clip is one stream fed at once.
 //! Written from transformers' `Nemotron3_5AsrForRNNT`.
 const std = @import("std");
-const cpu = @import("../cpu/root.zig");
-const mel = @import("../media/mel.zig");
+const cpu = @import("../../cpu/root.zig");
+const mel = @import("../../media/mel.zig");
 
 const dense = cpu.dense;
 

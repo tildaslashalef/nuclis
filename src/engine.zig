@@ -70,7 +70,7 @@ pub fn visionPath(alloc: std.mem.Allocator, model_path: []const u8, mmproj: ?[]c
 
 /// Reads an image file's bytes, bounded by the vision contract's limit.
 pub fn readImage(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(inference.vision.image.max_bytes));
+    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(inference.media.image.max_bytes));
 }
 
 pub fn milliseconds(duration: std.Io.Duration) f64 {

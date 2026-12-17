@@ -4,12 +4,12 @@
 //! `model.safetensors` by name and shape, plus a Base's 76 speaker-encoder
 //! tensors, the text into token ids (`encodeText`), and `Prompt.build`, the
 //! talker's input rows as (text id, codec id) pairs. The forward is
-//! qwen3_tts_runtime.zig; the codec decoder audio/qwen3_codec.zig. Contract:
+//! cpu.zig; the codec decoder codec.zig. Contract:
 //! docs/models/qwen3-tts.md § Architecture and § Voice cloning (the Base).
 const std = @import("std");
-const safetensors = @import("../core/formats/safetensors.zig");
-const hf_json = @import("../text/tokenizer/hf_json.zig");
-const vocab_merges = @import("../text/tokenizer/vocab_merges.zig");
+const safetensors = @import("../../core/formats/safetensors.zig");
+const hf_json = @import("../../text/tokenizer/hf_json.zig");
+const vocab_merges = @import("../../text/tokenizer/vocab_merges.zig");
 
 const Allocator = std.mem.Allocator;
 const Ref = safetensors.Ref;

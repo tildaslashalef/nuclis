@@ -29,11 +29,10 @@ const voice_routes = @import("voices.zig");
 const voice_store = @import("../../voices.zig");
 const paths = @import("../../paths.zig");
 
-const tts = inference.models.qwen3_tts;
-const runtime = inference.models.qwen3_tts_runtime;
+const speech = inference.speech;
 const ApiError = errors.ApiError;
 
-pub const Voice = runtime.Voice;
+pub const Voice = speech.Voice;
 pub const Slot = slot_mod.Slot(Voice, .speech);
 
 /// Samples in one codec frame: 24 kHz at 12.5 frames a second.
@@ -88,8 +87,8 @@ pub const Service = struct {
     settings: config.Config.Speech,
     timeout_ns: u64,
     /// Frames in the first chunk and in every later one.
-    first_chunk: usize = runtime.default_first_chunk,
-    chunk: usize = runtime.default_chunk,
+    first_chunk: usize = speech.default_first_chunk,
+    chunk: usize = speech.default_chunk,
 
     /// The queue: guards the list, `scheduled`, `parked`, and each job's `state`.
     mutex: std.Io.Mutex = .init,
@@ -522,8 +521,8 @@ pub fn listAudio(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, regist
             .transcription => {
                 try details.put(arena, "sample_rate", .{ .integer = 16000 });
                 var limits: std.json.ObjectMap = .empty;
-                try limits.put(arena, "max_phrases", .{ .integer = inference.audio.boost.max_phrases });
-                try limits.put(arena, "max_phrase_bytes", .{ .integer = inference.audio.boost.max_phrase_bytes });
+                try limits.put(arena, "max_phrases", .{ .integer = inference.transcription.stream.boost.max_phrases });
+                try limits.put(arena, "max_phrase_bytes", .{ .integer = inference.transcription.stream.boost.max_phrase_bytes });
                 try details.put(arena, "limits", .{ .object = limits });
             },
         }
@@ -614,7 +613,7 @@ const Job = struct {
     message_buffer: []u8,
 
     // Worker-only, while it speaks.
-    synth: ?runtime.Synthesizer = null,
+    synth: ?speech.Synthesizer = null,
     samples: []f32 = &.{},
     /// `raw_len` bytes for a chunk's audio, then room to frame it as an event.
     bytes_out: []u8 = &.{},
@@ -622,8 +621,8 @@ const Job = struct {
     holding: bool = false,
     header_sent: bool = false,
     prompt_rows: usize = 0,
-    speakers: []const tts.Speaker = &.{},
-    languages: []const tts.Language = &.{},
+    speakers: []const speech.Speaker = &.{},
+    languages: []const speech.Language = &.{},
     started: std.Io.Timestamp = undefined,
     load_ns: u64 = 0,
     first_audio_ns: ?u64 = null,
@@ -933,7 +932,7 @@ const Fixture = struct {
             try self.tmp.dir.createDirPath(io, at ++ "/speech_tokenizer");
             try self.tmp.dir.writeFile(io, .{ .sub_path = at ++ "/model.safetensors", .data = &weights });
             try self.tmp.dir.writeFile(io, .{ .sub_path = at ++ "/speech_tokenizer/model.safetensors", .data = "not weights" });
-            const config_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, kind);
+            const config_json = try inference.speech.testConfigJson(gpa, "1b7", 16, kind);
             defer gpa.free(config_json);
             try self.tmp.dir.writeFile(io, .{ .sub_path = at ++ "/config.json", .data = config_json });
         }

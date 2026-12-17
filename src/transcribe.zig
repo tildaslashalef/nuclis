@@ -1,5 +1,5 @@
 //! `nuclis transcribe`: speech to text with Nemotron 3.5 ASR
-//! (`inference.audio.nemotron_asr`), or with Cohere Transcribe when the
+//! (`inference.transcription.stream`), or with Cohere Transcribe when the
 //! model's file is its GGUF (`runCohere`: the file read as it goes and cut into
 //! chunks, on Metal up to eight transcribed together). For Nemotron the file
 //! is decoded in pieces and fed to one stream as the server's file route
@@ -18,18 +18,16 @@ const timing = @import("timing.zig");
 const transcript = @import("audio/transcript.zig");
 const audio_catalog = @import("audio/catalog.zig");
 
-const audio = inference.audio.audio;
-const asr = inference.audio.nemotron_asr;
-const rnnt = inference.audio.nemotron_rnnt;
-const lookaheads = inference.audio.nemotron_encoder.lookaheads;
-const boost = inference.audio.boost;
-const cohere = inference.audio.cohere_transcribe;
-const cohere_heads = inference.audio.cohere_heads;
+const audio = inference.media.audio;
+const asr = inference.transcription.stream;
+const lookaheads = asr.lookaheads;
+const boost = asr.boost;
+const cohere = inference.transcription.file;
 
 /// One `--stream` piece: 80 ms, one encoder row.
 const piece_samples = 1280;
 
-pub const Backend = enum { cpu, metal };
+pub const Backend = inference.Backend;
 /// Metal where the build has it.
 pub const default_backend: Backend = if (inference.metal.enabled) .metal else .cpu;
 
@@ -277,7 +275,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, engine: a
     });
     defer transcriber.deinit();
     if (languages > 1) try transcriber.setLanguages(prompts[0..languages]);
-    var phrases: ?inference.audio.boost.Boost = if (o.phrase_count == 0) null else model.boost(gpa, o.phrases(), boost.default_bonus, boost.default_follow) catch |err| switch (err) {
+    var phrases: ?boost.Boost = if (o.phrase_count == 0) null else model.boost(gpa, o.phrases(), boost.default_bonus, boost.default_follow) catch |err| switch (err) {
         error.InvalidPhrase => {
             diag.set("--phrase takes words: at most {d} bytes, no control characters", .{boost.max_phrase_bytes});
             return error.InvalidOptionValue;
@@ -334,8 +332,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, engine: a
     for (transcriber.tokens.items, tokens) |t, *r| {
         var piece: std.Io.Writer.Allocating = .init(arena);
         try model.table.writePiece(model.table.piece(t.id) orelse "", &piece.writer);
-        const start = @as(f64, @floatFromInt(t.row)) * rnnt.seconds_per_row;
-        r.* = .{ .id = t.id, .piece = piece.written(), .special = model.table.isSpecial(t.id), .start = start, .end = start + rnnt.seconds_per_row };
+        const start = @as(f64, @floatFromInt(t.row)) * asr.seconds_per_row;
+        r.* = .{ .id = t.id, .piece = piece.written(), .special = model.table.isSpecial(t.id), .start = start, .end = start + asr.seconds_per_row };
     }
     const report: Report = .{
         .text = text.written(),
@@ -492,7 +490,7 @@ fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Opti
         .metal => .metal,
     });
     defer transcriber.deinit();
-    var timing_state: ?cohere_heads.Timing = if (o.segments or o.format == .srt or o.format == .vtt) try model.timing(gpa, io) else null;
+    var timing_state: ?cohere.Timing = if (o.segments or o.format == .srt or o.format == .vtt) try model.timing(gpa, io) else null;
     defer if (timing_state) |*t| t.deinit();
     if (timing_state) |*t| transcriber.timing = t;
     var progress: CohereProgress = .{ .step = step, .total = @as(f64, @floatFromInt(reader.total)) / audio.sample_rate };

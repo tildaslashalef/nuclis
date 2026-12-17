@@ -9,11 +9,10 @@
 const std = @import("std");
 const inference = @import("inference");
 
-const audio = inference.audio.audio;
-const asr = inference.audio.nemotron_asr;
-const rnnt = inference.audio.nemotron_rnnt;
-const cohere = inference.audio.cohere_transcribe;
-const alignment = inference.audio.cohere_align;
+const audio = inference.media.audio;
+const asr = inference.transcription.stream;
+const cohere = inference.transcription.file;
+const alignment = inference.transcription.alignment;
 
 /// One encoder row, the unit of a transducer's times.
 pub const row_ms = 80;
@@ -134,7 +133,7 @@ pub const Segmenter = struct {
     /// Takes the transcriber's tokens not yet taken; `rows` is how many
     /// rows it decoded, `final` that the stream ended. Returns how many
     /// segments became final.
-    pub fn update(self: *Segmenter, model: *const asr.Model, tokens: []const rnnt.Token, rows: usize, final: bool) !usize {
+    pub fn update(self: *Segmenter, model: *const asr.Model, tokens: []const asr.Token, rows: usize, final: bool) !usize {
         const before = self.segments.items.len;
         for (tokens[self.consumed..]) |t| {
             if (model.table.isSpecial(t.id)) {

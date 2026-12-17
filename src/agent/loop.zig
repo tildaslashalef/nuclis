@@ -599,7 +599,7 @@ pub const Agent = struct {
     fn encodeAgain(self: *Agent, kind: Image.Kind, path: []const u8) !Encoded {
         const bytes = switch (kind) {
             .image => try engine.readImage(self.alloc, self.io, path),
-            .audio => try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.alloc, .limited(inference.audio.audio.max_bytes)),
+            .audio => try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.alloc, .limited(inference.media.audio.max_bytes)),
         };
         defer self.alloc.free(bytes);
         const prepared = switch (kind) {

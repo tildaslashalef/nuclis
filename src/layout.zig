@@ -308,7 +308,7 @@ test "layouts of files nuclis runs, from their fixtures" {
             return compare.fromGguf(arena, doc);
         }
     };
-    const qwen = try layout(a, try Fixture.load(a, inference.models.qwen4.inventoryDocument));
+    const qwen = try layout(a, try Fixture.load(a, inference.chat.test_inventory.qwen4));
     // Three recurrent blocks (A) to one attention block (C), then the MTP
     // block (D); block 1 alone holds the n-gram embedding's tensors (B).
     try testing.expectEqualStrings("A · B · (A C A A) × 9 · A · C · D", qwen.schedule);
@@ -325,7 +325,7 @@ test "layouts of files nuclis runs, from their fixtures" {
     };
     try testing.expect(expert);
 
-    const gemma = try layout(a, try Fixture.load(a, inference.models.gemma4.inventoryDocumentE4b));
+    const gemma = try layout(a, try Fixture.load(a, inference.chat.test_inventory.gemma4_e4b));
     try testing.expect(gemma.templates.len >= 2);
     try testing.expect(std.mem.indexOf(u8, gemma.schedule, "×") != null);
 

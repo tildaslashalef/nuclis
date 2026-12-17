@@ -450,9 +450,9 @@ test "the inspected file against a model nuclis runs: configuration, family, sam
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const models = inference.models;
-    const qwen = try fixture(a, models.qwen4.inventoryDocument);
-    const e4b = try fixture(a, models.gemma4.inventoryDocumentE4b);
+    const models = inference.chat.test_inventory;
+    const qwen = try fixture(a, models.qwen4);
+    const e4b = try fixture(a, models.gemma4_e4b);
     // The E4B without per-layer embeddings, with a wider window and experts.
     const keys = try a.dupe(Key, e4b.keys);
     for (keys) |*k| if (std.mem.eql(u8, k.name, "gemma4.attention.sliding_window")) {

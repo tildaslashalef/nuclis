@@ -322,7 +322,7 @@ const ClipEncoder = struct {
     fn encode(self: *ClipEncoder, idx: usize) !inference.engine.PreparedImage {
         const alloc = self.eng.alloc;
         const path = self.paths[idx];
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.eng.io, path, alloc, .limited(inference.audio.audio.max_bytes)) catch |err| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.eng.io, path, alloc, .limited(inference.media.audio.max_bytes)) catch |err| {
             std.log.err("could not read audio {d} ({s}): {s}", .{ idx + 1, path, @errorName(err) });
             return err;
         };

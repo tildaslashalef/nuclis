@@ -40,9 +40,9 @@ pub const embeddinggemma = families.embeddinggemma.model;
 pub const embeddinggemma_runtime = families.embeddinggemma.cpu;
 /// Qwen3-TTS, the speech model: a talker and a code predictor from a
 /// safetensors checkpoint. Not a registry family: it decodes into codes.
-pub const qwen3_tts = @import("qwen3_tts.zig");
-pub const qwen3_tts_runtime = @import("qwen3_tts_runtime.zig");
-pub const qwen3_tts_metal = @import("qwen3_tts_metal.zig");
+pub const qwen3_tts = families.qwen3_tts.model;
+pub const qwen3_tts_runtime = families.qwen3_tts.cpu;
+pub const qwen3_tts_metal = families.qwen3_tts.gpu;
 
 /// The registered families, in lookup order (`families.chat`). Each
 /// registers itself through its `family` declaration.
@@ -135,9 +135,6 @@ test {
     _ = laya_metal;
     _ = embeddinggemma;
     _ = embeddinggemma_runtime;
-    _ = qwen3_tts;
-    _ = qwen3_tts_runtime;
-    _ = qwen3_tts_metal;
     _ = dspark;
     _ = dspark_runtime;
 }

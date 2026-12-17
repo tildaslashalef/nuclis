@@ -7,7 +7,7 @@ const std = @import("std");
 const inference = @import("inference");
 const catalog = @import("../catalog.zig");
 
-const audio = inference.audio.audio;
+const audio = inference.media.audio;
 
 /// The longest clip a prompt takes, in samples at 16 kHz.
 pub const max_samples: u64 = inference.engine.max_audio_seconds * audio.sample_rate;

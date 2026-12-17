@@ -67,7 +67,7 @@ pub const max_output_tokens = 16384;
 /// proposal count any shipped drafter declares.
 pub const max_draft_length = inference.engine.max_draft_length;
 /// The largest image token cap a setting may name.
-pub const max_image_tokens = inference.vision.max_image_tokens;
+pub const max_image_tokens = inference.media.max_image_tokens;
 
 /// `serve.pin`: model names, as a JSON list or one comma-separated string
 /// (what `config set serve.pin a,b` writes).

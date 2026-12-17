@@ -129,12 +129,12 @@ pub fn ofDocument(gpa: std.mem.Allocator, doc: *const inference.gguf.Document, p
         return error.NotATranscriptionModel;
     };
     const engine = ofArchitecture(architecture) orelse {
-        diag.set("{s}: architecture {s} is not a transcription model's (Nemotron ASR's {s}, Cohere Transcribe's {s})", .{ path, if (printable(architecture)) architecture else "(unprintable)", inference.audio.parakeet.architecture, inference.audio.cohere.architecture });
+        diag.set("{s}: architecture {s} is not a transcription model's (Nemotron ASR's {s}, Cohere Transcribe's {s})", .{ path, if (printable(architecture)) architecture else "(unprintable)", inference.transcription.stream.architecture, inference.transcription.file.architecture });
         return error.NotATranscriptionModel;
     };
     if (engine == .nemotron_asr) {
-        var refusal: inference.audio.parakeet.Refusal = .{};
-        _ = inference.audio.parakeet.bindDiagnosed(gpa, doc, &refusal) catch |err| switch (err) {
+        var refusal: inference.transcription.stream.Refusal = .{};
+        _ = inference.transcription.stream.bindDiagnosed(gpa, doc, &refusal) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 // The key comes first: a long path may be cut.
@@ -160,8 +160,8 @@ pub fn recognizerOf(gpa: std.mem.Allocator, io: std.Io, located: Located) error{
 
 /// The engine of a GGUF's `general.architecture`; null for any other model's.
 pub fn ofArchitecture(architecture: []const u8) ?Recognizer {
-    if (std.mem.eql(u8, architecture, inference.audio.parakeet.architecture)) return .nemotron_asr;
-    if (std.mem.eql(u8, architecture, inference.audio.cohere.architecture)) return .cohere_transcribe;
+    if (std.mem.eql(u8, architecture, inference.transcription.stream.architecture)) return .nemotron_asr;
+    if (std.mem.eql(u8, architecture, inference.transcription.file.architecture)) return .cohere_transcribe;
     return null;
 }
 
@@ -225,7 +225,7 @@ pub fn speechMode(arena: std.mem.Allocator, io: std.Io, directory: []const u8) !
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    var parsed = inference.models.qwen3_tts.parseConfig(arena, bytes, null) catch |err| switch (err) {
+    var parsed = inference.speech.parseConfig(arena, bytes, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -233,7 +233,7 @@ pub fn speechMode(arena: std.mem.Allocator, io: std.Io, directory: []const u8) !
     return modeOf(&parsed);
 }
 
-fn modeOf(parsed: *const inference.models.qwen3_tts.Config) Mode {
+fn modeOf(parsed: *const inference.speech.Config) Mode {
     return if (parsed.clones()) .clone else if (parsed.designs()) .design else .speakers;
 }
 
@@ -263,7 +263,7 @@ pub fn describeSpeech(arena: std.mem.Allocator, io: std.Io, directory: []const u
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
-    var parsed = inference.models.qwen3_tts.parseConfig(arena, config_json, generation_json) catch |err| switch (err) {
+    var parsed = inference.speech.parseConfig(arena, config_json, generation_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -319,7 +319,7 @@ fn fileLanguages(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]con
     const directory = mapped.directory();
     switch (ofArchitecture(doc.string("general.architecture") orelse return null) orelse return null) {
         .cohere_transcribe => {
-            const names = try inference.audio.cohere.Names.read(doc, directory, .{});
+            const names = try inference.transcription.file.Names.read(doc, directory, .{});
             const codes = try arena.alloc([]const u8, names.languages.len);
             for (codes, names.languages) |*code, name| code.* = try arena.dupe(u8, name);
             return codes;
@@ -452,10 +452,10 @@ test "a model not pulled names the pull that fetches it" {
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), pull) != null);
     const entry = catalog.find("nemotron-asr-0.6b").?;
     try tmp.dir.createDirPath(io, try std.fs.path.join(arena, &.{ "models", entry.repo }));
-    try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ "models", entry.repo, entry.main().path }), .data = try testHeader(arena, inference.audio.parakeet.architecture, &.{}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ "models", entry.repo, entry.main().path }), .data = try testHeader(arena, inference.transcription.stream.architecture, &.{}) });
     try std.testing.expectError(error.UnsupportedModelFile, locate(arena, io, root, .{}, entry.name, .transcription, false, &diag));
     const cohere = catalog.find("cohere-transcribe-2.0-nano").?;
-    const data = try testHeader(arena, inference.audio.cohere.architecture, &.{});
+    const data = try testHeader(arena, inference.transcription.file.architecture, &.{});
     try tmp.dir.createDirPath(io, try std.fs.path.join(arena, &.{ "models", cohere.repo }));
     try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ "models", cohere.repo, cohere.main().path }), .data = data });
     const pulled = try locate(arena, io, root, .{}, cohere.name, .transcription, false, &diag);
@@ -500,7 +500,7 @@ test "a GGUF's header names its engine; another architecture is refused by name"
 
 test "a parakeet header is Nemotron ASR's only when its binding takes it; the key it refuses is named" {
     const gpa = std.testing.allocator;
-    var doc = try inference.audio.parakeet.inventoryDocument(gpa);
+    var doc = try inference.transcription.stream.inventoryDocument(gpa);
     defer doc.deinit();
     var diag: config.Diagnostic = .{};
     try std.testing.expectEqual(Recognizer.nemotron_asr, try ofDocument(gpa, &doc, "m.gguf", &diag));
@@ -520,7 +520,7 @@ test "a pulled speech checkpoint describes its speakers, instructions, and dtype
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
     try std.testing.expectEqual(@as(?Described, null), try describeSpeech(arena, io, dir));
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = try inference.models.qwen3_tts.testConfigJson(arena, "1b7", 16, "custom_voice") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = try inference.speech.testConfigJson(arena, "1b7", 16, "custom_voice") });
     const header = "{\"a\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[4,6]}}";
     var bytes: [8 + header.len + 6]u8 = @splat(0);
     std.mem.writeInt(u64, bytes[0..8], header.len, .little);

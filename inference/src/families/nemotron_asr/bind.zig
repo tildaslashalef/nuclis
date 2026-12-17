@@ -2,7 +2,7 @@
 //! transcribe.cpp's layout, which NVIDIA's other Parakeet models share): the
 //! metadata checked against the one configuration nuclis runs, its 653
 //! tensors bound by name, shape and encoding, and the `Weights` of
-//! nemotron_encoder.zig and nemotron_rnnt.zig filled from them.
+//! encoder.zig and rnnt.zig filled from them.
 //!
 //! `bind` reads only the parsed directory. The pieces and the language
 //! prompts are arrays the parser keeps lazy, so `readTable` and
@@ -10,15 +10,15 @@
 //! cap and no mel bank: both are the published model's, as `Config.nemotron` and
 //! `mel.Spec.nemotron` have them. Facts: docs/models/nemotron-asr.md.
 const std = @import("std");
-const gguf = @import("../core/formats/gguf.zig");
-const binding = @import("gguf_binding.zig");
-const inventory = @import("../models/inventory.zig");
-const runtime = @import("../core/runtime/weights.zig");
-const pieces = @import("../text/tokenizer/pieces.zig");
-const mel = @import("../media/mel.zig");
-const encoder = @import("nemotron_encoder.zig");
-const rnnt = @import("nemotron_rnnt.zig");
-const cpu = @import("../cpu/root.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const binding = @import("../../blocks/audio_gguf.zig");
+const inventory = @import("../../models/inventory.zig");
+const runtime = @import("../../core/runtime/weights.zig");
+const pieces = @import("../../text/tokenizer/pieces.zig");
+const mel = @import("../../media/mel.zig");
+const encoder = @import("encoder.zig");
+const rnnt = @import("rnnt.zig");
+const cpu = @import("../../cpu/root.zig");
 const Tensor = gguf.Tensor;
 const Taker = binding.Taker;
 pub const Refusal = binding.Refusal;
@@ -422,7 +422,7 @@ pub fn inventoryDocument(gpa: Allocator) !gguf.Document {
 /// metadata and tensor directory, its weights a hole, every piece empty (so
 /// `readTable` refuses it), and `locales` as prompts 0, 1, ….
 pub fn writeInventory(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, locales: []const []const u8) !void {
-    const writer = @import("../core/formats/gguf_writer.zig");
+    const writer = @import("../../core/formats/gguf_writer.zig");
     var doc = try inventoryDocument(gpa);
     defer doc.deinit();
     const arena = doc.storage.allocator();
@@ -502,7 +502,7 @@ test "the weights view the file's tensors at the configuration's shapes, in its 
     try std.testing.expectEqual(dec.vocab, t.weights.embedding.rows);
     try std.testing.expectEqual(dec.vocab, t.weights.head.weight.rows);
 
-    try @import("../alloc_check.zig").checkAll(gpa, struct {
+    try @import("../../alloc_check.zig").checkAll(gpa, struct {
         fn run(alloc: Allocator, view: runtime.View, bound: *const Binding) !void {
             var one = try encoderWeights(alloc, view, bound);
             defer one.deinit();
@@ -515,7 +515,7 @@ test "the weights view the file's tensors at the configuration's shapes, in its 
 test "the binding frees its lookup on every allocation failure" {
     var doc = try inventoryDocument(std.testing.allocator);
     defer doc.deinit();
-    try @import("../alloc_check.zig").checkAll(std.testing.allocator, struct {
+    try @import("../../alloc_check.zig").checkAll(std.testing.allocator, struct {
         fn run(alloc: Allocator, d: *const gguf.Document) !void {
             _ = try bind(alloc, d);
         }
@@ -629,7 +629,7 @@ test "tensors: missing, misshapen, another encoding, extra, duplicated" {
 }
 
 test "prompts: copied in file order; a repeated, unprintable or out-of-range one refused" {
-    const writer = @import("../core/formats/gguf_writer.zig");
+    const writer = @import("../../core/formats/gguf_writer.zig");
     const gpa = std.testing.allocator;
     const Case = struct { locales: []const []const u8, ids: []const i32, want: ?anyerror };
     for ([_]Case{

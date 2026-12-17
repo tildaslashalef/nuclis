@@ -273,7 +273,7 @@ pub const artifacts = [_]Artifact{
         .revision = "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265",
         .architecture = "gemma4",
         .quantization = "Q4_0 (QAT)",
-        .traits = .{ .block_count = inference.models.gemma4.config_e4b.layer_count, .hears = true },
+        .traits = .{ .block_count = inference.chat.gemma4_e4b_layer_count, .hears = true },
         .defaults = .{ .profile = .gemma4_e, .think = .low, .thinking_budget = 2048 },
         .files = &.{
             .{ .role = .main, .path = "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf", .size = 4_215_695_776, .sha256 = "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3" },
@@ -297,7 +297,7 @@ pub const artifacts = [_]Artifact{
         .revision = "2b6419abdd5464520b48c3e62415c9f18e5dd2c2",
         .architecture = "gemma4",
         .quantization = "UD-Q4_K_XL",
-        .traits = .{ .block_count = inference.models.gemma4.config_e4b.layer_count, .hears = true },
+        .traits = .{ .block_count = inference.chat.gemma4_e4b_layer_count, .hears = true },
         .defaults = .{ .profile = .gemma4_e, .think = .low, .thinking_budget = 2048 },
         .files = &.{
             .{ .role = .main, .path = "medgemma-2-E4B-it-UD-Q4_K_XL.gguf", .size = 5_126_245_600, .sha256 = "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551" },

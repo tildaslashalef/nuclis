@@ -1,5 +1,5 @@
-//! The codecs' causal sliding-window attention on the CPU (qwen3_codec.zig,
-//! qwen3_codec_encoder.zig): scores and sums in F64, and
+//! The codecs' causal sliding-window attention on the CPU (Qwen3-TTS's
+//! codec.zig and codec_encoder.zig): scores and sums in F64, and
 //! the per-layer cache a stream carries between pushes, the last
 //! `window − 1` keys and values, all a later query can see. Rows are
 //! `[rows][heads · head_dim]`; RoPE is applied by the caller.

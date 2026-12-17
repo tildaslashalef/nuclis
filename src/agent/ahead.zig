@@ -210,8 +210,8 @@ pub const Ahead = struct {
 
     fn encode(entry: *Entry, model: completer.Model, alloc: Allocator, io: Io) !void {
         const limit: usize = switch (entry.kind) {
-            .image => inference.vision.image.max_bytes,
-            .audio => inference.audio.audio.max_bytes,
+            .image => inference.media.image.max_bytes,
+            .audio => inference.media.audio.max_bytes,
         };
         const bytes = try Io.Dir.cwd().readFileAlloc(io, entry.path, alloc, .limited(limit));
         defer alloc.free(bytes);

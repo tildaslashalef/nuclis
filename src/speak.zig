@@ -1,5 +1,5 @@
 //! `nuclis speak`: text into a 24 kHz mono 16-bit WAV through Qwen3-TTS
-//! (`inference.models.qwen3_tts_runtime.Voice`): on CustomVoice one of the
+//! (`inference.speech.Voice`): on CustomVoice one of the
 //! checkpoint's speakers, and on the 1.7B an instruction for the delivery;
 //! on a Base a saved voice (`voices.zig`), encoded on its first use with
 //! that model; on VoiceDesign the instruction describing the voice; a
@@ -14,8 +14,7 @@ const audio_catalog = @import("audio/catalog.zig");
 const paths = @import("paths.zig");
 const voices = @import("voices.zig");
 
-const tts = inference.models.qwen3_tts;
-const speech = inference.models.qwen3_tts_runtime;
+const speech = inference.speech;
 
 pub const Backend = speech.Backend;
 pub const sample_rate = 24000;
@@ -192,7 +191,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, root: ?[]const u8, loaded: *con
     const speaker = options.voice orelse loaded.config.speech.voice;
 
     const load_start = std.Io.Clock.awake.now(io);
-    var bind_diag: tts.Diagnostic = .{};
+    var bind_diag: speech.Diagnostic = .{};
     const voice = speech.Voice.open(alloc, io, dir, &bind_diag, .{ .backend = backend }) catch |err| {
         if (bind_diag.len > 0) diag.set("{s}: {s}", .{ dir, bind_diag.name() }) else diag.set("{s}", .{dir});
         return err;

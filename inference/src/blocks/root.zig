@@ -13,10 +13,23 @@ pub const vision = struct {
     pub const rows_cpu = @import("vision/rows_cpu.zig");
 };
 
+/// The speech codecs' shared pieces: the windowed attention and its cache
+/// on the CPU, and the Metal helper layer (weights, convolutions).
+pub const codec = struct {
+    pub const attention = @import("codec/attention.zig");
+    pub const gpu = @import("codec/gpu.zig");
+};
+
+/// What binding a speech model's GGUF in transcribe.cpp's layout shares.
+pub const audio_gguf = @import("audio_gguf.zig");
+
 test {
     _ = chat_plan;
     _ = vision.attention_metal;
     _ = vision.plan_metal;
     _ = vision.projector;
     _ = vision.rows_cpu;
+    _ = codec.attention;
+    _ = codec.gpu;
+    _ = audio_gguf;
 }

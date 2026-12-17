@@ -1,7 +1,7 @@
 //! Cohere Transcribe 2.0 Nano (`cohere_v2`), samples to text: the front end
 //! (`mel.zig`, per-clip normalized), the encoder, and greedy decoding, on the
-//! CPU reference (cohere_encoder.zig, cohere_decoder.zig) or on Metal
-//! (cohere_metal.zig, once `Model.openMetal`), from the
+//! CPU reference (encoder.zig, decoder.zig) or on Metal
+//! (gpu.zig, once `Model.openMetal`), from the
 //! prompt `[13764, 7, 4, 5, style, language]` to `<|endoftext|>` or 512
 //! tokens. A recording over 35 s is split as the authors' extractor splits
 //! it (`split`), each chunk transcribed alone and the texts joined.
@@ -10,17 +10,17 @@
 //! `Model` owns the mapped file and the Metal plan; the binding, the names and the piece table
 //! borrow it, so it lives behind a pointer and outlives every `Transcriber`.
 const std = @import("std");
-const gguf = @import("../core/formats/gguf.zig");
-const weights = @import("../core/runtime/weights.zig");
-const pieces = @import("../text/tokenizer/pieces.zig");
-const mel = @import("../media/mel.zig");
-const cohere = @import("cohere.zig");
-const encoder_mod = @import("cohere_encoder.zig");
-const decoder_mod = @import("cohere_decoder.zig");
-const cohere_metal = @import("cohere_metal.zig");
-const audio = @import("../media/audio.zig");
-const heads_mod = @import("cohere_heads.zig");
-const alignment = @import("cohere_align.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const weights = @import("../../core/runtime/weights.zig");
+const pieces = @import("../../text/tokenizer/pieces.zig");
+const mel = @import("../../media/mel.zig");
+const cohere = @import("bind.zig");
+const encoder_mod = @import("encoder.zig");
+const decoder_mod = @import("decoder.zig");
+const cohere_metal = @import("gpu.zig");
+const audio = @import("../../media/audio.zig");
+const heads_mod = @import("heads.zig");
+const alignment = @import("align.zig");
 
 pub const sample_rate = cohere.sample_rate;
 /// The longest chunk: 35 s.
@@ -571,7 +571,7 @@ pub const Recording = struct {
     }
 };
 
-pub const Backend = @import("../core/backend.zig").Backend;
+pub const Backend = @import("../../core/backend.zig").Backend;
 
 /// The CPU reference's encoder and decoder, and one step's logits.
 pub const Reference = struct {

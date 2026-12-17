@@ -9,11 +9,11 @@
 //! Written from transformers' `Nemotron3_5AsrForRNNT` and
 //! `ParakeetRNNTGenerationMixin`.
 const std = @import("std");
-const cpu = @import("../cpu/root.zig");
-const quant = @import("../core/quant/decode.zig");
-const mel = @import("../media/mel.zig");
+const cpu = @import("../../cpu/root.zig");
+const quant = @import("../../core/quant/decode.zig");
+const mel = @import("../../media/mel.zig");
 const boost_mod = @import("boost.zig");
-const encoder = @import("nemotron_encoder.zig");
+const encoder = @import("encoder.zig");
 
 const dense = cpu.dense;
 

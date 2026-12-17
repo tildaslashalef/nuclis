@@ -2,7 +2,7 @@
 //! the text with their CTC labels (`Labeler`), the best path of the labels
 //! over the CTC head's rows (`viterbi`), and the word boundaries placed near
 //! it by the boundary head's scores (`place`). Pure: the heads that give the
-//! scores are cohere_heads.zig's.
+//! scores are heads.zig's.
 //!
 //! The labels are the alignment tokenizer's of the authors' processor, not
 //! the file's `ctc.token_to_label`, which lowercases token by token: each
@@ -11,13 +11,13 @@
 //! `stt.cohere_v2.ctc.vocab` the decoder also has, its merges the decoder's
 //! among those. docs/benchmarks/record/cohere-transcribe.md § Word times.
 const std = @import("std");
-const gguf = @import("../core/formats/gguf.zig");
-const vocabulary = @import("../text/tokenizer/vocabulary.zig");
-const bpe = @import("../text/tokenizer/bpe.zig");
-const nfc = @import("../text/tokenizer/nfc.zig");
-const pre = @import("../text/tokenizer/pre.zig");
-const case = @import("../text/tokenizer/fold.zig");
-const cohere = @import("cohere.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const vocabulary = @import("../../text/tokenizer/vocabulary.zig");
+const bpe = @import("../../text/tokenizer/bpe.zig");
+const nfc = @import("../../text/tokenizer/nfc.zig");
+const pre = @import("../../text/tokenizer/pre.zig");
+const case = @import("../../text/tokenizer/fold.zig");
+const cohere = @import("bind.zig");
 
 const Allocator = std.mem.Allocator;
 const Vocabulary = vocabulary.Vocabulary;

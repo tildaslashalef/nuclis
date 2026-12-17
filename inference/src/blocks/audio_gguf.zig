@@ -1,7 +1,8 @@
 //! What binding a speech model's GGUF in transcribe.cpp's layout shares
-//! (cohere.zig, parakeet.zig): metadata facts checked against the one
-//! configuration nuclis runs, typed metadata reads, and tensors taken by
-//! name, shape and encoding. A tensor taken borrows the `Document`.
+//! (families/cohere_transcribe/bind.zig, families/nemotron_asr/bind.zig):
+//! metadata facts checked against the one configuration nuclis runs, typed
+//! metadata reads, and tensors taken by name, shape and encoding. A tensor
+//! taken borrows the `Document`.
 const std = @import("std");
 const gguf = @import("../core/formats/gguf.zig");
 const registry = @import("../kinds/chat.zig");

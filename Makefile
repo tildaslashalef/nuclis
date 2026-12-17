@@ -88,8 +88,8 @@ check: fmt-check lint-py input-safety kernel-hashes-check arch-check test gates-
 
 # The application packages reach inference through its public root only; the
 # root build.zig already refuses any import outside the layering.
-arch-check: ## No family, audio, or vision internals of inference named in term/, app/, agent/, or server/
-	@if grep -rEn --include='*.zig' 'inference\.(models|audio|vision|families)\.' term app agent server; then \
+arch-check: ## No family, audio, or vision internals of inference named in src/, term/, app/, agent/, or server/
+	@if grep -rEn --include='*.zig' 'inference\.(models|audio|vision|families)\.' src term app agent server; then \
 	  echo "arch-check: reach these through inference's public root" >&2; exit 1; \
 	fi
 

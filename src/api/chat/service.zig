@@ -276,7 +276,7 @@ fn hearsAudio(arena: std.mem.Allocator, io: std.Io, root: []const u8, registry: 
     const path = (engine.visionPath(arena, model_path, mmproj) catch return false) orelse return false;
     var doc = inference.gguf.open(arena, io, path, .{}) catch return false;
     defer doc.deinit();
-    return inference.audio.gemma4a.present(&doc);
+    return inference.chat.hasAudioEncoder(&doc);
 }
 
 /// Bytes a streamed response may hold between the worker and the socket.
@@ -1050,7 +1050,7 @@ fn runFailure(arena: std.mem.Allocator, language: *language_mod.Language, err: a
         error.AudioUnsupported => apiError(arena, .bad_request, "audio_unsupported", "messages", "this model hears no audio: only Gemma 4 E4B with its projector pulled (`nuclis model pull <name> --with mmproj`) does", .{}),
         error.AudioTooLong => apiError(arena, .bad_request, "input_too_long", clipParam(arena, language), "a clip is at most {d} s (Google's processor's bound); send a longer recording in pieces", .{inference.engine.max_audio_seconds}),
         error.AudioTooShort => apiError(arena, .bad_request, "invalid_audio", clipParam(arena, language), "a clip is shorter than 10 ms", .{}),
-        error.UnsupportedAudioFormat, error.AudioTooLarge => apiError(arena, .bad_request, "invalid_audio", clipParam(arena, language), "not audio nuclis can read ({s})", .{inference.audio.audio.readable}),
+        error.UnsupportedAudioFormat, error.AudioTooLarge => apiError(arena, .bad_request, "invalid_audio", clipParam(arena, language), "not audio nuclis can read ({s})", .{inference.media.audio.readable}),
         error.OutOfMemory => apiError(arena, .internal_server_error, "internal", null, "out of memory", .{}),
         else => apiError(arena, .internal_server_error, "model_failed", null, "the completion failed: {s}", .{@errorName(err)}),
     };

@@ -1,5 +1,5 @@
 //! Qwen3-TTS's codec decoder on Metal: the CPU reference's pipeline
-//! (qwen3_codec.zig) as one command buffer per piece of at most
+//! (codec.zig) as one command buffer per piece of at most
 //! `max_frames` frames. `Decoder` holds the weights, copied from a CPU
 //! `codec.Runtime` (the same tap-major convolution matrices, columns padded
 //! with zeros to the matmul tile's 64), and the scratch; `Stream` holds one
@@ -11,9 +11,9 @@
 //! outlive it; its buffers are released on `deinit`.
 //! docs/models/qwen3-tts.md § Architecture.
 const std = @import("std");
-const metal = @import("../gpu/metal/root.zig");
-const cm = @import("codec_metal.zig");
-const codec = @import("qwen3_codec.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cm = @import("../../blocks/codec/gpu.zig");
+const codec = @import("codec.zig");
 
 const Allocator = std.mem.Allocator;
 const Backend = metal.Backend;

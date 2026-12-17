@@ -171,7 +171,6 @@
    "tier": "verify-cpu",
    "paths": [
     "inference/src/cpu/**",
-    "inference/src/models/*_runtime.zig",
     "inference/src/families/*/cpu.zig",
     "inference/src/families/inkling2/draft_cpu.zig",
     "inference/src/core/quant/**",
@@ -232,17 +231,17 @@
   "qwen3-tts": [
    "inference/qwen3-tts-check.zig",
    "inference/checks/metal/tts.zig",
-   "inference/src/models/qwen3_tts*.zig",
-   "inference/src/audio/qwen3_codec*.zig",
-   "inference/src/audio/ecapa.zig",
+   "inference/src/families/qwen3_tts/**",
+   "inference/src/blocks/codec/**",
+   "inference/src/kinds/speech.zig",
    "tests/fixtures/qwen3-tts/**",
    "tests/fixtures/tts-roundtrip.json"
   ],
   "nemotron-asr": [
    "inference/nemotron-asr-check.zig",
-   "inference/src/audio/nemotron_*.zig",
-   "inference/src/audio/parakeet.zig",
-   "inference/src/audio/gguf_binding.zig",
+   "inference/src/families/nemotron_asr/**",
+   "inference/src/blocks/audio_gguf.zig",
+   "inference/src/kinds/transcription.zig",
    "inference/src/gpu/metal/kernels/asr.metal",
    "inference/src/gpu/metal/ops/asr.zig",
    "tests/fixtures/nemotron-asr/**",
@@ -260,7 +259,9 @@
   ],
   "cohere-transcribe": [
    "inference/cohere-transcribe-check.zig",
-   "inference/src/audio/cohere*.zig",
+   "inference/src/families/cohere_transcribe/**",
+   "inference/src/blocks/audio_gguf.zig",
+   "inference/src/kinds/transcription.zig",
    "inference/src/gpu/metal/kernels/cohere.metal",
    "inference/src/gpu/metal/ops/cohere.zig",
    "inference/src/gpu/metal/kernels/cohere_heads.metal",

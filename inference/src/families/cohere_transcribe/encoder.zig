@@ -12,12 +12,12 @@
 //! convolution pads with, so this runs on the valid frames alone and gives
 //! the same valid rows.
 const std = @import("std");
-const gguf = @import("../core/formats/gguf.zig");
-const weights = @import("../core/runtime/weights.zig");
-const cpu = @import("../cpu/root.zig");
-const quant = @import("../core/quant/decode.zig");
-const mel = @import("../media/mel.zig");
-const cohere = @import("cohere.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const weights = @import("../../core/runtime/weights.zig");
+const cpu = @import("../../cpu/root.zig");
+const quant = @import("../../core/quant/decode.zig");
+const mel = @import("../../media/mel.zig");
+const cohere = @import("bind.zig");
 
 const Tensor = gguf.Tensor;
 const dense = cpu.dense;

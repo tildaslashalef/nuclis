@@ -151,7 +151,7 @@ fn requestOptions(arena: std.mem.Allocator, engine: audio_catalog.Recognizer, la
         try o.put(arena, "transcript_style", try (Option{ .type = .@"enum", .values = try models.strings(arena, std.meta.fieldNames(file.Style)), .default = .{ .string = @tagName(file.Style.verbatim) } }).value(arena));
         return o;
     }
-    try o.put(arena, "lookahead", try (Option{ .type = .@"enum", .values = try models.integers(arena, inference.audio.nemotron_encoder.lookaheads), .default = .{ .integer = @intCast(defaults.lookahead) } }).value(arena)); // checked: a constant
-    try o.put(arena, "phrases", try (Option{ .type = .string_list, .max_items = inference.audio.boost.max_phrases, .max_bytes = inference.audio.boost.max_phrase_bytes, .default = .{ .array = .init(arena) } }).value(arena));
+    try o.put(arena, "lookahead", try (Option{ .type = .@"enum", .values = try models.integers(arena, inference.transcription.stream.lookaheads), .default = .{ .integer = @intCast(defaults.lookahead) } }).value(arena)); // checked: a constant
+    try o.put(arena, "phrases", try (Option{ .type = .string_list, .max_items = inference.transcription.stream.boost.max_phrases, .max_bytes = inference.transcription.stream.boost.max_phrase_bytes, .default = .{ .array = .init(arena) } }).value(arena));
     return o;
 }

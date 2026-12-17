@@ -25,12 +25,12 @@ const service_mod = @import("service.zig");
 const chunked = @import("chunked.zig");
 const model_mod = @import("model.zig");
 
-const audio = inference.audio.audio;
-const asr = inference.audio.nemotron_asr;
-const cohere = inference.audio.cohere_transcribe;
+const audio = inference.media.audio;
+const asr = inference.transcription.stream;
+const cohere = inference.transcription.file;
 const Recognizer = audio_catalog.Recognizer;
-const lookaheads = inference.audio.nemotron_encoder.lookaheads;
-const boost = inference.audio.boost;
+const lookaheads = asr.lookaheads;
+const boost = asr.boost;
 const ApiError = errors.ApiError;
 
 pub const path = router_mod.prefix ++ "/audio/transcriptions";
@@ -1273,8 +1273,8 @@ const Fixture = struct {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         try self.tmp.dir.createDirPath(io, comptime std.fs.path.dirnamePosix(nemotron_file).?);
-        try inference.audio.parakeet.writeInventory(gpa, io, self.tmp.dir, nemotron_file, &.{ "en-US", "de", "auto" });
-        const header = try audio_catalog.testHeader(gpa, inference.audio.cohere.architecture, &.{});
+        try asr.writeInventory(gpa, io, self.tmp.dir, nemotron_file, &.{ "en-US", "de", "auto" });
+        const header = try audio_catalog.testHeader(gpa, cohere.architecture, &.{});
         defer gpa.free(header);
         try self.tmp.dir.createDirPath(io, comptime std.fs.path.dirnamePosix(cohere_file).?);
         try self.tmp.dir.writeFile(io, .{ .sub_path = cohere_file, .data = header });
@@ -1440,7 +1440,7 @@ test "files: a file that waits for a generation is still queued, and times out" 
 
 /// A GGUF header with the names Cohere Transcribe's prompt reads, no tensors.
 fn testNames(arena: std.mem.Allocator) ![]const u8 {
-    return audio_catalog.testHeader(arena, inference.audio.cohere.architecture, &.{
+    return audio_catalog.testHeader(arena, cohere.architecture, &.{
         .{ "stt.cohere_v2.prompt.languages", &.{ "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh" } },
         .{ "stt.cohere_v2.prompt.transcript_styles", &.{ "verbatim", "clean" } },
         .{ "stt.cohere_v2.no_space_languages", &.{ "ja", "zh" } },
@@ -1603,7 +1603,7 @@ fn testCohereJob(files: *Files, arena: std.mem.Allocator, request: Request) !*Jo
         .last_progress = std.Io.Clock.awake.now(std.testing.io),
     };
     errdefer job.segmenter.deinit();
-    const words = [_]inference.audio.cohere_align.Word{
+    const words = [_]inference.transcription.alignment.Word{
         .{ .text = "One", .space = false, .labels = &.{1}, .time = .{ .start = 10, .end = 42 } },
         .{ .text = "two.", .space = true, .labels = &.{2}, .time = .{ .start = 50, .end = 80 } },
     };

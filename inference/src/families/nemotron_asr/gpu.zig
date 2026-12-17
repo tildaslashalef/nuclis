@@ -1,6 +1,6 @@
 //! Nemotron 3.5 ASR on Metal: the encoder's chunk step (the subsampling, the
 //! 24 blocks, the prompt block), the projector and the joint on the device;
-//! the prediction network's LSTM on the CPU (`nemotron_rnnt.Decoder.predict`).
+//! the prediction network's LSTM on the CPU (`rnnt.Decoder.predict`).
 //! A `Plan` holds the device weights and the scratch its streams share; a
 //! `Stream` is one utterance: the front end on the host, its caches on the
 //! device, and the CPU `Stream`'s and `Decoder`'s semantics (push, finish,
@@ -11,13 +11,13 @@
 //! goes with `destroy`; the mapped file and the CPU encoder must outlive it.
 //! One stream records at a time. docs/benchmarks/record/nemotron-asr.md § On Metal.
 const std = @import("std");
-const metal = @import("../gpu/metal/root.zig");
-const cpu = @import("../cpu/root.zig");
-const quant = @import("../core/quant/decode.zig");
-const tensor_encoding = @import("../core/encoding.zig");
-const mel = @import("../media/mel.zig");
-const encoder = @import("nemotron_encoder.zig");
-const rnnt = @import("nemotron_rnnt.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cpu = @import("../../cpu/root.zig");
+const quant = @import("../../core/quant/decode.zig");
+const tensor_encoding = @import("../../core/encoding.zig");
+const mel = @import("../../media/mel.zig");
+const encoder = @import("encoder.zig");
+const rnnt = @import("rnnt.zig");
 
 const Backend = metal.Backend;
 const Buffer = metal.Buffer;

@@ -1,5 +1,5 @@
 //! Qwen3-TTS's talker and code predictor on Metal: the CPU reference's
-//! forward (qwen3_tts_runtime.zig) with the checkpoint's BF16 matrices
+//! forward (cpu.zig) with the checkpoint's BF16 matrices
 //! wrapped in place (the generic matvec and matmul read them; nothing is
 //! widened), norms and biases decoded to F32 buffers, and embedding rows
 //! decoded on the host per code. The talker's cache is F32 or F16
@@ -9,11 +9,11 @@
 //! (docs/models/qwen3-tts.md § On Metal). The plan borrows its `Backend`
 //! and the checkpoint, which must outlive it.
 const std = @import("std");
-const metal = @import("../gpu/metal/root.zig");
-const cpu = @import("../cpu/root.zig");
-const safetensors = @import("../core/formats/safetensors.zig");
-const tts = @import("qwen3_tts.zig");
-const runtime = @import("qwen3_tts_runtime.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cpu = @import("../../cpu/root.zig");
+const safetensors = @import("../../core/formats/safetensors.zig");
+const tts = @import("model.zig");
+const runtime = @import("cpu.zig");
 
 const Allocator = std.mem.Allocator;
 const Backend = metal.Backend;

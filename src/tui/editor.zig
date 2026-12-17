@@ -110,7 +110,7 @@ pub fn looksLikeImage(path: []const u8) bool {
 }
 
 /// Whether a path's extension names an audio file the agent attaches (what
-/// the audio decoder reads, `inference.audio.audio.readable`).
+/// the audio decoder reads, `inference.media.audio.readable`).
 pub fn looksLikeAudio(path: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return false;
     const ext = path[dot + 1 ..];

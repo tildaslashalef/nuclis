@@ -1,12 +1,12 @@
 //! The helper layer of the codec decoder on Metal
-//! (qwen3_codec_metal.zig): weights copied as F32 matrices with their
-//! columns padded to the matmul tile's 64, and the recording of a causal or
-//! transposed convolution through its carried history as a gather and one
-//! matrix product. `Device` owns every buffer it creates and borrows its
-//! `Backend`, which must outlive it.
+//! (families/qwen3_tts/codec_gpu.zig): weights copied as F32 matrices with
+//! their columns padded to the matmul tile's 64, and the recording of a
+//! causal or transposed convolution through its carried history as a gather
+//! and one matrix product. `Device` owns every buffer it creates and borrows
+//! its `Backend`, which must outlive it.
 const std = @import("std");
-const metal = @import("../gpu/metal/root.zig");
-const cpu = @import("../cpu/root.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cpu = @import("../../cpu/root.zig");
 
 const Allocator = std.mem.Allocator;
 const Backend = metal.Backend;
