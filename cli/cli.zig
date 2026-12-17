@@ -586,6 +586,9 @@ fn parseModelArgs(args: []const []const u8, at: *usize) !Options {
     if (options.model_action == .pull and i < args.len and std.mem.eql(u8, args[i], "--catalogue")) {
         options.pull.catalogue = true;
         i += 1;
+    } else if (options.model_action == .pull and i < args.len and std.mem.eql(u8, args[i], "--full-catalogue")) {
+        options.pull.full_catalogue = true;
+        i += 1;
     } else if (options.model_action != .ls) {
         if (i == args.len or std.mem.startsWith(u8, args[i], "--")) return error.MissingRepository;
         options.pull.repo = args[i];
@@ -662,7 +665,7 @@ fn parseModelArgs(args: []const []const u8, at: *usize) !Options {
         // `rm` takes the companion choice and nothing else of pull's.
         const removes = options.model_action == .rm;
         // After a name, `--catalogue` is a second subject, not a flag.
-        if (pulls and std.mem.eql(u8, flag, "--catalogue")) return error.ConflictingOptions;
+        if (pulls and (std.mem.eql(u8, flag, "--catalogue") or std.mem.eql(u8, flag, "--full-catalogue"))) return error.ConflictingOptions;
         if (pulls and std.mem.eql(u8, flag, "--extra")) {
             if (!p.catalogue) return error.ConflictingOptions;
             if (p.extra) return error.DuplicateOption;
@@ -732,6 +735,9 @@ fn parseModelArgs(args: []const []const u8, at: *usize) !Options {
     }
     // The catalogue pins every entry's files, commit, and companions.
     if (p.catalogue and (p.all or p.variants or p.with.count() != 0 or p.file != null or p.revision != null or p.role != null or p.register != null or p.profile != null)) return error.ConflictingOptions;
+    // The picker is the person's choice at a terminal: it writes no JSON
+    // (`--catalogue --json` does), and pins what the catalogue pins.
+    if (p.full_catalogue and (options.json or p.all or p.variants or p.with.count() != 0 or p.file != null or p.revision != null or p.role != null or p.register != null or p.profile != null)) return error.ConflictingOptions;
     if (p.profile != null and p.register == null) return error.ConflictingOptions;
     if (p.variants and !p.all) return error.ConflictingOptions;
     if (options.ls.all and !options.ls.available) return error.ConflictingOptions;
@@ -804,6 +810,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             },
             .pull => {
                 if (options.pull.catalogue) return model.pullCatalogue(alloc, io, environ, dir, options.pull, options.json, out, ui, diag);
+                if (options.pull.full_catalogue) return model.pullFullCatalogue(alloc, io, environ, dir, options.pull, options.json, out, ui, diag);
                 var pull_options = options.pull;
                 pull_options.config_path = config_path;
                 var loaded: ?config.Loaded = null;
@@ -1750,6 +1757,24 @@ test "model parses its action, the positional repository, and its own flags only
         &.{ "model", "pull", "laya", "--catalogue" },
     }) |argv| try std.testing.expectError(error.ConflictingOptions, parseArgs(argv));
     try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "inspect", "--catalogue" }));
+    // --full-catalogue stands in for the name too, and takes only --force:
+    // the picker writes no JSON.
+    const picked = try parseArgs(&.{ "model", "pull", "--full-catalogue", "--force" });
+    try std.testing.expect(picked.pull.full_catalogue and picked.pull.force and !picked.pull.catalogue and picked.pull.repo.len == 0 and !picked.json);
+    try std.testing.expect((try parseArgs(&.{ "model", "pull", "--full-catalogue" })).pull.full_catalogue);
+    for ([_][]const []const u8{
+        &.{ "model", "pull", "--full-catalogue", "--catalogue" },
+        &.{ "model", "pull", "--catalogue", "--full-catalogue" },
+        &.{ "model", "pull", "--full-catalogue", "--extra" },
+        &.{ "model", "pull", "--full-catalogue", "--all" },
+        &.{ "model", "pull", "--full-catalogue", "--with", "draft" },
+        &.{ "model", "pull", "--full-catalogue", "--revision", "main" },
+        &.{ "model", "pull", "--full-catalogue", "--register", "x" },
+        &.{ "model", "pull", "--full-catalogue", "--json" },
+        &.{ "model", "pull", "laya", "--full-catalogue" },
+    }) |argv| try std.testing.expectError(error.ConflictingOptions, parseArgs(argv));
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "model", "pull", "--full-catalogue", "--force", "--force" }));
+    try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "inspect", "--full-catalogue" }));
     try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "a/b", "--role", "eagle" }));
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "model", "pull", "a/b", "--file", "x", "--file", "y" }));
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "model", "pull", "a/b", "--revision" }));

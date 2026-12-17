@@ -1,7 +1,8 @@
 //! `nuclis model pull`: resolves an index name or an `owner/repo` id to its
 //! files and commit, downloads or verifies each through the `huggingface`
 //! package, writes their sidecars, and with `--register` the registry entry.
-//! `pull --catalogue` runs it over every default entry.
+//! `pull --catalogue` runs it over every default entry, `pull
+//! --full-catalogue` over the entries a person ticks in a checklist.
 //!
 //! Progress renders on stderr from the package's sink (`Display`), where the
 //! Ctrl-C flag is polled. A multi-shard GGUF set is staged and published only
@@ -15,6 +16,8 @@ const catalog = app.catalog;
 const audio_catalog = app.audio.catalog;
 const interrupt = app.interrupt;
 const kit = @import("term").ui;
+const checklist = @import("term").checklist;
+const catalogue_pick = app.catalogue_pick;
 const errors = app.errors;
 const Allocator = std.mem.Allocator;
 
@@ -232,10 +235,102 @@ pub fn pullCatalogue(gpa: Allocator, io: std.Io, environ: *const std.process.Env
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const entries = try catalogueSelection(arena, io, try modelsDir(arena, root), options.extra);
+    return pullEntries(gpa, io, environ, root, entries, options, json, out, ui, diag);
+}
+
+/// `pull --full-catalogue`: a checklist of every entry not archived,
+/// grouped by kind with each kind's default ticked; the ticked entries pull
+/// as `--catalogue` pulls its own. Needs a terminal on stdin and stdout
+/// (`PickerRequiresTerminal`, said in `diag`); a cancel or an empty
+/// choice fetches nothing and is not an error.
+pub fn pullFullCatalogue(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, root: []const u8, options: PullOptions, json: bool, out: *std.Io.Writer, ui: kit.Ui, diag: *config.Diagnostic) !void {
+    const interactive = (std.Io.File.stdin().isTty(io) catch false) and (std.Io.File.stdout().isTty(io) catch false);
+    try refuseWithoutTerminal(json, interactive, diag);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const models_dir = try modelsDir(arena, root);
+    const entries = try groupByKind(arena, try catalogueSelection(arena, io, models_dir, true));
+    const items = try checklistItems(arena, entries, options.force);
+    var state: checklist.State = .{
+        .title = "pull from the catalogue",
+        .items = items,
+        .free_bytes = catalogue_pick.freeSpaceBytes(io, models_dir),
+    };
+    const outcome = try checklist.run(gpa, io, &state, ui);
+    if (outcome == .cancelled) {
+        try kit.blocks.result(out, ui, .stopped, "cancelled", "nothing fetched");
+        return;
+    }
+    var chosen: std.ArrayList(CatalogueEntry) = .empty;
+    for (entries, items) |e, item| if (item.ticked) try chosen.append(arena, e);
+    if (chosen.items.len == 0) {
+        try kit.blocks.result(out, ui, .stopped, "nothing selected", "nothing fetched");
+        return;
+    }
+    return pullEntries(gpa, io, environ, root, chosen.items, options, false, out, ui, diag);
+}
+
+/// The picker runs only where a person can answer it.
+fn refuseWithoutTerminal(json: bool, interactive: bool, diag: *config.Diagnostic) error{PickerRequiresTerminal}!void {
+    if (!json and interactive) return;
+    diag.set("--full-catalogue needs an interactive terminal (use `nuclis model pull --catalogue` for non-interactive pulls)", .{});
+    return error.PickerRequiresTerminal;
+}
+
+/// `entries` reordered into the picker's kind groups, catalogue order kept
+/// within a kind.
+fn groupByKind(arena: Allocator, entries: []const CatalogueEntry) ![]const CatalogueEntry {
+    var grouped: std.ArrayList(CatalogueEntry) = .empty;
+    for (catalogue_pick.kind_order) |kind| {
+        for (entries) |e| if (e.artifact.kind == kind) try grouped.append(arena, e);
+    }
+    return grouped.items;
+}
+
+/// One checklist row per entry, in the same order, in `arena`.
+fn checklistItems(arena: Allocator, entries: []const CatalogueEntry, force: bool) ![]checklist.Item {
+    const items = try arena.alloc(checklist.Item, entries.len);
+    for (entries, items) |e, *item| item.* = .{
+        .group = catalog.groupName(e.artifact.kind),
+        .name = e.artifact.name,
+        .summary = e.artifact.summary,
+        .size_text = try std.fmt.allocPrint(arena, "{f}", .{kit.values.size(e.bytes)}),
+        .status_text = if (e.present == e.bytes) "here" else if (e.present == 0) "to fetch" else "partly here",
+        .present = e.present == e.bytes,
+        .bytes_to_fetch = if (force) e.bytes else e.bytes -| e.present,
+        .ticked = catalogue_pick.defaultTicked(e.artifact),
+    };
+    return items;
+}
+
+/// Refuses, before the first byte, a pull of `entries` the filesystem
+/// holding `models_dir` cannot take (`InsufficientSpace`, said in `diag`);
+/// an unknown free space lets it go ahead.
+fn checkFetchSpace(entries: []const CatalogueEntry, force: bool, models_dir: []const u8, free_bytes: ?u64, diag: *config.Diagnostic) error{InsufficientSpace}!void {
+    var to_fetch: u64 = 0;
+    for (entries) |e| to_fetch +|= if (force) e.bytes else e.bytes -| e.present;
+    catalogue_pick.checkSpace(to_fetch, free_bytes) catch |err| {
+        diag.set("the pull needs {f} but {s} has {f} free; free some space or choose fewer entries", .{ kit.values.size(to_fetch), models_dir, kit.values.size(free_bytes.?) });
+        return err;
+    };
+}
+
+/// Pulls `entries` one after another with their `--all` files, the plan
+/// first (not under `json`) and the free-space check before any download.
+/// An entry that fails is reported and the rest continue; an interrupt
+/// stops them all. Under `json`, one array of the per-repository reports,
+/// written at the end.
+fn pullEntries(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map, root: []const u8, entries: []const CatalogueEntry, options: PullOptions, json: bool, out: *std.Io.Writer, ui: kit.Ui, diag: *config.Diagnostic) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     if (!json) {
         try renderCataloguePlan(arena, out, entries, ui);
         try out.flush();
     }
+    const models_dir = try modelsDir(arena, root);
+    try checkFetchSpace(entries, options.force, models_dir, catalogue_pick.freeSpaceBytes(io, models_dir), diag);
     var reports: std.Io.Writer.Allocating = .init(arena);
     var failed: std.ArrayList([]const u8) = .empty;
     var written: usize = 0;
@@ -1324,6 +1419,87 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 9 entries, 18 files, 75.23 GB · ");
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\ngemma-4-e4b-qat             main mmproj draft    5.27 GB  ○ partly here\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya                        main                842.6 MB  – to fetch\n") != null);
+}
+
+test "pull --full-catalogue needs a terminal and writes no JSON" {
+    var diag: config.Diagnostic = .{};
+    try refuseWithoutTerminal(false, true, &diag);
+    try std.testing.expectEqual(@as(usize, 0), diag.len);
+    for ([_][2]bool{ .{ true, true }, .{ false, false }, .{ true, false } }) |case| {
+        diag.len = 0;
+        try std.testing.expectError(error.PickerRequiresTerminal, refuseWithoutTerminal(case[0], case[1], &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "use `nuclis model pull --catalogue`") != null);
+    }
+    // Through the command itself, --json refuses before anything is read.
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    diag.len = 0;
+    try std.testing.expectError(error.PickerRequiresTerminal, pullFullCatalogue(std.testing.allocator, std.testing.io, &environ, "/nonexistent-nuclis-root", .{ .full_catalogue = true }, true, &out.writer, .plain, &diag));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "the picker lists every entry not archived, grouped by kind, each kind's default ticked" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const models = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const entries = try groupByKind(arena, try catalogueSelection(arena, io, models, true));
+    try std.testing.expectEqual(@as(usize, 9), entries.len);
+    const items = try checklistItems(arena, entries, false);
+    var ticked: usize = 0;
+    var rank: usize = 0;
+    for (entries, items) |e, item| {
+        while (catalogue_pick.kind_order[rank] != e.artifact.kind) rank += 1;
+        try std.testing.expectEqualStrings(catalog.groupName(e.artifact.kind), item.group);
+        try std.testing.expectEqualStrings(e.artifact.name, item.name);
+        try std.testing.expectEqualStrings("to fetch", item.status_text);
+        try std.testing.expect(!item.present);
+        try std.testing.expectEqual(e.bytes, item.bytes_to_fetch);
+        ticked += @intFromBool(item.ticked);
+        try std.testing.expectEqual(e.artifact.role == .default, item.ticked);
+    }
+    try std.testing.expectEqual(@as(usize, 5), ticked);
+    try std.testing.expectEqualStrings("chat", items[0].group);
+    try std.testing.expectEqualStrings("transcription", items[items.len - 1].group);
+}
+
+test "a catalogue pull larger than the free space is refused before the first byte" {
+    const a = &catalog.artifacts[0];
+    const entries = [_]CatalogueEntry{
+        .{ .artifact = a, .files = &.{}, .bytes = 300, .present = 100 },
+        .{ .artifact = a, .files = &.{}, .bytes = 50, .present = 50 },
+    };
+    var diag: config.Diagnostic = .{};
+    // 200 to fetch: what is here and verified does not count, unless forced.
+    try checkFetchSpace(&entries, false, "/m", 200, &diag);
+    try checkFetchSpace(&entries, true, "/m", null, &diag);
+    try std.testing.expectError(error.InsufficientSpace, checkFetchSpace(&entries, false, "/m", 199, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "the pull needs 200 B but /m has 199 B free") != null);
+    try std.testing.expectError(error.InsufficientSpace, checkFetchSpace(&entries, true, "/m", 349, &diag));
+
+    // The pull itself stops there: no plan of a download that cannot fit
+    // reaches the network.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena_state.allocator());
+    // Where the free space is unknown the pull would go ahead to the network.
+    if (catalogue_pick.freeSpaceBytes(std.testing.io, root) == null) return error.SkipZigTest;
+    const huge = [_]CatalogueEntry{.{ .artifact = a, .files = &.{}, .bytes = 1 << 62, .present = 0 }};
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    diag.len = 0;
+    try std.testing.expectError(error.InsufficientSpace, pullEntries(std.testing.allocator, std.testing.io, &environ, root, &huge, .{ .catalogue = true }, true, &out.writer, .plain, &diag));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "free; free some space or choose fewer entries") != null);
 }
 
 test "a pull takes each role's default draft, a named variant, or every one, grouped by origin" {

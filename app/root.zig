@@ -11,6 +11,7 @@
 pub const config = @import("config.zig");
 pub const theme = @import("theme.zig");
 pub const catalog = @import("catalog.zig");
+pub const catalogue_pick = @import("catalogue_pick.zig");
 pub const registry = @import("registry.zig");
 pub const paths = @import("paths.zig");
 pub const completer = @import("completer.zig");
@@ -50,6 +51,7 @@ test {
     _ = config;
     _ = theme;
     _ = catalog;
+    _ = catalogue_pick;
     _ = registry;
     _ = paths;
     _ = completer;

@@ -262,6 +262,7 @@ pub const commands = [_]Command{
             .{ .name = "--variants", .summary = "with --all: every draft variant" },
             .{ .name = "--catalogue", .summary = "each kind's default entry, with --all" },
             .{ .name = "--extra", .summary = "with --catalogue: every extra not archived too" },
+            .{ .name = "--full-catalogue", .summary = "tick catalogue entries in a checklist" },
             .{ .name = "--file", .value = .text, .summary = "which file of the repository" },
             .{ .name = "--revision", .value = .text, .summary = "a branch, tag, or commit" },
             .{ .name = "--role", .value = .{ .choice = names(model.Role) }, .summary = "the file's role" },
@@ -971,8 +972,9 @@ test "every flag in the table is one the parser takes for that command" {
         try args.append(a, command.name);
         if (action.name.len > 0) try args.append(a, action.name);
         for (action.positionals) |p| try args.append(a, sample(p));
-        // `--catalogue` stands in for pull's name; `--extra` follows it.
-        if (std.mem.eql(u8, f.name, "--catalogue")) _ = args.pop();
+        // `--catalogue` and `--full-catalogue` stand in for pull's name;
+        // `--extra` follows the first.
+        if (std.mem.eql(u8, f.name, "--catalogue") or std.mem.eql(u8, f.name, "--full-catalogue")) _ = args.pop();
         if (std.mem.eql(u8, f.name, "--extra")) args.items[args.items.len - 1] = "--catalogue";
         try args.append(a, f.name);
         if (f.value != .none) try args.append(a, sample(f.value));

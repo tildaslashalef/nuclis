@@ -1027,6 +1027,7 @@ fn model(p: *Page) !void {
     try code(p, "nuclis model pull <name> [--with mmproj,draft[=<v>] | --all [--variants]]");
     try code(p, "                  [--force] [--json]");
     try code(p, "nuclis model pull --catalogue [--extra] [--force] [--json]");
+    try code(p, "nuclis model pull --full-catalogue [--force]");
     try code(p, "nuclis model pull <owner/repo> [--file <name>] [--revision <rev>] [--role <r>]");
     try code(p, "                  [--register <name> [--profile <p>]] [--force] [--json]");
     try code(p, "nuclis model inspect <name|hub-url> [--metadata] [--tensors] [--tensor <name>]");
@@ -1068,6 +1069,7 @@ fn model(p: *Page) !void {
     try row(p, "--catalogue", "pull: each kind's default, with --all (about 26 GB)");
     try row(p, "--extra", "with --catalogue: every extra not archived too");
     try more(p, "(about 49 GB more)");
+    try row(p, "--full-catalogue", "pull: tick entries in a checklist; needs a terminal");
     try row(p, "--file <name>", "which weight file (.gguf, .safetensors); required");
     try more(p, "when several; its support files come with it");
     try row(p, "--revision <rev>", "a branch, tag, or commit; default main");

@@ -72,6 +72,7 @@ pub const pull = pull_cmd.pull;
 pub const CatalogueEntry = pull_cmd.CatalogueEntry;
 pub const catalogueSelection = pull_cmd.catalogueSelection;
 pub const pullCatalogue = pull_cmd.pullCatalogue;
+pub const pullFullCatalogue = pull_cmd.pullFullCatalogue;
 pub const groupByOrigin = pull_cmd.groupByOrigin;
 
 pub const Runnable = ls_cmd.Runnable;
@@ -119,6 +120,10 @@ pub const PullOptions = struct {
     catalogue: bool = false,
     /// `--catalogue --extra`: every extra that is not archived as well.
     extra: bool = false,
+    /// `--full-catalogue`: the entries a person ticks in a checklist of
+    /// every one not archived, in place of a name; only `--force` goes
+    /// with it, and it needs a terminal.
+    full_catalogue: bool = false,
     file: ?[]const u8 = null,
     /// `main`, a tag, a branch, or a commit; the sidecar always records the
     /// commit it resolved to.

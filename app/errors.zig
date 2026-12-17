@@ -18,6 +18,11 @@ pub const Cursor = struct {
         return if (i < c.args.len) c.args[i] else "";
     }
 
+    fn has(c: Cursor, word: []const u8) bool {
+        for (c.args) |a| if (std.mem.eql(u8, a, word)) return true;
+        return false;
+    }
+
     /// `model pull`, `config set`, `generate`: the command and its action.
     fn command(c: Cursor, buf: []u8) []const u8 {
         if (c.args.len == 0) return "";
@@ -49,7 +54,10 @@ pub fn explainParse(diag: *config.Diagnostic, err: anyerror, cursor: Cursor) voi
         error.DuplicateOption => diag.set("'{s}' is given twice", .{flag}),
         error.InvalidNumber => diag.set("'{s}' does not take '{s}'", .{ flag, value }),
         error.MissingOptionValue => diag.set("'{s}' needs a value", .{flag}),
-        error.ConflictingOptions => diag.set("these options do not go together for 'nuclis {s}'", .{cmd}),
+        error.ConflictingOptions => if (std.mem.eql(u8, cmd, "model pull") and cursor.has("--full-catalogue") and cursor.has("--json"))
+            diag.set("--full-catalogue is an interactive picker and writes no JSON; use `nuclis model pull --catalogue --json`", .{})
+        else
+            diag.set("these options do not go together for 'nuclis {s}'", .{cmd}),
         error.UnknownRole => diag.set("'{s}' is not a companion role: mmproj, draft[=<variant>], codec, imatrix", .{value}),
         error.UnknownPromptProfile => diag.set("'{s}' is not a prompt profile", .{value}),
         error.UnsupportedBackend => diag.set("'{s}' is not a backend: cpu or metal", .{value}),
@@ -105,6 +113,8 @@ pub fn describe(err: anyerror) []const u8 {
         error.ShardMissing => "a shard of this split GGUF file is missing",
         error.NotFirstShard => "open shard 1 of a split GGUF, not a later shard",
         error.ShardMismatch => "the shards of this split GGUF do not form one valid set",
+        error.InsufficientSpace => "not enough free disk space for the download",
+        error.PickerRequiresTerminal => "--full-catalogue needs an interactive terminal (use `nuclis model pull --catalogue` for non-interactive pulls)",
         else => "",
     };
 }
@@ -147,6 +157,8 @@ test "a parse error says which argument and which command" {
     try expectParse("'frob' is not a nuclis command", error.UnknownCommand, &.{"frob"}, 0);
     try expectParse("'nuclis model pull' needs a name: a catalogue name, a registry entry, owner/repo, or --catalogue", error.MissingRepository, &.{ "model", "pull" }, 1);
     try expectParse("'--ctx-size' does not take 'big'", error.InvalidNumber, &.{ "generate", "--ctx-size", "big" }, 1);
+    try expectParse("--full-catalogue is an interactive picker and writes no JSON; use `nuclis model pull --catalogue --json`", error.ConflictingOptions, &.{ "model", "pull", "--full-catalogue", "--json" }, 3);
+    try expectParse("these options do not go together for 'nuclis model pull'", error.ConflictingOptions, &.{ "model", "pull", "--full-catalogue", "--all" }, 3);
     var diag: config.Diagnostic = .{};
     explainParse(&diag, error.UnknownOption, .{ .args = &.{ "config", "show", "--frob" }, .at = 2 });
     try testing.expectEqualStrings("Run 'nuclis config --help' for usage.", diag.hint());
@@ -156,6 +168,8 @@ test "an error without a diagnostic still reads as words" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("context full", words(&buf, "ContextFull"));
     try testing.expectEqualStrings("interrupted", describe(error.Cancelled));
+    try testing.expectEqualStrings("not enough free disk space for the download", describe(error.InsufficientSpace));
+    try testing.expect(std.mem.indexOf(u8, describe(error.PickerRequiresTerminal), "nuclis model pull --catalogue") != null);
     try testing.expectEqual(@as(u8, 130), exitCode(error.Cancelled, false));
     try testing.expectEqual(@as(u8, 2), exitCode(error.UnknownOption, true));
     try testing.expectEqual(@as(u8, 1), exitCode(error.ContextFull, false));

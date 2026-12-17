@@ -7,6 +7,7 @@
 //! lives in the root `build.zig`; a new import here breaks that rule.
 
 pub const banner = @import("banner.zig");
+pub const checklist = @import("checklist.zig");
 pub const choice = @import("choice.zig");
 pub const editor = @import("editor.zig");
 pub const fuzzy = @import("fuzzy.zig");
@@ -29,6 +30,7 @@ pub const fuzz = @import("fuzz.zig");
 
 test {
     _ = banner;
+    _ = checklist;
     _ = choice;
     _ = editor;
     _ = fuzzy;
