@@ -159,8 +159,8 @@ pub const Prepared = struct {
     options: []const []const u32,
 };
 
-/// The tokens a sequence is built from, as the tokenizer names them
-/// (`[CLS]` or `<bos>`); the mask's spelling is removed from every text.
+/// The tokens a sequence is built from, as the tokenizer names them; the
+/// mask's spelling is removed from every text.
 pub const Specials = struct {
     cls: u32,
     sep: u32,

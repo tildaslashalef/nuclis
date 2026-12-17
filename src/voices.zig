@@ -585,7 +585,7 @@ fn renderAdded(arena: Allocator, out: *std.Io.Writer, ui: kit.Ui, added: anytype
     else
         try std.fmt.allocPrint(arena, "{f} · no transcript (the speaker embedding alone)", .{kit.values.duration(added.seconds)});
     try kit.blocks.result(out, ui, .ok, try std.fmt.allocPrint(arena, "saved {s}", .{added.name}), detail);
-    try kit.blocks.hint(out, ui, "", try std.fmt.allocPrint(arena, "nuclis speak --model qwen3-tts-1.7b-base --voice {s} \"…\" -o out.wav", .{added.name}), " encodes it on first use");
+    try kit.blocks.hint(out, ui, "", try std.fmt.allocPrint(arena, "nuclis speak --model Qwen/Qwen3-TTS-12Hz-1.7B-Base --voice {s} \"…\" -o out.wav", .{added.name}), " encodes it on first use");
 }
 
 /// `voice list`: one row per saved voice, its age against `now`.

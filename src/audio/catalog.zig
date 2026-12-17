@@ -426,8 +426,8 @@ test "a model not pulled names the pull that fetches it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
-    try std.testing.expectError(error.ModelFileNotFound, locate(arena, std.testing.io, root, .{}, "qwen3-tts-0.6b-customvoice", .speech, false, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "nuclis model pull qwen3-tts-0.6b-customvoice") != null);
+    try std.testing.expectError(error.ModelFileNotFound, locate(arena, std.testing.io, root, .{}, "qwen3-tts-1.7b-customvoice", .speech, false, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "nuclis model pull qwen3-tts-1.7b-customvoice") != null);
     // An old name is refused with the one it became, for a path-taking command too.
     try std.testing.expectError(error.ModelNotFound, resolve(arena, root, .{}, "qwen3-tts-1.7b", .speech, true, &diag));
     try std.testing.expectEqualStrings("qwen3-tts-1.7b is now qwen3-tts-1.7b-customvoice: a speech model's name says CustomVoice or Base", diag.message());

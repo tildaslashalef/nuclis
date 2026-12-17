@@ -270,7 +270,7 @@ fn requestOptions(arena: std.mem.Allocator, profile: inference.profiles.Profile,
 }
 
 /// Whether the model's projector on disk carries an audio encoder, as the
-/// first clip's `loadAudio` checks (Gemma 4 E4B's does, the 12B's does not).
+/// first clip's `loadAudio` checks (Gemma 4 E4B's does, Qwen4's does not).
 fn hearsAudio(arena: std.mem.Allocator, io: std.Io, root: []const u8, registry: config.Models, name: []const u8, mmproj: ?[]const u8) bool {
     const model_path = paths.modelPath(arena, name, "", root, registry) catch return false;
     const path = (engine.visionPath(arena, model_path, mmproj) catch return false) orelse return false;

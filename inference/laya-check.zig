@@ -1,9 +1,9 @@
 //! Explicit full-model check of Laya's forward against the oracle's fixtures
-//! (scripts/laya-reference.py at tag v0.11.0), the set whose hidden size is the
-//! checkpoint's (root or multilingual): every request of `requests.json` runs
-//! through the encoder and head, and each stage the fixture holds is
-//! compared row by row with `activations.f32`, then the logits. Needs the
-//! pulled checkpoint directory. `--backend metal` checks the Metal plan the
+//! (scripts/laya-reference.py at tag v0.11.0): every request of
+//! `requests.json` runs through the encoder and head, and each stage the
+//! fixture holds is compared row by row with `activations.f32`, then the
+//! logits. Needs the pulled checkpoint directory, whose hidden size must be
+//! the fixture's. `--backend metal` checks the Metal plan the
 //! same way, then that one packed batch of every request gives exactly the
 //! logits of one at a time, and the plan's cleanup on the tiny checkpoint;
 //! `--profile` after it prints the GPU time per kernel of the `long_text`
@@ -14,11 +14,8 @@ const check_stats = @import("check_stats.zig");
 const laya = inference.models.laya;
 const metal = inference.metal;
 
-const Fixture = struct { requests_json: []const u8, activations: []const u8 };
-const fixtures = [_]Fixture{
-    .{ .requests_json = @embedFile("src/models/fixtures/laya/requests.json"), .activations = @embedFile("src/models/fixtures/laya/activations.f32") },
-    .{ .requests_json = @embedFile("src/models/fixtures/laya-multilingual/requests.json"), .activations = @embedFile("src/models/fixtures/laya-multilingual/activations.f32") },
-};
+const requests_json = @embedFile("src/models/fixtures/laya/requests.json");
+const activations_f32 = @embedFile("src/models/fixtures/laya/activations.f32");
 
 /// Bounds relative to magnitude, since F32 summation-order differences scale
 /// with the values summed and the pre-norm residual carries outliers near
@@ -80,12 +77,9 @@ pub fn main(init: std.process.Init) !void {
     defer model.deinit(io);
     const load_ms = load_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     const File = struct { hidden: usize, requests: []const Request };
-    const parsed: std.json.Parsed(File), const fixture = for (fixtures) |f| {
-        const p = try std.json.parseFromSlice(File, gpa, f.requests_json, .{ .ignore_unknown_fields = true });
-        if (p.value.hidden == model.config.hidden) break .{ p, f };
-        p.deinit();
-    } else return error.ArtifactMismatch;
+    const parsed = try std.json.parseFromSlice(File, gpa, requests_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    if (parsed.value.hidden != model.config.hidden) return error.ArtifactMismatch;
     std.debug.print("Laya loaded on the {s} in {d} ms: {d} encoder layers, {d} head layers.\n", .{ @tagName(backend), load_ms, model.config.layers, model.head_layers });
 
     if (parsed.value.requests.len == 0) return error.NoRequests;
@@ -97,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
         const stats = try gpa.alloc(Stats, r.tensors.len);
         defer gpa.free(stats);
         @memset(stats, .{});
-        var compare: Compare = .{ .request = r, .activations = fixture.activations, .hidden = parsed.value.hidden, .stats = stats };
+        var compare: Compare = .{ .request = r, .activations = activations_f32, .hidden = parsed.value.hidden, .stats = stats };
         const logits = try gpa.alloc(f32, r.markers.len);
         defer gpa.free(logits);
         const start = std.Io.Clock.awake.now(io);

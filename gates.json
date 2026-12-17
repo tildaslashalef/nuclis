@@ -213,8 +213,7 @@
    "inference/src/models/modernbert*.zig",
    "inference/src/profiles/laya.zig",
    "inference/src/profiles/decision.zig",
-   "inference/src/models/fixtures/laya/**",
-   "inference/src/models/fixtures/laya-multilingual/**"
+   "inference/src/models/fixtures/laya/**"
   ],
   "embeddinggemma": [
    "inference/embeddinggemma-check.zig",

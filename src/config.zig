@@ -1854,15 +1854,16 @@ test "the voice keys: speech and transcription models, the default speaker, pins
     try std.testing.expectEqualStrings("nemotron-asr-0.6b", defaults.config.transcribe.model);
     try std.testing.expectEqual(@as(usize, 0), defaults.config.serve.pin.names.len);
     var listed = try fromText(alloc,
-        \\{ "schema_version": 1, "speech": { "model": "qwen3-tts-0.6b-customvoice", "voice": "vivian" },
-        \\  "serve": { "pin": ["gemma-4-e4b-qat", "qwen3-tts-0.6b-customvoice"] } }
+        \\{ "schema_version": 1, "speech": { "model": "my-voice", "voice": "vivian" },
+        \\  "serve": { "pin": ["gemma-4-e4b-qat", "my-voice"] } }
     , "l.json", &diag);
     defer listed.deinit();
     try std.testing.expectEqualStrings("vivian", listed.config.speech.voice);
     try std.testing.expectEqual(.file, listed.source("speech.voice"));
-    try std.testing.expectEqualStrings("qwen3-tts-0.6b-customvoice", listed.config.serve.pin.names[1]);
+    try std.testing.expectEqualStrings("my-voice", listed.config.speech.model);
+    try std.testing.expectEqualStrings("my-voice", listed.config.serve.pin.names[1]);
     var buffer: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("gemma-4-e4b-qat,qwen3-tts-0.6b-customvoice", listed.config.serve.pin.format(&buffer));
+    try std.testing.expectEqualStrings("gemma-4-e4b-qat,my-voice", listed.config.serve.pin.format(&buffer));
     var joined = try fromText(alloc, "{ \"schema_version\": 1, \"serve\": { \"pin\": \"a, b\" } }", "j.json", &diag);
     defer joined.deinit();
     try std.testing.expectEqualStrings("b", joined.config.serve.pin.names[1]);

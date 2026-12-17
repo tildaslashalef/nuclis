@@ -687,7 +687,7 @@ test "client ids are printable ASCII within the limit" {
 test "fields: replaced by name, texts cut and copied, overflow marked" {
     var record: Record = .init(testing.io);
     const fields: Fields = .{ .record = &record };
-    var source = "qwen3-tts-0.6b-base".*;
+    var source = "qwen3-tts-1.7b-customvoice".*;
     fields.text("model", &source);
     source[0] = 'X';
     fields.int("frames", @as(usize, 56));
@@ -696,7 +696,7 @@ test "fields: replaced by name, texts cut and copied, overflow marked" {
     fields.flag("stream", true);
     fields.text("voice", &@as([300]u8, @splat('v')));
     try testing.expectEqual(@as(usize, 5), record.count);
-    try testing.expectEqualStrings("qwen3-tts-0.6b-base", record.fields[0].value.text);
+    try testing.expectEqualStrings("qwen3-tts-1.7b-customvoice", record.fields[0].value.text);
     try testing.expectEqual(@as(i64, 57), record.fields[1].value.int);
     try testing.expectEqual(@as(f64, 4.46), record.fields[2].value.float);
     try testing.expectEqual(max_text, record.fields[4].value.text.len);

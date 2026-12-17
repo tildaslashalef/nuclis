@@ -363,22 +363,6 @@ pub const artifacts = [_]Artifact{
             .{ .role = .main, .path = "model.safetensors", .size = 842_609_210, .sha256 = "891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c", .support = &.{ "encoder/config.json", "rl_agent_config.json", "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json" } },
         },
     },
-    // The multilingual checkpoint beside it, an mmBERT-base encoder with the
-    // same head; the caller picks it, nothing routes by language.
-    .{
-        .name = "laya-multilingual",
-        .title = "Laya multilingual",
-        .kind = .decision,
-        .support = .archived,
-        .summary = "Laya's decision head on a multilingual mmBERT-base encoder",
-        .repo = "convaiinnovations/laya",
-        .revision = "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851",
-        .architecture = "modernbert",
-        .quantization = "F16",
-        .files = &.{
-            .{ .role = .main, .path = "multilingual/model.safetensors", .size = 643_835_514, .sha256 = "9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204", .support = &.{ "multilingual/encoder/config.json", "multilingual/rl_agent_config.json", "multilingual/tokenizer/tokenizer.json", "multilingual/tokenizer/tokenizer_config.json" } },
-        },
-    },
     // Google's EmbeddingGemma 2 as unsloth's Q8_0 conversion with the BF16
     // projector (docs/models/embeddinggemma.md § Files and encodings).
     .{
@@ -396,9 +380,9 @@ pub const artifacts = [_]Artifact{
             .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 982_074_880, .sha256 = "995aaa56e88b9b631f651861d659b728a625ccc02a238be37cff56cf11dc0032", .used_for = "image and audio input" },
         },
     },
-    // Qwen3-TTS 12Hz, as published (BF16 talker, F32 codec shared by all
-    // five): docs/models/qwen3-tts.md. Only the 1.7B CustomVoice and the
-    // VoiceDesign perform an instruction.
+    // Qwen3-TTS 12Hz, as published (BF16 talker, F32 codec):
+    // docs/models/qwen3-tts.md. The family's Base (voice cloning) and
+    // VoiceDesign run too, by checkpoint directory or registry entry.
     .{
         .name = "qwen3-tts-1.7b-customvoice",
         .title = "Qwen3-TTS 1.7B CustomVoice",
@@ -411,61 +395,6 @@ pub const artifacts = [_]Artifact{
         .quantization = "BF16",
         .traits = .{ .speakers = &qwen3_tts_speakers, .instructions = true },
         .files = &.{ .{ .role = .main, .path = "model.safetensors", .size = 3_833_402_552, .sha256 = "38b1d5971bdbd982b561cccec982669a53b0537c3cf5e9bd4778ed07bb2f5137", .support = &qwen3_tts_support }, qwen3TtsCodec() },
-    },
-    .{
-        .name = "qwen3-tts-0.6b-customvoice",
-        .title = "Qwen3-TTS 0.6B CustomVoice",
-        .kind = .speech,
-        .support = .archived,
-        .summary = "the nine built-in voices at 0.6B, without direction",
-        .repo = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
-        .revision = "85e237c12c027371202489a0ec509ded67b5e4b5",
-        .architecture = "qwen3_tts",
-        .quantization = "BF16",
-        .traits = .{ .speakers = &qwen3_tts_speakers },
-        .files = &.{ .{ .role = .main, .path = "model.safetensors", .size = 1_811_626_576, .sha256 = "bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb", .support = &qwen3_tts_support }, qwen3TtsCodec() },
-    },
-    // The Base: no speakers, a voice cloned from a saved clip.
-    .{
-        .name = "qwen3-tts-1.7b-base",
-        .title = "Qwen3-TTS 1.7B Base",
-        .kind = .speech,
-        .support = .archived,
-        .summary = "a voice cloned from a saved clip",
-        .repo = "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        .revision = "fd4b254389122332181a7c3db7f27e918eec64e3",
-        .architecture = "qwen3_tts",
-        .quantization = "BF16",
-        .traits = .{ .mode = .clone },
-        .files = &.{ .{ .role = .main, .path = "model.safetensors", .size = 3_857_413_744, .sha256 = "38fc7fc51c5e776e840414b6fd443962e9411b9654888fd7913e4da643cb857c", .support = &qwen3_tts_support }, qwen3TtsCodec() },
-    },
-    .{
-        .name = "qwen3-tts-0.6b-base",
-        .title = "Qwen3-TTS 0.6B Base",
-        .kind = .speech,
-        .support = .archived,
-        .summary = "a voice cloned from a saved clip, at 0.6B",
-        .repo = "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
-        .revision = "5d83992436eae1d760afd27aff78a71d676296fc",
-        .architecture = "qwen3_tts",
-        .quantization = "BF16",
-        .traits = .{ .mode = .clone },
-        .files = &.{ .{ .role = .main, .path = "model.safetensors", .size = 1_829_344_272, .sha256 = "180b3b10eb1c9f1b4db7806d5475bae3071c0243c299d49926bab1da3b6946f6", .support = &qwen3_tts_support }, qwen3TtsCodec() },
-    },
-    // VoiceDesign: the 1.7B CustomVoice's networks without speakers, the
-    // instruction describing the voice.
-    .{
-        .name = "qwen3-tts-1.7b-voicedesign",
-        .title = "Qwen3-TTS 1.7B VoiceDesign",
-        .kind = .speech,
-        .support = .archived,
-        .summary = "a voice the instruction describes",
-        .repo = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
-        .revision = "5ecdb67327fd37bb2e042aab12ff7391903235d3",
-        .architecture = "qwen3_tts",
-        .quantization = "BF16",
-        .traits = .{ .mode = .design, .instructions = true },
-        .files = &.{ .{ .role = .main, .path = "model.safetensors", .size = 3_833_402_552, .sha256 = "391e8db219f292c515297cdceeb43e4eae67cdde35fa57e79a6a8a532fca0522", .support = &qwen3_tts_support }, qwen3TtsCodec() },
     },
     // NVIDIA's Nemotron 3.5 ASR streaming 0.6B as one Q8_0 GGUF holding the
     // encoder, transducer, language prompts, and tokenizer
@@ -592,7 +521,6 @@ pub fn defaultFor(kind: ModelKind) *const Artifact {
 /// The audio catalogue's names before 0.11.0 and the entries they became.
 const renamed_audio = [_][2][]const u8{
     .{ "qwen3-tts-1.7b", "qwen3-tts-1.7b-customvoice" },
-    .{ "qwen3-tts-0.6b", "qwen3-tts-0.6b-customvoice" },
 };
 
 /// The artifact an old audio name became, for a message that refuses it;
@@ -865,7 +793,7 @@ pub fn status(alloc: Allocator, io: std.Io, path: []const u8, sha256: []const u8
     return if (std.mem.eql(u8, sidecar.sha256, sha256) and sidecar.size == size) .present else .mismatch;
 }
 
-test "the picks: one default per kind, the extras, and the archived entries" {
+test "the picks: one default per kind and the extras, nine verified entries in all" {
     const picks = [_]struct { ModelKind, []const u8 }{
         .{ .generation, "inkling-2-mini" },
         .{ .decision, "laya" },
@@ -874,15 +802,11 @@ test "the picks: one default per kind, the extras, and the archived entries" {
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "cohere-transcribe-2.0-nano" }) |name| {
-        const a = find(name).?;
-        try std.testing.expect(a.role == .extra and a.support == .verified);
-    }
-    const archived = [_][]const u8{ "laya-multilingual", "qwen3-tts-0.6b-customvoice", "qwen3-tts-0.6b-base", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign" };
-    for (archived) |name| try std.testing.expect(find(name).?.role == .extra and find(name).?.support == .archived);
-    var verified: usize = 0;
-    for (&artifacts) |*a| verified += @intFromBool(a.support == .verified);
-    try std.testing.expectEqual(artifacts.len - archived.len, verified);
+    const extras = [_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "cohere-transcribe-2.0-nano" };
+    for (extras) |name| try std.testing.expectEqual(Role.extra, find(name).?.role);
+    // Names are unique (comptime-checked), so these are the whole table.
+    try std.testing.expectEqual(picks.len + extras.len, artifacts.len);
+    for (&artifacts) |*a| try std.testing.expectEqual(Support.verified, a.support);
     try std.testing.expectEqualStrings("google/medgemma-2-E4B-it", find("medgemma-2-e4b").?.base.?);
     for (&artifacts) |*a| try std.testing.expect(a.summary.len > 0 and a.summary.len <= summary_max);
 }
@@ -997,17 +921,20 @@ test "the index: kinds, the files, and the per-kind facts the old tables held" {
     try std.testing.expectEqual(ModelKind.generation, kindOf(.{}, "me/finetune"));
     try std.testing.expectEqualStrings("gemma-embedding2", find("embeddinggemma-2").?.architecture);
     try std.testing.expect(embeddingByDigest(find("embeddinggemma-2").?.main().sha256) == find("embeddinggemma-2"));
-    // A speech model brings its codec from its own repository; all five
-    // Qwen3-TTS checkpoints share one.
+    // A speech model brings its codec from its own repository.
     for (&artifacts) |*a| if (a.kind == .speech) {
         try std.testing.expect(a.companion(.codec) != null);
-        try std.testing.expectEqual(std.mem.endsWith(u8, a.name, "-customvoice"), a.traits.speakers.len > 0);
         try std.testing.expectEqual(a.traits.speakers.len > 0, a.traits.mode == .speakers);
     };
-    try std.testing.expect(find("qwen3-tts-1.7b-customvoice").?.traits.instructions and !find("qwen3-tts-0.6b-customvoice").?.traits.instructions);
-    try std.testing.expectEqual(@as(u64, 3_833_402_552 + 682_293_092), find("qwen3-tts-1.7b-customvoice").?.totalSize());
-    try std.testing.expect(find("qwen3-tts-1.7b") == null);
-    try std.testing.expectEqualStrings("qwen3-tts-0.6b-customvoice", renamedAudio("qwen3-tts-0.6b").?);
+    const custom = find("qwen3-tts-1.7b-customvoice").?;
+    try std.testing.expect(custom.traits.instructions and custom.traits.speakers.len == 9);
+    try std.testing.expectEqual(@as(u64, 3_833_402_552 + 682_293_092), custom.totalSize());
+    // An old name resolves to nothing and is told its new one, an entry.
+    for (renamed_audio) |pair| {
+        try std.testing.expect(find(pair[0]) == null and find(pair[1]) != null);
+        try std.testing.expectEqualStrings(pair[1], renamedAudio(pair[0]).?);
+    }
+    try std.testing.expect(renamedAudio("qwen3-tts-0.6b") == null);
 }
 
 test "drafts: variants, the default, and a file placed beside its parent" {
@@ -1057,9 +984,15 @@ test "drafts: variants, the default, and a file placed beside its parent" {
 
 test "checkpoint directories: the weights' directory, or a single GGUF" {
     const alloc = std.testing.allocator;
-    const multilingual = try checkpointDirectory(alloc, "/m", find("laya-multilingual").?);
-    defer alloc.free(multilingual);
-    try std.testing.expectEqualStrings("/m/convaiinnovations/laya/multilingual", multilingual);
+    const laya = try checkpointDirectory(alloc, "/m", find("laya").?);
+    defer alloc.free(laya);
+    try std.testing.expectEqualStrings("/m/convaiinnovations/laya", laya);
+    // Weights below the repository's root open from their own directory.
+    var below = find("laya").?.*;
+    below.files = &.{.{ .role = .main, .path = "sub/model.safetensors", .size = 1, .sha256 = "" }};
+    const nested = try checkpointDirectory(alloc, "/m", &below);
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("/m/convaiinnovations/laya/sub", nested);
     const asr = try checkpointDirectory(alloc, "/m", find("nemotron-asr-0.6b").?);
     defer alloc.free(asr);
     try std.testing.expectEqualStrings("/m/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", asr);

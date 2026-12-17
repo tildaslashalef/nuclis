@@ -102,7 +102,7 @@ test "the refusals name the clip, the bound, and the model that hears" {
     var buffer: [sentence_bytes]u8 = undefined;
     try testing.expectEqualStrings("  — long.wav is 42.3 s: a clip is at most 30 s, and is not cut", tooLong(&buffer, "/tmp/memos/long.wav", 676_800));
     try testing.expect(std.mem.startsWith(u8, unreadable(&buffer, "~/broken.m4a"), "  — broken.m4a is not audio nuclis can read ("));
-    try testing.expectEqualStrings("  — gemma-4-12b-qat does not hear audio; gemma-4-e4b-qat does", deaf(&buffer, "gemma-4-12b-qat"));
+    try testing.expectEqualStrings("  — qwen4-35b-a3b does not hear audio; gemma-4-e4b-qat does", deaf(&buffer, "qwen4-35b-a3b"));
     try testing.expectEqualStrings("  — gemma-4-e4b-qat hears audio through its projector: nuclis model pull gemma-4-e4b-qat --with mmproj", deaf(&buffer, "gemma-4-e4b-qat"));
     try testing.expectEqual(@as(f64, 12.4), seconds(198_400));
 }

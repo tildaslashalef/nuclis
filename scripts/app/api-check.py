@@ -10,10 +10,15 @@ request ids (and, with a temporary NUCLIS_HOME, the request log's lines),
 and the refusals. Not a gate: it needs the models and a GPU.
 
     make api-check                              # starts ./zig-out/bin/nuclis serve
-    make api-check ARGS='--model gemma-4-e4b-qat --image-model gemma-4-12b-qat'
+    make api-check ARGS='--model gemma-4-e4b-qat --image-model qwen4-35b-a3b'
     make api-check ARGS='--only embeddings'     # no language model needed
-    make api-check ARGS='--only voices'         # the Base and VoiceDesign pulled; a temporary NUCLIS_HOME
+    make api-check ARGS='--only voices'         # a temporary NUCLIS_HOME, the voice models registered in it
     python3 scripts/app/api-check.py --url http://127.0.0.1:9000/v1   # a running server
+
+`--only voices` needs the 1.7B CustomVoice pulled, and the 1.7B Base and
+VoiceDesign pulled by repository (model.safetensors and
+speech_tokenizer/model.safetensors); a server given by `--url` must have
+them registered under the names of `VOICE_MODELS`.
 
 Standard library only, so it runs without the SDKs installed; it asserts
 the fields they read instead.
@@ -562,6 +567,19 @@ def check_audio(client: Client) -> None:
 
 VOICE_CLIP = ROOT / "tests/fixtures/qwen3-tts/0.6b-clone-reference/reference.wav"
 VOICE_TEXT = "Every morning I walk along the river and listen to the birds."
+# The speech checkpoints outside the catalogue: the registry names the check
+# calls them by, and the Hub repository each was pulled from.
+BASE_MODEL = "qwen3-tts-1.7b-base"
+DESIGN_MODEL = "qwen3-tts-1.7b-voicedesign"
+VOICE_MODELS = {BASE_MODEL: "Qwen/Qwen3-TTS-12Hz-1.7B-Base", DESIGN_MODEL: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"}
+
+
+def voice_config() -> str:
+    """The configuration file that registers `VOICE_MODELS`."""
+    models = {
+        name: {"kind": "speech", "repo": repo, "file": "model.safetensors"} for name, repo in VOICE_MODELS.items()
+    }
+    return json.dumps({"schema_version": 1, "models": models})
 
 
 def speak(client: Client, body: Json) -> tuple[int, bytes]:
@@ -600,22 +618,20 @@ def check_voices(client: Client) -> None:
         status == 200 and listed["object"] == "list" and [v["id"] for v in listed["data"]] == ["api-check"],
         f"list {listed}",
     )
-    status, base = client.call("GET", "/models/qwen3-tts-0.6b-base")
+    status, base = client.call("GET", f"/models/{BASE_MODEL}")
     details = base.get("nuclis", base)
     check(
         details["cloning"]["modes"] == ["audio", "audio_and_transcript"] and details["voices"] == ["api-check"],
         f"a Base {details}",
     )
-    status, design = client.call("GET", "/models/qwen3-tts-1.7b-voicedesign")
+    status, design = client.call("GET", f"/models/{DESIGN_MODEL}")
     details = design.get("nuclis", design)
     check(
         details["design"] is True and details["cloning"] is None and "voice" not in details["options"],
         f"VoiceDesign {details}",
     )
 
-    status, audio = speak(
-        client, {"model": "qwen3-tts-0.6b-base", "input": "Hello there.", "voice": {"id": "api-check"}}
-    )
+    status, audio = speak(client, {"model": BASE_MODEL, "input": "Hello there.", "voice": {"id": "api-check"}})
     check(
         status == 200 and audio[:4] == b"RIFF" and len(audio) > 44 + 24000,
         f"a Base in the saved voice: {status} {audio[:200]!r}",
@@ -623,7 +639,7 @@ def check_voices(client: Client) -> None:
     status, designed = speak(
         client,
         {
-            "model": "qwen3-tts-1.7b-voicedesign",
+            "model": DESIGN_MODEL,
             "input": "Hello there.",
             "voice": "alloy",
             "instructions": "A calm elderly man with a deep voice.",
@@ -635,14 +651,14 @@ def check_voices(client: Client) -> None:
     )
     cases: list[tuple[Json, int, str]] = [
         (
-            {"model": "qwen3-tts-0.6b-customvoice", "input": "Hi.", "voice": {"id": "api-check"}},
+            {"model": "qwen3-tts-1.7b-customvoice", "input": "Hi.", "voice": {"id": "api-check"}},
             400,
             "voice_cloning_unsupported",
         ),
-        ({"model": "qwen3-tts-0.6b-base", "input": "Hi.", "voice": "ryan"}, 400, "invalid_request"),
-        ({"model": "qwen3-tts-0.6b-base", "input": "Hi.", "voice": "nobody"}, 404, "voice_not_found"),
+        ({"model": BASE_MODEL, "input": "Hi.", "voice": "ryan"}, 400, "invalid_request"),
+        ({"model": BASE_MODEL, "input": "Hi.", "voice": "nobody"}, 404, "voice_not_found"),
         (
-            {"model": "qwen3-tts-0.6b-base", "input": "Hi.", "voice": "api-check", "instructions": "x"},
+            {"model": BASE_MODEL, "input": "Hi.", "voice": "api-check", "instructions": "x"},
             400,
             "instructions_unsupported",
         ),
@@ -726,8 +742,10 @@ def main() -> int:
         command = ["--model", args.model] if args.model else []
         environment = dict(os.environ)
         if cast(str, args.only) == "voices":
-            # Voices are saved under the server's root: a temporary one, the models linked in.
+            # Voices are saved under the server's root: a temporary one, the
+            # models linked in and the voice models registered.
             home = tempfile.TemporaryDirectory(prefix="nuclis-api-check-")
+            (Path(home.name) / "nuclis.json").write_text(voice_config())
             real = Path(os.environ.get("NUCLIS_HOME") or Path.home() / ".nuclis")
             os.symlink(real / "models", Path(home.name) / "models")
             environment["NUCLIS_HOME"] = home.name

@@ -126,12 +126,12 @@ test "model names resolve: decision entries, the catalogue, paths; text models r
     const arena = arena_state.allocator();
     var diag: config.Diagnostic = .{};
     const registry: config.Models = .{ .entries = &.{
-        .{ .name = "multi", .entry = .{ .kind = .decision, .repo = "convaiinnovations/laya", .file = "multilingual/model.safetensors" } },
+        .{ .name = "nested", .entry = .{ .kind = .decision, .repo = "me/decisions", .file = "sub/model.safetensors" } },
         .{ .name = "local", .entry = .{ .kind = .decision, .path = "/data/laya" } },
         .{ .name = "qwen", .entry = .{ .repo = "unsloth/Qwen4-35B-A3B-GGUF", .file = "Qwen4-35B-A3B-UD-Q4_K_XL.gguf" } },
     } };
     try std.testing.expectEqualStrings("/r/models/convaiinnovations/laya", try resolve(arena, "/r", registry, "laya", true, &diag));
-    try std.testing.expectEqualStrings("/r/models/convaiinnovations/laya/multilingual", try resolve(arena, "/r", registry, "multi", true, &diag));
+    try std.testing.expectEqualStrings("/r/models/me/decisions/sub", try resolve(arena, "/r", registry, "nested", true, &diag));
     try std.testing.expectEqualStrings("/data/laya", try resolve(arena, "/r", registry, "local", true, &diag));
     try std.testing.expectEqualStrings("/r/models/me/finetune", try resolve(arena, "/r", registry, "me/finetune", true, &diag));
     try std.testing.expectEqualStrings("./here", try resolve(arena, null, registry, "./here", true, &diag));
@@ -153,16 +153,22 @@ test "the listing: catalogue then registry, nothing pulled under an empty root" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
-    const registry: config.Models = .{ .entries = &.{
-        .{ .name = "laya", .entry = .{ .kind = .decision, .path = "/nowhere/laya" } },
+    const tuned: config.NamedModel = .{ .name = "tuned", .entry = .{ .kind = .decision, .path = "/nowhere/tuned" } };
+    const listed = try list(arena, std.testing.io, root, .{ .entries = &.{
+        tuned,
         .{ .name = "qwen", .entry = .{ .repo = "unsloth/Qwen4-35B-A3B-GGUF", .file = "q.gguf" } },
-    } };
-    const listed = try list(arena, std.testing.io, root, registry);
-    var decisions: usize = 0;
-    for (&catalog.artifacts) |*a| decisions += @intFromBool(a.kind == .decision);
-    try std.testing.expectEqual(decisions, listed.len);
-    try std.testing.expectEqualStrings("laya-multilingual", listed[0].name);
-    try std.testing.expectEqualStrings("laya", listed[listed.len - 1].name);
-    try std.testing.expectEqualStrings("/nowhere/laya", listed[listed.len - 1].directory.?);
+    } });
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    try std.testing.expectEqualStrings("laya", listed[0].name);
+    try std.testing.expectEqualStrings("convaiinnovations/laya", listed[0].repo.?);
+    try std.testing.expectEqualStrings("tuned", listed[1].name);
     for (listed) |l| try std.testing.expect(!l.present and l.budget == null);
+    // A registry entry of the catalogue's name takes its place.
+    const shadowed = try list(arena, std.testing.io, root, .{ .entries = &.{
+        tuned,
+        .{ .name = "laya", .entry = .{ .kind = .decision, .path = "/nowhere/laya" } },
+    } });
+    try std.testing.expectEqual(@as(usize, 2), shadowed.len);
+    try std.testing.expectEqualStrings("tuned", shadowed[0].name);
+    try std.testing.expectEqualStrings("/nowhere/laya", shadowed[1].directory.?);
 }

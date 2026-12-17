@@ -4318,30 +4318,26 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expectEqualStrings("gone", parsed.value.object.get("missing").?.array.items[0].object.get("name").?.string);
 
     // The index view: grouped by kind, each kind's default first, installed
-    // ones marked, archived ones behind --all; SUPPORT marks a preview.
+    // ones marked; SUPPORT shows only when a row is not verified.
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true }, false, &out.writer, .plain);
-    const view = out.written();
+    const view = try arena.dupe(u8, out.written());
     try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 9 entries, pinned and verified by name\n\nNAME   "));
     try std.testing.expect(std.mem.indexOf(u8, view, "\ninkling-2-mini              chat           default  UD-Q4_K_XL  17.63 GB  ✓ installed\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nlaya                        decision       default  F16         842.6 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, view, "laya-multilingual") == null);
     const order = [_][]const u8{ "\ninkling-2-mini ", "\ngemma-4-e4b-qat ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
-    try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 5 archived entries hidden: nuclis model ls --available --all\n") != null);
-    // With --all the archived rows join their kind after its default, marked.
+    // Every entry is verified: nothing is hidden, and --all adds nothing.
+    try std.testing.expect(std.mem.indexOf(u8, view, "archived") == null and std.mem.indexOf(u8, view, "SUPPORT") == null);
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true, .all = true }, false, &out.writer, .plain);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "SUPPORT\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya-multilingual           decision       extra    F16         643.8 MB  – not pulled  archived\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya ").? < std.mem.indexOf(u8, out.written(), "\nlaya-multilingual ").?);
+    try std.testing.expectEqualStrings(view, out.written());
     out.clearRetainingCapacity();
-    try ls(alloc, io, root, .{}, null, .{ .available = true, .all = true, .long = true }, false, &out.writer, .plain);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "laya-multilingual") != null);
+    try ls(alloc, io, root, .{}, null, .{ .available = true, .long = true }, false, &out.writer, .plain);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  default\n  the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  – not pulled  extra · archived\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  – not pulled  extra\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "; fine-tuned from google/medgemma-2-E4B-it\n") != null);
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true }, true, &out.writer, .plain);
@@ -4675,28 +4671,31 @@ test "rm removes an entry's files, sidecars, and support files, then the directo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diag: config.Diagnostic = .{};
-    const laya = catalog.findKind("laya-multilingual", .decision).?;
+    const laya = catalog.findKind("laya", .decision).?;
     const base = "models/convaiinnovations/laya/";
-    try plant(arena, io, tmp.dir, base ++ "multilingual/model.safetensors", laya.repo, .main);
+    try plant(arena, io, tmp.dir, base ++ "model.safetensors", laya.repo, .main);
     for (laya.main().support) |s| try plant(arena, io, tmp.dir, try std.mem.concat(arena, u8, &.{ "models/", laya.repo, "/", s }), laya.repo, .support);
     // A support file the catalogue does not name, found by its sidecar.
-    try plant(arena, io, tmp.dir, base ++ "multilingual/eval/results.json", laya.repo, .support);
-    // The English checkpoint's support file, its weights absent: a partly
-    // present entry of its own, which the first removal leaves alone.
-    try plant(arena, io, tmp.dir, base ++ "rl_agent_config.json", laya.repo, .support);
-    try std.testing.expectError(error.NoSuchCompanion, remove(arena, io, root, .{}, "laya-multilingual", .{ .with = .initOne(.draft) }, &diag));
+    try plant(arena, io, tmp.dir, base ++ "eval/results.json", laya.repo, .support);
+    // Another checkpoint nested in the repository, a registry entry of its
+    // own, which the first removal leaves alone.
+    try plant(arena, io, tmp.dir, base ++ "nested/model.safetensors", laya.repo, .main);
+    try plant(arena, io, tmp.dir, base ++ "nested/rl_agent_config.json", laya.repo, .support);
+    const entries = [_]config.NamedModel{.{ .name = "nested", .entry = .{ .kind = .decision, .repo = laya.repo, .file = "nested/model.safetensors" } }};
+    const registry: config.Models = .{ .entries = &entries };
+    try std.testing.expectError(error.NoSuchCompanion, remove(arena, io, root, registry, "laya", .{ .with = .initOne(.draft) }, &diag));
 
-    const first = try remove(arena, io, root, .{}, "laya-multilingual", .{}, &diag);
+    const first = try remove(arena, io, root, registry, "laya", .{}, &diag);
     try std.testing.expectEqual(2 * (1 + laya.main().support.len + 1), first.removed.len);
     try std.testing.expectEqual(@as(usize, 0), first.kept.len);
     var freed: u64 = 0;
     for (first.removed) |r| freed += r.bytes;
     try std.testing.expectEqual(freed, first.freed_bytes);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, base ++ "multilingual", .{}));
-    try tmp.dir.access(io, base ++ "rl_agent_config.json.nuclis.json", .{});
+    for ([_][]const u8{ "model.safetensors", "encoder", "tokenizer", "eval" }) |gone| try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, try std.mem.concat(arena, u8, &.{ base, gone }), .{}));
+    try tmp.dir.access(io, base ++ "nested/rl_agent_config.json.nuclis.json", .{});
 
-    const second = try remove(arena, io, root, .{}, "laya", .{}, &diag);
-    try std.testing.expectEqual(@as(usize, 2), second.removed.len);
+    const second = try remove(arena, io, root, registry, "nested", .{}, &diag);
+    try std.testing.expectEqual(@as(usize, 4), second.removed.len);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models/convaiinnovations", .{}));
     try tmp.dir.access(io, "models", .{});
     // Nothing left: an error naming the entry.

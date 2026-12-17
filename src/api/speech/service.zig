@@ -186,7 +186,7 @@ pub const Service = struct {
                 return refuse(arena, .bad_request, "instructions_unsupported", "instructions", "{s} performs no instruction; qwen3-tts-1.7b-customvoice does", .{name});
         }
         if (parsed.voice_by_id and mode != .clone)
-            return refuse(arena, .bad_request, "voice_cloning_unsupported", "voice", "{s} speaks in {s}; a saved voice needs a Base (qwen3-tts-1.7b-base, qwen3-tts-0.6b-base)", .{ name, if (mode == .design) "a voice its instructions describe" else "its own speakers" });
+            return refuse(arena, .bad_request, "voice_cloning_unsupported", "voice", "{s} speaks in {s}; a saved voice needs a registered Base (such as Qwen/Qwen3-TTS-12Hz-1.7B-Base)", .{ name, if (mode == .design) "a voice its instructions describe" else "its own speakers" });
         // VoiceDesign has no voice to name: OpenAI's clients always send one, so it is ignored.
         const voice_name = if (mode == .design) "" else (parsed.voice orelse self.settings.voice);
         if (voice_name.len > 0) fields.text("voice", voice_name);
@@ -905,27 +905,41 @@ const Fixture = struct {
     executor: gpu.Executor,
     service: Service,
 
-    /// A root whose 0.6B voice has files that are not a checkpoint, and a
-    /// 0.6B Base with a config but no weights (what precedes the GPU).
+    /// The checkpoints the catalogue does not hold, reached by registration.
+    const registered = [_]config.NamedModel{
+        .{ .name = "base", .entry = .{ .kind = .speech, .repo = "Qwen/Qwen3-TTS-12Hz-1.7B-Base", .file = "model.safetensors" } },
+        .{ .name = "design", .entry = .{ .kind = .speech, .repo = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", .file = "model.safetensors" } },
+        .{ .name = "absent", .entry = .{ .kind = .speech, .repo = "Qwen/Absent", .file = "model.safetensors" } },
+    };
+
+    /// A root whose default voice has files that are not a checkpoint, and a
+    /// registered Base and VoiceDesign with a config and a one-tensor
+    /// weights file (what precedes the GPU); "absent" has no files.
     fn init(self: *Fixture, max_queued: usize) !void {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        const dir = "models/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
+        const dir = "models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice";
         try self.tmp.dir.createDirPath(io, dir ++ "/speech_tokenizer");
         try self.tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/model.safetensors", .data = "not weights" });
         try self.tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/speech_tokenizer/model.safetensors", .data = "not weights" });
-        const base = "models/Qwen/Qwen3-TTS-12Hz-0.6B-Base";
-        try self.tmp.dir.createDirPath(io, base ++ "/speech_tokenizer");
-        try self.tmp.dir.writeFile(io, .{ .sub_path = base ++ "/model.safetensors", .data = "not weights" });
-        try self.tmp.dir.writeFile(io, .{ .sub_path = base ++ "/speech_tokenizer/model.safetensors", .data = "not weights" });
-        const config_json = try inference.models.qwen3_tts.testConfigJson(gpa, "0b6", 8, "base");
-        defer gpa.free(config_json);
-        try self.tmp.dir.writeFile(io, .{ .sub_path = base ++ "/config.json", .data = config_json });
+        const header = "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+        var weights: [8 + header.len + 2]u8 = @splat(0);
+        std.mem.writeInt(u64, weights[0..8], header.len, .little);
+        @memcpy(weights[8..][0..header.len], header);
+        inline for (.{ "Base", "VoiceDesign" }, .{ "base", "voice_design" }) |name, kind| {
+            const at = "models/Qwen/Qwen3-TTS-12Hz-1.7B-" ++ name;
+            try self.tmp.dir.createDirPath(io, at ++ "/speech_tokenizer");
+            try self.tmp.dir.writeFile(io, .{ .sub_path = at ++ "/model.safetensors", .data = &weights });
+            try self.tmp.dir.writeFile(io, .{ .sub_path = at ++ "/speech_tokenizer/model.safetensors", .data = "not weights" });
+            const config_json = try inference.models.qwen3_tts.testConfigJson(gpa, "1b7", 16, kind);
+            defer gpa.free(config_json);
+            try self.tmp.dir.writeFile(io, .{ .sub_path = at ++ "/config.json", .data = config_json });
+        }
         self.root = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
         self.executor = .init(max_queued);
-        self.service = .init(gpa, &self.executor, false, self.root, .{}, .{ .model = "qwen3-tts-0.6b-customvoice" }, 20 * std.time.ns_per_ms);
+        self.service = .init(gpa, &self.executor, false, self.root, .{ .entries = &registered }, .{ .model = "qwen3-tts-1.7b-customvoice" }, 20 * std.time.ns_per_ms);
     }
 
     fn deinit(self: *Fixture) void {
@@ -975,14 +989,14 @@ test "speech: every refusal before the GPU is a typed error body with its field"
         .{ .body = "{\"input\": \"Hi.\", \"model\": \"laya\"}", .status = .bad_request, .code = "not_a_speech_model", .param = "model" },
         .{ .body = "{\"input\": \"Hi.\", \"model\": \"tts-1\"}", .status = .not_found, .code = "model_not_found", .param = "model" },
         .{ .body = "{\"input\": \"Hi.\", \"model\": \"/etc/voice\"}", .status = .not_found, .code = "model_not_found", .param = "model" },
-        .{ .body = "{\"input\": \"Hi.\", \"model\": \"qwen3-tts-1.7b-customvoice\"}", .status = .not_found, .code = "model_not_found", .param = "model" },
-        .{ .body = "{\"input\": \"Hi.\", \"instructions\": \"Whisper.\"}", .status = .bad_request, .code = "instructions_unsupported", .param = "instructions" },
+        .{ .body = "{\"input\": \"Hi.\", \"model\": \"absent\"}", .status = .not_found, .code = "model_not_found", .param = "model" },
         // A saved voice needs a Base; a Base needs a saved voice, and takes no instruction.
         .{ .body = "{\"input\": \"Hi.\", \"voice\": {\"id\": \"anna\"}}", .status = .bad_request, .code = "voice_cloning_unsupported", .param = "voice" },
-        .{ .body = "{\"input\": \"Hi.\", \"model\": \"qwen3-tts-0.6b-base\"}", .status = .bad_request, .code = "invalid_request", .param = "voice" },
-        .{ .body = "{\"input\": \"Hi.\", \"model\": \"qwen3-tts-0.6b-base\", \"voice\": \"nobody\"}", .status = .not_found, .code = "voice_not_found", .param = "voice" },
-        .{ .body = "{\"input\": \"Hi.\", \"model\": \"qwen3-tts-0.6b-base\", \"voice\": {\"id\": \"Not A Name\"}}", .status = .not_found, .code = "voice_not_found", .param = "voice" },
-        .{ .body = "{\"input\": \"Hi.\", \"model\": \"qwen3-tts-0.6b-base\", \"voice\": \"anna\", \"instructions\": \"Whisper.\"}", .status = .bad_request, .code = "instructions_unsupported", .param = "instructions" },
+        .{ .body = "{\"input\": \"Hi.\", \"model\": \"design\", \"voice\": {\"id\": \"anna\"}}", .status = .bad_request, .code = "voice_cloning_unsupported", .param = "voice" },
+        .{ .body = "{\"input\": \"Hi.\", \"model\": \"base\"}", .status = .bad_request, .code = "invalid_request", .param = "voice" },
+        .{ .body = "{\"input\": \"Hi.\", \"model\": \"base\", \"voice\": \"nobody\"}", .status = .not_found, .code = "voice_not_found", .param = "voice" },
+        .{ .body = "{\"input\": \"Hi.\", \"model\": \"base\", \"voice\": {\"id\": \"Not A Name\"}}", .status = .not_found, .code = "voice_not_found", .param = "voice" },
+        .{ .body = "{\"input\": \"Hi.\", \"model\": \"base\", \"voice\": \"anna\", \"instructions\": \"Whisper.\"}", .status = .bad_request, .code = "instructions_unsupported", .param = "instructions" },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.body});
@@ -1036,30 +1050,34 @@ test "speech: a voice that fails to open fails its request before the head, and 
     try std.testing.expectEqual(@as(usize, 0), stats.waiting);
     try std.testing.expectEqual(@as(u64, 0), budget.resident(io));
 
-    // The listing names the five speech models, pulled or not, the default
-    // marked; only CustomVoice has speakers.
+    // The listing names the catalogue's speech model, then the registered
+    // ones, pulled or not, the default marked; only CustomVoice has speakers.
+    // A registered one describes itself, so one not pulled says nothing.
+    const expected = [_]struct { id: []const u8, mode: ?audio_catalog.Mode, instructions: ?bool }{
+        .{ .id = "qwen3-tts-1.7b-customvoice", .mode = .speakers, .instructions = true },
+        .{ .id = "base", .mode = .clone, .instructions = false },
+        .{ .id = "design", .mode = .design, .instructions = true },
+        .{ .id = "absent", .mode = null, .instructions = null },
+    };
     var listing: std.ArrayList(models.Entry) = .empty;
     try Service.list(&f.service, arena, io, &listing);
-    var seen: usize = 0;
-    for (listing.items) |e| {
+    try std.testing.expectEqual(expected.len, listing.items.len);
+    for (expected, listing.items) |want, e| {
+        errdefer std.debug.print("entry: {s}\n", .{e.id});
         const d = e.details.object;
+        try std.testing.expectEqualStrings(want.id, e.id);
         try std.testing.expectEqualStrings("speech", d.get("kind").?.string);
         try std.testing.expectEqualStrings("Qwen", e.owned_by);
         try std.testing.expectEqual(@as(i64, 24000), d.get("sample_rate").?.integer);
-        const small = std.mem.eql(u8, e.id, "qwen3-tts-0.6b-customvoice");
-        const speakers = std.mem.endsWith(u8, e.id, "-customvoice");
-        // The fixture holds the 0.6B CustomVoice's files and the 0.6B Base's.
-        try std.testing.expectEqual(small or std.mem.eql(u8, e.id, "qwen3-tts-0.6b-base"), d.get("present").?.bool);
-        try std.testing.expectEqual(small, d.get("default").?.bool);
-        try std.testing.expectEqual(std.mem.indexOf(u8, e.id, "1.7b-customvoice") != null or std.mem.endsWith(u8, e.id, "-voicedesign"), d.get("instructions").?.bool);
-        try std.testing.expectEqual(@as(usize, if (speakers) 9 else 0), d.get("voices").?.array.items.len);
-        // A Base clones (from a clip, or a clip and its words); VoiceDesign designs; both before the pull.
-        try std.testing.expectEqual(std.mem.endsWith(u8, e.id, "-base"), d.get("cloning").? != .null);
-        try std.testing.expectEqual(std.mem.endsWith(u8, e.id, "-voicedesign"), d.get("design").?.bool);
-        if (std.mem.endsWith(u8, e.id, "-base")) try std.testing.expectEqual(@as(usize, 2), d.get("cloning").?.object.get("modes").?.array.items.len);
-        seen += 1;
+        try std.testing.expectEqual(want.mode != null, d.get("present").?.bool);
+        try std.testing.expectEqual(want.mode == .speakers, d.get("default").?.bool);
+        try std.testing.expectEqual(@as(usize, if (want.mode == .speakers) 9 else 0), d.get("voices").?.array.items.len);
+        if (want.instructions) |b| try std.testing.expectEqual(b, d.get("instructions").?.bool) else try std.testing.expect(d.get("instructions").? == .null);
+        // A Base clones (from a clip, or a clip and its words); VoiceDesign designs.
+        try std.testing.expectEqual(want.mode == .clone, d.get("cloning").? != .null);
+        if (want.mode) |m| try std.testing.expectEqual(m == .design, d.get("design").?.bool) else try std.testing.expect(d.get("design").? == .null);
+        if (want.mode == .clone) try std.testing.expectEqual(@as(usize, 2), d.get("cloning").?.object.get("modes").?.array.items.len);
     }
-    try std.testing.expectEqual(@as(usize, 5), seen);
 }
 
 test "a speech model's voice has no default when speech.voice is not one of its speakers" {

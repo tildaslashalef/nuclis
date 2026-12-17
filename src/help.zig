@@ -649,8 +649,7 @@ fn decide(p: *Page) !void {
 
     try heading(p, "Options:");
     try row(p, "--model <name|path>", "a decision entry or checkpoint directory;");
-    try more(p, "default decide.model (laya, English);");
-    try more(p, "laya-multilingual reads other languages");
+    try more(p, "default decide.model (laya, English)");
     try row(p, "--truncate head|tail", "the end of a long state that is cut; default tail,");
     try more(p, "head for a JSON list (a conversation)");
     try row(p, "--backend cpu|metal", default_backend);
@@ -665,10 +664,10 @@ fn decide(p: *Page) !void {
 
     try heading(p, "Notes:");
     try plain(p, "Each question is one encoder pass over the question, its options, and the");
-    try plain(p, "state (512 tokens in all, 1,024 for laya-multilingual; a longer state is");
-    try plain(p, "cut and flagged). Several states rank by the first question: P(true),");
-    try plain(p, "the expected score, or the first option's probability. A request's");
-    try plain(p, "\"model\" field is ignored here; `nuclis serve` reads it.");
+    try plain(p, "state (512 tokens in all for laya; a longer state is cut and flagged).");
+    try plain(p, "Several states rank by the first question: P(true), the expected score,");
+    try plain(p, "or the first option's probability. A request's \"model\" field is ignored");
+    try plain(p, "here; `nuclis serve` reads it.");
     try p.end();
 }
 
@@ -803,8 +802,9 @@ fn speak(p: *Page) !void {
     try row(p, "--instruct <text>", "how to say it (\"Speak in a warm, cheerful");
     try more(p, "tone.\"), on the 1.7B CustomVoice; on VoiceDesign");
     try more(p, "the voice itself (\"a calm elderly man, deep\")");
-    try row(p, "--model <name|dir>", "a qwen3-tts-* name of the catalogue, a speech");
-    try more(p, "registry entry, or a checkpoint directory;");
+    try row(p, "--model <name|dir>", "the catalogue's speech model, a speech registry");
+    try more(p, "entry, or a checkpoint directory (a Base or a");
+    try more(p, "VoiceDesign is one of these two);");
     try more(p, "default speech.model (qwen3-tts-1.7b-customvoice)");
     try row(p, "--seed <n>", "the sampler's seed; default 0");
     try row(p, "--backend cpu|metal", default_backend);
@@ -823,18 +823,26 @@ fn speak(p: *Page) !void {
     try example(p, "nuclis speak --voice vivian --language chinese \"你好。\" -o hi.wav", "another speaker");
     try example(p, "nuclis speak --instruct \"Whisper.\" \"Good night.\" -o night.wav", "a mood, on the 1.7B");
     try example(p, "nuclis speak --stream \"One moment, please.\" -o wait.wav", "chunk by chunk, timed");
-    try example(p, "nuclis speak --model qwen3-tts-1.7b-base --voice anna \"Hi.\" -o hi.wav", "a saved voice");
+    try code(p, "nuclis model pull Qwen/Qwen3-TTS-12Hz-1.7B-Base \\");
+    try example(p, "    --file model.safetensors --register base", "a Base, registered as base");
+    try code(p, "nuclis model pull Qwen/Qwen3-TTS-12Hz-1.7B-Base \\");
+    try example(p, "    --file speech_tokenizer/model.safetensors", "and its codec");
+    try example(p, "nuclis speak --model base --voice anna \"Hi.\" -o hi.wav", "a saved voice, on that Base");
 
     try heading(p, "Notes:");
     try plain(p, "Speech is sampled: the same text, voice, and seed give the same audio,");
     try plain(p, "another seed says it differently. The whole text is read before the");
     try plain(p, "first frame, so give it a sentence or two at a time. The CPU and Metal");
     try plain(p, "agree to rounding, so a seed gives the same speech on both only nearly.");
+    try plain(p, "Qwen3-TTS's Base and VoiceDesign checkpoints are not in the catalogue:");
+    try plain(p, "pull the weights and the codec from their repository, as above, and name");
+    try plain(p, "the registry entry or the directory (Qwen/Qwen3-TTS-12Hz-1.7B-Base).");
     try plain(p, "A saved voice is encoded the first time a Base speaks in it (a second");
-    try plain(p, "or less on the CPU), and kept. On qwen3-tts-1.7b-voicedesign,");
-    try plain(p, "--instruct describes the voice itself (\"a calm elderly man with a deep");
-    try plain(p, "voice\"), sampled anew each time; for one that stays the same, save a");
-    try plain(p, "clip of it with `nuclis voice add` and speak in it on a Base.");
+    try plain(p, "or less on the CPU), and kept. On VoiceDesign");
+    try plain(p, "(Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign), --instruct describes the voice");
+    try plain(p, "itself (\"a calm elderly man with a deep voice\"), sampled anew each time;");
+    try plain(p, "for one that stays the same, save a clip of it with `nuclis voice add`");
+    try plain(p, "and speak in it on a Base.");
     try p.end();
 }
 
@@ -859,14 +867,15 @@ fn voice(p: *Page) !void {
 
     try heading(p, "Examples:");
     try example(p, "nuclis voice add anna anna.m4a --text \"Hello, it's Anna.\"", "clip and words");
-    try example(p, "nuclis speak --model qwen3-tts-1.7b-base --voice anna \"Hi.\" -o hi.wav", "use it");
+    try example(p, "nuclis speak --model base --voice anna \"Hi.\" -o hi.wav", "use it, on a registered Base");
     try example(p, "nuclis voice rm anna", "forget it");
 
     try heading(p, "Notes:");
     try plain(p, "A voice is kept under ~/.nuclis/voices/<name>: the clip at 24 kHz");
     try plain(p, "and what each model made of it, made on its first use with that model. A");
     try plain(p, "clean clip of a few sentences, with its exact words, clones best. Clone");
-    try plain(p, "only a voice you have the right to use.");
+    try plain(p, "only a voice you have the right to use. `nuclis speak --help` shows how to");
+    try plain(p, "pull and register a Base.");
     try p.end();
 }
 

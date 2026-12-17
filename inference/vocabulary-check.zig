@@ -188,35 +188,14 @@ fn checkFixtures(alloc: std.mem.Allocator, vocab: *const inference.vocabulary.Vo
     std.debug.print("Native encoding matches all {d} standalone and {d} full-prompt token sequences.\n", .{ fixtures.value.token_cases.len, fixtures.value.prompt_cases.len });
 }
 
-/// One Laya checkpoint's oracle fixtures and the tokenizer facts they were
-/// taken with; the vocabulary size picks the set.
-const LayaSet = struct {
-    name: []const u8,
-    tokens: usize,
-    merges: usize,
+/// Laya's oracle fixtures and the tokenizer facts they were taken with.
+const laya_set = struct {
+    const tokens = 50_368;
+    const merges = 50_009;
     /// `cls`, `sep`, `mask`.
-    specials: [3]u32,
-    tokens_json: []const u8,
-    requests_json: []const u8,
-};
-
-const laya_sets = [_]LayaSet{
-    .{
-        .name = "laya",
-        .tokens = 50_368,
-        .merges = 50_009,
-        .specials = .{ 50281, 50282, 50284 },
-        .tokens_json = @embedFile("src/models/fixtures/laya/tokens.json"),
-        .requests_json = @embedFile("src/models/fixtures/laya/requests.json"),
-    },
-    .{
-        .name = "laya-multilingual",
-        .tokens = 256_000,
-        .merges = 580_604,
-        .specials = .{ 2, 1, 4 },
-        .tokens_json = @embedFile("src/models/fixtures/laya-multilingual/tokens.json"),
-        .requests_json = @embedFile("src/models/fixtures/laya-multilingual/requests.json"),
-    },
+    const specials = [3]u32{ 50281, 50282, 50284 };
+    const tokens_json = @embedFile("src/models/fixtures/laya/tokens.json");
+    const requests_json = @embedFile("src/models/fixtures/laya/requests.json");
 };
 
 /// The oracle's text set, and every text each fixture request tokenized: its
@@ -230,19 +209,16 @@ fn checkLaya(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     var tokenizer = try inference.hf_tokenizer.parse(gpa, bytes, .{});
     defer tokenizer.deinit();
     const vocab = &tokenizer.vocab;
-    const set = for (&laya_sets) |*set| {
-        if (vocab.tokens.len == set.tokens) break set;
-    } else return error.ArtifactMismatch;
-    if (vocab.merge_ranks.count() != set.merges) return error.ArtifactMismatch;
+    if (vocab.tokens.len != laya_set.tokens or vocab.merge_ranks.count() != laya_set.merges) return error.ArtifactMismatch;
     const config_path = try std.fs.path.join(gpa, &.{ dir, "tokenizer", "tokenizer_config.json" });
     defer gpa.free(config_path);
     const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, gpa, .limited(1024 * 1024));
     defer gpa.free(config);
     const specials = try inference.profiles.laya.Specials.find(gpa, &tokenizer, config);
-    if (!std.mem.eql(u32, &.{ specials.cls, specials.sep, specials.mask }, &set.specials)) return error.TokenIdMismatch;
+    if (!std.mem.eql(u32, &.{ specials.cls, specials.sep, specials.mask }, &laya_set.specials)) return error.TokenIdMismatch;
 
     const Case = struct { text: []const u8, ids: []const u32 };
-    const cases = try std.json.parseFromSlice(struct { token_cases: []const Case }, gpa, set.tokens_json, .{ .ignore_unknown_fields = true });
+    const cases = try std.json.parseFromSlice(struct { token_cases: []const Case }, gpa, laya_set.tokens_json, .{ .ignore_unknown_fields = true });
     defer cases.deinit();
     var decoded_cases: usize = 0;
     for (cases.value.token_cases) |case| {
@@ -252,9 +228,7 @@ fn checkLaya(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
             std.debug.print("Mismatch for {f}: expected {any}, got {any}\n", .{ std.json.fmt(case.text, .{}), case.ids, ids });
             return error.TokenizationMismatch;
         }
-        // Byte-level decoding restores text that NFC leaves alone and no marker
-        // strips; a Metaspace decode keeps the U+2581 prepended to each gap.
-        if (tokenizer.shape != .byte_level) continue;
+        // Decoding restores text that NFC leaves alone and no marker strips.
         const normalized = try inference.hf_tokenizer.nfc.normalize(gpa, case.text);
         defer if (normalized) |n| gpa.free(n);
         if (normalized != null or std.mem.indexOf(u8, case.text, "[MASK]") != null) continue;
@@ -265,7 +239,7 @@ fn checkLaya(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     }
 
     const Request = struct { name: []const u8, ids: []const u32, markers: []const usize, head_text: []const u8, options: []const []const u8, state_text: []const u8, truncate_left: bool };
-    const requests = try std.json.parseFromSlice(struct { requests: []const Request }, gpa, set.requests_json, .{ .ignore_unknown_fields = true });
+    const requests = try std.json.parseFromSlice(struct { requests: []const Request }, gpa, laya_set.requests_json, .{ .ignore_unknown_fields = true });
     defer requests.deinit();
     if (cases.value.token_cases.len == 0 or requests.value.requests.len == 0) return error.EmptyFixture;
     const sep = specials.sep;
@@ -290,8 +264,8 @@ fn checkLaya(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
             return error.TokenizationMismatch;
         }
     }
-    std.debug.print("Laya tokenizer check passed ({s}): {d} tokens, {d} merges; {d} text cases ({d} decoded back), {d} request sequences.\n", .{ set.name, vocab.tokens.len, vocab.merge_ranks.count(), cases.value.token_cases.len, decoded_cases, requests.value.requests.len });
-    try checkLayaProfile(gpa, io, dir, &tokenizer, specials, set.requests_json);
+    std.debug.print("Laya tokenizer check passed: {d} tokens, {d} merges; {d} text cases ({d} decoded back), {d} request sequences.\n", .{ vocab.tokens.len, vocab.merge_ranks.count(), cases.value.token_cases.len, decoded_cases, requests.value.requests.len });
+    try checkLayaProfile(gpa, io, dir, &tokenizer, specials, laya_set.requests_json);
 }
 
 /// The profile end to end on the oracle's requests: each question and state

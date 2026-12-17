@@ -8,7 +8,7 @@ Each check of the predicate is recorded separately, so a partial app still
 scores. Records go under `.zig-cache/agent-eval/<variant>/long/`.
 
     python3 scripts/app/agent-eval.py --variant long-base --long todo-bun \\
-        --model qwen3.8-27b --seeds 1
+        --model inkling-2-mini --seeds 1
     python3 scripts/app/agent-eval.py --long-compare long-base long-x
 """
 

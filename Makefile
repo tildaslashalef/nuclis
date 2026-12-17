@@ -148,7 +148,7 @@ verify-changed: eval-corpus gates-tool ## The gates the change from $(BASE) sele
 sweep: eval-corpus gates-tool ## Every tier's gates not already cached, cheapest first, with skips reported
 	$(GATES) --sweep $(ARGS)
 
-gate: eval-corpus gates-tool ## Gates by name or pattern: make gate NAME=gemma4-e4b-trace-f16, NAME='qwen38-*' (ARGS=--dry-run prints the commands)
+gate: eval-corpus gates-tool ## Gates by name or pattern: make gate NAME=gemma4-e4b-trace-f16, NAME='qwen4-*' (ARGS=--dry-run prints the commands)
 	$(GATES) --gate $(NAME) $(ARGS)
 
 gates-list: gates-tool ## Every gate with its tier, family, model, evidence, and last seconds
@@ -165,7 +165,7 @@ gates-validate: gates-tool ## Validate gates.json against the tree (no model)
 # acceptance script) with its model from gates.json; reports are saved under
 # .zig-cache/bench/<workload>/ and scripts/bench/bench-report.py makes the tables.
 
-workload: ## Run workloads by name or glob: make workload NAME=qwen38/prose512-draft, NAME='gemma4-e4b/*' (ARGS=--dry-run)
+workload: ## Run workloads by name or glob: make workload NAME=qwen4/prose512, NAME='gemma4-e4b/*' (ARGS=--dry-run)
 	python3 scripts/bench/workloads.py --run $(NAME) $(ARGS)
 
 workloads-list: ## Every workload with its model's status, shape, and evidence
@@ -185,10 +185,10 @@ workloads-validate: ## Validate workloads.json and run the driver's, the report 
 speed-base: metal ## Save the built binary as the speed loop's base (.zig-cache/speed/base, with its revision)
 	python3 scripts/bench/speed.py --save-base
 
-speed: metal ## Interleaved A/B of the tree against the base: make speed ARGS='--contexts 512,4096 --verify-rows 1,4,8 --model qwen38'
+speed: metal ## Interleaved A/B of the tree against the base: make speed ARGS='--contexts 512,4096 --verify-rows 1,4,8 --model inkling2'
 	python3 scripts/bench/speed.py $(ARGS)
 
-spec-matrix: metal ## Real speculation, off/on pairs per cell: make spec-matrix ARGS='--model qwen38 --contexts 512,4096,code --drafts 2-7'
+spec-matrix: metal ## Real speculation, off/on pairs per cell: make spec-matrix ARGS='--model qwen4 --contexts 512,4096,code --drafts 2-7'
 	python3 scripts/bench/spec-matrix.py $(ARGS)
 
 # ---- formatting ------------------------------------------------------------
