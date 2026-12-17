@@ -45,14 +45,27 @@ pub fn build(b: *std.Build) void {
     const huggingface = b.dependency("huggingface", .{ .target = target, .optimize = optimize });
     const inference_mod = inference.module("inference");
 
+    // The shared test fixtures: any package's unit tests may import them;
+    // they import nothing of ours.
+    const fixtures_mod = b.createModule(.{
+        .root_source_file = b.path("fixtures/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    inference_mod.addImport("fixtures", fixtures_mod);
+
     // Every application package is created once, here, and imports exactly
     // what the layering allows (AGENTS.md § Repository architecture): term
     // nothing of ours; app inference; agent app and inference; server app,
-    // inference, and term. Only the executable imports everything.
+    // inference, and term. Only the executable imports everything. Each may
+    // also import `fixtures` for its tests.
     const term_mod = b.createModule(.{
         .root_source_file = b.path("term/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "fixtures", .module = fixtures_mod },
+        },
     });
     const app_mod = b.createModule(.{
         .root_source_file = b.path("app/root.zig"),
@@ -60,6 +73,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "inference", .module = inference_mod },
+            .{ .name = "fixtures", .module = fixtures_mod },
         },
     });
     const agent_mod = b.createModule(.{
@@ -69,6 +83,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "app", .module = app_mod },
             .{ .name = "inference", .module = inference_mod },
+            .{ .name = "fixtures", .module = fixtures_mod },
         },
     });
     const server_mod = b.createModule(.{
@@ -79,6 +94,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "app", .module = app_mod },
             .{ .name = "inference", .module = inference_mod },
             .{ .name = "term", .module = term_mod },
+            .{ .name = "fixtures", .module = fixtures_mod },
         },
     });
     const packages = [_]*std.Build.Module{ term_mod, app_mod, agent_mod, server_mod };
@@ -98,6 +114,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "app", .module = app_mod },
                 .{ .name = "agent", .module = agent_mod },
                 .{ .name = "server", .module = server_mod },
+                .{ .name = "fixtures", .module = fixtures_mod },
                 .{ .name = "build_options", .module = build_options.createModule() },
             },
         }),
@@ -111,6 +128,7 @@ pub fn build(b: *std.Build) void {
     // run without the executable's.
     for (packages) |module|
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fixtures_mod })).step);
     test_step.dependOn(&inference.builder.top_level_steps.get("test").?.step);
     const hf_tests = &huggingface.builder.top_level_steps.get("test").?.step;
     test_step.dependOn(hf_tests);
@@ -133,6 +151,7 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&b.addTest(.{ .root_module = module }).step);
     for (packages) |module|
         check_step.dependOn(&b.addTest(.{ .root_module = module }).step);
+    check_step.dependOn(&b.addTest(.{ .root_module = fixtures_mod }).step);
     // The package's standalone binary, installed on request only (`make hf-downloader`).
     b.step("hf-downloader", "Install the standalone Hugging Face downloader (zig-out/bin/hf-downloader)").dependOn(&b.addInstallArtifact(huggingface.artifact("hf-downloader"), .{}).step);
 
@@ -148,6 +167,21 @@ pub fn build(b: *std.Build) void {
     });
     b.step("gates-tool", "Install the gate runner (zig-out/bin/nuclis-gates)").dependOn(&b.addInstallArtifact(gates_tool, .{}).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gates_tool.root_module })).step);
+
+    // The manifest gate runner and trace tools: no imports of ours at all
+    // (verify/ stands apart from every package), and like the gate runner it
+    // calls `zig build` and the gates itself, so nothing here runs it.
+    const verify_tool = b.addExecutable(.{
+        .name = "nuclis-verify",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("verify/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.step("verify-tool", "Install the manifest gate runner and trace tools (zig-out/bin/nuclis-verify)").dependOn(&b.addInstallArtifact(verify_tool, .{}).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = verify_tool.root_module })).step);
+    check_step.dependOn(&b.addTest(.{ .root_module = verify_tool.root_module }).step);
 
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();

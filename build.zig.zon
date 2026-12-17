@@ -23,5 +23,7 @@
         "server",
         "scripts",
         "tools",
+        "verify",
+        "fixtures",
     },
 }

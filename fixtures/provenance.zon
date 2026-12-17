@@ -1,0 +1,13 @@
+// Where every fixture under fixtures/ came from; `fixtures/root.zig` embeds
+// and checks this file. One entry per fixture:
+//
+//   .path         the fixture, relative to fixtures/
+//   .source       what produced it: a nuclis command, a model run, or an
+//                 attributable upstream file
+//   .revision     the git revision (or upstream release) it was taken at
+//   .date         the day it was taken, YYYY-MM-DD
+//   .model_sha256 the SHA-256 of the model file it was computed from, when
+//                 one was (64 lowercase hex digits; omit otherwise)
+.{
+    .entries = .{},
+}

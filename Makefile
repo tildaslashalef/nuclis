@@ -30,6 +30,7 @@ ARGS     ?=
 PREFIX   ?= $(HOME)/.local
 BIN      := ./zig-out/bin/nuclis
 GATES    := ./zig-out/bin/nuclis-gates
+VERIFY   := ./zig-out/bin/nuclis-verify
 # The Linux build: CPU only, x86-64 with AVX2 and glibc 2.35 or newer.
 LINUX_TARGET := x86_64-linux-gnu.2.35
 LINUX_CPU    := x86_64_v3
@@ -37,7 +38,7 @@ LINUX_OPT    ?= Debug
 LINUX_PREFIX ?= .zig-cache/linux
 METAL    := -Dmetal=true -Doptimize=$(OPT)
 # Every Zig source tree, named so `fmt` never walks into .worktrees/.
-ZIG_SOURCES := build.zig build.zig.zon src/ inference/ huggingface/ tools/ term/ app/ agent/ server/
+ZIG_SOURCES := build.zig build.zig.zon src/ inference/ huggingface/ tools/ term/ app/ agent/ server/ verify/ fixtures/
 # The Python scripts' tools, pinned and fetched by uv (pyproject.toml).
 RUFF    := uvx ruff@0.14.11
 PYRIGHT := uvx basedpyright@1.40.1
@@ -46,6 +47,7 @@ PYRIGHT := uvx basedpyright@1.40.1
 .PHONY: help build build-linux install fmt watch check check-gpu verify verify-all test-linux fuzz bench shot trace gen release-draft release clean distclean \
         arch-check fmt-check fmt-py lint-py input-safety kernel-hashes-check scripts-validate test test-metal test-tiny test-tiny-all test-hf hf-downloader \
         gates-tool verify-auto verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
+        verify-tool verify-validate \
         workload workloads-list workloads-validate speed speed-base spec-matrix bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-experts bench-attention agent-eval playground \
         api-check eval-corpus speech-corpus index docs-facts-bin docs-gen docs-facts-check docs-check capture
 
@@ -82,7 +84,7 @@ watch: ## Compile errors on every save, in about 0.25 s (Ctrl-C to stop)
 
 # ---- checks ----------------------------------------------------------------
 
-check: fmt-check lint-py input-safety kernel-hashes-check arch-check test gates-validate workloads-validate scripts-validate docs-facts-check ## Fast check: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, scripts, docs facts (no GPU)
+check: fmt-check lint-py input-safety kernel-hashes-check arch-check test gates-validate verify-validate workloads-validate scripts-validate docs-facts-check ## Fast check: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, scripts, docs facts (no GPU)
 
 # The application packages reach inference through its public root only; the
 # root build.zig already refuses any import outside the layering.
@@ -249,6 +251,15 @@ gates-costs: gates-tool ## Each tier's and the canaries' last passing seconds ag
 
 gates-validate: gates-tool ## Validate gates.json against the tree (no model)
 	$(GATES) --validate
+
+# The manifest runner beside it, over one verify.zon per family and the
+# server's, and the .nutr trace tools (pack, unpack, verify, inspect, compare).
+
+verify-tool: ## Build the manifest gate runner and trace tools (zig-out/bin/nuclis-verify)
+	$(ZIG) build verify-tool -Doptimize=$(OPT)
+
+verify-validate: verify-tool ## Validate every verify.zon manifest against the tree (no model; passes with none yet)
+	$(VERIFY) --validate
 
 # Every benchmark workload is data in workloads.json; reports are saved under
 # .zig-cache/bench/<workload>/.
