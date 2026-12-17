@@ -5,7 +5,7 @@
 //! `tokenizer/tokenizer.json` is checked against the oracle's fixtures.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("check_stats.zig");
+const check_stats = @import("checks/check_stats.zig");
 
 const Expect = struct {
     tokens: usize,

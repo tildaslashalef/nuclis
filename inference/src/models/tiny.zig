@@ -17,7 +17,7 @@ const layouts = @import("../core/encoding.zig");
 const gemma4 = @import("gemma4.zig");
 const inkling2 = @import("inkling2.zig");
 const qwen4 = @import("qwen4.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const cpu = @import("../cpu/root.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Error = gguf_writer.Error || sample.Error;

@@ -14,7 +14,7 @@
 //! GPU decoders to.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("check_stats.zig");
+const check_stats = @import("checks/check_stats.zig");
 
 const usage = "usage: cross-encoding-check <new.gguf> <validated.gguf> [--rows n] [--min-mean ENC=x]...\n";
 

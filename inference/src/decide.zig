@@ -21,7 +21,7 @@ const max_config_bytes = 1024 * 1024;
 
 pub const Backend = laya.Backend;
 /// Metal when the build has it.
-pub const default_backend: Backend = if (@import("backends/metal/root.zig").enabled) .metal else .cpu;
+pub const default_backend: Backend = if (@import("gpu/metal/root.zig").enabled) .metal else .cpu;
 
 pub const Question = decision.Question;
 pub const Kind = decision.Kind;

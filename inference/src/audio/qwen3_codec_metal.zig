@@ -11,7 +11,7 @@
 //! outlive it; its buffers are released on `deinit`.
 //! docs/models/qwen3-tts.md § Architecture.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
+const metal = @import("../gpu/metal/root.zig");
 const cm = @import("codec_metal.zig");
 const codec = @import("qwen3_codec.zig");
 

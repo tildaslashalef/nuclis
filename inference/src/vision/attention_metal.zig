@@ -6,7 +6,7 @@
 //! attention). A `Spans` holds one block kind's per-row bounds and query
 //! tiles; the plan that owns it owns the score buffer the dispatches share.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
+const metal = @import("../gpu/metal/root.zig");
 
 const Backend = metal.Backend;
 const Buffer = metal.Buffer;

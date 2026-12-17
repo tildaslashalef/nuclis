@@ -11,7 +11,7 @@
 //! borrow it for its own selection (Qwen's prediction block does).
 const std = @import("std");
 const sampling = @import("../text/sampling/root.zig");
-const metal = @import("../backends/metal/root.zig");
+const metal = @import("../gpu/metal/root.zig");
 const Buffer = metal.Buffer;
 const TopKBuffers = metal.Backend.TopKBuffers;
 

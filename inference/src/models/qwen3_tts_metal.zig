@@ -9,8 +9,8 @@
 //! (docs/models/qwen3-tts.md § On Metal). The plan borrows its `Backend`
 //! and the checkpoint, which must outlive it.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const safetensors = @import("../core/formats/safetensors.zig");
 const tts = @import("qwen3_tts.zig");
 const runtime = @import("qwen3_tts_runtime.zig");

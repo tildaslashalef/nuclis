@@ -10,7 +10,7 @@
 //! request and of all the requests packed.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("check_stats.zig");
+const check_stats = @import("checks/check_stats.zig");
 const laya = inference.models.laya;
 const metal = inference.metal;
 

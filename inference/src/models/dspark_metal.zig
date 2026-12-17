@@ -12,8 +12,8 @@ const std = @import("std");
 const DraftStop = @import("../core/runtime/draft.zig").Stop;
 const dspark = @import("dspark.zig");
 const session = @import("../core/runtime/session.zig");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const Tensor = @import("../core/formats/gguf.zig").Tensor;
 const Buffer = metal.Buffer;
 

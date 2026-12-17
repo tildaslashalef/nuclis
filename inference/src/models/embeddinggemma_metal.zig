@@ -13,8 +13,8 @@
 //! functions. The plan owns its `Backend`; the mapping and binding must
 //! outlive it. Contract: docs/models/embeddinggemma.md.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const weights = @import("../core/runtime/weights.zig");
 const gguf = @import("../core/formats/gguf.zig");
 const model = @import("embeddinggemma.zig");

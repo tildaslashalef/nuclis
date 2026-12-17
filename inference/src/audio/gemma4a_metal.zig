@@ -6,8 +6,8 @@
 //! reads the same rows. Every buffer is sized for the longest clip
 //! (`max_rows`). The plan borrows its `Backend`, which must outlive it.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const weights = @import("../core/runtime/weights.zig");
 const gguf = @import("../core/formats/gguf.zig");
 const model = @import("gemma4a.zig");

@@ -92,7 +92,7 @@ fn configure(b: *std.Build, mod: *std.Build.Module, metal: bool, variant: Varian
     options.addOption(u32, "max_context", variant.max_context);
     mod.addOptions("build_options", options);
     if (metal) {
-        mod.addCSourceFile(.{ .file = b.path("src/backends/metal/bridge.m"), .flags = &.{"-fno-objc-arc"} });
+        mod.addCSourceFile(.{ .file = b.path("src/gpu/metal/bridge.m"), .flags = &.{"-fno-objc-arc"} });
         mod.linkFramework("Foundation", .{});
         mod.linkFramework("Metal", .{});
         // The image decoder is the other macOS bridge (media/image.zig).

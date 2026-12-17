@@ -7,7 +7,7 @@
 //! the weights keep PyTorch's `[out][in][kernel]` layout.
 //! docs/models/qwen3-tts.md § Voice cloning (the Base).
 const std = @import("std");
-const cpu = @import("../backends/cpu/root.zig");
+const cpu = @import("../cpu/root.zig");
 const tts = @import("../models/qwen3_tts.zig");
 const mel = @import("../media/mel.zig");
 const Fft = @import("../media/fft.zig").Fft;

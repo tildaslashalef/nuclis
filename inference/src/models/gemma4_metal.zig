@@ -34,9 +34,9 @@ const assistant = @import("gemma4_assistant.zig");
 const weights = @import("../core/runtime/weights.zig");
 const session = @import("../core/runtime/session.zig");
 const sampling = @import("../text/sampling/root.zig");
-const metal = @import("../backends/metal/root.zig");
+const metal = @import("../gpu/metal/root.zig");
 const chat_plan = @import("chat_plan.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const cpu = @import("../cpu/root.zig");
 const Tensor = @import("../core/formats/gguf.zig").Tensor;
 const Buffer = metal.Buffer;
 

@@ -24,7 +24,7 @@
 //!   qwen3-tts-check MODEL_DIR clone [--max-relative-rms X] [--fixtures DIR]
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("check_stats.zig");
+const check_stats = @import("checks/check_stats.zig");
 const codec = inference.audio.qwen3_codec;
 const ecapa = inference.audio.ecapa;
 const codec_encoder = inference.audio.qwen3_codec_encoder;

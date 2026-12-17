@@ -106,9 +106,9 @@
     "build.zig",
     "inference/build.zig",
     "inference/metal-check.zig",
-    "inference/tts-metal-check.zig",
-    "inference/check_stats.zig",
-    "inference/src/backends/**",
+    "inference/checks/**",
+    "inference/src/cpu/**",
+    "inference/src/gpu/**",
     "inference/src/core/quant/**",
     "inference/src/core/encoding.zig"
    ]
@@ -122,7 +122,7 @@
    "paths": [
     "inference/build.zig",
     "inference/tiny-check.zig",
-    "inference/check_stats.zig",
+    "inference/checks/check_stats.zig",
     "inference/src/**"
    ]
   },
@@ -170,7 +170,7 @@
   {
    "tier": "verify-cpu",
    "paths": [
-    "inference/src/backends/cpu/**",
+    "inference/src/cpu/**",
     "inference/src/models/*_runtime.zig",
     "inference/src/core/quant/**",
     "inference/src/vision/gemma4.zig",
@@ -184,12 +184,12 @@
   {
    "tier": "verify-long",
    "paths": [
-    "inference/src/backends/cpu/attention.zig",
-    "inference/src/backends/metal/kernels/*.metal",
-    "inference/src/backends/metal/root.zig",
-    "inference/src/backends/metal/kernels.zig",
-    "inference/src/backends/metal/ops/*.zig",
-    "inference/src/backends/metal/profile.zig",
+    "inference/src/cpu/attention.zig",
+    "inference/src/gpu/metal/kernels/*.metal",
+    "inference/src/gpu/metal/root.zig",
+    "inference/src/gpu/metal/kernels.zig",
+    "inference/src/gpu/metal/ops/*.zig",
+    "inference/src/gpu/metal/profile.zig",
     "inference/src/core/runtime/session.zig",
     "inference/src/models/gemma4*.zig"
    ],
@@ -228,7 +228,7 @@
   ],
   "qwen3-tts": [
    "inference/qwen3-tts-check.zig",
-   "inference/tts-metal-check.zig",
+   "inference/checks/metal/tts.zig",
    "inference/src/models/qwen3_tts*.zig",
    "inference/src/audio/qwen3_codec*.zig",
    "inference/src/audio/ecapa.zig",
@@ -240,8 +240,8 @@
    "inference/src/audio/nemotron_*.zig",
    "inference/src/audio/parakeet.zig",
    "inference/src/audio/gguf_binding.zig",
-   "inference/src/backends/metal/kernels/asr.metal",
-   "inference/src/backends/metal/ops/asr.zig",
+   "inference/src/gpu/metal/kernels/asr.metal",
+   "inference/src/gpu/metal/ops/asr.zig",
    "tests/fixtures/nemotron-asr/**",
    "tests/fixtures/speech-corpus.json",
    "inference/src/text/tokenizer/pieces.zig"
@@ -265,12 +265,12 @@
   "cohere-transcribe": [
    "inference/cohere-transcribe-check.zig",
    "inference/src/audio/cohere*.zig",
-   "inference/src/backends/metal/kernels/cohere.metal",
-   "inference/src/backends/metal/ops/cohere.zig",
-   "inference/src/backends/metal/kernels/cohere_heads.metal",
-   "inference/src/backends/metal/ops/cohere_heads.zig",
-   "inference/src/backends/metal/kernels/asr.metal",
-   "inference/src/backends/metal/ops/asr.zig",
+   "inference/src/gpu/metal/kernels/cohere.metal",
+   "inference/src/gpu/metal/ops/cohere.zig",
+   "inference/src/gpu/metal/kernels/cohere_heads.metal",
+   "inference/src/gpu/metal/ops/cohere_heads.zig",
+   "inference/src/gpu/metal/kernels/asr.metal",
+   "inference/src/gpu/metal/ops/asr.zig",
    "tests/fixtures/cohere-transcribe/**",
    "inference/src/text/tokenizer/pieces.zig",
    "inference/src/text/tokenizer/fold*.zig",
@@ -288,11 +288,11 @@
    "inference/src/vision/qwen3vl*.zig",
    "tests/fixtures/qwen4-*/**",
    "inference/src/models/qwen4*.zig",
-   "inference/src/backends/cpu/hyper.zig",
-   "inference/src/backends/cpu/engram.zig",
-   "inference/src/backends/cpu/sparse.zig",
-   "inference/src/backends/metal/ops/hyper.zig",
-   "inference/src/backends/metal/kernels/hyper.metal",
+   "inference/src/cpu/hyper.zig",
+   "inference/src/cpu/engram.zig",
+   "inference/src/cpu/sparse.zig",
+   "inference/src/gpu/metal/ops/hyper.zig",
+   "inference/src/gpu/metal/kernels/hyper.metal",
    "inference/qwen4-modules-check.zig"
   ]
  },

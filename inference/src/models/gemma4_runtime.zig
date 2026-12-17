@@ -36,7 +36,7 @@ const model = @import("gemma4.zig");
 const assistant = @import("gemma4_assistant.zig");
 const weights = @import("../core/runtime/weights.zig");
 const session = @import("../core/runtime/session.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const cpu = @import("../cpu/root.zig");
 const Tensor = @import("../core/formats/gguf.zig").Tensor;
 
 pub const Observer = @import("../core/runtime/observer.zig").Observer;

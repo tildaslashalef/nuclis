@@ -9,7 +9,7 @@
 //! ends as a whole-clip pass ends, so a whole clip is one stream fed at once.
 //! Written from transformers' `Nemotron3_5AsrForRNNT`.
 const std = @import("std");
-const cpu = @import("../backends/cpu/root.zig");
+const cpu = @import("../cpu/root.zig");
 const mel = @import("../media/mel.zig");
 
 const dense = cpu.dense;

@@ -32,7 +32,7 @@
 //! FIXTURES_DIR defaults to `tests/fixtures`, read at run time.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("check_stats.zig");
+const check_stats = @import("checks/check_stats.zig");
 const embed = inference.embed;
 
 /// Per stage: the largest difference over the largest reference value, and

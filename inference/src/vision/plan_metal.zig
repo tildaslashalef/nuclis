@@ -4,8 +4,8 @@
 //! usize`; `created_bytes` counts the device memory the plan created, not
 //! the mapped file bytes it wraps in place. Device buffers belong to the
 //! backend and are released with it.
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const Tensor = @import("../core/formats/gguf.zig").Tensor;
 
 const Buffer = metal.Buffer;

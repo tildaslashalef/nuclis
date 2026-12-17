@@ -11,8 +11,8 @@
 //! goes with `destroy`; the mapped file and the CPU encoder must outlive it.
 //! One stream records at a time. docs/benchmarks/record/nemotron-asr.md § On Metal.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const quant = @import("../core/quant/decode.zig");
 const tensor_encoding = @import("../core/encoding.zig");
 const mel = @import("../media/mel.zig");

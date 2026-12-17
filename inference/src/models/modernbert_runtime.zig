@@ -3,12 +3,12 @@
 //! every weight but the embedding table to F32 once (about 1.4 GB for
 //! ModernBERT-large); embedding rows are decoded from the checkpoint as ids
 //! need them, so the checkpoint must outlive the Model. Kernels are
-//! backends/cpu/dense.zig; RoPE angles are rounded to F32 before their cosine
+//! cpu/dense.zig; RoPE angles are rounded to F32 before their cosine
 //! and sine, as the reference computes them. Contract: docs/models/laya.md.
 const std = @import("std");
 const safetensors = @import("../core/formats/safetensors.zig");
-const dense = @import("../backends/cpu/dense.zig");
-const vector = @import("../backends/cpu/vector.zig");
+const dense = @import("../cpu/dense.zig");
+const vector = @import("../cpu/vector.zig");
 const modernbert = @import("modernbert.zig");
 
 pub const Error = std.mem.Allocator.Error || dense.Error || error{ UnsupportedDtype, TensorOutOfBounds, InvalidTokenId, InvalidShape };

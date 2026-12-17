@@ -20,7 +20,7 @@
 //! error rate, § On Metal, § The GGUF.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("check_stats.zig");
+const check_stats = @import("checks/check_stats.zig");
 const audio = inference.audio;
 const mel = audio.mel;
 const nemotron = audio.nemotron_encoder;

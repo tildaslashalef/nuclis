@@ -8,7 +8,7 @@
 //! `clamp` dispatches around its matmul. Activations are sized for the
 //! largest image (1,120 tokens).
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
+const metal = @import("../gpu/metal/root.zig");
 const weights = @import("../core/runtime/weights.zig");
 const preprocess = @import("../media/preprocess.zig");
 const model = @import("gemma4.zig");

@@ -6,7 +6,7 @@
 //! recorded tolerances differ.
 const std = @import("std");
 const inference = @import("inference");
-const check_stats = @import("check_stats.zig");
+const check_stats = @import("checks/check_stats.zig");
 const Observer = inference.observer.Observer;
 
 /// What the protocol needs from a family: its adapter types, two pinned

@@ -10,8 +10,8 @@
 //! them on the CPU (`scored`). Buffers belong to the plan's backend.
 const std = @import("std");
 const weights = @import("../core/runtime/weights.zig");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const gguf = @import("../core/formats/gguf.zig");
 const mel = @import("../media/mel.zig");
 const cohere = @import("cohere.zig");

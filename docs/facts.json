@@ -722,6 +722,18 @@
       ]
     },
     {
+      "variable": "NUCLIS_CAPTURE",
+      "read_in": [
+        "inference/checks/metal/main.zig"
+      ]
+    },
+    {
+      "variable": "NUCLIS_CHECK_INJECT_NAN",
+      "read_in": [
+        "inference/checks/metal/main.zig"
+      ]
+    },
+    {
       "variable": "NUCLIS_HOME",
       "read_in": [
         "src/agent/print.zig",

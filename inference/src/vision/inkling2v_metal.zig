@@ -8,7 +8,7 @@
 //! kernel, widened to F32 and zero-padded from 1,200 to the tile's 1,216
 //! columns. Activations are sized for the largest image (16,385 rows).
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
+const metal = @import("../gpu/metal/root.zig");
 const weights = @import("../core/runtime/weights.zig");
 const preprocess = @import("../media/preprocess.zig");
 const model = @import("inkling2v.zig");

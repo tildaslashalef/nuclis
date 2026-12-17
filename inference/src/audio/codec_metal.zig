@@ -5,8 +5,8 @@
 //! matrix product. `Device` owns every buffer it creates and borrows its
 //! `Backend`, which must outlive it.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 
 const Allocator = std.mem.Allocator;
 const Backend = metal.Backend;

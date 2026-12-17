@@ -8,8 +8,8 @@
 //! buffer goes with `destroy`; the checkpoint must outlive it.
 //! Contract: docs/models/laya.md.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
-const cpu = @import("../backends/cpu/root.zig");
+const metal = @import("../gpu/metal/root.zig");
+const cpu = @import("../cpu/root.zig");
 const safetensors = @import("../core/formats/safetensors.zig");
 const modernbert = @import("modernbert.zig");
 const runtime = @import("modernbert_runtime.zig");

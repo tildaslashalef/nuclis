@@ -7,7 +7,7 @@
 //! matrices (F32, F16, or BF16), whose 4,304 columns are zero-padded to the
 //! tile's 64.
 const std = @import("std");
-const metal = @import("../backends/metal/root.zig");
+const metal = @import("../gpu/metal/root.zig");
 const weights = @import("../core/runtime/weights.zig");
 const preprocess = @import("../media/preprocess.zig");
 const model = @import("qwen3vl.zig");
