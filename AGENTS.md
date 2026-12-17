@@ -65,7 +65,9 @@ record.
 **`docs/` describes 0.x until milestone 9**, which rewrites it. Until then a
 unit changes there only what `make check` holds to the code
 (`docs/facts.json`), and records what milestone 9 must say in its commit
-body. Where a document contradicts the code on `v1`, the code is right.
+body. Where a document contradicts the code on `v1`, the code is right. The
+lesson files under `~/Downloads/nuclis-v1-lessons/` are the map of what has
+moved meanwhile: read them, not `docs/`, to find where a 0.x path went.
 
 **External references are temporary.** A checkout read as the definition of
 a format goes under `.zig-cache/ref/`; nothing is copied from it into the
@@ -103,27 +105,45 @@ scope where the two differ.
 
 ## Repository architecture
 
-- Three packages compose the build: `src/` (the executable: CLI, agent
-  loop, tools, server, `nuclis model`), `inference/` (the engine: runtime,
-  quantization, tokenizer, sampling, backends, kernels), and `huggingface/`
-  (Hub downloads over Xet; imported by `src/` only, never by `inference/`).
-  Build only from the root, so the root's `.zig-cache` and `zig-out` are
-  the only ones.
-- `tools/gates/` is the gate runner (`nuclis-gates`), a separate executable
-  that imports none of the three packages. `scripts/` holds the rest of the
-  tooling by purpose: `gate/`, `bench/`, `repo/`, `app/`, `fixtures/`,
-  and `lib/` for what they share.
-- Root `build.zig` and `build.zig.zon` compose the packages through path
-  dependencies. Do not add fictitious dependencies for unimplemented
-  packages.
+- The tree is one package per directory:
+
+  | Directory | Holds | Imports of ours |
+  | --- | --- | --- |
+  | `inference/` | the engine: runtime, quantization, tokenizer, sampling, backends, kernels | none |
+  | `huggingface/` | Hub downloads over Xet | none |
+  | `term/` | the terminal toolkit and command-output kit | none |
+  | `app/` | shared application state: config, catalogue, model registry, paths, completer, wire formats, web tools | `inference` |
+  | `agent/` | the headless agent: loop, tools, sessions, events, diff | `app`, `inference` |
+  | `server/` | `nuclis serve`: transport, scheduling, services | `app`, `inference`, `term` |
+  | `cli/` | the executable: argument parsing, commands, the chat surface | everything above |
+  | `verify/` | the gate runner (`nuclis-gates`, now `tools/gates/`) | none |
+  | `bench/` | the benchmark driver and its records | set when it arrives |
+  | `fixtures/` | small, attributable test fixtures | — |
+  | `scripts/` | the remaining tooling by purpose: `gate/`, `bench/`, `repo/`, `app/`, `fixtures/`, `lib/` | — |
+  | `docs/` | the documents | — |
+
+- The graph is strict and wired once, in the root `build.zig`: every module
+  is created there and given exactly the imports in the table, so an import
+  outside it fails to compile. `inference/` never depends on anything of
+  ours; `huggingface/` is imported by `cli/` only; `agent/` never imports
+  `term/` or `server/`; `server/` never imports `agent/` or `cli/`; only
+  `cli/` imports everything. Above `inference/`, packages reach it through
+  its public root, never a family's internals (`make arch-check`, part of
+  `make check`).
+- During the refactor `src/` empties into `term/`, `app/`, `agent/`,
+  `server/`, and `cli/`; until it is gone, `src/main.zig` is the executable's
+  root and stands in for `cli/`. Build only from the root, so the root's
+  `.zig-cache` and `zig-out` are the only ones. Each package is its own test
+  compilation unit in `zig build test` and `zig build check`.
+- Root `build.zig` and `build.zig.zon` compose `inference/` and
+  `huggingface/` through path dependencies (their own `build.zig` stays,
+  read by `scripts/repo/docs-gen.py`). Do not add fictitious dependencies
+  for unimplemented packages.
 - Executable `main.zig` files only parse arguments and dispatch.
-- Keep application utilities inside `src/` until reuse justifies moving
-  them to `inference/`.
-- `site/` is the engine.nuclis.dev website: static files, no build,
-  deployed from `main`
-  ([docs/development.md § The website](docs/development.md#the-website)).
-  Its figures are copies of the README's that `make site-check` holds
-  equal; a change to it is looked at in screenshots, not gates.
+- Keep application utilities in the lowest application package that needs
+  them until reuse justifies moving them to `inference/`.
+- `site/` is the engine.nuclis.dev website: static files, no build, and out
+  of the v1 refactor's scope.
 
 ## Engineering rules
 
@@ -193,31 +213,41 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
    included. Unit tests live beside the source in `test` blocks and use
    `std.testing.allocator`; default tests need no network, credentials,
    GPU, or model download.
-2. Format changed Zig sources and build files; lint changed Python
-   (`make lint-py`).
+2. Format with `make fmt` (Zig and Python); `make check` holds both
+   formats and lints the Python.
 3. Exercise the happy path with the freshly built `./zig-out/bin/nuclis`,
    never an installed copy. A change to the chat surface (`src/tui/`,
-   `src/agent/root.zig`) is exercised through the screenshot harness,
-   `make shot ARGS='<steps>'`, and the record cites the captures
+   `src/agent/root.zig`, and where they move) is exercised through the
+   screenshot harness, `make shot ARGS='<steps>'`, and the record cites the
+   captures
    ([docs/development.md § Looking at the agent without a person at the
    keyboard](docs/development.md#looking-at-the-agent-without-a-person-at-the-keyboard)).
-4. Run the gates ([docs/development.md § Gates](docs/development.md#gates)).
-   Always: `make check` and `make build-linux`. Before a unit's commit:
-   `make verify-auto`, which selects the families the change reaches (the
-   canaries for shared code, nothing outside the engine) and names any
-   further tier. Run a named tier only when it applies: `make verify-cpu`
-   when a unit changes what the CPU reference computes (an existing CPU
-   kernel's or decoder's arithmetic, a family's `*_runtime.zig` forward, a
-   projector's CPU `Runtime`) or brings up a family or draft source;
-   `make verify-long` when it changes attention, the KV cache, or a
-   windowed schedule. Every tier, strict, before a tag.
+   `make trace` (`MODE=capture` for a `.gputrace`) looks inside a GPU run.
+4. Run the checks and gates
+   ([docs/development.md § Gates](docs/development.md#gates)). Always:
+   `make check` and `make build-linux`. When the unit touches Metal or a
+   kernel: `make check-gpu`. When it touches platform code (I/O, threads,
+   the CPU kernels' SIMD paths): `make test-linux`, which runs the Linux
+   build's tests on a Linux machine through the untracked
+   `scripts/local/test-linux.sh`. Before a unit's commit: `make verify`
+   (the fast Metal tier; `NAME=` for one gate or pattern), or `make
+   verify-auto` while it remains, which selects the families the change
+   reaches and names any further tier. Run a named tier only when it
+   applies: `verify-cpu` when a unit changes what the CPU reference computes
+   (an existing CPU kernel's or decoder's arithmetic, a family's
+   `*_runtime.zig` forward, a projector's CPU `Runtime`) or brings up a
+   family or draft source; `verify-long` when it changes attention, the KV
+   cache, or a windowed schedule. `make verify-all`, every tier strict,
+   before a tag.
 5. A change to the agent's system prompt, a tool description, or the
    loop's behaviour is measured on the task list before and after
    (`make agent-eval VARIANT=…`,
    [docs/development.md § The agent's task list](docs/development.md#the-agents-task-list));
    the pinned prompt is re-pinned only with the new table.
-6. Update the command help the change touches; `docs/` waits for milestone 9
-   (§ The session protocol). Do not claim a build or test that did not run.
+6. Update the command help the change touches, and run `make gen` when it
+   changes the index or what `docs/facts.json` records; `docs/` otherwise
+   waits for milestone 9 (§ The session protocol). Do not claim a build or
+   test that did not run.
 7. Report what changed, what was validated, and what remains.
 
 ## Local toolchain
@@ -236,7 +266,7 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
   `zig build` uses for the Objective-C bridge. Do not switch it globally.
   Tools that ship only with Xcode are reached per process
   (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun …`);
-  `make trace` and `make capture` wrap them
+  `make trace` (and `make trace MODE=capture`) wraps them
   ([docs/development.md § GPU counters by capture](docs/development.md#gpu-counters-by-capture)).
   Keep traces under `.zig-cache/trace/`; never commit them.
 
@@ -255,14 +285,16 @@ When the user says "release", an agent:
 1. runs `make release-draft` and writes the highlights to
    `.zig-cache/highlights-vX.Y.Z.txt`, at the version it suggests unless
    the user names one;
-2. runs the release tiers the user wants (`make verify`, `make verify-cpu`,
-   `make verify-long`, `make verify-release`; all may be skipped when no
-   engine code changed);
+2. runs `make check`, `make check-gpu`, `make build-linux`, and the release
+   tiers the user wants (`make verify-all`, or single tiers; the tiers may
+   be skipped when no engine code changed);
 3. shows the user the highlights and stops.
 
-`make tag V=X.Y.Z` happens only on the user's word for that release: it creates
-and pushes the annotated tag on `main`, and `release.yml` builds, attests, and
-publishes.
+`make release V=X.Y.Z` happens only on the user's word for that release.
+Releases are local; there is no CI. It creates the annotated tag on `main`
+from the highlights and pushes it, and is to build and package the release
+binaries into `dist/` on this machine once the local packager lands
+(milestone 10); until then it tags and pushes only.
 
 ## Repository hygiene
 
@@ -274,6 +306,16 @@ publishes.
 `BREAKING CHANGE:` footer for a breaking change. The body is the unit's
 record; no attribution trailer (`Co-Authored-By:`, "Generated with"). Work
 is named by what it does, never by an invented identifier.
+
+The record has three sections, each a short paragraph or list:
+
+- **What and why:** what changed, for whom, and why now; the documents it
+  changed, or what milestone 9 must say.
+- **Evidence:** the checks and gates run locally, with their result lines;
+  measured numbers with their method; the screenshots cited for the chat
+  surface.
+- **Remaining:** what it leaves open, measured limits, follow-ups. "None"
+  is an answer.
 
 Commit each coherent, verified step while a unit is in progress; when it is
 finished, fold the steps into the unit's one commit. Inspect the staged

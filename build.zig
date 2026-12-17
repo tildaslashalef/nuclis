@@ -43,6 +43,46 @@ pub fn build(b: *std.Build) void {
     // the inference library never depends on it (AGENTS.md § Repository
     // architecture).
     const huggingface = b.dependency("huggingface", .{ .target = target, .optimize = optimize });
+    const inference_mod = inference.module("inference");
+
+    // Every application package is created once, here, and imports exactly
+    // what the layering allows (AGENTS.md § Repository architecture): term
+    // nothing of ours; app inference; agent app and inference; server app,
+    // inference, and term. Only the executable imports everything.
+    const term_mod = b.createModule(.{
+        .root_source_file = b.path("term/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const app_mod = b.createModule(.{
+        .root_source_file = b.path("app/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "inference", .module = inference_mod },
+        },
+    });
+    const agent_mod = b.createModule(.{
+        .root_source_file = b.path("agent/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "app", .module = app_mod },
+            .{ .name = "inference", .module = inference_mod },
+        },
+    });
+    const server_mod = b.createModule(.{
+        .root_source_file = b.path("server/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "app", .module = app_mod },
+            .{ .name = "inference", .module = inference_mod },
+            .{ .name = "term", .module = term_mod },
+        },
+    });
+    const packages = [_]*std.Build.Module{ term_mod, app_mod, agent_mod, server_mod };
+
     const exe = b.addExecutable(.{
         .name = "nuclis",
         .root_module = b.createModule(.{
@@ -52,8 +92,12 @@ pub fn build(b: *std.Build) void {
             // `src/` calls `std.c`; Linux links no libc unless asked.
             .link_libc = true,
             .imports = &.{
-                .{ .name = "inference", .module = inference.module("inference") },
+                .{ .name = "inference", .module = inference_mod },
                 .{ .name = "huggingface", .module = huggingface.module("huggingface") },
+                .{ .name = "term", .module = term_mod },
+                .{ .name = "app", .module = app_mod },
+                .{ .name = "agent", .module = agent_mod },
+                .{ .name = "server", .module = server_mod },
                 .{ .name = "build_options", .module = build_options.createModule() },
             },
         }),
@@ -63,6 +107,10 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = exe.root_module });
     const test_step = b.step("test", "Run all CPU-only unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    // Each package is its own test compilation unit, so a package's tests
+    // run without the executable's.
+    for (packages) |module|
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     test_step.dependOn(&inference.builder.top_level_steps.get("test").?.step);
     const hf_tests = &huggingface.builder.top_level_steps.get("test").?.step;
     test_step.dependOn(hf_tests);
@@ -73,7 +121,7 @@ pub fn build(b: *std.Build) void {
     const fuzz_target = b.option([]const u8, "fuzz-target", "The fuzz test to build, by target name (make fuzz)") orelse "";
     const fuzz_step = b.step("fuzz", "One fuzz test over its corpus, or under the fuzzer with --fuzz (-Dfuzz-target=NAME)");
     const fuzz_filters: []const []const u8 = &.{b.fmt("fuzz {s}:", .{fuzz_target})};
-    for ([_]*std.Build.Module{ exe.root_module, inference.module("inference") }) |module| {
+    for ([_]*std.Build.Module{ exe.root_module, inference_mod }) |module| {
         fuzz_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = fuzz_filters })).step);
     }
     // Compile errors only: artifacts nothing installs or runs, so the build
@@ -81,7 +129,9 @@ pub fn build(b: *std.Build) void {
     // a fraction of a second (`make watch`, docs/guide/code.md § Toolchain).
     const check_step = b.step("check", "Compile errors only, no binary (use with -fincremental --watch)");
     check_step.dependOn(&b.addExecutable(.{ .name = "nuclis", .root_module = exe.root_module }).step);
-    for ([_]*std.Build.Module{ exe.root_module, inference.module("inference"), huggingface.module("huggingface") }) |module|
+    for ([_]*std.Build.Module{ exe.root_module, inference_mod, huggingface.module("huggingface") }) |module|
+        check_step.dependOn(&b.addTest(.{ .root_module = module }).step);
+    for (packages) |module|
         check_step.dependOn(&b.addTest(.{ .root_module = module }).step);
     // The package's standalone binary, installed on request only (`make hf-downloader`).
     b.step("hf-downloader", "Install the standalone Hugging Face downloader (zig-out/bin/hf-downloader)").dependOn(&b.addInstallArtifact(huggingface.artifact("hf-downloader"), .{}).step);
