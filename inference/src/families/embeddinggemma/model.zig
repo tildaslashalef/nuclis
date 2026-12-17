@@ -7,10 +7,10 @@
 //!
 //! Matrices bind only as F32, BF16 or Q8_0. The card warns that
 //! activations overflow f16, and every kernel that runs these three keeps
-//! activations in F32. `embeddinggemma_runtime.zig` executes this binding.
+//! activations in F32. `cpu.zig` executes this binding.
 const std = @import("std");
-const gguf = @import("../core/formats/gguf.zig");
-const models = @import("root.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const models = @import("../../models/root.zig");
 const Tensor = gguf.Tensor;
 
 pub const architecture = "gemma-embedding2";
@@ -289,7 +289,7 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
 /// The pinned Q8_0 artifact's directory inventory
 /// (`fixtures/embeddinggemma-2-q8_0.json`) hydrated to a Document with no weights.
 pub fn inventoryDocument(gpa: std.mem.Allocator) !gguf.Document {
-    return @import("inventory.zig").document(gpa, @embedFile("fixtures/embeddinggemma-2-q8_0.json"));
+    return @import("../../models/inventory.zig").document(gpa, @embedFile("fixtures/embeddinggemma-2-q8_0.json"));
 }
 
 test "the pinned Q8_0 inventory binds: 413 tensors, global layers 5, 11, 17, 23" {

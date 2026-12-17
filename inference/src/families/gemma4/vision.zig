@@ -698,7 +698,7 @@ test "the grid follows the reference's bounds on the 48-pixel grid" {
 
 test "the EmbeddingGemma 2 projector binds as the small encoder without clamps" {
     const alloc = std.testing.allocator;
-    var doc = try inventory.document(alloc, @embedFile("../../vision/fixtures/embeddinggemma-2-mmproj.json"));
+    var doc = try inventory.document(alloc, @embedFile("../embeddinggemma/fixtures/embeddinggemma-2-mmproj.json"));
     defer doc.storage.deinit();
     const b = try bind(alloc, &doc);
     try std.testing.expectEqual(Kind.siglip, b.kind);

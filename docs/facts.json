@@ -706,12 +706,12 @@
     {
       "limit": "decision questions per call",
       "value": 32,
-      "source": "inference/src/decide.zig `max_questions`"
+      "source": "inference/src/kinds/decision.zig `max_questions`"
     },
     {
       "limit": "decision states per call",
       "value": 64,
-      "source": "inference/src/decide.zig `max_states`"
+      "source": "inference/src/kinds/decision.zig `max_states`"
     }
   ],
   "env": [

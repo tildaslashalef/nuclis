@@ -22,7 +22,7 @@ pub const gemma4_e = @import("../../families/gemma4/profile_e.zig");
 pub const inkling2 = @import("../../families/inkling2/profile.zig");
 /// Laya's input contract and calibration: a decision model, not a chat
 /// template, so not in the registry below.
-pub const laya = @import("laya.zig");
+pub const laya = @import("../../families/laya/profile.zig");
 /// The question shape and JSON text of a decision request.
 pub const decision = @import("decision.zig");
 

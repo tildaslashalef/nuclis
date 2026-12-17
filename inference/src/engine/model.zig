@@ -13,7 +13,7 @@ const models = inference.models;
 const Observer = inference.observer.Observer;
 const prefill_chunk = @import("open.zig").prefill_chunk;
 
-pub const Backend = enum { cpu, metal };
+pub const Backend = inference.Backend;
 
 /// What draft source to load with the artifact. A load-time decision: the
 /// drafter's weights and the checkpoints its recovery fills belong to the

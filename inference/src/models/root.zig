@@ -31,13 +31,13 @@ pub const inventory = @import("inventory.zig");
 pub const tiny = @import("tiny.zig");
 /// Laya, the decision model: a ModernBERT encoder and a typed-decision head
 /// from a safetensors checkpoint. Not a registry family: it decodes nothing.
-pub const modernbert = @import("modernbert.zig");
-pub const modernbert_runtime = @import("modernbert_runtime.zig");
-pub const laya = @import("laya.zig");
-pub const laya_metal = @import("laya_metal.zig");
+pub const modernbert = families.laya.encoder;
+pub const modernbert_runtime = families.laya.encoder_cpu;
+pub const laya = families.laya.model;
+pub const laya_metal = families.laya.gpu;
 /// EmbeddingGemma 2, the embedding model. Not a registry family: it decodes nothing.
-pub const embeddinggemma = @import("embeddinggemma.zig");
-pub const embeddinggemma_runtime = @import("embeddinggemma_runtime.zig");
+pub const embeddinggemma = families.embeddinggemma.model;
+pub const embeddinggemma_runtime = families.embeddinggemma.cpu;
 /// Qwen3-TTS, the speech model: a talker and a code predictor from a
 /// safetensors checkpoint. Not a registry family: it decodes into codes.
 pub const qwen3_tts = @import("qwen3_tts.zig");

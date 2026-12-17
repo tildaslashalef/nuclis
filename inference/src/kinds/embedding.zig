@@ -9,17 +9,36 @@
 //! reference does. The Embedder lives on the heap because its encoder and
 //! runtimes hold pointers into it.
 const std = @import("std");
-const gguf = @import("core/formats/gguf.zig");
-const weights = @import("core/runtime/weights.zig");
-const vocabulary = @import("text/tokenizer/vocabulary.zig");
-const Encoder = @import("text/tokenizer/encode.zig").Encoder;
-const model = @import("models/embeddinggemma.zig");
-const runtime = @import("models/embeddinggemma_runtime.zig");
-const metal_plan = @import("models/embeddinggemma_metal.zig");
-const vision = @import("vision/root.zig");
+const gguf = @import("../core/formats/gguf.zig");
+const weights = @import("../core/runtime/weights.zig");
+const vocabulary = @import("../text/tokenizer/vocabulary.zig");
+const Encoder = @import("../text/tokenizer/encode.zig").Encoder;
+const embeddinggemma = @import("../families/embeddinggemma/root.zig");
+const model = embeddinggemma.model;
+const runtime = embeddinggemma.cpu;
+const metal_plan = embeddinggemma.gpu;
+const vision = @import("../vision/root.zig");
 const gemma4v = vision.gemma4;
 const preprocess = vision.preprocess;
-const audio = @import("audio/root.zig");
+const audio = @import("../audio/root.zig");
+
+/// Fails the build unless `Family` has the surface an embedding family
+/// provides: a `model` that binds a GGUF (`bind`, `Binding`), a `cpu`
+/// reference `Runtime`, and a `gpu` `Plan`.
+pub fn checkFamily(comptime Family: type) void {
+    inline for (.{ "model", "cpu", "gpu" }) |name| {
+        if (!@hasDecl(Family, name)) @compileError("embedding family lacks `" ++ name ++ "`");
+    }
+    inline for (.{ "bind", "Binding" }) |name| {
+        if (!@hasDecl(Family.model, name)) @compileError("embedding family's model lacks `" ++ name ++ "`");
+    }
+    if (!@hasDecl(Family.cpu, "Runtime")) @compileError("embedding family's cpu lacks `Runtime`");
+    if (!@hasDecl(Family.gpu, "Plan")) @compileError("embedding family's gpu lacks `Plan`");
+}
+
+comptime {
+    checkFamily(embeddinggemma);
+}
 const gemma4a = audio.gemma4a;
 const mel = audio.mel;
 
@@ -43,8 +62,8 @@ pub const batchRows = metal_plan.batchRows;
 
 pub const Stage = runtime.Stage;
 /// Where the forward runs: the F32 CPU reference, or the Metal plan (packed
-/// batches, F32 activations; embeddinggemma_metal.zig).
-pub const Backend = enum { cpu, metal };
+/// batches, F32 activations; families/embeddinggemma/gpu.zig).
+pub const Backend = @import("../core/backend.zig").Backend;
 pub const Observer = runtime.Observer;
 pub const Span = vision.Span;
 

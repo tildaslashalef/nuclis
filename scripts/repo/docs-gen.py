@@ -58,8 +58,8 @@ LIMITS = [
     ("server web rounds", "src/api/chat/service.zig", "max_web_rounds"),
     ("server speech input (bytes)", "src/api/speech/wire.zig", "max_input_bytes"),
     ("server live transcriptions", "src/api/transcription/stream.zig", "max_sessions"),
-    ("decision questions per call", "inference/src/decide.zig", "max_questions"),
-    ("decision states per call", "inference/src/decide.zig", "max_states"),
+    ("decision questions per call", "inference/src/kinds/decision.zig", "max_questions"),
+    ("decision states per call", "inference/src/kinds/decision.zig", "max_states"),
 ]
 ENV_SOURCES = ("src", "inference", "huggingface")
 ENV = re.compile(r'"(NUCLIS_[A-Z_]+)"')

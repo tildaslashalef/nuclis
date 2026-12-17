@@ -2,7 +2,7 @@
 //! as the request defines it (`Question`, its `Kind`, validation
 //! `Diagnostic`s), and Python's `json.dumps` text, which structured values
 //! are rendered in since the model read that text in training. The model's
-//! profile parses a question definition into a `Question` (profiles/laya.zig).
+//! profile parses a question definition into a `Question` (families/laya/profile.zig).
 const std = @import("std");
 
 pub const Kind = enum(u2) {

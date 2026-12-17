@@ -3,16 +3,16 @@
 //! already built sequence: the encoder, the question type's embedding on every
 //! row, two pre-norm transformer layers, and at each option's marker a scorer
 //! giving that option's logit. Sequence building and calibration are the
-//! profile's (text/profiles/laya.zig). F32 on the CPU; the head's weights are
+//! profile's (profile.zig). F32 on the CPU; the head's weights are
 //! decoded at open like the encoder's. Contract: docs/models/laya.md.
 const std = @import("std");
-const alloc_check = @import("../alloc_check.zig");
-const safetensors = @import("../core/formats/safetensors.zig");
-const dense = @import("../cpu/dense.zig");
-const vector = @import("../cpu/vector.zig");
-const modernbert = @import("modernbert.zig");
-const runtime = @import("modernbert_runtime.zig");
-const metal_plan = @import("laya_metal.zig");
+const alloc_check = @import("../../alloc_check.zig");
+const safetensors = @import("../../core/formats/safetensors.zig");
+const dense = @import("../../cpu/dense.zig");
+const vector = @import("../../cpu/vector.zig");
+const modernbert = @import("encoder.zig");
+const runtime = @import("encoder_cpu.zig");
+const metal_plan = @import("gpu.zig");
 
 pub const Error = runtime.Error || modernbert.Error || error{ UnexpectedTensor, InvalidMarker, InvalidQuestionType };
 
@@ -21,7 +21,7 @@ const head_eps = 1e-5;
 const head_width = 64;
 
 /// The question type; its value indexes `type_emb`.
-pub const Kind = @import("../text/profiles/laya.zig").Kind;
+pub const Kind = @import("profile.zig").Kind;
 
 /// A stage of the forward, for checks against a reference.
 pub const Stage = union(enum) {
@@ -220,8 +220,8 @@ pub const Head = struct {
 };
 
 /// Where the forward runs: F32 on the CPU, or the Metal plan (F16 weights
-/// read in place, F32 accumulation; laya_metal.zig).
-pub const Backend = enum { cpu, metal };
+/// read in place, F32 accumulation; gpu.zig).
+pub const Backend = @import("../../core/backend.zig").Backend;
 
 /// One built sequence: `markers` are the positions of its `[MASK]` tokens,
 /// `kind` its question type.

@@ -571,7 +571,7 @@ pub const Recording = struct {
     }
 };
 
-pub const Backend = enum { cpu, metal };
+pub const Backend = @import("../core/backend.zig").Backend;
 
 /// The CPU reference's encoder and decoder, and one step's logits.
 pub const Reference = struct {

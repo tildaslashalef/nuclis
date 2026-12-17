@@ -211,16 +211,17 @@
   "laya": [
    "inference/laya-check.zig",
    "inference/vocabulary-check.zig",
-   "inference/src/models/laya*.zig",
-   "inference/src/models/modernbert*.zig",
-   "inference/src/text/profiles/laya.zig",
+   "inference/src/families/laya/**",
+   "inference/src/kinds/decision.zig",
+   "inference/src/core/backend.zig",
    "inference/src/text/profiles/decision.zig",
    "inference/src/models/fixtures/laya/**"
   ],
   "embeddinggemma": [
    "inference/embeddinggemma-check.zig",
-   "inference/src/embed.zig",
-   "inference/src/models/embeddinggemma*.zig",
+   "inference/src/families/embeddinggemma/**",
+   "inference/src/kinds/embedding.zig",
+   "inference/src/core/backend.zig",
    "inference/src/families/gemma4/audio*.zig",
    "inference/src/families/gemma4/vision*.zig",
    "inference/src/media/image.zig",

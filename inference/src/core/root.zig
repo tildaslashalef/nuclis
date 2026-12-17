@@ -2,6 +2,7 @@
 //! containers (GGUF, safetensors), and the runtime state every family
 //! shares (mapped weights, sessions, the prefix cache, drafting, observers).
 //! Nothing here knows a family's layer schedule or prompt format.
+pub const Backend = @import("backend.zig").Backend;
 pub const encoding = @import("encoding.zig");
 pub const quant = @import("quant/decode.zig");
 pub const quant_encode = @import("quant/encode.zig");

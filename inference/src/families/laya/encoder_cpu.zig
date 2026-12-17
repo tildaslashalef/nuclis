@@ -6,10 +6,10 @@
 //! cpu/dense.zig; RoPE angles are rounded to F32 before their cosine
 //! and sine, as the reference computes them. Contract: docs/models/laya.md.
 const std = @import("std");
-const safetensors = @import("../core/formats/safetensors.zig");
-const dense = @import("../cpu/dense.zig");
-const vector = @import("../cpu/vector.zig");
-const modernbert = @import("modernbert.zig");
+const safetensors = @import("../../core/formats/safetensors.zig");
+const dense = @import("../../cpu/dense.zig");
+const vector = @import("../../cpu/vector.zig");
+const modernbert = @import("encoder.zig");
 
 pub const Error = std.mem.Allocator.Error || dense.Error || error{ UnsupportedDtype, TensorOutOfBounds, InvalidTokenId, InvalidShape };
 

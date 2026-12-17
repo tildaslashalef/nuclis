@@ -1,4 +1,4 @@
-//! EmbeddingGemma 2 on Metal: embeddinggemma_runtime.zig's forward over
+//! EmbeddingGemma 2 on Metal: cpu.zig's forward over
 //! packed batches. Inputs sit back to back, each starting on an 8-row
 //! boundary; the rows that pad one to the boundary are a zero-input segment
 //! of their own. Attention reads each row's `[begin, end)` from a bounds
@@ -13,12 +13,12 @@
 //! functions. The plan owns its `Backend`; the mapping and binding must
 //! outlive it. Contract: docs/models/embeddinggemma.md.
 const std = @import("std");
-const metal = @import("../gpu/metal/root.zig");
-const cpu = @import("../cpu/root.zig");
-const weights = @import("../core/runtime/weights.zig");
-const gguf = @import("../core/formats/gguf.zig");
-const model = @import("embeddinggemma.zig");
-const runtime = @import("embeddinggemma_runtime.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cpu = @import("../../cpu/root.zig");
+const weights = @import("../../core/runtime/weights.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const model = @import("model.zig");
+const runtime = @import("cpu.zig");
 
 const Backend = metal.Backend;
 const Buffer = metal.Buffer;

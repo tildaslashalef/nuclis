@@ -1,5 +1,5 @@
-//! Laya on Metal: the CPU forward's schedule (modernbert_runtime.zig, then
-//! laya.zig's head) over packed batches. Sequences sit back to back, at most
+//! Laya on Metal: the CPU forward's schedule (encoder_cpu.zig, then
+//! model.zig's head) over packed batches. Sequences sit back to back, at most
 //! `max_rows` rows; attention reads each row's `[begin, end)` from a bounds
 //! buffer and RoPE a per-row table of positions within the sequence, so no
 //! row is padding. Matrices are the checkpoint mapping's F16 or F32 bytes
@@ -8,12 +8,12 @@
 //! buffer goes with `destroy`; the checkpoint must outlive it.
 //! Contract: docs/models/laya.md.
 const std = @import("std");
-const metal = @import("../gpu/metal/root.zig");
-const cpu = @import("../cpu/root.zig");
-const safetensors = @import("../core/formats/safetensors.zig");
-const modernbert = @import("modernbert.zig");
-const runtime = @import("modernbert_runtime.zig");
-const laya = @import("laya.zig");
+const metal = @import("../../gpu/metal/root.zig");
+const cpu = @import("../../cpu/root.zig");
+const safetensors = @import("../../core/formats/safetensors.zig");
+const modernbert = @import("encoder.zig");
+const runtime = @import("encoder_cpu.zig");
+const laya = @import("model.zig");
 
 const Backend = metal.Backend;
 const Buffer = metal.Buffer;

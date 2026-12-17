@@ -239,7 +239,7 @@ fn sortPrompts(prompts: []Prompt) void {
 }
 
 /// Where a transcriber runs.
-pub const Engine = enum { cpu, metal };
+pub const Engine = @import("../core/backend.zig").Backend;
 
 /// Languages one transcriber listens for at once (`setLanguages`).
 pub const max_languages = nemotron_metal.max_prompts;

@@ -8,8 +8,8 @@
 //! rendered as Python's `json.dumps(…, ensure_ascii=False)` renders them,
 //! since the model read that text in training. Contract: docs/models/laya.md.
 const std = @import("std");
-const hf = @import("../tokenizer/hf_json.zig");
-const decision = @import("decision.zig");
+const hf = @import("../../text/tokenizer/hf_json.zig");
+const decision = @import("../../text/profiles/decision.zig");
 
 pub const Kind = decision.Kind;
 pub const Diagnostic = decision.Diagnostic;

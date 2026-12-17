@@ -10,13 +10,13 @@
 //! `dense.attention` with grouped-query heads: every key on a global layer,
 //! |i − j| ≤ 512 on a sliding one.
 const std = @import("std");
-const model = @import("embeddinggemma.zig");
-const weights = @import("../core/runtime/weights.zig");
-const cpu = @import("../cpu/root.zig");
+const model = @import("model.zig");
+const weights = @import("../../core/runtime/weights.zig");
+const cpu = @import("../../cpu/root.zig");
 const dense = cpu.dense;
-const quant = @import("../core/quant/decode.zig");
-const gguf = @import("../core/formats/gguf.zig");
-const Span = @import("../vision/root.zig").Span;
+const quant = @import("../../core/quant/decode.zig");
+const gguf = @import("../../core/formats/gguf.zig");
+const Span = @import("../../vision/root.zig").Span;
 const Tensor = gguf.Tensor;
 
 const d = model.config.embedding;

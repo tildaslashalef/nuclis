@@ -928,7 +928,7 @@ pub const Encoding = struct {
 };
 
 /// Where a `Voice` runs.
-pub const Backend = enum { cpu, metal };
+pub const Backend = @import("../core/backend.zig").Backend;
 
 pub const VoiceOptions = struct {
     backend: Backend = .cpu,

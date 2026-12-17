@@ -5,10 +5,30 @@
 //! calls at once (a server batching its requests). Limits are host
 //! constants, never the caller's. Contract: docs/models/laya.md.
 const std = @import("std");
-const hf = @import("text/tokenizer/hf_json.zig");
-const profile = @import("text/profiles/laya.zig");
-const decision = @import("text/profiles/decision.zig");
-const laya = @import("models/laya.zig");
+const hf = @import("../text/tokenizer/hf_json.zig");
+const decision = @import("../text/profiles/decision.zig");
+const laya_family = @import("../families/laya/root.zig");
+const profile = laya_family.profile;
+const laya = laya_family.model;
+
+/// Fails the build unless `Family` has the surface a decision family
+/// provides: a `model` with its `Backend`, `Laya` and `Sequence`, and a
+/// `profile` that prepares, assembles and calibrates.
+pub fn checkFamily(comptime Family: type) void {
+    inline for (.{ "model", "profile", "Backend" }) |name| {
+        if (!@hasDecl(Family, name)) @compileError("decision family lacks `" ++ name ++ "`");
+    }
+    inline for (.{ "Backend", "Laya", "Sequence" }) |name| {
+        if (!@hasDecl(Family.model, name)) @compileError("decision family's model lacks `" ++ name ++ "`");
+    }
+    inline for (.{ "parseQuestion", "parseAgentConfig", "prepare", "assemble", "calibrate", "Specials" }) |name| {
+        if (!@hasDecl(Family.profile, name)) @compileError("decision family's profile lacks `" ++ name ++ "`");
+    }
+}
+
+comptime {
+    checkFamily(laya_family);
+}
 
 pub const max_states = 64;
 pub const max_questions = 32;
@@ -21,7 +41,7 @@ const max_config_bytes = 1024 * 1024;
 
 pub const Backend = laya.Backend;
 /// Metal when the build has it.
-pub const default_backend: Backend = if (@import("gpu/metal/root.zig").enabled) .metal else .cpu;
+pub const default_backend: Backend = if (@import("../gpu/metal/root.zig").enabled) .metal else .cpu;
 
 pub const Question = decision.Question;
 pub const Kind = decision.Kind;
@@ -139,7 +159,7 @@ pub const Job = struct {
 };
 
 /// The most rows one Metal pass packs; a batch of jobs is cut to fit it.
-pub const batch_rows = @import("models/laya_metal.zig").max_rows;
+pub const batch_rows = laya_family.gpu.max_rows;
 
 const Laya = struct {
     storage: std.heap.ArenaAllocator,
