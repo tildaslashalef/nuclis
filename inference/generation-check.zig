@@ -2,9 +2,8 @@
 //! intentionally slow reference work; `--metal` runs the same protocol on the
 //! GPU-resident plan, where results must also be bit-identical run to run.
 //! The family is selected from the file's `general.architecture`: the
-//! protocol is the same for every gated adapter, only the pinned token ids
-//! and the recorded tolerances differ; an ungated family (Muse Glimmer) is
-//! `error.UnsupportedFamily`.
+//! protocol is the same for every adapter, only the pinned token ids and the
+//! recorded tolerances differ.
 const std = @import("std");
 const inference = @import("inference");
 const check_stats = @import("check_stats.zig");
@@ -329,8 +328,6 @@ pub fn main(init: std.process.Init) !void {
         else if (draft_trace) |dir|
             try gemmaDraftTrace(alloc, init.io, model_path, draft_model orelse return error.ExpectedDraftModel, use_metal, dir)
         else if (draft_stats or speculative_check) return error.DraftStatsUnsupported else try run(gemma4_spec, alloc, init.io, &mapped, use_metal),
-        // No Muse Glimmer model file is gated, so none is checked.
-        .@"muse-glimmer" => return error.UnsupportedFamily,
         .inkling2_loop => if (vision_check) |projector|
             if (vision_image) |image|
                 try visionCompare(alloc, init.io, projector, image, vision_oracle, use_metal, null)
@@ -2545,7 +2542,7 @@ const VisionFixture = struct {
     rel_rms: f64,
 };
 
-fn visionFixture(projector: *const inference.vision.Projector) error{UnsupportedFamily}!VisionFixture {
+fn visionFixture(projector: *const inference.vision.Projector) VisionFixture {
     return switch (projector.family) {
         // The reference's own CPU and Metal projectors differ by 0.36 max
         // abs / 4.6e-3 relative RMS on this fixture (vision.md).
@@ -2573,7 +2570,6 @@ fn visionFixture(projector: *const inference.vision.Projector) error{Unsupported
         // by 2.5e-6 relative RMS. Its prefill tiles and step matvecs differ
         // as on text (`inkling2_spec.bounds.chunk_max_abs`).
         .inkling => .{ .features = @embedFile("src/vision/fixtures/inkling2v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/inkling2v-synthetic/greedy.txt"), .decode_max_abs = 5e-1, .max_abs = 1e-4, .rel_rms = 1e-4 },
-        .muse => error.UnsupportedFamily,
     };
 }
 
@@ -2671,7 +2667,7 @@ fn visionCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, pro
     var loaded: LoadedProjector = undefined;
     try loaded.open(alloc, io, projector_path, use_metal);
     defer loaded.close(alloc, io);
-    const fixture = try visionFixture(&loaded.projector);
+    const fixture = visionFixture(&loaded.projector);
     if (fixture.min_tokens) |m| loaded.projector.min_tokens = m;
     // The oracle ran Gemma 4's SigLIP files that name no gate with its
     // quick-GELU default; the checkpoints' own gate is tanh (vision.md).

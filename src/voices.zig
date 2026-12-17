@@ -1,16 +1,14 @@
-//! Saved voices for the cloning speech models (Qwen3-TTS Base, Drama 3): a
-//! reference clip, and optionally its transcript, registered once under a
-//! name and used by every request that names it. Each lives in
+//! Saved voices for the cloning speech models (Qwen3-TTS Base): a reference
+//! clip, and optionally its transcript, registered once under a name and
+//! used by every request that names it. Each lives in
 //! `<root>/voices/<name>/`: `reference.wav`, the clip decoded to 24 kHz mono
-//! 16-bit, `reference-44k.wav`, the same at 44.1 kHz (Drama 3's codec rate;
-//! absent from voices saved before it), and `voice.json`, its record and
-//! what the encoders made of it, keyed by the file that made it (reference
-//! codes by the codec file's SHA-256, a speaker embedding by the model
-//! file's). A key the model in use lacks is computed from the clip and
-//! written back (`ensure`), so one voice serves every cloning model. A voice appears whole
-//! (a directory renamed into place) and its record is replaced by rename.
-//! Bounds are host constants. `run` is `nuclis voice`. docs/guide/api.md
-//! § Voices.
+//! 16-bit, and `voice.json`, its record and what the encoders made of it,
+//! keyed by the file that made it (reference codes by the codec file's
+//! SHA-256, a speaker embedding by the model file's). A key the model in use
+//! lacks is computed from the clip and written back (`ensure`), so one voice
+//! serves every cloning model. A voice appears whole (a directory renamed
+//! into place) and its record is replaced by rename. Bounds are host
+//! constants. `run` is `nuclis voice`. docs/guide/api.md § Voices.
 const std = @import("std");
 const inference = @import("inference");
 const catalog = @import("catalog.zig");
@@ -23,16 +21,11 @@ const kit = @import("ui.zig");
 const Allocator = std.mem.Allocator;
 const audio = inference.audio.audio;
 const speech = inference.models.qwen3_tts_runtime;
-const drama3 = inference.models.drama3_speech;
-const omnivoice = inference.models.omnivoice_speech;
-const fish = inference.audio.fish_codec;
-const higgs = inference.audio.higgs_codec;
-const speech_union = @import("audio/speech.zig");
 pub const Frame = inference.audio.qwen3_codec.Frame;
+/// Codes in one `Frame`.
+const codebooks = @typeInfo(Frame).array.len;
 
 pub const sample_rate = 24000;
-/// The rate of the wide copy, which Drama 3's codec encodes.
-pub const wide_rate = 44100;
 /// A clip's length after decoding: 1 to 30 s.
 pub const min_samples = 1 * sample_rate;
 pub const max_samples = 30 * sample_rate;
@@ -41,12 +34,9 @@ pub const max_voices = 256;
 pub const max_name = 64;
 const record_file = "voice.json";
 const clip_file = "reference.wav";
-const wide_clip_file = "reference-44k.wav";
 /// A record holds a few codes and embeddings, each tens of KB as base64.
 const max_record_bytes = 1 << 20;
 const max_clip_bytes = 44 + 2 * max_samples;
-const max_wide_samples = 30 * wide_rate;
-const max_wide_clip_bytes = 44 + 2 * max_wide_samples;
 
 pub const Error = error{
     InvalidVoiceName,
@@ -58,8 +48,6 @@ pub const Error = error{
     ClipTooLong,
     TranscriptTooLong,
     InvalidTranscript,
-    /// The model clones only from a clip with its transcript (Drama 3).
-    TranscriptRequired,
     /// `voice.json` unreadable, or `reference.wav` not the one it records.
     InvalidVoiceRecord,
 };
@@ -71,8 +59,6 @@ const Record = struct {
     reference_text: ?[]const u8 = null,
     /// Of `reference.wav`, lowercase hex.
     reference_sha256: []const u8,
-    /// Of `reference-44k.wav`, when the voice has one.
-    wide_sha256: ?[]const u8 = null,
     samples: u64,
     /// Unix seconds, as OpenAI's voice object's `created_at`.
     created_at: i64,
@@ -95,60 +81,19 @@ pub const Summary = struct {
 /// hex) of the model's `model.safetensors` and of its codec's.
 pub const Keys = struct { model: []const u8, codec: []const u8 };
 
-/// What makes a voice's data, from mono samples at `rate`: the speaker
-/// embedding (`dim` floats; none when 0) and the reference codes, frame by
-/// frame, `sizes.len` codebooks of `sizes[k]` codes each (owned by `gpa`).
+/// What makes a voice's data, from 24 kHz mono samples: the speaker
+/// embedding (`dim` floats) and the reference codes, frame by frame,
+/// `codebooks` a frame (owned by `gpa`).
 pub const Encoders = struct {
     context: *anyopaque,
-    rate: u32 = sample_rate,
-    sizes: []const u16 = &qwen3_sizes,
     dim: usize,
     embed: *const fn (context: *anyopaque, gpa: Allocator, samples: []const f32, out: []f32) anyerror!void,
     codes: *const fn (context: *anyopaque, gpa: Allocator, samples: []const f32) anyerror![]u16,
 };
 
-const qwen3_sizes: [16]u16 = @splat(inference.models.qwen3_tts.codebook_size);
-const drama3_sizes = blk: {
-    var sizes: [fish.codebooks]u16 = @splat(fish.residual_size);
-    sizes[0] = fish.semantic_size;
-    break :blk sizes;
-};
-const omnivoice_sizes: [higgs.codebooks]u16 = @splat(higgs.codebook_size);
-
-fn noEmbedding(_: *anyopaque, _: Allocator, _: []const f32, _: []f32) anyerror!void {
-    unreachable;
-}
-
-/// An open Drama 3's encoder, which needs the transcript and makes no
-/// embedding.
-pub fn drama3Encoders(voice: *drama3.Voice) Encoders {
-    const wrap = struct {
-        fn codes(context: *anyopaque, gpa: Allocator, samples: []const f32) anyerror![]u16 {
-            const v: *drama3.Voice = @ptrCast(@alignCast(context));
-            return flat(try v.referenceCodes(gpa, samples));
-        }
-    };
-    return .{ .context = voice, .rate = wide_rate, .sizes = &drama3_sizes, .dim = 0, .embed = noEmbedding, .codes = wrap.codes };
-}
-
-/// An open OmniVoice's encoder (24 kHz, 8 codebooks of 1024), which needs the
-/// transcript and makes no embedding.
-pub fn omnivoiceEncoders(voice: *omnivoice.Voice) Encoders {
-    const wrap = struct {
-        fn codes(context: *anyopaque, gpa: Allocator, samples: []const f32) anyerror![]u16 {
-            const v: *omnivoice.Voice = @ptrCast(@alignCast(context));
-            const encoded = try v.encodeReference(gpa, samples);
-            return flat(encoded.codes);
-        }
-    };
-    return .{ .context = voice, .rate = sample_rate, .sizes = &omnivoice_sizes, .dim = 0, .embed = noEmbedding, .codes = wrap.codes };
-}
-
 /// `frames` as one slice of codes, the same allocation.
-fn flat(frames: anytype) []u16 {
-    const Row = @typeInfo(@TypeOf(frames)).pointer.child;
-    const per = @typeInfo(Row).array.len;
-    return @as([*]u16, @ptrCast(frames.ptr))[0 .. frames.len * per];
+fn flat(frames: []Frame) []u16 {
+    return @as([*]u16, @ptrCast(frames.ptr))[0 .. frames.len * codebooks];
 }
 
 /// An open Base's encoders.
@@ -166,27 +111,19 @@ pub fn encodersOf(voice: *speech.Voice) Encoders {
     return .{ .context = voice, .dim = voice.config.talker.hidden, .embed = wrap.embed, .codes = wrap.codes };
 }
 
-/// Encoders over a Base checkpoint's directory, a Drama 3 GGUF, or an
-/// OmniVoice GGUF, mapped on their first call (`speech.Encoding`,
-/// `Drama3Encoding`, `OmniVoiceEncoding`), so a voice already made for the
-/// model maps nothing: the server's way, beside the voice its worker holds.
-/// Not thread-safe.
+/// Encoders over a Base checkpoint's directory, mapped on their first call
+/// (`speech.Encoding`), so a voice already made for the model maps nothing:
+/// the server's way, beside the voice its worker holds. Not thread-safe.
 pub const FileEncoders = struct {
     gpa: Allocator,
     io: std.Io,
     dir: []const u8,
-    kind: speech_union.Engine = .qwen3_tts,
     dim: usize,
     encoding: ?*speech.Encoding = null,
-    drama3: ?*Drama3Encoding = null,
-    omnivoice: ?*OmniVoiceEncoding = null,
 
-    /// Reads `dir`'s `config.json` (or GGUF header for a `.gguf`);
-    /// `NotABase` when it clones nothing. `dir` is borrowed.
+    /// Reads `dir`'s `config.json`; `NotABase` when it clones nothing. `dir`
+    /// is borrowed.
     pub fn init(gpa: Allocator, io: std.Io, dir: []const u8) !FileEncoders {
-        if (std.mem.endsWith(u8, dir, ".gguf")) {
-            return .{ .gpa = gpa, .io = io, .dir = dir, .kind = speech_union.engineOf(gpa, io, dir), .dim = 0 };
-        }
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -194,122 +131,29 @@ pub const FileEncoders = struct {
         var parsed = try inference.models.qwen3_tts.parseConfig(gpa, bytes, null);
         defer parsed.deinit();
         if (!parsed.clones()) return error.NotABase;
-        return .{ .gpa = gpa, .io = io, .dir = dir, .kind = .qwen3_tts, .dim = parsed.talker.hidden };
+        return .{ .gpa = gpa, .io = io, .dir = dir, .dim = parsed.talker.hidden };
     }
 
     pub fn deinit(self: *FileEncoders) void {
         if (self.encoding) |e| e.close();
-        if (self.drama3) |e| e.close();
-        if (self.omnivoice) |e| e.close();
         self.* = undefined;
     }
 
     pub fn encoders(self: *FileEncoders) Encoders {
-        switch (self.kind) {
-            .omnivoice => {
-                const wrap = struct {
-                    fn codes(context: *anyopaque, gpa: Allocator, samples: []const f32) anyerror![]u16 {
-                        const f: *FileEncoders = @ptrCast(@alignCast(context));
-                        if (f.omnivoice == null) f.omnivoice = try OmniVoiceEncoding.open(f.gpa, f.io, f.dir);
-                        return flat(try f.omnivoice.?.encode(gpa, samples));
-                    }
-                };
-                return .{ .context = self, .rate = sample_rate, .sizes = &omnivoice_sizes, .dim = 0, .embed = noEmbedding, .codes = wrap.codes };
-            },
-            .drama3 => {
-                const wrap = struct {
-                    fn codes(context: *anyopaque, gpa: Allocator, samples: []const f32) anyerror![]u16 {
-                        const f: *FileEncoders = @ptrCast(@alignCast(context));
-                        if (f.drama3 == null) f.drama3 = try Drama3Encoding.open(f.gpa, f.io, f.dir);
-                        return flat(try f.drama3.?.encoder.encode(gpa, samples));
-                    }
-                };
-                return .{ .context = self, .rate = wide_rate, .sizes = &drama3_sizes, .dim = 0, .embed = noEmbedding, .codes = wrap.codes };
-            },
-            .qwen3_tts => {
-                const wrap = struct {
-                    fn opened(context: *anyopaque) !*speech.Encoding {
-                        const f: *FileEncoders = @ptrCast(@alignCast(context));
-                        if (f.encoding == null) f.encoding = try speech.Encoding.open(f.gpa, f.io, f.dir);
-                        return f.encoding.?;
-                    }
-                    fn embed(context: *anyopaque, gpa: Allocator, samples: []const f32, out: []f32) anyerror!void {
-                        try (try opened(context)).speakerEmbedding(gpa, samples, out);
-                    }
-                    fn codes(context: *anyopaque, gpa: Allocator, samples: []const f32) anyerror![]u16 {
-                        return flat(try (try opened(context)).referenceCodes(gpa, samples));
-                    }
-                };
-                return .{ .context = self, .dim = self.dim, .embed = wrap.embed, .codes = wrap.codes };
-            },
-        }
-    }
-};
-
-/// OmniVoice's encoder alone over its GGUF: the mapping and the Higgs Audio V2
-/// codec encoder, without the diffusion backbone.
-pub const OmniVoiceEncoding = struct {
-    gpa: Allocator,
-    io: std.Io,
-    mapped: inference.weights.Mapped,
-    encoder: inference.audio.higgs_codec_encoder.Encoder,
-
-    pub fn open(gpa: Allocator, io: std.Io, path: []const u8) !*OmniVoiceEncoding {
-        const self = try gpa.create(OmniVoiceEncoding);
-        errdefer gpa.destroy(self);
-        self.gpa = gpa;
-        self.io = io;
-        self.mapped = try .open(gpa, io, path);
-        errdefer self.mapped.deinit(io);
-        const directory = self.mapped.directory();
-        self.encoder = try .init(gpa, io, self.mapped.document, directory, self.mapped.view());
-        return self;
-    }
-
-    pub fn encode(self: *OmniVoiceEncoding, gpa: Allocator, samples: []const f32) ![]higgs.Frame {
-        var sum_sq: f64 = 0;
-        for (samples) |s| sum_sq += @as(f64, s) * @as(f64, s);
-        const rms: f32 = if (samples.len > 0) @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(samples.len)))) else 0;
-        const normalized = if (rms > 0.0 and rms < 0.1) blk: {
-            const buf = try gpa.alloc(f32, samples.len);
-            const gain = 0.1 / rms;
-            for (buf, samples) |*d, s| d.* = s * gain;
-            break :blk buf;
-        } else null;
-        defer if (normalized) |n| gpa.free(n);
-        return self.encoder.encode(gpa, normalized orelse samples);
-    }
-
-    pub fn close(self: *OmniVoiceEncoding) void {
-        self.encoder.deinit();
-        self.mapped.deinit(self.io);
-        self.gpa.destroy(self);
-    }
-};
-
-/// Drama 3's encoder alone over its GGUF: the mapping and the Fish codec's
-/// encoder, without the backbone.
-pub const Drama3Encoding = struct {
-    gpa: Allocator,
-    io: std.Io,
-    mapped: inference.weights.Mapped,
-    encoder: inference.audio.fish_codec_encoder.Encoder,
-
-    pub fn open(gpa: Allocator, io: std.Io, path: []const u8) !*Drama3Encoding {
-        const self = try gpa.create(Drama3Encoding);
-        errdefer gpa.destroy(self);
-        self.gpa = gpa;
-        self.io = io;
-        self.mapped = try .open(gpa, io, path);
-        errdefer self.mapped.deinit(io);
-        self.encoder = try .init(gpa, io, self.mapped.document, self.mapped.view());
-        return self;
-    }
-
-    pub fn close(self: *Drama3Encoding) void {
-        self.encoder.deinit();
-        self.mapped.deinit(self.io);
-        self.gpa.destroy(self);
+        const wrap = struct {
+            fn opened(context: *anyopaque) !*speech.Encoding {
+                const f: *FileEncoders = @ptrCast(@alignCast(context));
+                if (f.encoding == null) f.encoding = try speech.Encoding.open(f.gpa, f.io, f.dir);
+                return f.encoding.?;
+            }
+            fn embed(context: *anyopaque, gpa: Allocator, samples: []const f32, out: []f32) anyerror!void {
+                try (try opened(context)).speakerEmbedding(gpa, samples, out);
+            }
+            fn codes(context: *anyopaque, gpa: Allocator, samples: []const f32) anyerror![]u16 {
+                return flat(try (try opened(context)).referenceCodes(gpa, samples));
+            }
+        };
+        return .{ .context = self, .dim = self.dim, .embed = wrap.embed, .codes = wrap.codes };
     }
 };
 
@@ -317,21 +161,17 @@ pub const Drama3Encoding = struct {
 pub const Ready = struct {
     name: []u8,
     reference_text: ?[]u8,
-    /// Empty for a model that makes none (Drama 3).
     embedding: []f32,
     /// The reference codes, `codebooks` a frame; empty without a transcript
     /// (x-vector only).
     codes: []u16,
-    codebooks: usize,
 
     pub fn clone(self: *const Ready) inference.models.qwen3_tts.Clone {
-        return .{ .embedding = self.embedding, .frames = self.rows(Frame) };
+        return .{ .embedding = self.embedding, .frames = self.frames() };
     }
 
-    /// The codes as frames of `Row` (an array of `codebooks` codes).
-    pub fn rows(self: *const Ready, comptime Row: type) []const Row {
-        std.debug.assert(@typeInfo(Row).array.len == self.codebooks);
-        return @as([*]const Row, @ptrCast(self.codes.ptr))[0 .. self.codes.len / self.codebooks];
+    pub fn frames(self: *const Ready) []const Frame {
+        return @as([*]const Frame, @ptrCast(self.codes.ptr))[0 .. self.codes.len / codebooks];
     }
 
     pub fn deinit(self: *Ready, alloc: Allocator) void {
@@ -381,22 +221,12 @@ pub const Store = struct {
         if (try exists(self.io, root, name)) return error.VoiceExists;
         if (try countVoices(self.io, root) >= self.limit) return error.TooManyVoices;
 
-        const wav = try wavBytes(alloc, pcm.samples, sample_rate);
+        const wav = try wavBytes(alloc, pcm.samples);
         defer alloc.free(wav);
-        // The wide copy needs the platform's decoder unless the upload is a
-        // 44.1 kHz WAV; without it, Drama 3 encodes the 24 kHz clip.
-        var wide: ?audio.Pcm = audio.decodeAt(alloc, bytes, max_wide_samples, wide_rate) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => null,
-        };
-        defer if (wide) |*w| w.deinit(alloc);
-        const wide_wav: ?[]u8 = if (wide) |w| try wavBytes(alloc, w.samples, wide_rate) else null;
-        defer if (wide_wav) |w| alloc.free(w);
         const record: Record = .{
             .name = name,
             .reference_text = text,
             .reference_sha256 = &sha256Hex(wav),
-            .wide_sha256 = if (wide_wav) |w| &sha256Hex(w) else null,
             .samples = pcm.samples.len,
             .created_at = now_seconds,
         };
@@ -412,7 +242,6 @@ pub const Store = struct {
         var dir = try root.openDir(self.io, temp, .{});
         defer dir.close(self.io);
         try dir.writeFile(self.io, .{ .sub_path = clip_file, .data = wav });
-        if (wide_wav) |w| try dir.writeFile(self.io, .{ .sub_path = wide_clip_file, .data = w });
         try writeRecord(alloc, self.io, dir, record, false);
         std.Io.Dir.renamePreserve(root, temp, root, name, self.io) catch |err| return switch (err) {
             error.PathAlreadyExists => error.VoiceExists,
@@ -469,10 +298,9 @@ pub const Store = struct {
         try root.deleteTree(self.io, name);
     }
 
-    /// `name` ready for the model `keys` names: its embedding (if the model
-    /// makes one) and (with a transcript) its reference codes, each computed
-    /// by `encoders` from the clip at their rate and saved when the record
-    /// lacks it.
+    /// `name` ready for the model `keys` names: its embedding and (with a
+    /// transcript) its reference codes, each computed by `encoders` from the
+    /// clip and saved when the record lacks it.
     pub fn ensure(self: Store, alloc: Allocator, name: []const u8, keys: Keys, encoders: Encoders) !Ready {
         try checkName(name);
         var root = std.Io.Dir.cwd().openDir(self.io, self.path, .{}) catch |err| switch (err) {
@@ -487,16 +315,14 @@ pub const Store = struct {
         defer parsed.deinit();
         const record = &parsed.value;
         const icl = record.reference_text != null;
-        const embeds = encoders.dim > 0;
-        if (!embeds and !icl) return error.TranscriptRequired;
         const arena = parsed.arena.allocator();
 
-        const have_embedding = if (embeds) record.embeddings.map.get(keys.model) else null;
+        const have_embedding = record.embeddings.map.get(keys.model);
         const have_codes = if (icl) record.codes.map.get(keys.codec) else null;
-        if ((embeds and have_embedding == null) or (icl and have_codes == null)) {
-            var pcm = try readClip(alloc, self.io, dir, record.*, encoders.rate);
+        if (have_embedding == null or (icl and have_codes == null)) {
+            var pcm = try readClip(alloc, self.io, dir, record.*);
             defer pcm.deinit(alloc);
-            if (embeds and have_embedding == null) {
+            if (have_embedding == null) {
                 const embedding = try alloc.alloc(f32, encoders.dim);
                 defer alloc.free(embedding);
                 try encoders.embed(encoders.context, alloc, pcm.samples, embedding);
@@ -512,23 +338,20 @@ pub const Store = struct {
 
         const embedding = try alloc.alloc(f32, encoders.dim);
         errdefer alloc.free(embedding);
-        if (embeds) {
-            const embedding_bytes = try unbase64(alloc, record.embeddings.map.get(keys.model).?);
-            defer alloc.free(embedding_bytes);
-            if (embedding_bytes.len != encoders.dim * 4) return error.InvalidVoiceRecord;
-            for (embedding, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, embedding_bytes[i * 4 ..][0..4], .little));
-        }
-        const books = encoders.sizes.len;
+        const embedding_bytes = try unbase64(alloc, record.embeddings.map.get(keys.model).?); // checked: present, or put above
+        defer alloc.free(embedding_bytes);
+        if (embedding_bytes.len != encoders.dim * 4) return error.InvalidVoiceRecord;
+        for (embedding, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, embedding_bytes[i * 4 ..][0..4], .little));
         var codes: []u16 = &.{};
         errdefer alloc.free(codes);
         if (icl) {
             const code_bytes = try unbase64(alloc, record.codes.map.get(keys.codec).?);
             defer alloc.free(code_bytes);
-            if (code_bytes.len == 0 or code_bytes.len % (2 * books) != 0) return error.InvalidVoiceRecord;
+            if (code_bytes.len == 0 or code_bytes.len % (2 * codebooks) != 0) return error.InvalidVoiceRecord;
             codes = try alloc.alloc(u16, code_bytes.len / 2);
             for (codes, 0..) |*code, i| {
                 code.* = std.mem.readInt(u16, code_bytes[i * 2 ..][0..2], .little);
-                if (code.* >= encoders.sizes[i % books]) return error.InvalidVoiceRecord;
+                if (code.* >= inference.models.qwen3_tts.codebook_size) return error.InvalidVoiceRecord;
             }
         }
         const owned_name = try alloc.dupe(u8, name);
@@ -538,27 +361,22 @@ pub const Store = struct {
             .reference_text = if (record.reference_text) |t| try alloc.dupe(u8, t) else null,
             .embedding = embedding,
             .codes = codes,
-            .codebooks = books,
         };
     }
 };
 
-/// The voice's clip at `rate`: the saved one at its rate, else the 24 kHz
-/// clip resampled. Each file must be the one the record names.
-fn readClip(alloc: Allocator, io: std.Io, dir: std.Io.Dir, record: Record, rate: u32) !audio.Pcm {
-    const wide = rate == wide_rate and record.wide_sha256 != null;
-    const file = if (wide) wide_clip_file else clip_file;
-    const wav = dir.readFileAlloc(io, file, alloc, .limited(if (wide) max_wide_clip_bytes else max_clip_bytes)) catch return error.InvalidVoiceRecord;
+/// The voice's clip, which must be the one the record names.
+fn readClip(alloc: Allocator, io: std.Io, dir: std.Io.Dir, record: Record) !audio.Pcm {
+    const wav = dir.readFileAlloc(io, clip_file, alloc, .limited(max_clip_bytes)) catch return error.InvalidVoiceRecord;
     defer alloc.free(wav);
-    if (!std.mem.eql(u8, &sha256Hex(wav), if (wide) record.wide_sha256.? else record.reference_sha256)) return error.InvalidVoiceRecord;
-    if (wide or rate == sample_rate) return audio.decodeWavAt(alloc, wav, if (wide) max_wide_samples else max_samples, rate) catch error.InvalidVoiceRecord;
-    return audio.decodeAt(alloc, wav, @intCast(@as(u64, max_samples) * rate / sample_rate), rate);
+    if (!std.mem.eql(u8, &sha256Hex(wav), record.reference_sha256)) return error.InvalidVoiceRecord;
+    return audio.decodeWavAt(alloc, wav, max_samples, sample_rate) catch error.InvalidVoiceRecord;
 }
 
-/// A mono 16-bit WAV of `samples` at `rate`.
-fn wavBytes(alloc: Allocator, samples: []const f32, rate: u32) ![]u8 {
+/// A 24 kHz mono 16-bit WAV of `samples`.
+fn wavBytes(alloc: Allocator, samples: []const f32) ![]u8 {
     const wav = try alloc.alloc(u8, 44 + 2 * samples.len);
-    wav[0..44].* = try speak.wavHeader(samples.len, rate);
+    wav[0..44].* = try speak.wavHeader(samples.len, sample_rate);
     for (samples, 0..) |x, i| std.mem.writeInt(i16, wav[44 + 2 * i ..][0..2], speak.pcm16(x), .little);
     return wav;
 }
@@ -646,17 +464,7 @@ fn unbase64(alloc: Allocator, text: []const u8) ![]u8 {
 
 /// The keys of the checkpoint in `dir`: each file's SHA-256 from its pull's
 /// sidecar, or, without one, from the file itself (seconds for the weights).
-/// A `.gguf` (Drama 3) holds model and codec both: one key for the two.
 pub fn modelKeys(alloc: Allocator, io: std.Io, dir: []const u8) !Keys {
-    if (std.mem.endsWith(u8, dir, ".gguf")) {
-        var parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(dir) orelse ".", .{});
-        defer parent.close(io);
-        const file = std.fs.path.basename(dir);
-        const sidecar_path = try model.sidecarPath(alloc, file);
-        defer alloc.free(sidecar_path);
-        const key = if (model.readSidecar(alloc, io, parent, sidecar_path) catch null) |sidecar| sidecar.sha256 else try alloc.dupe(u8, &try fileSha256(io, parent, file));
-        return .{ .model = key, .codec = key };
-    }
     var opened = try std.Io.Dir.cwd().openDir(io, dir, .{});
     defer opened.close(io);
     var out: [2][]const u8 = undefined;
@@ -848,8 +656,6 @@ fn fileSha256(io: std.Io, dir: std.Io.Dir, path: []const u8) ![64]u8 {
 test {
     // `encodersOf` has no caller here; this compiles it and the Voice methods it wraps.
     _ = &encodersOf;
-    _ = &drama3Encoders;
-    _ = &omnivoiceEncoders;
     _ = &FileEncoders.encoders;
 }
 
@@ -921,7 +727,7 @@ test "a voice is added once, listed, made ready per model, and removed" {
     const keys: Keys = .{ .model = &@as([64]u8, @splat('m')), .codec = &@as([64]u8, @splat('c')) };
     var ready = try store.ensure(gpa, "alice", keys, fake.encoders());
     defer ready.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 32), ready.rows(Frame).len);
+    try std.testing.expectEqual(@as(usize, 32), ready.frames().len);
     try std.testing.expectEqual(@as(f32, 60000), ready.embedding[1]);
     var again = try store.ensure(gpa, "alice", keys, fake.encoders());
     defer again.deinit(gpa);
@@ -944,94 +750,6 @@ test "a voice is added once, listed, made ready per model, and removed" {
     try std.testing.expectEqual(@as(usize, 1), (try store.list(arena)).len);
     try std.testing.expectError(error.VoiceNotFound, store.remove("bob-2"));
     try std.testing.expectError(error.VoiceNotFound, store.ensure(gpa, "bob-2", keys, fake.encoders()));
-}
-
-test "a model without an embedding needs the transcript and encodes the 44.1 kHz copy" {
-    // The stored clip is 24 kHz; reading it at 44.1 kHz resamples through the bridge.
-    if (!audio.bridge_enabled) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const path = try std.fs.path.join(gpa, &.{ root, "voices" });
-    defer gpa.free(path);
-    const store: Store = .{ .io = io, .path = path };
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const clip = try testClip(gpa, 2);
-    defer gpa.free(clip);
-    _ = try store.add(arena, "carol", clip, "Hello.", 0);
-    _ = try store.add(arena, "dave", clip, null, 0);
-
-    const Wide = struct {
-        rate: usize = 0,
-        fn codes(context: *anyopaque, a: Allocator, samples: []const f32) anyerror![]u16 {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.rate = samples.len / 2;
-            const out = try a.alloc(u16, 3 * fish.codebooks);
-            for (out, 0..) |*c, i| c.* = @intCast(i % fish.codebooks);
-            return out;
-        }
-    };
-    var wide: Wide = .{};
-    const encoders: Encoders = .{ .context = &wide, .rate = wide_rate, .sizes = &drama3_sizes, .dim = 0, .embed = noEmbedding, .codes = Wide.codes };
-    const keys: Keys = .{ .model = &@as([64]u8, @splat('g')), .codec = &@as([64]u8, @splat('g')) };
-    try std.testing.expectError(error.TranscriptRequired, store.ensure(gpa, "dave", keys, encoders));
-    var ready = try store.ensure(gpa, "carol", keys, encoders);
-    defer ready.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, wide_rate), wide.rate);
-    try std.testing.expectEqual(@as(usize, 0), ready.embedding.len);
-    try std.testing.expectEqual(@as(usize, 3), ready.rows([fish.codebooks]u16).len);
-}
-
-test "OmniVoice cloning uses 24 kHz 8x1024 codes and requires a transcript" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const path = try std.fs.path.join(gpa, &.{ root, "voices" });
-    defer gpa.free(path);
-    const store: Store = .{ .io = io, .path = path };
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const clip = try testClip(gpa, 2);
-    defer gpa.free(clip);
-    _ = try store.add(arena, "layla", clip, "أهلاً بيك.", 0);
-    _ = try store.add(arena, "silent", clip, null, 0);
-
-    const Omni = struct {
-        rate: usize = 0,
-        calls: usize = 0,
-        fn codes(context: *anyopaque, a: Allocator, samples: []const f32) anyerror![]u16 {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.calls += 1;
-            self.rate = samples.len / 2;
-            const out = try a.alloc(u16, 4 * higgs.codebooks);
-            for (out, 0..) |*c, i| c.* = @intCast((i * 17) % higgs.codebook_size);
-            return out;
-        }
-    };
-    var omni: Omni = .{};
-    const encoders: Encoders = .{ .context = &omni, .rate = sample_rate, .sizes = &omnivoice_sizes, .dim = 0, .embed = noEmbedding, .codes = Omni.codes };
-    const keys: Keys = .{ .model = &@as([64]u8, @splat('o')), .codec = &@as([64]u8, @splat('o')) };
-    try std.testing.expectError(error.TranscriptRequired, store.ensure(gpa, "silent", keys, encoders));
-    var ready = try store.ensure(gpa, "layla", keys, encoders);
-    defer ready.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, sample_rate), omni.rate);
-    try std.testing.expectEqual(@as(usize, 0), ready.embedding.len);
-    try std.testing.expectEqual(@as(usize, 4), ready.rows(higgs.Frame).len);
-    try std.testing.expectEqual(@as(usize, 1), omni.calls);
-    // Second call hits cache.
-    var cached = try store.ensure(gpa, "layla", keys, encoders);
-    defer cached.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 1), omni.calls);
-    try std.testing.expectEqualSlices(u16, ready.codes, cached.codes);
 }
 
 test "names, clips, transcripts, and the count are bounded; a changed clip is refused" {

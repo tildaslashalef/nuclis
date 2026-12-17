@@ -937,10 +937,19 @@ test "a DFlash2 companion replaces the embedded block; the MTP one does not unle
     try std.testing.expect(target.draft.?.source != null);
     try std.testing.expect(try attachDraft(std.testing.allocator, &drafter, view, view, &target, false));
     try std.testing.expect(target.draft == null and target.dflash != null);
-    // Muse's DFlash file shares the architecture id but not the drafter.
-    var muse = try @import("dflash.zig").inventoryDocument(std.testing.allocator);
-    defer muse.deinit();
-    try std.testing.expectError(error.DraftSourceMismatch, attachDraft(std.testing.allocator, &muse, view, view, &target, false));
+    // A `dflash` file without DFlash2's selector shares the architecture id
+    // but not the drafter.
+    const head = try @import("../formats/gguf_writer.zig").directory(std.testing.allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .string = dflash2.architecture } },
+        .{ .key = "dflash.block_size", .value = .{ .uint32 = dflash2.block_size } },
+    }, &.{
+        .{ .name = "fc.weight", .dimensions = &.{ 8, 2 }, .encoding = 0 },
+    });
+    defer std.testing.allocator.free(head.bytes);
+    var reader: std.Io.Reader = .fixed(head.bytes);
+    var other = try gguf.parse(std.testing.allocator, &reader, head.file_bytes, .{});
+    defer other.deinit();
+    try std.testing.expectError(error.DraftSourceMismatch, attachDraft(std.testing.allocator, &other, view, view, &target, false));
     // The rotated Bonsai basis is refused.
     var bonsai = try bonsaiInventoryDocument(std.testing.allocator);
     defer bonsai.deinit();

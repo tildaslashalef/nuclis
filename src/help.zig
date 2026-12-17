@@ -327,7 +327,7 @@ fn engineOptions(p: *Page) !void {
     try more(p, "draft source; default the model entry's, else 4");
     try row(p, "--draft-max-depth <n>", "depth drafting stops at; 0 never; default measured");
     try row(p, "--prompt-profile <p>", "force qwen38, qwen4, gemma4, gemma4_e,");
-    try more(p, "muse_glimmer, or inkling2 on an unpinned template");
+    try more(p, "or inkling2 on an unpinned template");
     try row(p, "--seed <n>", "sampler seed; default 0");
 }
 
@@ -581,7 +581,7 @@ fn eval(p: *Page) !void {
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--kv f16|f32|q8_0", "attention cache precision on the GPU; default f16 (on the CPU, Inkling 2 rounds only if given)");
     try row(p, "--prompt-profile <p>", "force qwen38, qwen4, gemma4, gemma4_e,");
-    try more(p, "muse_glimmer, or inkling2 (its BOS)");
+    try more(p, "or inkling2 (its BOS)");
     try row(p, "--json", "the report: every window's running perplexity");
 
     try heading(p, "Examples:");
@@ -610,7 +610,7 @@ fn tokenize(p: *Page) !void {
     try row(p, "--raw", "tokenize the text as written, without the template");
     try row(p, "--think <effort>", "render the turn at this effort; default off");
     try row(p, "--prompt-profile <p>", "force qwen38, qwen4, gemma4, gemma4_e,");
-    try more(p, "muse_glimmer, or inkling2");
+    try more(p, "or inkling2");
     try row(p, "--model <name|path>", "whose vocabulary and template; default engine.model");
     try row(p, "--json", "ids, offsets, and the rendered text as JSON");
 
@@ -808,16 +808,11 @@ fn speak(p: *Page) !void {
     try more(p, "or auto; default auto");
     try row(p, "--instruct <text>", "how to say it (\"Speak in a warm, cheerful");
     try more(p, "tone.\"), on the 1.7B CustomVoice; on VoiceDesign");
-    try more(p, "the voice itself (\"a calm elderly man, deep\");");
-    try more(p, "on voicetut-tts attribute tags (\"male, whisper\")");
-    try row(p, "--model <name|dir>", "qwen3-tts-1.7b-customvoice, voicetut-tts,");
-    try more(p, "drama-3, qwen3-tts-*-base/-voicedesign, a speech");
-    try more(p, "registry entry,");
-    try more(p, "or a checkpoint directory; default speech.model");
-    try more(p, "(qwen3-tts-1.7b-customvoice)");
+    try more(p, "the voice itself (\"a calm elderly man, deep\")");
+    try row(p, "--model <name|dir>", "a qwen3-tts-* name of the catalogue, a speech");
+    try more(p, "registry entry, or a checkpoint directory;");
+    try more(p, "default speech.model (qwen3-tts-1.7b-customvoice)");
     try row(p, "--seed <n>", "the sampler's seed; default 0");
-    try row(p, "--speed <rate>", "speaking rate multiplier (> 0, default 1.0;");
-    try more(p, "voicetut-tts only)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--stream", "write each chunk as it is decoded; report the");
     try more(p, "time from the text to the first audio");
@@ -835,7 +830,6 @@ fn speak(p: *Page) !void {
     try example(p, "nuclis speak --instruct \"Whisper.\" \"Good night.\" -o night.wav", "a mood, on the 1.7B");
     try example(p, "nuclis speak --stream \"One moment, please.\" -o wait.wav", "chunk by chunk, timed");
     try example(p, "nuclis speak --model qwen3-tts-1.7b-base --voice anna \"Hi.\" -o hi.wav", "a saved voice");
-    try example(p, "nuclis speak --model voicetut-tts \"أهلاً بيك في القاهرة.\" -o cairo.wav", "Egyptian Arabic");
 
     try heading(p, "Notes:");
     try plain(p, "Speech is sampled: the same text, voice, and seed give the same audio,");
@@ -867,17 +861,15 @@ fn voice(p: *Page) !void {
     try heading(p, "Options:");
     try row(p, "--text <transcript>", "what the clip says, up to 2 KiB: the closest");
     try more(p, "likeness; without it, the speaker's timbre alone");
-    try more(p, "(Qwen3-TTS Base only: Drama 3 and VoiceTut-TTS need it)");
     try row(p, "--json", "the voice, the list, or the removal as JSON");
 
     try heading(p, "Examples:");
     try example(p, "nuclis voice add anna anna.m4a --text \"Hello, it's Anna.\"", "clip and words");
     try example(p, "nuclis speak --model qwen3-tts-1.7b-base --voice anna \"Hi.\" -o hi.wav", "use it");
-    try example(p, "nuclis speak --model drama-3 --voice anna \"[warmly] Hi.\" -o hi.wav", "or with Drama 3");
     try example(p, "nuclis voice rm anna", "forget it");
 
     try heading(p, "Notes:");
-    try plain(p, "A voice is kept under ~/.nuclis/voices/<name>: the clip at 24 and 44.1 kHz");
+    try plain(p, "A voice is kept under ~/.nuclis/voices/<name>: the clip at 24 kHz");
     try plain(p, "and what each model made of it, made on its first use with that model. A");
     try plain(p, "clean clip of a few sentences, with its exact words, clones best. Clone");
     try plain(p, "only a voice you have the right to use.");
@@ -1017,7 +1009,7 @@ fn validate(p: *Page) !void {
 
     try heading(p, "Notes:");
     try plain(p, "Checks the file against its architecture's adapter (qwen35, gemma4,");
-    try plain(p, "muse-glimmer, inkling2_loop) and binds the text-layer weights, so a");
+    try plain(p, "inkling2_loop, qwen4exp) and binds the text-layer weights, so a");
     try plain(p, "missing tensor or an unsupported encoding is named here instead of at the");
     try plain(p, "first token. A file that binds but whose family has no executor is a");
     try plain(p, "warning: `generate` refuses it. It does not verify tokenizer");
@@ -1072,7 +1064,7 @@ fn model(p: *Page) !void {
     try more(p, "with --variants, every draft variant");
     try row(p, "--catalogue", "pull: each kind's default, with --all (about 26 GB)");
     try row(p, "--extra", "with --catalogue: every extra not archived too");
-    try more(p, "(about 78 GB more)");
+    try more(p, "(about 76 GB more)");
     try row(p, "--file <name>", "which weight file (.gguf, .safetensors); required");
     try more(p, "when several; its support files come with it");
     try row(p, "--revision <rev>", "a branch, tag, or commit; default main");
@@ -1082,7 +1074,7 @@ fn model(p: *Page) !void {
     try row(p, "--register <name>", "once verified, write the pull as a registry entry");
     try more(p, "(repo, file, commit); a companion fills the same entry");
     try row(p, "--profile <p>", "with --register: force qwen38, qwen4, gemma4,");
-    try more(p, "gemma4_e, muse_glimmer, or inkling2");
+    try more(p, "gemma4_e, or inkling2");
     try row(p, "--force", "download every file again, replacing each once the");
     try more(p, "copy verifies; adopt: replace a sidecar already there");
     try row(p, "--json", "the listing, pull, verdict, or removal as JSON");
@@ -1095,7 +1087,8 @@ fn model(p: *Page) !void {
     try example(p, "    --file gemma-4-12b-it-UD-Q4_K_XL.gguf --register gemma-fast", "any file of a repository, under a name");
     try code(p, "nuclis model pull convaiinnovations/laya --file model.safetensors");
     try more(p, "a safetensors set with its config and tokenizer");
-    try example(p, "nuclis model inspect unsloth/Muse-Glimmer-30B-GGUF --file dflash-kquant.gguf", "will it run, before the download");
+    try code(p, "nuclis model inspect unsloth/gemma-4-12b-it-GGUF \\");
+    try example(p, "    --file gemma-4-12b-it-UD-Q4_K_XL.gguf", "will it run, before the download");
     try example(p, "nuclis model inspect gemma-4-e4b-qat --pull", "judge, then pull at the commit read");
     try example(p, "nuclis model adopt unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", "a copy placed by hand");
     try example(p, "nuclis model rm qwen3.8-27b --all", "the model, its projector and drafters");

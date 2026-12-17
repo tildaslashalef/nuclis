@@ -30,14 +30,13 @@ const Expect = struct {
 
 const Selection = struct { name: []const u8, expect: Expect, profile: inference.profiles.Profile };
 
-fn select(doc: inference.gguf.Document) error{ UnsupportedPromptTemplate, UnsupportedProfile }!Selection {
+fn select(doc: inference.gguf.Document) error{UnsupportedPromptTemplate}!Selection {
     const profile = inference.profiles.forDocument(doc) orelse return error.UnsupportedPromptTemplate;
-    return .{ .name = @tagName(profile), .expect = try expectations(profile), .profile = profile };
+    return .{ .name = @tagName(profile), .expect = expectations(profile), .profile = profile };
 }
 
-/// The pinned facts of a gated profile; one with no pinned file is
-/// `error.UnsupportedProfile`.
-fn expectations(profile: inference.profiles.Profile) error{UnsupportedProfile}!Expect {
+/// The pinned facts of a profile's files.
+fn expectations(profile: inference.profiles.Profile) Expect {
     return switch (profile) {
         .qwen38 => .{
             .tokens = 248_320,
@@ -82,7 +81,6 @@ fn expectations(profile: inference.profiles.Profile) error{UnsupportedProfile}!E
             .fixture = if (profile == .gemma4_e) @embedFile("src/profiles/fixtures/gemma4_e-text.json") else @embedFile("src/profiles/fixtures/gemma4-text.json"),
             .byte_level = false,
         },
-        .muse_glimmer => error.UnsupportedProfile,
         .inkling2 => .{
             .tokens = 200_058,
             .merges = 424_413,

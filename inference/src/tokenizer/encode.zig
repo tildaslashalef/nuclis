@@ -7,7 +7,6 @@ const alloc_check = @import("../alloc_check.zig");
 const vocabulary = @import("vocabulary.zig");
 const bpe = @import("bpe.zig");
 pub const pre = @import("pre.zig");
-pub const gpt4o = @import("gpt4o.zig");
 pub const o200k = @import("o200k.zig");
 pub const Limits = struct {
     input_bytes: usize = 1024 * 1024,
@@ -37,9 +36,9 @@ pub fn withoutLiteralMarks(alloc: std.mem.Allocator, text: []const u8) std.mem.A
 }
 
 /// The splitters, keyed by the `pre` labels the encoder accepts: byte-level
-/// `qwen35` and `qwen4` (pre.zig), `llama4` (gpt4o.zig), and `inkling2`
-/// (o200k.zig), and Gemma's SPM-style `gemma4`.
-pub const Splitter = enum { qwen35, gpt4o, o200k, spm };
+/// `qwen35` and `qwen4` (pre.zig) and `inkling2` (o200k.zig), and Gemma's
+/// SPM-style `gemma4`.
+pub const Splitter = enum { qwen35, o200k, spm };
 
 pub const Encoder = struct {
     vocab: *const vocabulary.Vocabulary,
@@ -54,8 +53,6 @@ pub const Encoder = struct {
         // (sha256 a03ec8e1a8fc…), and pre-tokenization regex.
         const splitter: Splitter = if (std.mem.eql(u8, vocab.pre, "qwen35") or std.mem.eql(u8, vocab.pre, "qwen4"))
             .qwen35
-        else if (std.mem.eql(u8, vocab.pre, "llama4"))
-            .gpt4o
         else if (std.mem.eql(u8, vocab.pre, "inkling2"))
             .o200k
         else if (std.mem.eql(u8, vocab.pre, "gemma4"))
@@ -159,8 +156,8 @@ pub const Encoder = struct {
         // reference precedence even when a shorter marker starts earlier. Each
         // marker's pass is a vectorized search for its first byte (charged per
         // 16-byte block) plus one comparison per candidate: a vocabulary with
-        // thousands of markers (Muse Glimmer's 2,048 reserved tokens) would
-        // otherwise spend its whole budget on a few kilobytes of text.
+        // thousands of markers would otherwise spend its whole budget on a few
+        // kilobytes of text.
         for (self.special_ids) |id| {
             const token = self.vocab.tokens[id];
             if (!parse_special and token.kind != .user_defined) continue;
@@ -194,7 +191,6 @@ pub const Encoder = struct {
                 switch (self.splitter) {
                     .spm => try self.encodeSpm(alloc, text[start..pos], &output, limits, &work),
                     .qwen35 => try self.encodePieces(pre.Iterator, alloc, text[start..pos], &output, limits, &work),
-                    .gpt4o => try self.encodePieces(gpt4o.Iterator, alloc, text[start..pos], &output, limits, &work),
                     .o200k => try self.encodePieces(o200k.Iterator, alloc, text[start..pos], &output, limits, &work),
                 }
             }
@@ -258,7 +254,6 @@ fn spend(work: *usize, amount: usize) Error!void {
 
 test {
     _ = pre;
-    _ = gpt4o;
     _ = o200k;
 }
 
@@ -372,7 +367,7 @@ test "a marker starting inside an earlier placement is skipped, and thousands of
     for (0..2048) |i| try tokens.append(a, .{ .text = try a.print("<|reserved_special_token_{d}|>", .{i}), .kind = .control });
     var token_ids: std.StringHashMapUnmanaged(u32) = .empty;
     for (tokens.items, 0..) |token, id| try token_ids.put(a, token.text, @intCast(id));
-    var many: vocabulary.Vocabulary = .{ .storage = arena, .tokens = tokens.items, .pre = "llama4", .bos = null, .eos = null, .padding = null, .token_ids = token_ids, .merge_ranks = .empty };
+    var many: vocabulary.Vocabulary = .{ .storage = arena, .tokens = tokens.items, .pre = "inkling2", .bos = null, .eos = null, .padding = null, .token_ids = token_ids, .merge_ranks = .empty };
     var wide = try Encoder.init(std.testing.allocator, &many);
     defer wide.deinit();
     const text = try std.testing.allocator.alloc(u8, 64 * 1024);
@@ -385,10 +380,10 @@ test "a marker starting inside an earlier placement is skipped, and thousands of
     try std.testing.expectEqual(@as(u32, 5 + 7), out[100]);
 }
 
-test "the pre label selects the splitter: llama4 keeps digit runs together" {
+test "the pre label selects the splitter: inkling2 keeps digit runs together" {
     var vocab = try fixture();
     defer vocab.deinit();
-    vocab.pre = "llama4";
+    vocab.pre = "inkling2";
     var encoder = try Encoder.init(std.testing.allocator, &vocab);
     defer encoder.deinit();
     const ids = try encoder.encode(std.testing.allocator, "ab12ab<x>", true, .{});
@@ -442,7 +437,7 @@ test "qwen4 pre label uses qwen35 splitting and keeps control-token text as ordi
     const opener = try encoder.encode(std.testing.allocator, "<think>", true, .{});
     defer std.testing.allocator.free(opener);
     try std.testing.expectEqualSlices(u32, &.{21}, opener);
-    // Confirm qwen4 splits digits one per token (qwen35), not multi-digit runs (llama4).
+    // Confirm qwen4 splits digits one per token (qwen35), not multi-digit runs (inkling2).
     var digits_vocab = try fixture();
     defer digits_vocab.deinit();
     digits_vocab.pre = "qwen4";

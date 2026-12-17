@@ -6,7 +6,7 @@
 /// count)` whose embedding rows are a projector's feature rows, with the
 /// merged grid that sets its multi-axis RoPE positions.
 pub const Span = struct { start: usize, count: usize, width_tokens: u32, height_tokens: u32 };
-/// The largest token cap any family accepts (Muse Glimmer's); a setting
+/// The largest token cap any family accepts (Inkling 2's); a setting
 /// above a family's own maximum is clamped to it.
 pub const max_image_tokens = 4096;
 
@@ -15,7 +15,6 @@ pub const preprocess = @import("preprocess.zig");
 pub const qwen3vl = @import("qwen3vl.zig");
 pub const attention_metal = @import("attention_metal.zig");
 pub const gemma4 = @import("gemma4.zig");
-pub const muse_glimmer = @import("muse_glimmer.zig");
 pub const inkling2v = @import("inkling2v.zig");
 pub const projector = @import("projector.zig");
 pub const Projector = projector.Projector;
@@ -26,7 +25,6 @@ test {
     _ = preprocess;
     _ = qwen3vl;
     _ = gemma4;
-    _ = muse_glimmer;
     _ = inkling2v;
     _ = projector;
 }

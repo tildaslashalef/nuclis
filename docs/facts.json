@@ -370,7 +370,6 @@
         "--instruct",
         "--model",
         "--seed",
-        "--speed",
         "--backend",
         "--stream",
         "--chunk",
@@ -648,10 +647,6 @@
     {
       "name": "gemma4_e",
       "template_sha256": "241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7"
-    },
-    {
-      "name": "muse_glimmer",
-      "template_sha256": "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e"
     },
     {
       "name": "inkling2",

@@ -5,8 +5,8 @@
 //! `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|`
 //! `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|`
 //! `\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`.
-//! Unlike gpt4o.zig there is no contraction suffix, digits are single, and
-//! combining marks belong to both letter classes. The category table
+//! Unlike o200k.zig there is no contraction suffix, digits are single, and
+//! case is approximate. The category table
 //! (pre.zig's) has no case, so "upper" is a letter that is not ASCII a–z and
 //! "lower" one that is not ASCII A–Z: exact for ASCII and for caseless
 //! letters (CJK, Arabic, …); a word whose non-ASCII capital is followed by

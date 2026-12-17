@@ -19,17 +19,13 @@ pub const gemma4_runtime = @import("gemma4_runtime.zig");
 pub const gemma4_metal = @import("gemma4_metal.zig");
 /// The output readout the two chat Metal plans share.
 pub const chat_plan = @import("chat_plan.zig");
-pub const muse_glimmer = @import("muse_glimmer.zig");
-pub const muse_glimmer_runtime = @import("muse_glimmer_runtime.zig");
-pub const muse_glimmer_metal = @import("muse_glimmer_metal.zig");
 pub const inkling2 = @import("inkling2.zig");
 pub const inkling2_runtime = @import("inkling2_runtime.zig");
 pub const qwen4 = @import("qwen4.zig");
 pub const qwen4_runtime = @import("qwen4_runtime.zig");
 pub const qwen4_metal = @import("qwen4_metal.zig");
-/// Muse Glimmer's DFlash draft companion (an architecture of its own, not a
+/// Qwen3.8's DFlash2 draft companion (an architecture of its own, not a
 /// registry family: the target binds it).
-pub const dflash = @import("dflash.zig");
 pub const dflash2 = @import("dflash2.zig");
 pub const dflash2_runtime = @import("dflash2_runtime.zig");
 /// Inkling 2 Mini's DSpark draft companion (bound by `inkling2.attachDraft`).
@@ -53,25 +49,10 @@ pub const embeddinggemma_runtime = @import("embeddinggemma_runtime.zig");
 pub const qwen3_tts = @import("qwen3_tts.zig");
 pub const qwen3_tts_runtime = @import("qwen3_tts_runtime.zig");
 pub const qwen3_tts_metal = @import("qwen3_tts_metal.zig");
-/// Fish Audio Drama 3, the speech model: a hybrid MoE backbone and a
-/// codebook tower from one GGUF. Not a registry family: it decodes frames.
-pub const drama3 = @import("drama3.zig");
-pub const drama3_runtime = @import("drama3_runtime.zig");
-pub const drama3_metal = @import("drama3_metal.zig");
-pub const drama3_text = @import("drama3_text.zig");
-pub const drama3_sampler = @import("drama3_sampler.zig");
-pub const drama3_speech = @import("drama3_speech.zig");
-/// OmniVoice / VoiceTut-TTS, the masked-diffusion speech model in `audio.cpp`'s
-/// single-GGUF container. Not a registry family: it decodes audio codebooks.
-pub const omnivoice = @import("omnivoice.zig");
-pub const omnivoice_text = @import("omnivoice_text.zig");
-pub const omnivoice_runtime = @import("omnivoice_runtime.zig");
-pub const omnivoice_metal = @import("omnivoice_metal.zig");
-pub const omnivoice_speech = @import("omnivoice_speech.zig");
 
 /// The registered families, in lookup order. Each registers itself through
 /// its `family` declaration.
-pub const table = [_]type{ qwen35.family, gemma4.family, muse_glimmer.family, inkling2.family, qwen4.family };
+pub const table = [_]type{ qwen35.family, gemma4.family, inkling2.family, qwen4.family };
 
 pub const Registry = registry_module.Registry;
 pub const BindError = registry_module.BindError;
@@ -114,28 +95,15 @@ test "adapters are looked up by architecture id" {
     try std.testing.expectError(error.UnknownArchitecture, select("gemma3"));
     try std.testing.expect(registry.executableEncoding(.qwen35, 12) and !registry.executableEncoding(.qwen35, 2));
     try std.testing.expect(registry.executableEncoding(.gemma4, 2) and registry.executableEncoding(.gemma4, 30) and !registry.executableEncoding(.gemma4, 10));
-    try std.testing.expectEqual(5, known.len);
+    try std.testing.expectEqual(4, known.len);
     try std.testing.expectEqualStrings("qwen35", known[0]);
     try std.testing.expectEqualStrings("gemma4", known[1]);
-    try std.testing.expectEqualStrings("muse-glimmer", known[2]);
-    try std.testing.expectEqual(Adapter.@"muse-glimmer", try select("muse-glimmer"));
-    try std.testing.expect(registry.executableEncoding(.@"muse-glimmer", 13) and !registry.executableEncoding(.@"muse-glimmer", 30));
     try std.testing.expectEqual(Adapter.inkling2_loop, try select("inkling2_loop"));
     // The first encoding, which the Hub no longer serves, is refused.
     try std.testing.expectError(error.UnknownArchitecture, select("inkling2"));
     try std.testing.expect(registry.executableEncoding(.inkling2_loop, 40) and !registry.executableEncoding(.inkling2_loop, 12));
     try std.testing.expectEqual(Adapter.qwen4exp, try select("qwen4exp"));
     try std.testing.expect(registry.executableEncoding(.qwen4exp, 20) and !registry.executableEncoding(.qwen4exp, 2));
-}
-
-test "validate through the registry reaches the third family" {
-    var doc = try muse_glimmer.inventoryDocument(std.testing.allocator);
-    defer doc.deinit();
-    const summary = try registry.validate(.@"muse-glimmer", std.testing.allocator, &doc);
-    try std.testing.expectEqual(@as(u32, 52), summary.decoder_layers);
-    try std.testing.expectEqual(@as(u32, 731), summary.text_tensors);
-    try std.testing.expectEqualStrings("global_attention", summary.layer_kinds[1].kind);
-    try std.testing.expectError(error.UnsupportedArchitecture, registry.validate(.gemma4, std.testing.allocator, &doc));
 }
 
 test "validate through the registry is the adapter's binding summary" {
@@ -166,13 +134,10 @@ test {
     _ = gemma4_runtime;
     _ = gemma4_metal;
     _ = chat_plan;
-    _ = muse_glimmer;
-    _ = muse_glimmer_runtime;
     _ = inkling2_runtime;
     _ = qwen4;
     _ = qwen4_runtime;
     _ = qwen4_metal;
-    _ = muse_glimmer_metal;
     _ = modernbert;
     _ = modernbert_runtime;
     _ = laya;
@@ -183,18 +148,6 @@ test {
     _ = qwen3_tts;
     _ = qwen3_tts_runtime;
     _ = qwen3_tts_metal;
-    _ = drama3;
-    _ = drama3_runtime;
-    _ = drama3_metal;
-    _ = drama3_text;
-    _ = drama3_sampler;
-    _ = drama3_speech;
-    _ = omnivoice;
-    _ = omnivoice_text;
-    _ = omnivoice_runtime;
-    _ = omnivoice_metal;
-    _ = omnivoice_speech;
-    _ = dflash;
     _ = dflash2;
     _ = dflash2_runtime;
     _ = dspark;

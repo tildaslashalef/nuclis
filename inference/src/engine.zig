@@ -742,9 +742,8 @@ pub const Model = struct {
     }
 };
 
-/// The host bound on a draft block: the largest proposal count any shipped
-/// family declares (Muse's DFlash block proposes 15 in one forward; the MTP
-/// heads declare 7). The static configuration and flag validation use it;
+/// The host bound on a draft block, above every shipped family's declared
+/// proposal count (7). The static configuration and flag validation use it;
 /// the effective bound of a loaded drafter is its own `max_proposals`, which
 /// `runLoop` enforces (docs/spec.md § Speculative decoding).
 pub const max_draft_length = 15;
@@ -2314,8 +2313,7 @@ test "a Qwen file without its own block takes the companion; one with keeps its 
     try std.testing.expect(embeddedBlock(qwen, &with) and wantsEmbedded(qwen, &with));
     try std.testing.expect(!embeddedBlock(qwen, &without) and !wantsEmbedded(qwen, &without));
     // A companion-only family is left to its executor, as before.
-    const muse = models.registry.family(.@"muse-glimmer");
-    try std.testing.expect(!hasEmbeddedDraft(muse));
+    try std.testing.expect(!hasEmbeddedDraft(models.registry.family(.gemma4)));
 }
 
 test "a file's declared context length is read under its architecture" {

@@ -603,7 +603,7 @@ const Tokenizer = struct {
 
 test "each tokenizer path decodes what it encoded" {
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "qwen35", "muse-glimmer", "gemma4-dense", "inkling2", "qwen4" }) |name| {
+    for ([_][]const u8{ "qwen35", "gemma4-dense", "inkling2", "qwen4" }) |name| {
         const variant = tiny.find(name).?;
         const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
         defer gpa.free(bytes);
@@ -615,15 +615,15 @@ test "each tokenizer path decodes what it encoded" {
     }
 }
 
-test "the GPT-4o splitter keeps its cuts through the loaded vocabulary" {
+test "the o200k splitter keeps its cuts through the loaded vocabulary" {
     const gpa = std.testing.allocator;
-    const variant = tiny.find("muse-glimmer").?;
+    const variant = tiny.find("inkling2").?;
     const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
     defer gpa.free(bytes);
     var tokenizer: Tokenizer = undefined;
     try tokenizer.init(gpa, bytes);
     defer tokenizer.deinit();
-    try std.testing.expectEqualStrings("llama4", tokenizer.vocabulary.pre);
+    try std.testing.expectEqualStrings("inkling2", tokenizer.vocabulary.pre);
     const t = &tokenizer;
     const cases = [_]struct { text: []const u8, ids: []const u32 }{
         // Merges inside one piece reach the whole word, across the prefix space.
@@ -702,12 +702,6 @@ const qwen_bounds: Bounds = .{
     .half = .{ .max_abs = 3e-2, .rel_rms = 1e-2 },
     .q8 = .{ .max_abs = 4e-2, .rel_rms = 1e-2 },
 };
-const muse_bounds: Bounds = .{
-    .step = .{ .max_abs = 5e-6, .rel_rms = 1e-5 },
-    .chunk = .{ .max_abs = 3e-3, .rel_rms = 5e-3 },
-    .half = .{ .max_abs = 2e-3, .rel_rms = 3e-3 },
-    .q8 = .{ .max_abs = 3e-2, .rel_rms = 5e-2 },
-};
 const gemma_bounds: Bounds = .{
     .step = .{ .max_abs = 1.5e-4, .rel_rms = 3e-5 },
     .chunk = .{ .max_abs = 2e-2, .rel_rms = 6e-3 },
@@ -752,7 +746,6 @@ fn boundsOf(variant: *const tiny.Variant) *const Bounds {
     if (std.mem.eql(u8, variant.name, "inkling2")) return &inkling_bounds;
     if (std.mem.eql(u8, variant.name, "gemma4-experts")) return &gemma_experts_bounds;
     if (std.mem.startsWith(u8, variant.name, "gemma4")) return &gemma_bounds;
-    if (std.mem.startsWith(u8, variant.name, "muse")) return &muse_bounds;
     return &qwen_bounds;
 }
 

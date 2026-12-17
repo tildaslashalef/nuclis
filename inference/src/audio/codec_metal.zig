@@ -1,5 +1,5 @@
-//! The helper layer the codec decoders on Metal share (fish_codec_metal.zig,
-//! qwen3_codec_metal.zig): weights copied as F32 matrices with their
+//! The helper layer of the codec decoder on Metal
+//! (qwen3_codec_metal.zig): weights copied as F32 matrices with their
 //! columns padded to the matmul tile's 64, and the recording of a causal or
 //! transposed convolution through its carried history as a gather and one
 //! matrix product. `Device` owns every buffer it creates and borrows its

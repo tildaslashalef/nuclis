@@ -118,12 +118,6 @@ pub fn build(b: *std.Build) void {
     const qwen3_tts_check = b.addRunArtifact(inference.artifact("qwen3-tts-check"));
     qwen3_tts_check.addPassthruArgs();
     b.step("test-qwen3-tts", "Check Qwen3-TTS against the authors' trace (-- MODEL_DIR codec|codec-metal|talker|talker-metal|clone)").dependOn(&qwen3_tts_check.step);
-    const drama3_check = b.addRunArtifact(inference.artifact("drama3-check"));
-    drama3_check.addPassthruArgs();
-    b.step("test-drama3", "Check Drama 3 against Fish's traces, Metal against the CPU, or speak (-- MODEL.gguf smoke|trace|codec|codec-metal|metal|speak)").dependOn(&drama3_check.step);
-    const omnivoice_check = b.addRunArtifact(inference.artifact("omnivoice-check"));
-    omnivoice_check.addPassthruArgs();
-    b.step("test-omnivoice", "Check OmniVoice / VoiceTut-TTS binding, tokenizer, codec, backbone trace (CPU/Metal), or speak (-- MODEL.gguf vocab|codec|codec-metal|trace|trace-metal|speak)").dependOn(&omnivoice_check.step);
     const nemotron_asr_check = b.addRunArtifact(inference.artifact("nemotron-asr-check"));
     nemotron_asr_check.addPassthruArgs();
     b.step("test-nemotron-asr", "Check Nemotron ASR against the pinned trace, or time it (-- MODEL.gguf [FIXTURES] [--metal] [--bench] [--clip FILE]... [--agree] [--pin])").dependOn(&nemotron_asr_check.step);
@@ -144,8 +138,8 @@ pub fn build(b: *std.Build) void {
     b.step("dump-tensor", "Decode GGUF tensors (or selected rows) to little-endian F32 (-- MODEL.gguf --tensor NAME --out FILE [--rows ...]|--manifest FILE)").dependOn(&dump_tensor.step);
     // Compiles the check tools without running them, so the gate runner
     // can time the build apart from the checks.
-    const check_tools = b.step("check-tools", "Install the vocabulary, Laya, clef, EmbeddingGemma, Qwen3-TTS, Drama 3, OmniVoice, Nemotron ASR, generation, cross-encoding, and Qwen4 module check tools");
-    for ([_][]const u8{ "vocabulary-check", "laya-check", "clef-check", "embeddinggemma-check", "qwen3-tts-check", "drama3-check", "omnivoice-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check", "qwen4-modules-check" }) |name|
+    const check_tools = b.step("check-tools", "Install the vocabulary, Laya, clef, EmbeddingGemma, Qwen3-TTS, Nemotron ASR, generation, cross-encoding, and Qwen4 module check tools");
+    for ([_][]const u8{ "vocabulary-check", "laya-check", "clef-check", "embeddinggemma-check", "qwen3-tts-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check", "qwen4-modules-check" }) |name|
         check_tools.dependOn(&b.addInstallArtifact(inference.artifact(name), .{}).step);
     const metal_check = b.addRunArtifact(inference.artifact("metal-check"));
     metal_check.addPassthruArgs();

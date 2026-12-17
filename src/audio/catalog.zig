@@ -1,10 +1,9 @@
 //! Speech and transcription models by name: a registry entry of the kind,
-//! an audio catalogue name (`qwen3-tts-1.7b-customvoice`, `drama-3`,
+//! an audio catalogue name (`qwen3-tts-1.7b-customvoice`,
 //! `nemotron-asr-0.6b`, `cohere-transcribe-2.0-nano`), or, for the commands
-//! only, a path: a speech checkpoint's directory or a GGUF (Drama 3's and both
-//! transcription models' whole model is one file). Shared by `nuclis speak`,
-//! `nuclis transcribe`, and `nuclis serve`, which opens no path a client
-//! names. docs/models/catalogue.md § The catalogue.
+//! only, a path: a speech checkpoint's directory or a transcription GGUF.
+//! Shared by `nuclis speak`, `nuclis transcribe`, and `nuclis serve`, which
+//! opens no path a client names. docs/models/catalogue.md § The catalogue.
 const std = @import("std");
 const config = @import("../config.zig");
 const catalog = @import("../catalog.zig");
@@ -23,7 +22,7 @@ pub const Kind = enum {
 };
 
 pub const Located = struct {
-    /// The checkpoint directory, or a one-file model's GGUF (`isFile`).
+    /// A speech model's checkpoint directory, or a transcription model's GGUF.
     directory: []const u8,
     /// The catalogue's entry when the name is one.
     entry: ?*const catalog.Artifact = null,
@@ -71,11 +70,6 @@ pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Mod
         return error.ModelNotFound;
     }
     return .{ .directory = try catalog.underModels(arena, root, name, diag) };
-}
-
-/// Whether a located model is one GGUF rather than a directory.
-pub fn isFile(directory: []const u8) bool {
-    return std.mem.endsWith(u8, directory, ".gguf");
 }
 
 /// The engine a located transcription model runs on. Opening checks that
@@ -185,17 +179,6 @@ pub fn isCohereTranscribe(doc: *const inference.gguf.Document) bool {
     return ofArchitecture(doc.string("general.architecture") orelse return false) == .cohere_transcribe;
 }
 
-/// Whether a parsed GGUF header declares an OmniVoice / VoiceTut-TTS model
-/// (`general.architecture = "audiocpp"` with `audiocpp.model_spec.family =
-/// "omnivoice"`, or `general.architecture = "omnivoice"`).
-pub fn isOmniVoice(doc: *const inference.gguf.Document) bool {
-    const arch = doc.string("general.architecture") orelse return false;
-    if (std.mem.eql(u8, arch, inference.models.omnivoice.family_name)) return true;
-    if (!std.mem.eql(u8, arch, inference.models.omnivoice.container_architecture)) return false;
-    const family = doc.string("audiocpp.model_spec.family") orelse return false;
-    return std.mem.eql(u8, family, inference.models.omnivoice.family_name);
-}
-
 /// `resolve`, then the weights' presence: `ModelFileNotFound` names the
 /// pull that fetches them. `bytes` is the files' size on disk. A
 /// transcription model's `engine` is read here too, so a GGUF of another
@@ -204,13 +187,13 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry:
     var located = try resolve(arena, root, registry, name, kind, paths, diag);
     var bytes: u64 = 0;
     const single: []const []const u8 = &.{""};
-    for (if (kind == .transcription or isFile(located.directory)) single else &speech_files) |file| {
+    for (if (kind == .transcription) single else &speech_files) |file| {
         const path = if (file.len == 0) located.directory else try std.fs.path.join(arena, &.{ located.directory, file });
         const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
             if (located.entry) |e|
                 diag.set("{s}: not pulled yet (`nuclis model pull {s}` fetches it, {d} MB)", .{ name, e.name, e.totalSize() / 1_000_000 })
             else
-                diag.set("{s}: no {s} (a {s} GGUF{s}, a registry entry of kind {s}, or a catalogue name such as {s})", .{ located.directory, if (file.len == 0) "such file" else file, @tagName(kind), if (kind == .speech) " or checkpoint directory" else "", @tagName(kind), defaultName(kind) });
+                diag.set("{s}: no {s} (a {s} {s}, a registry entry of kind {s}, or a catalogue name such as {s})", .{ located.directory, if (file.len == 0) "such file" else file, @tagName(kind), if (kind == .speech) "checkpoint directory" else "GGUF", @tagName(kind), defaultName(kind) });
             return error.ModelFileNotFound;
         };
         bytes += stat.size;
@@ -235,10 +218,9 @@ fn defaultName(kind: Kind) []const u8 {
 /// `arena`.
 pub const Mode = catalog.SpeechMode;
 
-/// `directory`'s mode, from its `config.json` alone (a GGUF is Drama 3,
-/// which clones); null when it is not a speech checkpoint nuclis opens.
+/// `directory`'s mode, from its `config.json` alone; null when it is not a
+/// speech checkpoint nuclis opens.
 pub fn speechMode(arena: std.mem.Allocator, io: std.Io, directory: []const u8) !?Mode {
-    if (isFile(directory)) return .clone;
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ directory, "config.json" }), arena, .limited(1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -263,51 +245,14 @@ pub const Described = struct {
     /// The `language` values besides `auto`: the codec's language ids.
     languages: []const []const u8,
     instructions: bool,
-    /// The weights' dtype (`BF16`), or `mixed` / GGUF quantization (`Q8_0`).
+    /// The weights' dtype (`BF16`), or `mixed`.
     quantization: []const u8,
-    /// Engine architecture name (`qwen3_tts`, `drama3`, `omnivoice`).
-    architecture: []const u8 = "qwen3_tts",
-    /// Output sample rate in Hz.
-    sample_rate: u32 = 24000,
 };
 
 /// Reads `directory`'s `config.json` (and `generation_config.json`) with the
-/// parse `nuclis speak` runs and the weights' safetensors header, or for a
-/// speech GGUF reads its GGUF header. Null when missing or not a speech
-/// checkpoint nuclis opens.
+/// parse `nuclis speak` runs and the weights' safetensors header. Null when
+/// missing or not a speech checkpoint nuclis opens.
 pub fn describeSpeech(arena: std.mem.Allocator, io: std.Io, directory: []const u8) !?Described {
-    if (isFile(directory)) {
-        var doc = inference.gguf.open(arena, io, directory, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-        defer doc.deinit();
-        if (isOmniVoice(&doc)) {
-            return .{
-                .mode = .clone,
-                .speakers = &.{},
-                .dialects = &.{},
-                .languages = try arena.dupe([]const u8, &.{inference.models.omnivoice_text.default_language}),
-                .instructions = true,
-                .quantization = "Q8_0",
-                .architecture = inference.models.omnivoice.family_name,
-                .sample_rate = inference.models.omnivoice_speech.sample_rate,
-            };
-        }
-        if (doc.string("general.architecture")) |arch| if (std.mem.eql(u8, arch, "drama3")) {
-            return .{
-                .mode = .clone,
-                .speakers = &.{},
-                .dialects = &.{},
-                .languages = &.{},
-                .instructions = false,
-                .quantization = "Q4_K",
-                .architecture = "drama3",
-                .sample_rate = inference.models.drama3_speech.sample_rate,
-            };
-        };
-        return null;
-    }
     const max_config_bytes = 1024 * 1024;
     const cwd = std.Io.Dir.cwd();
     const config_json = cwd.readFileAlloc(io, try std.fs.path.join(arena, &.{ directory, "config.json" }), arena, .limited(max_config_bytes)) catch |err| switch (err) {

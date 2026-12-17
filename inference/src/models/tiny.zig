@@ -15,7 +15,6 @@ const gguf_writer = @import("../formats/gguf_writer.zig");
 const sample = @import("../quant/sample.zig");
 const layouts = @import("../tensor/encoding.zig");
 const qwen35 = @import("qwen35.zig");
-const muse = @import("muse_glimmer.zig");
 const gemma4 = @import("gemma4.zig");
 const inkling2 = @import("inkling2.zig");
 const qwen4 = @import("qwen4.zig");
@@ -131,15 +130,12 @@ pub const variants = [_]Variant{
     // Bonsai: the rotated basis at the shape the rotation contract pins, its
     // two ternary files with the BF16 `ssm_alpha` / `ssm_beta` pair (archived).
     .{ .name = "bonsai", .emit = emitBonsai, .encodings = &.{ 142, 143 }, .active = false },
-    // Muse Glimmer (archived): representative encodings plus the mixed file.
-    .{ .name = "muse-glimmer", .emit = emitMuse, .encodings = &.{ 12, 0 }, .active = false },
     // Gemma 4 dense (archived): representative encodings plus the mixed file;
     // `gemma4-experts` sweeps the full Gemma encoding matrix.
     .{ .name = "gemma4-dense", .emit = emitGemmaDense, .encodings = &.{ 12, 0 }, .active = false },
     .{ .name = "gemma4-experts", .emit = emitGemmaExperts, .encodings = &.{ 2, 0, 6, 7, 8, 11, 12, 13, 14, 20, 21, 23 } },
     .{ .name = "gemma4-e4b", .emit = emitGemmaE4b, .encodings = &.{ 2, 12, 0 } },
     .{ .name = "saluki-mix", .emit = emitQwen35, .encodings = &.{16}, .cycle = &.{ 16, 10, 17, 18, 19, 22, 29 }, .active = false },
-    .{ .name = "muse-mix", .emit = emitMuse, .encodings = &.{12}, .cycle = &.{ 12, 13 }, .active = false },
     // NVFP4 experts with scales but on the last four blocks, which take the
     // file's matrix encoding; BF16 sink and conv projections.
     .{ .name = "inkling2", .emit = emitInkling2, .encodings = &.{ 8, 0 } },
@@ -228,7 +224,7 @@ fn fill(context: FillContext, index: usize, bytes: []u8) void {
 // --- tokenizers -------------------------------------------------------
 
 /// Ranks in file order. `3 4` and `o W` come first so a pair the splitter
-/// must keep apart would merge if it did not: `gpt4o` cuts digit runs every
+/// must keep apart would merge if it did not: `o200k` cuts digit runs every
 /// three and a word at a new capital.
 const byte_level_merges = [_][2][]const u8{
     .{ "3", "4" },           .{ "o", "W" },       .{ "H", "e" },        .{ "He", "l" },        .{ "Hel", "l" },
@@ -442,51 +438,6 @@ fn emitBonsai(b: *Builder, seed: u64) Allocator.Error!void {
     try names.append(b.arena, "output.weight");
     try b.set("prism.hadamard.weight_names", .{ .strings = names.items });
     try b.set("prism.hadamard.inverse_weight_names", .{ .strings = &.{"token_embd.weight"} });
-}
-
-// --- muse-glimmer -------------------------------------------------------
-
-fn emitMuse(b: *Builder, _: u64) Allocator.Error!void {
-    try b.set("general.architecture", .{ .string = muse.architecture });
-    try b.set("general.quantization_version", .{ .uint32 = 2 });
-    try b.set("general.name", .{ .string = "tiny muse-glimmer" });
-    for ([_]struct { []const u8, u32 }{
-        .{ "block_count", muse.layer_count },
-        .{ "context_length", 131072 },
-        .{ "embedding_length", muse.embedding },
-        .{ "feed_forward_length", muse.feed_forward },
-        .{ "attention.head_count", muse.heads },
-        .{ "attention.head_count_kv", muse.kv_heads },
-        .{ "attention.key_length", muse.head_size },
-        .{ "attention.value_length", muse.head_size },
-        .{ "attention.sliding_window", muse.window },
-        .{ "attention.sliding_window_pattern", 4 },
-    }) |entry| try b.setf("muse-glimmer.{s}", .{entry[0]}, .{ .uint32 = entry[1] });
-    try b.set("muse-glimmer.rope.freq_base", .{ .float32 = muse.rope_base });
-    try b.set("muse-glimmer.attention.layer_norm_rms_epsilon", .{ .float32 = muse.rms_epsilon });
-    try b.set("muse-glimmer.final_logit_softcapping", .{ .float32 = muse.final_softcap });
-    try b.set("muse-glimmer.logit_scale", .{ .float32 = muse.logit_scale });
-    try byteLevelTokenizer(b, "llama4", muse.vocabulary);
-
-    const d: u64 = muse.embedding;
-    const ff: u64 = muse.feed_forward;
-    try b.matrix("token_embd.weight", &.{ d, muse.vocabulary });
-    try b.matrix("output.weight", &.{ d, muse.vocabulary });
-    try b.gain("output_norm.weight", &.{d});
-    for (0..muse.layer_count) |i| {
-        for ([_][]const u8{ "attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm" }) |kind|
-            try b.gain(try b.label("blk.{d}.{s}.weight", .{ i, kind }), &.{d});
-        try b.matrix(try b.label("blk.{d}.attn_q.weight", .{i}), &.{ d, muse.query_width });
-        try b.matrix(try b.label("blk.{d}.attn_k.weight", .{i}), &.{ d, muse.kv_width });
-        try b.matrix(try b.label("blk.{d}.attn_v.weight", .{i}), &.{ d, muse.kv_width });
-        try b.matrix(try b.label("blk.{d}.attn_gate.weight", .{i}), &.{ d, muse.query_width });
-        try b.matrix(try b.label("blk.{d}.attn_output.weight", .{i}), &.{ muse.query_width, d });
-        try b.gain(try b.label("blk.{d}.attn_q_norm.weight", .{i}), &.{muse.head_size});
-        try b.gain(try b.label("blk.{d}.attn_k_norm.weight", .{i}), &.{muse.head_size});
-        try b.matrix(try b.label("blk.{d}.ffn_gate.weight", .{i}), &.{ d, ff });
-        try b.matrix(try b.label("blk.{d}.ffn_up.weight", .{i}), &.{ d, ff });
-        try b.matrix(try b.label("blk.{d}.ffn_down.weight", .{i}), &.{ ff, d });
-    }
 }
 
 // --- inkling2 -----------------------------------------------------------

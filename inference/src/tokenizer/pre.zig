@@ -1,5 +1,5 @@
 //! Allocation-free qwen35 pre-tokenization of validated UTF-8 text, and the
-//! Unicode category table every splitter shares (gpt4o.zig is the second).
+//! Unicode category table every splitter shares (o200k.zig, cased.zig).
 //! Ordered alternatives match the pinned reference's custom splitter, including
 //! combining marks and whitespace backtracking. Splits borrow the input bytes.
 //! The splitting rules are those declared by the model's `qwen35` tokenizer;

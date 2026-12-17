@@ -388,20 +388,31 @@ test "the pinned DSpark drafter binds: 58 tensors, three blocks with their conte
     try std.testing.expect(fitsTarget(48) and !fitsTarget(47) and !fitsTarget(49));
 }
 
-test "DFlash and DFlash2 files are not DSpark files, and refuse one" {
-    var muse = try @import("dflash.zig").inventoryDocument(std.testing.allocator);
-    defer muse.deinit();
-    try std.testing.expect(!isDspark(&muse));
-    try std.testing.expectError(error.UnsupportedConfiguration, bind(std.testing.allocator, &muse, test_view));
-    var qwen = try @import("dflash2.zig").inventoryDocument(std.testing.allocator);
-    defer qwen.deinit();
-    try std.testing.expect(!isDspark(&qwen));
-    try std.testing.expectError(error.UnsupportedConfiguration, bind(std.testing.allocator, &qwen, test_view));
-    var doc = try inventoryDocument(std.testing.allocator);
-    defer doc.deinit();
-    try std.testing.expect(!@import("dflash2.zig").isDflash2(&doc));
-    try std.testing.expectError(error.UnsupportedConfiguration, @import("dflash2.zig").bind(std.testing.allocator, &doc, test_view));
-    try std.testing.expectError(error.UnsupportedConfiguration, @import("dflash.zig").bind(std.testing.allocator, &doc, test_view));
+test "a dflash file without both the Markov codebook and the mask rows is not a DSpark file" {
+    const writer = @import("../formats/gguf_writer.zig");
+    const gpa = std.testing.allocator;
+    const arch: writer.Entry = .{ .key = "general.architecture", .value = .{ .string = architecture } };
+    const block: writer.Entry = .{ .key = "dflash.block_size", .value = .{ .uint32 = block_size } };
+    const selector: writer.Entry = .{ .key = "dflash.selector_rank", .value = .{ .uint32 = 256 } };
+    const fc: writer.Tensor = .{ .name = "fc.weight", .dimensions = &.{ 8, 2 }, .encoding = 0 };
+    const codebook: writer.Tensor = .{ .name = "markov_w1.weight", .dimensions = &.{ 8, 2 }, .encoding = 0 };
+    const mask: writer.Tensor = .{ .name = "mask_embd.weight", .dimensions = &.{ 8, 2 }, .encoding = 0 };
+    const files = [_]struct { metadata: []const writer.Entry, tensors: []const writer.Tensor }{
+        .{ .metadata = &.{ arch, block }, .tensors = &.{fc} },
+        // A DFlash2 file's selector.
+        .{ .metadata = &.{ arch, block, selector }, .tensors = &.{fc} },
+        .{ .metadata = &.{ arch, block }, .tensors = &.{ fc, codebook } },
+        .{ .metadata = &.{ arch, block }, .tensors = &.{ fc, mask } },
+    };
+    for (files) |file| {
+        const head = try writer.directory(gpa, file.metadata, file.tensors);
+        defer gpa.free(head.bytes);
+        var reader: std.Io.Reader = .fixed(head.bytes);
+        var doc = try gguf.parse(gpa, &reader, head.file_bytes, .{});
+        defer doc.deinit();
+        try std.testing.expect(!isDspark(&doc));
+        try std.testing.expectError(error.UnsupportedConfiguration, bind(gpa, &doc, test_view));
+    }
 }
 
 test "deviations from the pinned DSpark drafter are typed rejections" {

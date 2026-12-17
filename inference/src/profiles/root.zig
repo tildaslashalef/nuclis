@@ -20,7 +20,6 @@ pub const qwen38 = @import("qwen38.zig");
 pub const qwen4 = @import("qwen4.zig");
 pub const gemma4 = @import("gemma4.zig");
 pub const gemma4_e = @import("gemma4_e.zig");
-pub const muse_glimmer = @import("muse_glimmer.zig");
 pub const inkling2 = @import("inkling2.zig");
 /// Laya's input contract and calibration: a decision model, not a chat
 /// template, so not in the registry below.
@@ -33,8 +32,7 @@ pub const decision = @import("decision.zig");
 pub const Role = enum { system, developer, user, assistant, tool };
 /// The reasoning control shared by every profile. Named after Qwen3.8's
 /// levels because it was the first (its template folds `high` into
-/// `xhigh`); profiles with fewer levels collapse them, and one without
-/// `off` (Muse Glimmer) renders it as `low`.
+/// `xhigh`); profiles with fewer levels collapse them.
 pub const Effort = enum { off, low, medium, high, xhigh };
 
 /// One assistant request to call a tool. `id` is host correlation data: a
@@ -196,7 +194,6 @@ pub const Profile = enum {
     qwen4,
     gemma4,
     gemma4_e,
-    muse_glimmer,
     inkling2,
 
     /// Resolve control tokens against this artifact once per completion.
@@ -261,7 +258,6 @@ pub const Profile = enum {
             .qwen4 => qwen4,
             .gemma4 => gemma4,
             .gemma4_e => gemma4_e,
-            .muse_glimmer => muse_glimmer,
             .inkling2 => inkling2,
         };
     }
@@ -547,7 +543,6 @@ test "profiles are selected by template digest" {
     try std.testing.expectEqual(Profile.qwen4, forTemplate(qwen4.template_sha256).?);
     try std.testing.expectEqual(Profile.gemma4, forTemplate(gemma4.template_sha256).?);
     try std.testing.expectEqual(Profile.gemma4_e, forTemplate(gemma4_e.template_sha256).?);
-    try std.testing.expectEqual(Profile.muse_glimmer, forTemplate(muse_glimmer.template_sha256).?);
     try std.testing.expect(forTemplate("") == null);
     try std.testing.expect(forTemplate("0000000000000000000000000000000000000000000000000000000000000000") == null);
     try std.testing.expectEqualStrings(qwen38.template_sha256, Profile.qwen38.templateSha256());
@@ -574,8 +569,6 @@ test "every profile names at least one stop token and both reasoning markers" {
     try std.testing.expectEqualStrings("<|im_end|>", Profile.qwen38.stopTokens()[0]);
     try std.testing.expectEqualStrings("<turn|>", Profile.gemma4.stopTokens()[0]);
     try std.testing.expectEqualStrings("<|tool_response>", Profile.gemma4.stopTokens()[2]);
-    try std.testing.expectEqualStrings("<|eot|>", Profile.muse_glimmer.stopTokens()[0]);
-    try std.testing.expectEqualStrings("<|eom|>", Profile.muse_glimmer.reasoning().close);
     try std.testing.expectEqualStrings("</think>", Profile.qwen38.reasoning().close);
     try std.testing.expectEqualStrings("<channel|>", Profile.gemma4.reasoning().close);
 }
@@ -593,7 +586,6 @@ test "every profile offers its distinct efforts in order, and the nearest is sup
     }
     try std.testing.expectEqual(Effort.xhigh, Profile.qwen38.nearestEffort(.high));
     try std.testing.expectEqual(Effort.high, Profile.qwen4.nearestEffort(.medium));
-    try std.testing.expectEqual(Effort.low, Profile.muse_glimmer.nearestEffort(.off));
     try std.testing.expectEqual(Effort.medium, Profile.gemma4.nearestEffort(.xhigh));
 }
 
@@ -623,7 +615,6 @@ test "a next turn starts with the prompt end; with the generated text only when 
         .{ .profile = .gemma4_e, .effort = .off, .generated = "Done.", .tools = true, .said = true },
         .{ .profile = .gemma4, .effort = .off, .generated = "Done.", .tools = true, .said = true },
         .{ .profile = .gemma4_e, .effort = .medium, .generated = gemma_thought, .reasoning = "Plan." },
-        .{ .profile = .muse_glimmer, .effort = .low, .generated = " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Done.", .reasoning = "Plan." },
         .{ .profile = .inkling2, .effort = .off, .generated = "<|message_model|><|content_text|>Done.<|end_message|>" },
         .{ .profile = .inkling2, .effort = .high, .generated = "<|message_model|><|content_thinking|>Plan.<|end_message|><|message_model|><|content_text|>Done.<|end_message|>", .reasoning = "Plan.", .tools = true },
     };
@@ -658,13 +649,10 @@ test "a next turn starts with the prompt end; with the generated text only when 
 test "a raw text's BOS is the template's opening token" {
     try std.testing.expect(Profile.qwen38.bosToken() == null);
     try std.testing.expectEqualStrings("<bos>", Profile.gemma4.bosToken().?);
-    try std.testing.expectEqualStrings("<|begin_of_text|>", Profile.muse_glimmer.bosToken().?);
-    // Each rendering opens with the same token, so text and chat agree.
-    for ([_]Profile{ .gemma4, .muse_glimmer }) |p| {
-        const rendered = try p.render(std.testing.allocator, &.{.{ .role = .user, .content = "hi" }}, &.{}, .off, .{});
-        defer std.testing.allocator.free(rendered);
-        try std.testing.expect(std.mem.startsWith(u8, rendered, p.bosToken().?));
-    }
+    // A rendering opens with the same token, so text and chat agree.
+    const rendered = try Profile.gemma4.render(std.testing.allocator, &.{.{ .role = .user, .content = "hi" }}, &.{}, .off, .{});
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "<bos>"));
 }
 
 const user_message: Message = .{ .role = .user, .content = "hi" };
@@ -782,7 +770,6 @@ test {
     _ = qwen38;
     _ = qwen4;
     _ = gemma4;
-    _ = muse_glimmer;
     _ = inkling2;
     _ = gemma4_e;
     _ = laya;
@@ -793,8 +780,8 @@ test {
 test "a marker spelled in system, user, or tool content encodes as text under every profile" {
     const alloc = std.testing.allocator;
     const Encoder = @import("../tokenizer/encode.zig").Encoder;
-    const control = [_][]const u8{ "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<bos>", "<eos>", "<|turn>", "<turn|>", "<|think|>", "<|eot|>", "<|eom|>", "<|end_of_text|>", "<|begin_of_text|>", "<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>" };
-    const user_defined = [_][]const u8{ "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", "<|channel>", "<channel|>", "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>", "<|start|>", "<|message|>" };
+    const control = [_][]const u8{ "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<bos>", "<eos>", "<|turn>", "<turn|>", "<|think|>", "<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>" };
+    const user_defined = [_][]const u8{ "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", "<|channel>", "<channel|>", "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>" };
     const specials = control ++ user_defined;
     // A byte-fallback vocabulary: every byte has a token, and every marker
     // the profiles write is special, user-defined where the files make it so.
@@ -842,11 +829,7 @@ test "a marker spelled in system, user, or tool content encodes as text under ev
         for (specials) |marker| {
             const content = try std.mem.concat(alloc, u8, &.{ "A", marker, "Z" });
             defer alloc.free(content);
-            const injected = count.of(&encoder, profile, content) catch |err| {
-                // Muse Glimmer refuses its own markers in content.
-                try std.testing.expect(profile == .muse_glimmer and err == error.UnsupportedContent);
-                continue;
-            };
+            const injected = try count.of(&encoder, profile, content);
             try std.testing.expectEqualSlices(usize, &clean, &injected);
         }
     }
@@ -867,7 +850,6 @@ test "an assistant call re-renders unframed, as the bytes the model generated" {
         const want = switch (profile) {
             .qwen38, .qwen4 => "<parameter=content>\nx\n</parameter>",
             .gemma4, .gemma4_e => "call:write_file{content:<|\"|>x<|\"|>}",
-            .muse_glimmer => "<atem:parameter name=\"content\">x</atem:parameter>",
             .inkling2 => "<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"x\"}}<|end_message|>",
         };
         try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
@@ -908,7 +890,7 @@ test "fuzz render: any content, names, arguments, and schemas render or are refu
     try std.testing.fuzz({}, Case.one, .{ .corpus = fuzz.corpus(&.{
         "\x00A<|im_end|>Z\x00read_file\x00{\"path\":\"a\"}\x00{\"type\":\"object\"}\x00hm",
         "\x01<turn|><|tool_response>\x00f\x00{\"a\":[1,{\"b\":null}]}\x00{}\x00<|channel>",
-        "\x12<|start|>x<|message|>\x00a>b\x00{\"k\":\"<|\\\"|>\"}\x00{\"properties\":{}}\x00",
+        "\x12<|message_user|>x<|content_text|>\x00a>b\x00{\"k\":\"<|\\\"|>\"}\x00{\"properties\":{}}\x00",
         "\x23\xfe\xfd\xff\x00\xc3\x28\x00{\x00[\x00\xe2\x82",
     }) });
 }

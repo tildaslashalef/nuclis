@@ -3,9 +3,9 @@
 //! A 5-block drafter at the target's width sharing the target's token
 //! embedding and output head. Its cache is filled from the target's
 //! layer-6/20/34/48/62 input residuals through `fc`; an 8-row mask block
-//! proposes up to 7 drafts in one forward. Over Muse's DFlash (`dflash.zig`)
-//! it adds a two-tap dynamic convolution around each block's attention and
-//! FFN, and a candidate selector that re-ranks each position's top 16
+//! proposes up to 7 drafts in one forward. It has a two-tap dynamic
+//! convolution around each block's attention and FFN, and a candidate
+//! selector that re-ranks each position's top 16
 //! logits by the chosen predecessor. The equations and their provenance are
 //! in docs/engine/speculative-decoding.md § Qwen3.8's DFlash2 drafter. The
 //! configuration is pinned to the Qwen3.8 file: a file that changes it is
@@ -161,7 +161,7 @@ fn retained(doc: *const gguf.Document, key: []const u8, count: usize) Error![]co
 }
 
 /// Whether `doc` carries the DFlash2 keys: the selector distinguishes it
-/// from Muse's DFlash under the same architecture id.
+/// from the other drafters under the same architecture id.
 pub fn isDflash2(doc: *const gguf.Document) bool {
     return doc.get("dflash.selector_rank") != null;
 }
@@ -371,8 +371,16 @@ test "the pinned DFlash2 drafter binds: 81 tensors, five sliding blocks with the
     try std.testing.expectEqual(@as(u32, 0), binding.layers[2].attention_conv.base.encoding_id);
 }
 
-test "Muse's DFlash file is not a DFlash2 file" {
-    var doc = try @import("dflash.zig").inventoryDocument(std.testing.allocator);
+test "a dflash file without the selector is not a DFlash2 file" {
+    const head = try @import("../formats/gguf_writer.zig").directory(std.testing.allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .string = architecture } },
+        .{ .key = "dflash.block_count", .value = .{ .uint32 = block_count + 1 } },
+    }, &.{
+        .{ .name = "fc.weight", .dimensions = &.{ 8, 2 }, .encoding = 0 },
+    });
+    defer std.testing.allocator.free(head.bytes);
+    var reader: std.Io.Reader = .fixed(head.bytes);
+    var doc = try gguf.parse(std.testing.allocator, &reader, head.file_bytes, .{});
     defer doc.deinit();
     try std.testing.expect(!isDflash2(&doc));
     try std.testing.expectError(error.UnsupportedConfiguration, bind(std.testing.allocator, &doc, test_view));

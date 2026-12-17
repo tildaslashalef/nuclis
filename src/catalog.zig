@@ -419,26 +419,6 @@ pub const artifacts = [_]Artifact{
             .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 902_822_144, .sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e", .used_for = "image input" },
         },
     },
-    // Meta's dense agentic model with its DFlash drafter.
-    .{
-        .name = "muse-glimmer-30b",
-        .title = "Muse Glimmer 30B",
-        .kind = .generation,
-        .support = .archived,
-        .summary = "Meta's dense agentic 30B, with its DFlash drafter",
-        .repo = "unsloth/Muse-Glimmer-30B-GGUF",
-        .revision = "faa5b025c584459c13febfa5c59883516710ae39",
-        .architecture = "muse-glimmer",
-        .quantization = "UD-Q4_K_XL",
-        .defaults = .{ .profile = .muse_glimmer, .think = .low, .thinking_budget = 2048 },
-        .files = &.{
-            .{ .role = .main, .path = "Muse-Glimmer-30B-UD-Q4_K_XL.gguf", .size = 15_878_222_368, .sha256 = "82bece304887a313ece08400bc030f6066c7bff5b906b0cd40308ec8a409fd38" },
-            .{ .role = .mmproj, .path = "mmproj-kquant.gguf", .size = 1_400_328_928, .sha256 = "f48b452316f9b213758e8659444029b961a24a07f99a1abb2a9f88b06f7c00c6", .used_for = "image input" },
-            // Prose 1.27x geometric mean, 1.10x at 32K at draft 6
-            // (docs/benchmarks/history.md § The re-priced speculative verdicts (2026-10-01)).
-            .{ .role = .draft, .path = "dflash-kquant.gguf", .size = 1_631_205_312, .sha256 = "27d9a805fa29b943cfb6ad4843367cd4eaaaf06bd452d8cc3e00a2cd18a677bc", .used_for = "speculative decoding (a DFlash drafter)", .verdict = .{ .speculative = true, .draft_length = 6 } },
-        },
-    },
     // Laya's English root checkpoint, a ModernBERT-large encoder with a
     // typed-decision head.
     .{
@@ -575,37 +555,6 @@ pub const artifacts = [_]Artifact{
         .quantization = "BF16",
         .traits = .{ .mode = .design, .instructions = true },
         .files = &.{ .{ .role = .main, .path = "model.safetensors", .size = 3_833_402_552, .sha256 = "391e8db219f292c515297cdceeb43e4eae67cdde35fa57e79a6a8a532fca0522", .support = &qwen3_tts_support }, qwen3TtsCodec() },
-    },
-    // Fish Audio's Drama 3 (35B-A3B) as one Q4_K GGUF holding backbone,
-    // codebook tower, codec, and tokenizer (docs/models/drama3.md).
-    .{
-        .name = "drama-3",
-        .title = "Fish Audio Drama 3",
-        .kind = .speech,
-        .support = .archived,
-        .summary = "speech in 83 languages: dialogue, bracketed delivery cues, cloning",
-        .repo = "sakasegawa/drama-3-GGUF",
-        .revision = "9a01354d04ab6eb521bc9cdfc56ab6824c474af2",
-        .architecture = "drama3",
-        .quantization = "Q4_K",
-        .traits = .{ .mode = .clone },
-        .files = &.{.{ .role = .main, .path = "Drama-35B-A3B-v3-Q4_K.gguf", .size = 20_787_264_352, .sha256 = "2a57b14c9b208a2ff833ab7305b920ca8f154ad807004a52d96a86a90a55523e" }},
-    },
-    // VoiceTut-TTS (OmniVoice fine-tuned for Egyptian Arabic and Arabic-English
-    // code-switching) as one Q8_0 audio.cpp GGUF holding backbone, Higgs Audio V2
-    // codec, and embedded Qwen3 tokenizer (docs/models/omnivoice.md).
-    .{
-        .name = "voicetut-tts",
-        .title = "VoiceTut-TTS (Egyptian Arabic)",
-        .kind = .speech,
-        .summary = "Egyptian Arabic speech with Arabic-English code-switching, voice design, cloning",
-        .base = "k2-fsa/OmniVoice",
-        .repo = "mohammedaly22/VoiceTut-TTS-GGUF",
-        .revision = "615457bb2e9043f468e012c159146b28fa8f5959",
-        .architecture = "omnivoice",
-        .quantization = "Q8_0",
-        .traits = .{ .mode = .clone, .instructions = true },
-        .files = &.{.{ .role = .main, .path = "voicetut-tts-q8_0.gguf", .size = 1_350_264_224, .sha256 = "995a1fc8973cf376b490231aa107bd22ab1f5da003e89d11ada48f6d5058f67a" }},
     },
     // NVIDIA's Nemotron 3.5 ASR streaming 0.6B as one Q8_0 GGUF holding the
     // encoder, transducer, language prompts, and tokenizer
@@ -811,7 +760,7 @@ pub fn localPath(alloc: Allocator, models_dir: []const u8, a: *const Artifact, f
 }
 
 /// The directory a checkpoint opens from: the main file's directory, or the
-/// file itself for a single-file GGUF of a non-chat kind (Drama 3).
+/// file itself for a single-file GGUF of a non-chat kind.
 pub fn checkpointDirectory(alloc: Allocator, models_dir: []const u8, a: *const Artifact) ![]u8 {
     const weights = try localPath(alloc, models_dir, a, a.main());
     if (std.mem.endsWith(u8, a.main().path, ".gguf")) return weights;
@@ -1014,16 +963,16 @@ test "the picks: one default per kind, the extras, and the archived entries" {
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "qwen3.8-27b", "clef-flash", "voicetut-tts", "cohere-transcribe-2.0-nano" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "qwen3.8-27b", "clef-flash", "cohere-transcribe-2.0-nano" }) |name| {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }
-    const archived = [_][]const u8{ "gemma-4-12b-qat", "muse-glimmer-30b", "gemma-4-26b-a4b", "laya-multilingual", "qwen3-tts-0.6b-customvoice", "qwen3-tts-0.6b-base", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign", "drama-3" };
+    const archived = [_][]const u8{ "gemma-4-12b-qat", "gemma-4-26b-a4b", "laya-multilingual", "qwen3-tts-0.6b-customvoice", "qwen3-tts-0.6b-base", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign" };
     for (archived) |name| try std.testing.expect(find(name).?.role == .extra and find(name).?.support == .archived);
     var verified: usize = 0;
     for (&artifacts) |*a| verified += @intFromBool(a.support == .verified);
     try std.testing.expectEqual(artifacts.len - archived.len, verified);
-    try std.testing.expectEqualStrings("k2-fsa/OmniVoice", find("voicetut-tts").?.base.?);
+    try std.testing.expectEqualStrings("google/medgemma-2-E4B-it", find("medgemma-2-e4b").?.base.?);
     for (&artifacts) |*a| try std.testing.expect(a.summary.len > 0 and a.summary.len <= summary_max);
 }
 
@@ -1085,13 +1034,13 @@ test "the rules: each one a table can break" {
     var longest = table;
     longest[0].summary = &@as([summary_max]u8, @splat('x'));
     try std.testing.expect(ruleBroken(&longest) == null);
-    for ([_][]const u8{ "OmniVoice", "a/b/c", "/b", "a/", "/", "a b/c", "a/b\n", "a/\tb" }) |base| {
+    for ([_][]const u8{ "a", "a/b/c", "/b", "a/", "/", "a b/c", "a/b\n", "a/\tb" }) |base| {
         var broken = table;
         broken[0].base = base;
         try std.testing.expectEqualStrings("a base is an owner/name id", ruleBroken(&broken).?.rule);
     }
     var based = table;
-    based[0].base = "k2-fsa/OmniVoice";
+    based[0].base = "owner/name";
     try std.testing.expect(ruleBroken(&based) == null);
 }
 
@@ -1134,16 +1083,14 @@ test "the index: kinds, the files, and the per-kind facts the old tables held" {
     // Kinds keep apart: a name is one kind's only.
     try std.testing.expect(findKind("laya", .decision) != null and findKind("laya", .generation) == null);
     try std.testing.expectEqual(ModelKind.transcription, kindOf(.{}, "nemotron-asr-0.6b"));
-    try std.testing.expectEqual(ModelKind.speech, kindOf(.{}, "drama-3"));
-    try std.testing.expectEqual(ModelKind.speech, kindOf(.{}, "voicetut-tts"));
+    try std.testing.expectEqual(ModelKind.speech, kindOf(.{}, "qwen3-tts-1.7b-customvoice"));
     try std.testing.expectEqual(ModelKind.generation, kindOf(.{}, "me/finetune"));
     try std.testing.expectEqualStrings("gemma-embedding2", find("embeddinggemma-2").?.architecture);
     try std.testing.expect(embeddingByDigest(find("embeddinggemma-2").?.main().sha256) == find("embeddinggemma-2"));
     // A speech model brings its codec from its own repository; all five
     // Qwen3-TTS checkpoints share one.
     for (&artifacts) |*a| if (a.kind == .speech) {
-        const gguf = std.mem.endsWith(u8, a.main().path, ".gguf");
-        try std.testing.expectEqual(!gguf, a.companion(.codec) != null);
+        try std.testing.expect(a.companion(.codec) != null);
         try std.testing.expectEqual(std.mem.endsWith(u8, a.name, "-customvoice"), a.traits.speakers.len > 0);
         try std.testing.expectEqual(a.traits.speakers.len > 0, a.traits.mode == .speakers);
     };
@@ -1192,9 +1139,6 @@ test "checkpoint directories: the weights' directory, or a single GGUF" {
     const asr = try checkpointDirectory(alloc, "/m", find("nemotron-asr-0.6b").?);
     defer alloc.free(asr);
     try std.testing.expectEqualStrings("/m/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", asr);
-    const drama = try checkpointDirectory(alloc, "/m", find("drama-3").?);
-    defer alloc.free(drama);
-    try std.testing.expectEqualStrings("/m/sakasegawa/drama-3-GGUF/Drama-35B-A3B-v3-Q4_K.gguf", drama);
     // Support files sit in the weights' directory or below it.
     for (&artifacts) |*a| for (a.files) |f| {
         const prefix = if (std.fs.path.dirnamePosix(f.path)) |d| d.len + 1 else 0;
