@@ -292,7 +292,7 @@
   "inference/src/core/root.zig",
   "inference/src/text/root.zig",
   "inference/src/media/root.zig",
-  "inference/src/engine.zig",
+  "inference/src/engine/*.zig",
   "inference/src/kinds/root.zig",
   "inference/src/kinds/chat.zig",
   "inference/src/blocks/root.zig",

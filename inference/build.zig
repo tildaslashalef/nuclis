@@ -61,6 +61,7 @@ pub fn build(b: *std.Build) void {
         "nemotron-asr-check",      "generation-check",
         "cross-encoding-check",    "qwen4-modules-check",
         "cohere-transcribe-check", "metal-check",
+        "verify-harness",
     };
     for (checks) |name| {
         b.installArtifact(b.addExecutable(.{
@@ -73,6 +74,15 @@ pub fn build(b: *std.Build) void {
             }),
         }));
     }
+    // The verification harness's pure parts (flags, windows, the verdict)
+    // are tested without a model.
+    const harness_tests = b.createModule(.{
+        .root_source_file = b.path("checks/harness.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "inference", .module = mod }},
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = harness_tests })).step);
 }
 
 /// What one instance of the module swaps in: the adapters' tiny shapes, or

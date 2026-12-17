@@ -780,7 +780,7 @@ test "the decoder routes each segment by its content type at every effort" {
     const alloc = std.testing.allocator;
     var vocab = try testVocabulary(alloc);
     defer vocab.deinit();
-    const outcome: @import("../../engine.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
+    const outcome: @import("../../engine/root.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
     // The stream a greedy reference produced at effort 0.2, and the same at
     // effort off, which the model card says does not stop reasoning.
     for (efforts) |effort| {
@@ -812,7 +812,7 @@ test "the decoder delivers a call named in its header and releases a malformed o
     const alloc = std.testing.allocator;
     var vocab = try testVocabulary(alloc);
     defer vocab.deinit();
-    const outcome: @import("../../engine.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
+    const outcome: @import("../../engine/root.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
     var sink = Sink.init(alloc);
     defer sink.deinit();
     var d = try profiles.Profile.inkling2.decoder(alloc, &vocab, .high, &.{});

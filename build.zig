@@ -219,9 +219,11 @@ pub fn build(b: *std.Build) void {
     b.step("dump-tensor", "Decode GGUF tensors (or selected rows) to little-endian F32 (-- MODEL.gguf --tensor NAME --out FILE [--rows ...]|--manifest FILE)").dependOn(&dump_tensor.step);
     // Compiles the check tools without running them, so the gate runner
     // can time the build apart from the checks.
-    const check_tools = b.step("check-tools", "Install the vocabulary, Laya, EmbeddingGemma, Qwen3-TTS, Nemotron ASR, generation, cross-encoding, and Qwen4 module check tools");
-    for ([_][]const u8{ "vocabulary-check", "laya-check", "embeddinggemma-check", "qwen3-tts-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check", "qwen4-modules-check" }) |name|
+    const check_tools = b.step("check-tools", "Install the vocabulary, Laya, EmbeddingGemma, Qwen3-TTS, Nemotron ASR, generation, cross-encoding, and Qwen4 module check tools, and the verification harness");
+    for ([_][]const u8{ "vocabulary-check", "laya-check", "embeddinggemma-check", "qwen3-tts-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check", "qwen4-modules-check", "verify-harness" }) |name|
         check_tools.dependOn(&b.addInstallArtifact(inference.artifact(name), .{}).step);
+    // The engine side of the chat gate templates, which nuclis-verify runs.
+    b.step("verify-harness", "Install the verification harness, the chat gates' trace and perplexity runner (zig-out/bin/verify-harness)").dependOn(&b.addInstallArtifact(inference.artifact("verify-harness"), .{}).step);
     const metal_check = b.addRunArtifact(inference.artifact("metal-check"));
     metal_check.addPassthruArgs();
     b.step("test-metal", "Explicit Metal fixture checks (-Dmetal=true; -- --wide-rows ID: one encoding's matvec rows)").dependOn(&metal_check.step);

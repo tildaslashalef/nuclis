@@ -194,7 +194,7 @@ pub const Decoder = struct {
     /// sources. Flush text before the single terminal event; finish itself is
     /// also used at channel boundaries and therefore never emits a stop.
     /// Under the channel grammar a tool body open at EOS is a complete call.
-    pub fn end(self: *Decoder, outcome: @import("../../engine.zig").Outcome, sink: anytype) !void {
+    pub fn end(self: *Decoder, outcome: @import("../../engine/root.zig").Outcome, sink: anytype) !void {
         if (self.in_tool) try self.endTool(outcome.stop == .eos, sink);
         try self.finish(sink);
         try sink.send(.{ .stop = outcome });
@@ -983,7 +983,7 @@ test "the bracket pieces are copied, so a released call shows the marker the mod
 }
 
 test "a call open at a stop is cut, not text; at EOS a whole body is a call; a rejected body is text" {
-    const engine = @import("../../engine.zig");
+    const engine = @import("../../engine/root.zig");
     var r = ToolSink.init(std.testing.allocator);
     defer r.deinit();
     // Cancelled (or out of budget) before the closing control: dropped and
@@ -1036,7 +1036,7 @@ test "a call open at a stop is cut, not text; at EOS a whole body is a call; a r
 }
 
 test "a cut says why: unclosed at a stop, else the profile's diagnosis, with its hint" {
-    const engine = @import("../../engine.zig");
+    const engine = @import("../../engine/root.zig");
     const Fixture = struct {
         fn diagnose(_: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!Diagnosis {
             return .{ .reason = .invalid_escape, .at = body.len - 1, .name = body[0..2] };
@@ -1070,7 +1070,7 @@ test "a cut says why: unclosed at a stop, else the profile's diagnosis, with its
 }
 
 test "a channel-grammar cut preserves the header tool name and hint" {
-    const engine = @import("../../engine.zig");
+    const engine = @import("../../engine/root.zig");
     const markers: Markers = .{
         .open = 0,
         .close = 2,
@@ -1280,7 +1280,7 @@ test "sink failure propagates without further events" {
 }
 
 test "stubbed completions flush text then emit one stop with unchanged metrics" {
-    const engine = @import("../../engine.zig");
+    const engine = @import("../../engine/root.zig");
     const Sink = struct {
         text: std.Io.Writer.Allocating,
         stop: ?engine.Outcome = null,

@@ -170,6 +170,9 @@ pub const Gate = struct {
     model: ?*const ModelRef = null,
     draft_model: ?*const ModelRef = null,
     mmproj: ?*const ModelRef = null,
+    /// Every model its manifest declares, for a runner that needs one no
+    /// gate field names (the audio twin).
+    models: []const ModelRef = &.{},
 };
 
 pub const Checked = struct {
@@ -208,7 +211,7 @@ pub fn check(arena: Allocator, io: std.Io, root: []const u8, manifests: []const 
             } else {
                 try names.put(arena, name, where);
             }
-            var gate: Gate = .{ .name = name, .family = m.family, .manifest = where, .spec = spec };
+            var gate: Gate = .{ .name = name, .family = m.family, .manifest = where, .spec = spec, .models = m.models };
             gate.model = try resolveAlias(&problems, where, name, m.models, "model", spec.model);
             gate.draft_model = try resolveAlias(&problems, where, name, m.models, "draft_model", spec.draft_model);
             gate.mmproj = try resolveAlias(&problems, where, name, m.models, "mmproj", spec.mmproj);

@@ -40,7 +40,7 @@ pub const events = @import("events.zig");
 pub const alloc_check = @import("alloc_check.zig");
 /// Test support: fuzz-test inputs and corpora (`fuzz.zig`).
 pub const fuzz = @import("fuzz.zig");
-pub const engine = @import("engine.zig");
+pub const engine = @import("engine/root.zig");
 /// The decision path: a Laya checkpoint answering typed questions.
 pub const decide = @import("decide.zig");
 pub const embed = @import("embed.zig");

@@ -701,8 +701,8 @@ test "streaming decoder: one call, two calls, embedded closing marker text, and 
         }
     };
 
-    const eos_outcome: @import("../../engine.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
-    const len_outcome: @import("../../engine.zig").Outcome = .{ .stop = .token_budget, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
+    const eos_outcome: @import("../../engine/root.zig").Outcome = .{ .stop = .eos, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
+    const len_outcome: @import("../../engine/root.zig").Outcome = .{ .stop = .token_budget, .timing = .{ .prompt_tokens = 1, .generated_tokens = 1 } };
 
     // 1. One call after thinking + prose.
     {
@@ -761,7 +761,7 @@ test "streaming decoder: one call, two calls, embedded closing marker text, and 
     }
 
     // 4. Truncated call (both max_tokens and EOS without closing tags) emits tool_cut, never tool_call.
-    for ([_]@import("../../engine.zig").Outcome{ len_outcome, eos_outcome }) |outcome| {
+    for ([_]@import("../../engine/root.zig").Outcome{ len_outcome, eos_outcome }) |outcome| {
         var sink: Sink = .{ .alloc = alloc };
         defer sink.deinit();
         var dec = try profiles.Profile.qwen4.decoder(alloc, &vocab, .off, &.{ tok_think_open, tok_think_close });

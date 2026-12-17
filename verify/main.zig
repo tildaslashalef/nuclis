@@ -3,6 +3,7 @@
 //! nothing of ours, and it is never run inside a `zig build` step.
 const std = @import("std");
 const cache = @import("cache.zig");
+const catalog = @import("catalog.zig");
 const compare = @import("compare.zig");
 const git = @import("git.zig");
 const glob = @import("glob.zig");
@@ -39,6 +40,12 @@ const usage =
     \\  --no-cache          run gates even with a remembered pass
     \\  --strict            a skipped gate fails the run
     \\  --help              this text
+    \\
+    \\models: an index entry resolves through src/catalog.json, and a path
+    \\  spelled ~/.nuclis/... under the data root ($NUCLIS_HOME when absolute,
+    \\  else ~/.nuclis); a gate whose model is not on disk is skipped. Trace and
+    \\  perplexity gates run zig-out/bin/verify-harness, the rest
+    \\  zig-out/bin/generation-check (zig build check-tools).
     \\
     \\compare options (NATIVE and REFERENCE: a trace directory or a .nutr):
     \\  --positions N --embedding E, then --layers L --vocab V (layer mode,
@@ -393,6 +400,7 @@ fn runGates(init: std.process.Init, command: Command, gates: []const manifest.Ga
         .io = io,
         .env = init.environ_map,
         .root = ".",
+        .main_root = main_root,
         .store = try cache.directory(arena, main_root),
         .toolchain = try git.zigVersion(arena, io),
         .revision = try git.revision(arena, io),
@@ -432,6 +440,7 @@ pub fn main(init: std.process.Init) void {
 
 test {
     _ = cache;
+    _ = catalog;
     _ = compare;
     _ = git;
     _ = glob;

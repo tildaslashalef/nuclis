@@ -1,7 +1,7 @@
 //! Semantic completion output. Every string borrows memory only until the
 //! sink's `send` returns; a consumer retaining history must copy it. Profiles
 //! own wire syntax, while consumers own tool execution and presentation.
-const engine = @import("engine.zig");
+const engine = @import("engine/root.zig");
 
 /// A completion's tool call and a history assistant call are the same
 /// host-correlated shape, so the profile registry owns the one definition

@@ -14,7 +14,7 @@
 //!   with the step/prefill/reset/session contract the engine's `Executor`
 //!   calls.
 //!
-//! The optional hooks `engine.zig` probes with `@hasDecl`/`@hasField`, which
+//! The optional hooks `engine/` probes with `@hasDecl`/`@hasField`, which
 //! `checkFamily` holds consistent:
 //!
 //! - `unusedTensor(doc, name) bool`: a tensor the file may store that the

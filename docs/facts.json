@@ -601,12 +601,12 @@
     {
       "limit": "draft length",
       "value": 15,
-      "source": "inference/src/engine.zig `max_draft_length`"
+      "source": "inference/src/engine/speculative.zig `max_draft_length`"
     },
     {
       "limit": "prefill chunk (tokens)",
       "value": 256,
-      "source": "inference/src/engine.zig `prefill_chunk`"
+      "source": "inference/src/engine/open.zig `prefill_chunk`"
     },
     {
       "limit": "config file (bytes)",
