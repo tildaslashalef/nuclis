@@ -1,20 +1,14 @@
 //! The decision path beside `Engine`: a decision checkpoint answering typed
-//! questions about states. Two families sit behind one `Decider`: Laya (a
-//! bidirectional encoder, one sequence per question and state, nothing
-//! shared, so the Metal plan packs every sequence of a batch) and clef-flash
-//! (a Qwen backbone and a joint schema head, one sequence per state holding
-//! every question). `open` picks the family from the directory's files;
-//! `parseQuestion` validates a question by the family's rules. `prepare` and
-//! `decideJobs` answer several calls at once (a server batching its
-//! requests). Limits are host constants, never the caller's. Contracts:
-//! docs/models/laya.md, docs/models/clef-flash.md.
+//! questions about states. `Decider` runs Laya, a bidirectional encoder: one
+//! sequence per question and state, nothing shared, so the Metal plan packs
+//! every sequence of a batch. `prepare` and `decideJobs` answer several
+//! calls at once (a server batching its requests). Limits are host
+//! constants, never the caller's. Contract: docs/models/laya.md.
 const std = @import("std");
 const hf = @import("tokenizer/hf_json.zig");
 const profile = @import("profiles/laya.zig");
-const clef_profile = @import("profiles/clef.zig");
 const decision = @import("profiles/decision.zig");
 const laya = @import("models/laya.zig");
-const clef = @import("models/clef.zig");
 
 pub const max_states = 64;
 pub const max_questions = 32;
@@ -32,61 +26,20 @@ pub const default_backend: Backend = if (@import("backends/metal/root.zig").enab
 pub const Question = decision.Question;
 pub const Kind = decision.Kind;
 
-pub const Family = enum {
-    laya,
-    clef,
-
-    /// Whether the sequences of several states and requests share one pass
-    /// (Laya's packed batches); clef runs one sequence at a time, its cost
-    /// linear in tokens.
-    pub fn packs(self: Family) bool {
-        return self == .laya;
-    }
-
-    /// The family a location holds: a GGUF file is clef's, a directory
-    /// Laya's safetensors checkpoint. `clef.Model.open` checks the file's
-    /// architecture.
-    pub fn of(path: []const u8) Family {
-        return if (std.mem.endsWith(u8, path, ".gguf")) .clef else .laya;
-    }
-};
-
-/// Validates a question definition by `family`'s rules; `arena` owns it.
-pub fn parseQuestion(family: Family, arena: std.mem.Allocator, id: []const u8, value: std.json.Value, diag: *decision.Diagnostic) decision.QuestionError!Question {
-    return switch (family) {
-        .laya => profile.parseQuestion(arena, id, value, diag),
-        .clef => clef_profile.parseQuestion(arena, id, value, diag),
-    };
-}
-
-/// Where a checkpoint is: Laya's directory or clef's GGUF, and for clef the
-/// projector (null: requests with images are refused).
-pub const Location = struct {
-    path: []const u8,
-    mmproj: ?[]const u8 = null,
-};
-
-/// Images per state, and each image's encoded bytes at most.
-pub const max_images = 8;
-pub const max_image_bytes = 16 * 1024 * 1024;
+/// Validates a question definition; `arena` owns it.
+pub const parseQuestion = profile.parseQuestion;
 
 pub const State = struct {
-    /// As Laya reads it: an object or list state already rendered as JSON
+    /// An object or list state is already rendered as JSON
     /// (`profile.pythonJson`).
     text: []const u8,
-    /// Which end survives a cut (Laya): a list state (a conversation) keeps
-    /// its tail. clef keeps a state's head whatever its shape.
+    /// Which end survives a cut: a list state (a conversation) keeps its
+    /// tail.
     truncate: profile.Truncate = .tail,
-    /// The request's value when it was JSON rather than text; clef renders
-    /// it in its own form (`clef_profile.render`).
-    json: ?std.json.Value = null,
-    /// Encoded images (PNG, JPEG, …) read with the state, in order; clef
-    /// only.
-    images: []const []const u8 = &.{},
 };
 
 pub const Options = struct {
-    /// Softmax of the raw logits (temperature 1). clef is never calibrated.
+    /// Softmax of the raw logits (temperature 1).
     uncalibrated: bool = false,
 };
 
@@ -94,10 +47,10 @@ pub const Answer = struct {
     calibrated: profile.Calibrated,
     /// In the question's key order.
     logits: []const f32,
-    /// `"<type>:<2|3-5|6-10|11+>"`, Laya's temperature bucket; empty for clef.
+    /// `"<type>:<2|3-5|6-10|11+>"`, the temperature's bucket.
     bucket: []const u8,
-    /// Laya's sequence for this question; null for clef (one per state).
-    sequence: ?profile.Sequence,
+    /// The sequence the model read for this question and state.
+    sequence: profile.Sequence,
 };
 
 pub const StateResult = struct {
@@ -117,38 +70,21 @@ pub const Timings = struct {
 };
 
 pub const Decider = struct {
-    gpa: std.mem.Allocator,
-    family: union(Family) { laya: Laya, clef: Clef },
+    laya: Laya,
 
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, location: Location, backend: Backend) !Decider {
-        return .{ .gpa = gpa, .family = switch (Family.of(location.path)) {
-            .laya => .{ .laya = try Laya.open(gpa, io, location.path, backend) },
-            .clef => .{ .clef = try Clef.open(gpa, io, location, backend) },
-        } };
+    /// Opens the checkpoint directory `dir`.
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, backend: Backend) !Decider {
+        return .{ .laya = try Laya.open(gpa, io, dir, backend) };
     }
 
     pub fn deinit(self: *Decider, io: std.Io) void {
-        switch (self.family) {
-            inline else => |*f| f.deinit(io),
-        }
+        self.laya.deinit(io);
         self.* = undefined;
     }
 
-    /// The token budget of one sequence (Laya's `max_len`, clef's
-    /// `max_length`), for messages.
+    /// The token budget of one sequence (`max_len`), for messages.
     pub fn sequenceBudget(self: *const Decider) usize {
-        return switch (self.family) {
-            .laya => |*l| l.config.budget.max_len,
-            .clef => clef_profile.max_length,
-        };
-    }
-
-    /// The most rows one pass takes; a batch of jobs is cut to fit it.
-    pub fn batchRows(self: *const Decider) usize {
-        return switch (self.family) {
-            .laya => batch_rows,
-            .clef => clef_profile.max_length,
-        };
+        return self.laya.config.budget.max_len;
     }
 
     /// Answers every question about every state; `arena` owns the results.
@@ -168,20 +104,12 @@ pub const Decider = struct {
         if (states.len > max_states) return error.TooManyStates;
         if (questions.len > max_questions) return error.TooManyQuestions;
         for (questions) |q| if (q.texts.len > max_options) return error.TooManyOptions;
-        for (states) |s| {
-            if (s.text.len > max_state_bytes) return error.StateTooLarge;
-            if (s.images.len > max_images) return error.TooManyImages;
-            for (s.images) |image| if (image.len > max_image_bytes) return error.ImageTooLarge;
-            if (s.images.len > 0 and self.family == .laya) return error.ImagesUnsupported;
-        }
+        for (states) |s| if (s.text.len > max_state_bytes) return error.StateTooLarge;
         const results = try arena.alloc(StateResult, states.len);
         const answers = try arena.alloc(Answer, states.len * questions.len);
         for (results, 0..) |*r, si| r.* = .{ .answers = answers[si * questions.len ..][0..questions.len], .state_tokens = 0, .truncated = false, .input_tokens = 0 };
-        var job: Job = .{ .arena = arena, .questions = questions, .options = options, .results = results, .answers = answers, .rows = 0, .family = undefined };
-        switch (self.family) {
-            .laya => |*l| job.family = .{ .laya = try l.prepare(&job, states) },
-            .clef => |*c| job.family = .{ .clef = try c.prepare(&job, states) },
-        }
+        var job: Job = .{ .arena = arena, .questions = questions, .options = options, .results = results, .answers = answers, .rows = 0, .laya = undefined };
+        job.laya = try self.laya.prepare(&job, states);
         return job;
     }
 
@@ -191,10 +119,7 @@ pub const Decider = struct {
     /// lists only.
     pub fn decideJobs(self: *const Decider, scratch: std.mem.Allocator, io: std.Io, jobs: []const *Job, timings: *Timings) !void {
         var clock = std.Io.Clock.awake.now(io);
-        switch (self.family) {
-            .laya => |*l| try l.run(scratch, io, jobs),
-            .clef => |*c| for (jobs) |job| try c.run(io, job),
-        }
+        try self.laya.run(scratch, io, jobs);
         timings.encode_ns += lap(io, &clock);
     }
 };
@@ -210,10 +135,10 @@ pub const Job = struct {
     answers: []Answer,
     /// Tokens over every sequence: the rows the job takes in a batch.
     rows: usize,
-    family: union(Family) { laya: LayaJob, clef: ClefJob },
+    laya: LayaJob,
 };
 
-/// The most rows one Laya Metal pass packs.
+/// The most rows one Metal pass packs; a batch of jobs is cut to fit it.
 pub const batch_rows = @import("models/laya_metal.zig").max_rows;
 
 const Laya = struct {
@@ -279,12 +204,12 @@ const Laya = struct {
     /// them), then each job calibrated.
     fn run(self: *const Laya, scratch: std.mem.Allocator, io: std.Io, jobs: []const *Job) !void {
         var total: usize = 0;
-        for (jobs) |job| total += job.family.laya.sequences.len;
+        for (jobs) |job| total += job.laya.sequences.len;
         const sequences = try scratch.alloc(laya.Sequence, total);
         const outs = try scratch.alloc([]f32, total);
         var at: usize = 0;
         for (jobs) |job| {
-            const l = job.family.laya;
+            const l = job.laya;
             @memcpy(sequences[at..][0..l.sequences.len], l.sequences);
             @memcpy(outs[at..][0..l.outs.len], l.outs);
             at += l.sequences.len;
@@ -295,7 +220,7 @@ const Laya = struct {
 
     fn answer(self: *const Laya, job: *Job) !void {
         const questions = job.questions;
-        const l = job.family.laya;
+        const l = job.laya;
         for (job.results, 0..) |*result, si| {
             for (questions, 0..) |q, qi| {
                 const k = si * questions.len + qi;
@@ -319,77 +244,6 @@ const LayaJob = struct {
     sequences: []laya.Sequence,
     outs: [][]f32,
     built: []profile.Sequence,
-};
-
-const Clef = struct {
-    model: clef.Model,
-
-    fn open(gpa: std.mem.Allocator, io: std.Io, location: Location, backend: Backend) !Clef {
-        return .{ .model = try clef.Model.open(gpa, io, location.path, location.mmproj, backend) };
-    }
-
-    fn deinit(self: *Clef, io: std.Io) void {
-        self.model.deinit(io);
-    }
-
-    fn prepare(self: *const Clef, job: *Job, states: []const State) !ClefJob {
-        const arena = job.arena;
-        const ids = try arena.alloc([]const u8, job.questions.len);
-        for (ids, job.questions) |*id, q| id.* = q.id;
-        const schema = try clef_profile.schema(arena, self.model.encoder(), ids, job.questions);
-        const sequences = try arena.alloc(clef_profile.Sequence, states.len);
-        const images = try arena.alloc([]clef.Image, states.len);
-        for (sequences, images, states, job.results) |*s, *state_images, state, *result| {
-            // Decoded here, projected on the model's thread in `run`.
-            state_images.* = try arena.alloc(clef.Image, state.images.len);
-            const counts = try arena.alloc(usize, state.images.len);
-            for (state_images.*, counts, state.images) |*img, *count, bytes| {
-                const pixels = try @import("vision/image.zig").decode(arena, bytes);
-                img.* = .{ .pixels = pixels, .grid = try self.model.imageGrid(.{ .width = pixels.width, .height = pixels.height }) };
-                count.* = img.grid.tokens();
-            }
-            const media = try clef_profile.mediaIds(arena, self.model.encoder(), counts);
-            const text = if (state.json) |v| try clef_profile.render(arena, v) else state.text;
-            const state_ids = try clef_profile.tokens(arena, self.model.encoder(), text);
-            s.* = try clef_profile.assemble(arena, self.model.frame, schema, media, state_ids, null);
-            result.state_tokens = state_ids.len;
-            result.truncated = s.truncated;
-            result.input_tokens = s.ids.len;
-            job.rows += s.ids.len;
-        }
-        return .{ .sequences = sequences, .images = images };
-    }
-
-    /// One state at a time: the backbone's rows, then the head; each
-    /// question's logits back in its key order.
-    fn run(self: *const Clef, io: std.Io, job: *Job) !void {
-        const questions = job.questions;
-        for (job.family.clef.sequences, 0..) |sequence, si| {
-            const logits = try job.arena.alloc([]f32, questions.len);
-            for (logits, questions) |*l, q| l.* = try job.arena.alloc(f32, q.keys.len);
-            try self.model.logits(io, sequence, job.family.clef.images[si], logits);
-            for (questions, logits, 0..) |q, model_logits, qi| {
-                const ordered = try job.arena.alloc(f32, model_logits.len);
-                for (model_logits, 0..) |z, i| ordered[if (q.model_order.len > 0) q.model_order[i] else i] = z;
-                var calibrated = try profile.calibrate(job.arena, q.kind, ordered, 1);
-                // clef's `systemone` reports the top probability as the
-                // confidence, not Laya's normalized entropy.
-                calibrated.confidence = calibrated.answer_confidence;
-                job.answers[si * questions.len + qi] = .{
-                    .calibrated = calibrated,
-                    .logits = ordered,
-                    .bucket = "",
-                    .sequence = null,
-                };
-            }
-        }
-    }
-};
-
-const ClefJob = struct {
-    sequences: []clef_profile.Sequence,
-    /// Per state, its decoded images.
-    images: [][]clef.Image,
 };
 
 fn lap(io: std.Io, clock: *std.Io.Timestamp) u64 {

@@ -38,7 +38,7 @@ CLOSING = "\n```\n\nGive your review."
 # The reference harness's template marker per family:
 # thinking off where the template can switch it, the default strength line for Muse.
 THINKING_OFF = {
-    "qwen38": "<think>\n\n</think>",
+    "qwen4": "<think></think>",
     "gemma4": "<|channel>thought\n<channel|>",
     "gemma4-e": "<turn|>\n<|turn>model\n",
     "muse-glimmer": "Reasoning strength: high.",
@@ -67,6 +67,10 @@ def sha256_file(path):
             digest.update(chunk)
     return digest.hexdigest()
 
+
+# The default model's acceptance run and file.
+DEFAULT_RUN = "run-2026-11-27-inkling2"
+DEFAULT_MODEL = "models/unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf"
 
 CORPUS_FUNCTIONS = 1200
 # Twice the reference's functions: 171K tokens, past a 131,072 context.
@@ -222,6 +226,14 @@ def record_suffix(output):
     return (match.group(1) or "") if match else ""
 
 
+def default_output(run, date, label):
+    """The record name of `run-<date>-<suffix>`: its suffix names the row, so
+    the previous record compared against is the same model's."""
+    match = re.fullmatch(r"run-\d{4}-\d{2}-\d{2}(-.+)?", run)
+    suffix = (match.group(1) or "") if match else ""
+    return f"nuclis-{date}{suffix}{'-cold' if label == 'cold' else ''}.json"
+
+
 def shown(path):
     """`path` relative to the repository when inside it."""
     path = pathlib.Path(path)
@@ -229,8 +241,8 @@ def shown(path):
 
 
 def same_template(fixtures, run):
-    """`run`, then every other run whose construction has its template tokens
-    (Qwen's 32,639 array is in its boundary run): never another family's."""
+    """`run`, then every other run whose construction has its template tokens:
+    never another family's."""
     own = json.loads((fixtures / run / "prompt-construction.json").read_text())
     out = [fixtures / run]
     for path in sorted(fixtures.glob("*/prompt-construction.json")):
@@ -457,6 +469,13 @@ def self_test():
         "",
     ):
         problems.append("record_suffix misreads a record name")
+    if (
+        default_output("run-2026-11-27-inkling2", "2026-12-17", "warm"),
+        default_output("run-2026-11-27-inkling2", "2026-12-17", "cold"),
+    ) != ("nuclis-2026-12-17-inkling2.json", "nuclis-2026-12-17-inkling2-cold.json"):
+        problems.append("default_output does not name the run's row")
+    if not (ROOT / "tests/fixtures" / DEFAULT_RUN / "prompt-construction.json").is_file():
+        problems.append(f"the default run {DEFAULT_RUN} is not under tests/fixtures")
 
     def fake(text, raw=True):
         # One token per character, the marker one token; the turn wraps the text in <u>…</u>.
@@ -499,7 +518,7 @@ def main():
         "--model",
         default=os.path.join(
             os.environ.get("NUCLIS_HOME", os.path.expanduser("~/.nuclis")),
-            "models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf",
+            DEFAULT_MODEL,
         ),
     )
     parser.add_argument(
@@ -512,7 +531,7 @@ def main():
     parser.add_argument(
         "--output",
         type=pathlib.Path,
-        help="record path (default docs/benchmarks/nuclis-<date>.json); never overwritten",
+        help="record path (default docs/benchmarks/nuclis-<date>-<the run's suffix>.json); never overwritten",
     )
     parser.add_argument("--prompt-lengths", default="512,4096,16384,32639")
     parser.add_argument("--generate", type=int, default=128)
@@ -539,14 +558,14 @@ def main():
     parser.add_argument("--prompts-only", action="store_true", help="build and verify the prompts, run nothing")
     parser.add_argument(
         "--run",
-        default="run-2026-09-06",
+        default=DEFAULT_RUN,
         help="the reference run directory under --fixtures holding prompt-construction.json and the token arrays",
     )
     parser.add_argument(
         "--reference-records",
-        default="reference-2026-09-06.json,reference-boundary-2026-09-06.json",
-        help="comma-separated record names under docs/benchmarks whose accepted samples are the reference rows; "
-        "empty for a run with none",
+        default="",
+        help="comma-separated record names under docs/benchmarks whose accepted samples are the reference rows "
+        "(default: none)",
     )
     parser.add_argument(
         "--make-prompts",
@@ -571,12 +590,8 @@ def main():
         parser.error(f"{args.nuclis} is not a file; build first (make metal)")
     if not pathlib.Path(args.model).is_file():
         parser.error(f"model not found: {args.model}")
-    output = (
-        args.output
-        or ROOT
-        / "docs/benchmarks"
-        / f"nuclis-{datetime.date.today().isoformat()}{'-cold' if args.label == 'cold' else ''}.json"
-    )
+    record_name = default_output(args.run, datetime.date.today().isoformat(), args.label)
+    output = args.output or ROOT / "docs/benchmarks" / record_name
     if output.exists() and not args.prompts_only:
         parser.error(f"{output} exists; choose another --output")
 
@@ -591,7 +606,7 @@ def main():
         if args.make_prompts:
             make_prompts(args.fixtures, args.run, args.family, lengths, tokenize)
         construction = json.loads(construction_path.read_text())
-        family = construction.get("family", "qwen38")
+        family = construction["family"]
         if family in THINKING_OFF and (
             THINKING_OFF[family] not in construction["template"]
             or THINKING_ON.get(family, "\0") in construction["template"]

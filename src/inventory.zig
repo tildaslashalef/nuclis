@@ -432,7 +432,7 @@ test "names fold their block numbers and their architecture prefix" {
     try testing.expectEqualStrings("<arch>.attention.head_count", k.name);
     try testing.expectEqualStrings("qwen35x.block_count", (try fold(a, "qwen35x.block_count", "qwen35")).name);
     try testing.expectEqualStrings("0–3, 8, 12–13", try ranges(a, &.{ 13, 0, 1, 2, 3, 8, 12, 3 }));
-    // Three of every four blocks: Qwen 3.5's delta-net layers.
+    // Three of every four blocks, as a hybrid's recurrent layers fall.
     var pattern: [48]u32 = undefined;
     var n: usize = 0;
     for (0..64) |b| if (b % 4 != 3) {
@@ -451,18 +451,13 @@ test "the inspected file against a model nuclis runs: configuration, family, sam
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const models = inference.models;
-    const qwen = try fixture(a, models.qwen35.inventoryDocument);
-    const bonsai = try fixture(a, models.qwen35.bonsaiInventoryDocument);
+    const qwen = try fixture(a, models.qwen4.inventoryDocument);
     const e4b = try fixture(a, models.gemma4.inventoryDocumentE4b);
     const moe = try fixture(a, models.gemma4.inventoryDocument26bA4b);
 
     const same = try diff(a, qwen, qwen);
     try testing.expectEqual(Kind.same_model, same.kind);
     try testing.expectEqual(@as(usize, 0), same.values.len + same.shapes.len + same.encodings.len);
-
-    // Bonsai is a Qwen 3.5 checkpoint in a rotated basis: one architecture.
-    const rotated = try diff(a, bonsai, qwen);
-    try testing.expect(rotated.kind != .new_family);
 
     // The E4B against the 26B-A4B: per-layer embeddings on one side, the
     // expert tensors on the other.

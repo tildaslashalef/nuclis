@@ -70,15 +70,6 @@ const Spec = struct {
     /// stepped against chunked (`checkSparseChunks`).
     sparse_budget: ?usize = null,
 };
-const qwen35_spec: Spec = .{ .Family = inference.models.qwen35.family, .vocabulary = inference.models.qwen35_metal.vocabulary, .tokens = .{ 9419, 11 }, .bounds = .{ .chunk_max_abs = 2e-2, .chunk_rel_rms = 1e-3, .half_max_abs = 2e-2, .half_rel_rms = 1e-3, .q8 = .{ .max_abs = 6e-2, .rel_rms = 3e-3 } }, .draft = .{
-    .tokens = .{ 9419, 11 },
-    .greedy = .{ 9419, 271 },
-    .hidden = 5120,
-    .commit = 5120,
-    .p0_h = @embedFile("src/models/fixtures/qwen35-mtp/p0-h.f32"),
-    .p1_h = @embedFile("src/models/fixtures/qwen35-mtp/p1-h.f32"),
-    .p1_hprev = @embedFile("src/models/fixtures/qwen35-mtp/p1-hprev.f32"),
-} };
 // Gemma's F16 tolerance is the model's own sensitivity to rounding keys
 // (unscaled attention scores; gemma4.md), not the kernels': the same
 // kernels are within 2e-4 of the CPU over the rounded operands (test-metal).
@@ -303,21 +294,6 @@ pub fn main(init: std.process.Init) !void {
     defer mapped.deinit(init.io);
     const architecture = mapped.document.string("general.architecture") orelse return error.MissingMetadata;
     switch (try inference.models.select(architecture)) {
-        .qwen35 => if (vision_check) |projector|
-            if (vision_image) |image|
-                try visionCompare(alloc, init.io, projector, image, vision_oracle, use_metal, model_path)
-            else
-                try visionCheck(alloc, init.io, model_path, projector, use_metal)
-        else if (flash_trace) |dir|
-            try flashTrace(alloc, init.io, &mapped, use_metal, dir, draft_model orelse return error.ExpectedDraftModel)
-        else if (draft_trace) |dir|
-            try draftTrace(qwen35_spec, alloc, init.io, &mapped, use_metal, dir, draft_model)
-        else if (draft_stats)
-            try draftStats(qwen35_spec, alloc, init.io, &mapped, use_metal, draft_model)
-        else if (speculative_check)
-            try speculativeCheck(qwen35_spec, alloc, init.io, &mapped, model_path, use_metal, draft_model, prompt_profile)
-        else
-            try run(qwen35_spec, alloc, init.io, &mapped, use_metal),
         .gemma4 => if (audio_check) |projector|
             try audioCheck(alloc, init.io, model_path, projector, audio_twin, audio_clips.items, use_metal)
         else if (vision_check) |projector|
@@ -545,9 +521,8 @@ fn run(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped: *infer
     // batch; 16 positions hold the header, an 8-row batch, and its correction.
     // The Metal plan also takes a drafter when the family has one, so the
     // recovery check can run verify batches and restore their row checkpoints.
-    // The family may embed a draft block that a particular file drops
-    // (Bonsai 2's re-encoding of Qwen3.8 has none), so the draft checks
-    // follow the file, not the family.
+    // The family may embed a draft block that a particular file drops, so
+    // the draft checks follow the file, not the family.
     const has_draft = if (comptime spec.draft != null) binding.draft != null else false;
     // A family whose verify keeps a tape without a bound drafter (Inkling 2)
     // takes the verify path too, so recovery replays the tape.
@@ -997,14 +972,6 @@ fn draftBatchCommitCheck(comptime spec: Spec, alloc: std.mem.Allocator, b: *infe
 /// on Metal the verify batch uses the chunk tiles, so the first divergence is
 /// recorded by position rather than failed.
 fn speculativeCheck(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.Mapped, model_path: []const u8, use_metal: bool, draft_model: ?[]const u8, prompt_profile: ?inference.profiles.Profile) !void {
-    // The runner-level half drives the prediction block; a DFlash2 drafter is
-    // checked through the engine's loop alone, on either executor.
-    if (draft_model) |path| {
-        var peek = try inference.weights.Mapped.open(alloc, io, path);
-        const flash = inference.models.dflash2.isDflash2(&peek.document);
-        peek.deinit(io);
-        if (flash) return speculativeLoop(alloc, io, model_path, use_metal, draft_model, prompt_profile);
-    }
     const Family = spec.Family;
     const draft = spec.draft.?;
     const hidden = draft.commit;
@@ -1218,11 +1185,6 @@ const DepthBounds = struct { max_abs: f64, rel_rms: f64, same_argmax: bool };
 /// step's, and at least one: past it the two run different experts, and
 /// every later row reads what that row left in the caches.
 const DepthPass = struct { label: []const u8, generic: bool, bounds: DepthBounds, routed: bool = false };
-// Twice the worst measured on both attention routes (1.8e-2 max abs at 4K,
-// 1.02e-3 relative RMS at 32K: the multi-row weight tiles' half operands,
-// flat with depth); a causal limit off by the batch reads 4.7e-2 relative
-// RMS with the greedy token unchanged.
-const qwen35_depth = [_]DepthPass{.{ .label = "specialized", .generic = false, .bounds = .{ .max_abs = 4e-2, .rel_rms = 2e-3, .same_argmax = true } }};
 // Twice the worst over 512, 4,096, 16,384, and 32,639 tokens
 // (docs/benchmarks/record/metal-backend.md § Verify rows at depth on
 // Gemma 4). On the 26B-A4B a verify row's experts go through the same
@@ -1277,7 +1239,6 @@ fn depthPasses(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ![]
     defer mapped.deinit(io);
     const architecture = mapped.document.string("general.architecture") orelse return error.MissingMetadata;
     return switch (try inference.models.select(architecture)) {
-        .qwen35 => &qwen35_depth,
         .gemma4 => if (mapped.document.get("gemma4.expert_count") != null) &gemma4_expert_depth else &gemma4_dense_depth,
         .qwen4exp => &qwen4_depth,
         else => error.VerifyDepthUnsupported,
@@ -1518,7 +1479,7 @@ fn penaltyCheck(comptime spec: Spec, alloc: std.mem.Allocator, b: *inference.met
 /// then speculative greedy, and requires identical token streams. This is the
 /// loop-level check: propose, checkpoint, verify, recover, commit, emission.
 /// `prompt_profile` forces the profile of a file whose template is not
-/// pinned (Saluki), as its registry entry does.
+/// pinned, as its registry entry does.
 fn speculativeLoop(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, use_metal: bool, draft_model: ?[]const u8, prompt_profile: ?inference.profiles.Profile) !void {
     const engine = inference.engine;
     const generated = 12;
@@ -1953,67 +1914,6 @@ fn draftStats(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped:
         const millis = @as(f64, @floatFromInt(propose_ns)) / std.time.ns_per_ms;
         std.debug.print("  drafts {d}, propose {d:.3} ms total, {d:.3} ms/position; device vs host p_max worst |diff| {e:.2}; block workspace {d} bytes.\n", .{ proposed, millis, millis / @as(f64, @floatFromInt(@max(proposed, 1))), pmax_worst.shown(), runner.bytes() });
     }
-}
-
-/// The DFlash2 drafter's trace on `Hello,`: the prompt is prefilled with its
-/// commit rows and committed, then one 8-row noise block from the prompt's
-/// greedy token writes every row's final hidden (`p{r}-h.f32`), and a
-/// proposal at `p_min` 0 writes the anchor and its 7 drafts (`greedy.txt`).
-/// Metal is compared against the CPU's rows (`nuclis-gates compare --draft
-/// --positions 8`).
-fn flashTrace(alloc: std.mem.Allocator, io: std.Io, mapped: *inference.weights.Mapped, use_metal: bool, directory: []const u8, draft_model: []const u8) !void {
-    const qwen35 = inference.models.qwen35;
-    const dflash2 = inference.models.dflash2;
-    var companion: ?inference.weights.Mapped = null;
-    defer if (companion) |*c| c.deinit(io);
-    const binding = try bindDraftSource(qwen35.family, alloc, io, mapped, draft_model, &companion);
-    if (binding.dflash == null) return error.DraftSourceMismatch;
-    const tokens = [_]u32{ 9419, 11 };
-    const rows = dflash2.block_size;
-    const capacity = tokens.len + rows + 2;
-    const logits = try alloc.alloc(f32, inference.models.qwen35_metal.vocabulary);
-    defer alloc.free(logits);
-    var hidden: [tokens.len * dflash2.hidden_width]f32 = undefined;
-    const block = try alloc.alloc(f32, rows * dflash2.embedding);
-    defer alloc.free(block);
-    var drafts: [rows - 1]u32 = undefined;
-    var anchor: u32 = 0;
-    if (use_metal) {
-        var diagnostic: [8192]u8 = @splat(0);
-        var backend = inference.metal.Backend.init(alloc, &diagnostic) catch |err| {
-            std.debug.print("{s}\n", .{std.mem.sliceTo(&diagnostic, 0)});
-            return err;
-        };
-        defer backend.deinit();
-        var plan = try qwen35.family.Plan.init(alloc, &backend, mapped.view(), binding, capacity, 8, .f32, false, true);
-        defer plan.deinit();
-        try plan.prefill(&tokens, logits, null, null, null, &hidden, null);
-        anchor = argmax(logits);
-        try plan.flashCommit(&tokens, &hidden);
-        try plan.flashBlockTrace(anchor, rows, block);
-        _ = try plan.flashPropose(anchor, &drafts, .{});
-    } else {
-        var runtime = try qwen35.family.Runtime.init(alloc, io, mapped.view(), binding, capacity, false, true);
-        defer runtime.deinit();
-        try runtime.prefill(&tokens, logits, &hidden, null);
-        anchor = argmax(logits);
-        try runtime.flashCommit(&tokens, &hidden);
-        try runtime.flashBlockTrace(anchor, rows, block);
-        _ = try runtime.flashPropose(anchor, &drafts, .{});
-    }
-    for (0..rows) |r| {
-        var name: [32]u8 = undefined;
-        try writeFloats(io, directory, try std.fmt.bufPrint(&name, "p{d}-h.f32", .{r}), block[r * dflash2.embedding ..][0..dflash2.embedding]);
-    }
-    var path: [4096]u8 = undefined;
-    const file = try std.Io.Dir.cwd().createFile(io, try std.fmt.bufPrint(&path, "{s}/greedy.txt", .{directory}), .{});
-    defer file.close(io);
-    var buffer: [256]u8 = undefined;
-    var writer = file.writer(io, &buffer);
-    try writer.interface.print("{d}\n", .{anchor});
-    for (drafts) |d| try writer.interface.print("{d}\n", .{d});
-    try writer.interface.flush();
-    std.debug.print("DFlash2 trace ({s}) written to {s}: anchor {d}, drafts {any}.\n", .{ if (use_metal) "metal" else "cpu", directory, anchor, drafts });
 }
 
 /// The family's binding with a companion's prediction block bound in when
@@ -2544,15 +2444,10 @@ const VisionFixture = struct {
 
 fn visionFixture(projector: *const inference.vision.Projector) VisionFixture {
     return switch (projector.family) {
-        // The reference's own CPU and Metal projectors differ by 0.36 max
-        // abs / 4.6e-3 relative RMS on this fixture (vision.md).
-        // nuclis's own CPU rows and greedy tokens (`--vision-pin`) at Qwen4's
-        // width; decode after the image against one prefill is the family's
-        // chunk-against-step spread (`qwen4_spec.bounds`).
-        .qwen3vl => |b| if (b.output_width == 2048)
-            .{ .features = @embedFile("src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-5, .rel_rms = 1e-5 }
-        else
-            .{ .features = @embedFile("src/vision/fixtures/qwen3vl-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen3vl-synthetic/greedy.txt"), .max_abs = 0.5, .rel_rms = 1e-2 },
+        // nuclis's own CPU rows and greedy tokens (`--vision-pin`); decode
+        // after the image against one prefill is Qwen4's chunk-against-step
+        // spread (`qwen4_spec.bounds`).
+        .qwen3vl => .{ .features = @embedFile("src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-5, .rel_rms = 1e-5 },
         // `--image-min-tokens 4`: 3×2 tokens. The reference's own spread is
         // 0.058 / 1.2e-3 (12B) and 0.092 / 1.3e-2 (26B-A4B).
         .gemma4 => |b| switch (b.kind) {
@@ -3344,6 +3239,33 @@ fn inTop(values: []const f32, id: u32, k: usize) bool {
     return larger < k;
 }
 
+/// The indices of the `ids.len` largest of `values`, unordered; `top` is
+/// scratch of the same length, and ties keep the lower index.
+fn topK(values: []const f32, top: []f32, ids: []u32) void {
+    const k = ids.len;
+    std.debug.assert(top.len == k and values.len >= k);
+    for (0..k) |i| {
+        top[i] = values[i];
+        ids[i] = @intCast(i);
+    }
+    var lowest = evictable(top, ids);
+    for (values[k..], k..) |v, i| {
+        if (v <= top[lowest]) continue;
+        top[lowest] = v;
+        ids[lowest] = @intCast(i);
+        lowest = evictable(top, ids);
+    }
+}
+
+/// The slot to replace: the smallest value, the highest index among equals.
+fn evictable(top: []const f32, ids: []const u32) usize {
+    var lowest: usize = 0;
+    for (top, ids, 0..) |v, id, i| {
+        if (v < top[lowest] or (v == top[lowest] and id > ids[lowest])) lowest = i;
+    }
+    return lowest;
+}
+
 /// `--draft-stats` on Inkling 2 with its DSpark companion, on the CPU: per
 /// kind (raw prose, a chat code request, a chat explanation at the
 /// profile's default effort) and per sampling, the target decodes
@@ -3627,7 +3549,7 @@ fn sparkStatsRun(alloc: std.mem.Allocator, io: std.Io, view: inference.weights.V
             const p = Softmax.of(rows[(s + i) * V ..][0..V]).at(x);
             accept[i] = if (p > 0) @min(1.0, q / p) else 1.0;
             if (inTop(b, top, 256)) forced_contained += 1;
-            inference.models.dflash2_runtime.topK(b, &top_values, &top_ids);
+            topK(b, &top_values, &top_ids);
             var inside: f64 = 0;
             for (top_ids) |id| inside += q_soft.at(id);
             outside_mass += @max(0, 1 - inside);

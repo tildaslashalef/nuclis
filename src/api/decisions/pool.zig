@@ -13,18 +13,11 @@ const Decider = inference.decide.Decider;
 
 pub const capacity = 2;
 
-/// What a decision model holds open: clef's GGUF and projector, or the
-/// files of Laya's checkpoint directory (not its subdirectories).
-pub fn footprint(io: std.Io, location: inference.decide.Location) u64 {
+/// What a decision model holds open: the files of its checkpoint directory
+/// (not its subdirectories).
+pub fn footprint(io: std.Io, directory: []const u8) u64 {
     var total: u64 = 0;
-    if (inference.decide.Family.of(location.path) == .clef) {
-        for ([_]?[]const u8{ location.path, location.mmproj }) |file| if (file) |path| {
-            const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
-            total += stat.size;
-        };
-        return total;
-    }
-    if (std.Io.Dir.cwd().openDir(io, location.path, .{ .iterate = true })) |opened| {
+    if (std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true })) |opened| {
         var dir = opened;
         defer dir.close(io);
         var it = dir.iterate();
@@ -52,7 +45,7 @@ pub const Pool = struct {
     const Measured = struct { path: []u8, bytes: u64 };
 
     const Slot = struct {
-        /// The location's path; owned.
+        /// The checkpoint directory; owned.
         path: []u8,
         /// The name the opening request used; owned.
         name: []u8,
@@ -76,12 +69,12 @@ pub const Pool = struct {
         self.forget();
     }
 
-    /// `footprint(location)`, from `measured` when it is the same directory.
-    fn footprintOf(self: *Pool, io: std.Io, location: inference.decide.Location) u64 {
-        if (self.measured) |m| if (std.mem.eql(u8, m.path, location.path)) return m.bytes;
-        const bytes = footprint(io, location);
+    /// `footprint(directory)`, from `measured` when it is the same directory.
+    fn footprintOf(self: *Pool, io: std.Io, directory: []const u8) u64 {
+        if (self.measured) |m| if (std.mem.eql(u8, m.path, directory)) return m.bytes;
+        const bytes = footprint(io, directory);
         self.forget();
-        if (self.gpa.dupe(u8, location.path)) |owned| {
+        if (self.gpa.dupe(u8, directory)) |owned| {
             self.measured = .{ .path = owned, .bytes = bytes };
         } else |_| {}
         return bytes;
@@ -94,8 +87,7 @@ pub const Pool = struct {
 
     /// GPU worker only: the decider for `directory`, opened (closing the
     /// least recently used when full) if it is not open.
-    pub fn acquire(self: *Pool, io: std.Io, location: inference.decide.Location, name: []const u8) !Acquired {
-        const directory = location.path;
+    pub fn acquire(self: *Pool, io: std.Io, directory: []const u8, name: []const u8) !Acquired {
         self.tick += 1;
         for (&self.slots) |*slot| if (slot.*) |*s| if (std.mem.eql(u8, s.path, directory)) {
             s.used = self.tick;
@@ -105,7 +97,7 @@ pub const Pool = struct {
         const started = std.Io.Clock.awake.now(io);
         // Asked before anything closes: a decision retried while a pinned
         // generation holds the memory must not close a model each time.
-        const bytes = self.footprintOf(io, location);
+        const bytes = self.footprintOf(io, directory);
         if (self.budget) |b| try b.canFit(io, bytes, null);
         // The slot's model closes only once the new one has opened (a
         // failed open keeps it); the room it will leave counts already.
@@ -115,7 +107,7 @@ pub const Pool = struct {
             const freed = if (leaving) |key| b.bytesOf(io, key) else 0;
             try b.reserve(io, bytes -| freed, leaving);
         }
-        var decider = try Decider.open(self.gpa, io, location, self.backend);
+        var decider = try Decider.open(self.gpa, io, directory, self.backend);
         errdefer decider.deinit(io);
         const owned_directory = try self.gpa.dupe(u8, directory);
         errdefer self.gpa.free(owned_directory);
@@ -203,16 +195,16 @@ test "the pool opens once, keeps two, and closes the least recently used" {
 
     var pool: Pool = .init(gpa, .cpu);
     defer pool.deinit(io);
-    try std.testing.expect((try pool.acquire(io, .{ .path = paths[0] }, "a")).load_ns > 0);
-    try std.testing.expectEqual(@as(u64, 0), (try pool.acquire(io, .{ .path = paths[0] }, "a")).load_ns);
-    _ = try pool.acquire(io, .{ .path = paths[1] }, "b");
-    _ = try pool.acquire(io, .{ .path = paths[0] }, "a");
-    _ = try pool.acquire(io, .{ .path = paths[2] }, "c");
+    try std.testing.expect((try pool.acquire(io, paths[0], "a")).load_ns > 0);
+    try std.testing.expectEqual(@as(u64, 0), (try pool.acquire(io, paths[0], "a")).load_ns);
+    _ = try pool.acquire(io, paths[1], "b");
+    _ = try pool.acquire(io, paths[0], "a");
+    _ = try pool.acquire(io, paths[2], "c");
     try std.testing.expect(pool.isOpen(io, paths[0]) and !pool.isOpen(io, paths[1]) and pool.isOpen(io, paths[2]));
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     try std.testing.expectEqual(@as(usize, 2), (try pool.openNames(io, arena_state.allocator())).len);
-    try std.testing.expectError(error.FileNotFound, pool.acquire(io, .{ .path = root }, "root"));
+    try std.testing.expectError(error.FileNotFound, pool.acquire(io, root, "root"));
     try std.testing.expect(pool.isOpen(io, paths[0]) and pool.isOpen(io, paths[2]));
 }
 
@@ -233,7 +225,7 @@ test "the budget closes a model to make room and refuses while a pinned one hold
     defer gpa.free(a);
     const b = try std.fs.path.join(gpa, &.{ root, "b" });
     defer gpa.free(b);
-    const size = footprint(io, .{ .path = a });
+    const size = footprint(io, a);
     try std.testing.expect(size > 0);
 
     // Room for one model and a half: the second open closes the first.
@@ -242,8 +234,8 @@ test "the budget closes a model to make room and refuses while a pinned one hold
     var pool: Pool = .init(gpa, .cpu);
     pool.budget = &budget;
     defer pool.deinit(io);
-    _ = try pool.acquire(io, .{ .path = a }, "a");
-    _ = try pool.acquire(io, .{ .path = b }, "b");
+    _ = try pool.acquire(io, a, "a");
+    _ = try pool.acquire(io, b, "b");
     try std.testing.expect(!pool.isOpen(io, a) and pool.isOpen(io, b));
     try std.testing.expectEqual(size, budget.resident(io));
 
@@ -254,7 +246,7 @@ test "the budget closes a model to make room and refuses while a pinned one hold
     var unused: u8 = 0;
     try budget.add(io, .language, "gen", "gen", size / 2 + 1, .{ .context = &unused, .close = Nothing.close });
     budget.pin(io, "gen", true);
-    try std.testing.expectError(error.Pinned, pool.acquire(io, .{ .path = a }, "a"));
+    try std.testing.expectError(error.Pinned, pool.acquire(io, a, "a"));
     try std.testing.expect(pool.isOpen(io, b));
     budget.remove(io, "gen");
 }

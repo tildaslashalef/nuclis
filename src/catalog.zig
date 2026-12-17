@@ -79,13 +79,13 @@ pub const Verdict = struct {
 /// a file of another repository names `remote` and lands beside the rest.
 pub const File = struct {
     role: FileRole,
-    /// Names one of several files of a role (`mtp`, `dflash2`); null alone.
+    /// Names one of several files of a role (`mtp`, `dspark`); null alone.
     variant: ?[]const u8 = null,
     path: []const u8,
     /// Set when the file comes from another repository (`revision` with it).
     repo: ?[]const u8 = null,
     revision: ?[]const u8 = null,
-    /// The Hub name in `repo` (the DFlash2 drafter), required with it.
+    /// The Hub name in `repo`, required with it.
     remote: ?[]const u8 = null,
     size: u64,
     sha256: []const u8,
@@ -129,7 +129,7 @@ pub const Traits = struct {
 
 pub const Artifact = struct {
     name: []const u8,
-    /// The checkpoint as a person names it ("Qwen3.8 27B").
+    /// The checkpoint as a person names it ("Qwen4 35B-A3B").
     title: []const u8,
     kind: ModelKind,
     role: Role = .extra,
@@ -262,32 +262,6 @@ fn qwen3TtsCodec() File {
 }
 
 pub const artifacts = [_]Artifact{
-    .{
-        .name = "qwen3.8-27b",
-        .title = "Qwen3.8 27B",
-        .kind = .generation,
-        .summary = "where nuclis started: a dense 27B coder with DFlash2 and MTP drafters",
-        .repo = "unsloth/Qwen3.8-27B-GGUF",
-        .revision = "ce331efc48d5722b4b8041f72793e530eae18d9b",
-        .architecture = "qwen35",
-        .quantization = "UD-Q4_K_M",
-        .defaults = .{ .profile = .qwen38, .draft = "dflash2", .think = .low, .thinking_budget = 2048 },
-        .files = &.{
-            .{ .role = .main, .path = "Qwen3.8-27B-UD-Q4_K_M.gguf", .size = 16_564_259_744, .sha256 = "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529" },
-            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 931_146_432, .sha256 = "83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53", .used_for = "image input" },
-            // Prose 1.25-1.57x from 512 to 32K, code 1.92-1.95x at draft 7 on the
-            // first pin; 1.42-1.61x and code 1.65x on this file
-            // (docs/benchmarks/history.md § The re-made Qwen3.8 file (2026-11-12)).
-            .{ .role = .draft, .variant = "mtp", .path = "MTP/mtp-Qwen3.8-27B-Q4_0.gguf", .size = 1_369_590_656, .sha256 = "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e", .used_for = "speculative decoding", .verdict = .{ .speculative = true, .draft_length = 7 } },
-            // z-lab's block drafter, placed beside the model it drafts for:
-            // prose 1.366x at draft 7 and p_min 0.3, 1.012x MTP's on the first
-            // pin; 1.53-1.63x and code 1.69x on this file at p_min 0.7
-            // (docs/benchmarks/history.md § The re-made Qwen3.8 file (2026-11-12)).
-            // The default: ahead of the MTP head in every cell measured on
-            // 2026-11-20 (docs/benchmarks/record/benchmarks.md).
-            .{ .role = .draft, .variant = "dflash2", .path = "MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", .repo = "z-lab/Qwen3.8-27B-DFlash2-GGUF", .revision = "2d9571f8ce46e151f61c6499c99dee6079e1d610", .remote = "Qwen3.8-27B-DFlash2-Q8_0.gguf", .size = 2_056_414_816, .sha256 = "c18e800daedc59ca68fd13b6a856d795746af6d399a9279ac6a277d1d422f87e", .used_for = "speculative decoding (a DFlash2 drafter)", .verdict = .{ .speculative = true, .draft_length = 7 } },
-        },
-    },
     // Google's quantization-aware-trained 12B: every matrix Q4_0, the
     // encoding it was trained for.
     .{
@@ -449,23 +423,6 @@ pub const artifacts = [_]Artifact{
         .quantization = "F16",
         .files = &.{
             .{ .role = .main, .path = "multilingual/model.safetensors", .size = 643_835_514, .sha256 = "9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204", .support = &.{ "multilingual/encoder/config.json", "multilingual/rl_agent_config.json", "multilingual/tokenizer/tokenizer.json", "multilingual/tokenizer/tokenizer_config.json" } },
-        },
-    },
-    // Cloudflare's clef-flash as ggml-org's one GGUF: the Qwen3.5-9B backbone
-    // (Q4_K_M), the joint schema head (Q8_0), and the tokenizer; its BF16
-    // projector beside it.
-    .{
-        .name = "clef-flash",
-        .title = "Cloudflare clef-flash",
-        .kind = .decision,
-        .summary = "typed answers about long states and images, on a Qwen3.5 backbone",
-        .repo = "ggml-org/Clef-Flash-GGUF",
-        .revision = "c3d925454595d792d5333da8b35f3c09911f7568",
-        .architecture = "clef",
-        .quantization = "Q4_K_M",
-        .files = &.{
-            .{ .role = .main, .path = "Clef-Flash-Q4_K_M.gguf", .size = 6_732_781_824, .sha256 = "eef2968c238a80d49d340430f22410ea3db9934ad1c6fdb233a503cbf9a9b54e" },
-            .{ .role = .mmproj, .path = "mmproj-Clef-Flash-BF16.gguf", .size = 921_704_928, .sha256 = "477598b2425d3aea55fefb895c414e04bda1ee2ec55878d78e850cb8b420d8d6", .used_for = "image input" },
         },
     },
     // Google's EmbeddingGemma 2 as unsloth's Q8_0 conversion with the BF16
@@ -963,7 +920,7 @@ test "the picks: one default per kind, the extras, and the archived entries" {
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "qwen3.8-27b", "clef-flash", "cohere-transcribe-2.0-nano" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "cohere-transcribe-2.0-nano" }) |name| {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }
@@ -1055,9 +1012,9 @@ test "listed and written over every role and support" {
 }
 
 test "the index: kinds, the files, and the per-kind facts the old tables held" {
-    const qwen = find("qwen3.8-27b").?;
-    try std.testing.expectEqualStrings("unsloth/Qwen3.8-27B-GGUF", qwen.repo);
-    try std.testing.expectEqual(Profile.qwen38, qwen.defaults.profile.?);
+    const qwen = find("qwen4-35b-a3b").?;
+    try std.testing.expectEqualStrings("unsloth/Qwen4-35B-A3B-GGUF", qwen.repo);
+    try std.testing.expectEqual(Profile.qwen4, qwen.defaults.profile.?);
     try std.testing.expectEqual(Profile.gemma4_e, find("gemma-4-e4b-qat").?.defaults.profile.?);
     // A run finds its artifact from the path, at component boundaries.
     const qwen_path = try std.mem.concat(std.testing.allocator, u8, &.{ "/home/u/.nuclis/models/", qwen.repo, "/", qwen.main().path });
@@ -1071,9 +1028,10 @@ test "the index: kinds, the files, and the per-kind facts the old tables held" {
     const trial: Artifact = .{ .name = "trial", .title = "Trial", .kind = .generation, .support = .preview, .summary = "a trial", .reason = "its format is not merged upstream", .promote_when = "the format merges", .repo = "o/r", .revision = "", .files = &.{}, .architecture = "x", .quantization = "Q8_0" };
     try std.testing.expectEqualStrings("trial is a preview: its format is not merged upstream", notice(&line, &trial).?);
     // Files outside the index run through discovery, not by name.
-    try std.testing.expect(find("gemma-4-12b") == null and find("qwen") == null and find("qwen/Qwen3.8-27B-UD-Q4_K_M.gguf") == null);
+    try std.testing.expect(find("gemma-4-12b") == null and find("qwen") == null and find("inkling/Inkling-2-Mini-UD-Q4_K_XL.gguf") == null);
     // The measured verdicts: every drafter pays.
-    try std.testing.expect(qwen.verdict().speculative and qwen.verdict().draft_length == 7);
+    try std.testing.expect(qwen.verdict().speculative and qwen.verdict().draft_length == 2);
+    try std.testing.expectEqual(@as(usize, 3), find("inkling-2-mini").?.verdict().draft_length);
     try std.testing.expectEqual(@as(usize, 5), find("gemma-4-12b-qat").?.verdict().draft_length);
     try std.testing.expectEqual(@as(usize, 6), find("gemma-4-e4b-qat").?.verdict().draft_length);
     try std.testing.expectEqual(@as(usize, 4), find("gemma-4-26b-a4b").?.verdict().draft_length);
@@ -1096,39 +1054,53 @@ test "the index: kinds, the files, and the per-kind facts the old tables held" {
     };
     try std.testing.expect(find("qwen3-tts-1.7b-customvoice").?.traits.instructions and !find("qwen3-tts-0.6b-customvoice").?.traits.instructions);
     try std.testing.expectEqual(@as(u64, 3_833_402_552 + 682_293_092), find("qwen3-tts-1.7b-customvoice").?.totalSize());
-    try std.testing.expectEqual(@as(u64, 6_732_781_824), find("clef-flash").?.totalSize());
     try std.testing.expect(find("qwen3-tts-1.7b") == null);
     try std.testing.expectEqualStrings("qwen3-tts-0.6b-customvoice", renamedAudio("qwen3-tts-0.6b").?);
 }
 
 test "drafts: variants, the default, and a file placed beside its parent" {
-    const qwen = find("qwen3.8-27b").?;
-    try std.testing.expectEqual(@as(usize, 2), qwen.draftCount());
-    try std.testing.expectEqualStrings("dflash2", qwen.draft(null).?.variant.?);
-    try std.testing.expectEqualStrings("dflash2", qwen.companion(.draft).?.variant.?);
-    const flash = qwen.draft("dflash2").?;
-    try std.testing.expect(qwen.draft("eagle") == null);
-    try std.testing.expectEqualStrings("z-lab/Qwen3.8-27B-DFlash2-GGUF", qwen.origin(flash));
-    try std.testing.expectEqualStrings("2d9571f8ce46e151f61c6499c99dee6079e1d610", qwen.originRevision(flash));
-    try std.testing.expectEqualStrings("Qwen3.8-27B-DFlash2-Q8_0.gguf", Artifact.hubName(flash));
-    const path = try localPath(std.testing.allocator, "/m", qwen, flash);
+    const verdict: Verdict = .{ .speculative = true, .draft_length = 4 };
+    const two: Artifact = .{
+        .name = "two-drafters",
+        .title = "Two Drafters",
+        .kind = .generation,
+        .summary = "a model with a drafter of its own and another repository's",
+        .repo = "o/r",
+        .revision = "0123456789abcdef0123456789abcdef01234567",
+        .architecture = "test",
+        .quantization = "Q8_0",
+        .defaults = .{ .draft = "other" },
+        .files = &.{
+            .{ .role = .main, .path = "M.gguf", .size = 9, .sha256 = "" },
+            .{ .role = .draft, .variant = "own", .path = "D/own.gguf", .size = 1, .sha256 = "", .verdict = verdict },
+            .{ .role = .draft, .variant = "other", .path = "D/other.gguf", .repo = "p/drafters", .revision = "89abcdef0123456789abcdef0123456789abcdef", .remote = "M-drafter.gguf", .size = 2, .sha256 = "", .verdict = verdict },
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 2), two.draftCount());
+    try std.testing.expectEqualStrings("other", two.draft(null).?.variant.?);
+    try std.testing.expectEqualStrings("other", two.companion(.draft).?.variant.?);
+    try std.testing.expectEqualStrings("D/own.gguf", two.draft("own").?.path);
+    const other = two.draft("other").?;
+    try std.testing.expect(two.draft("eagle") == null);
+    try std.testing.expectEqualStrings("p/drafters", two.origin(other));
+    try std.testing.expectEqualStrings("89abcdef0123456789abcdef0123456789abcdef", two.originRevision(other));
+    try std.testing.expectEqualStrings("M-drafter.gguf", Artifact.hubName(other));
+    const path = try localPath(std.testing.allocator, "/m", &two, other);
     defer std.testing.allocator.free(path);
-    try std.testing.expectEqualStrings("/m/unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", path);
-    const clef = find("clef-flash").?;
-    const clef_path = try checkpointDirectory(std.testing.allocator, "/m", clef);
-    defer std.testing.allocator.free(clef_path);
-    try std.testing.expectEqualStrings("/m/ggml-org/Clef-Flash-GGUF/Clef-Flash-Q4_K_M.gguf", clef_path);
-    // A single drafter needs no variant and is the default.
+    try std.testing.expectEqualStrings("/m/o/r/D/other.gguf", path);
+    // A single drafter is the default, with a variant or without one.
+    const inkling = find("inkling-2-mini").?;
+    const dspark = inkling.draft(null).?;
+    try std.testing.expectEqualStrings("dspark", dspark.variant.?);
     try std.testing.expect(find("gemma-4-e4b-qat").?.draft(null).?.variant == null);
     try std.testing.expect(find("laya").?.draft(null) == null);
     // Files are found by origin and Hub name, and by digest.
-    try std.testing.expectEqual(flash, findFile("z-lab/Qwen3.8-27B-DFlash2-GGUF", "Qwen3.8-27B-DFlash2-Q8_0.gguf").?.file);
-    try std.testing.expect(findFile("unsloth/Qwen3.8-27B-GGUF", "Qwen3.8-27B-DFlash2-Q8_0.gguf") == null);
-    try std.testing.expectEqual(FileRole.main, findFile("unsloth/Qwen3.8-27B-GGUF", "Qwen3.8-27B-UD-Q4_K_M.gguf").?.file.role);
-    try std.testing.expectEqualStrings("image input", findFile("unsloth/Qwen3.8-27B-GGUF", "mmproj-BF16.gguf").?.file.used_for);
-    try std.testing.expect(findFile("other/repo", "Qwen3.8-27B-UD-Q4_K_M.gguf") == null);
-    try std.testing.expectEqual(flash, findDigest(flash.sha256, flash.size).?.file);
-    try std.testing.expect(findDigest(flash.sha256, flash.size + 1) == null);
+    try std.testing.expectEqual(dspark, findFile(inkling.repo, "dspark-Inkling-2-Mini-Q8_0.gguf").?.file);
+    try std.testing.expectEqual(FileRole.main, findFile(inkling.repo, "Inkling-2-Mini-UD-Q4_K_XL.gguf").?.file.role);
+    try std.testing.expectEqualStrings("image input", findFile(inkling.repo, "mmproj-F16.gguf").?.file.used_for);
+    try std.testing.expect(findFile("other/repo", "Inkling-2-Mini-UD-Q4_K_XL.gguf") == null);
+    try std.testing.expectEqual(dspark, findDigest(dspark.sha256, dspark.size).?.file);
+    try std.testing.expect(findDigest(dspark.sha256, dspark.size + 1) == null);
 }
 
 test "checkpoint directories: the weights' directory, or a single GGUF" {
@@ -1153,13 +1125,13 @@ test "status derives from the sidecar without hashing" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(root);
-    const a = find("qwen3.8-27b").?;
+    const a = find("inkling-2-mini").?;
     const main_file = a.main();
     const path = try localPath(alloc, root, a, main_file);
     defer alloc.free(path);
     try std.testing.expectEqual(Status.absent, try status(alloc, io, path, main_file.sha256, main_file.size));
-    try tmp.dir.createDirPath(io, "unsloth/Qwen3.8-27B-GGUF");
-    try tmp.dir.writeFile(io, .{ .sub_path = "unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf", .data = "GGUF" });
+    try tmp.dir.createDirPath(io, "unsloth/Inkling-2-Mini-GGUF");
+    try tmp.dir.writeFile(io, .{ .sub_path = "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf", .data = "GGUF" });
     try std.testing.expectEqual(Status.unverified, try status(alloc, io, path, main_file.sha256, main_file.size));
     var sidecar: model.Sidecar = .{ .repo = a.repo, .file = main_file.path, .revision = a.revision, .sha256 = main_file.sha256, .size = main_file.size, .role = .main, .downloaded_at = "2026-09-11T00:00:00Z", .nuclis_version = model.version };
     const sidecar_path = try model.sidecarPath(alloc, path);

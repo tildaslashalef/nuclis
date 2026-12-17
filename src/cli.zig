@@ -1334,7 +1334,7 @@ fn runDecide(alloc: std.mem.Allocator, io: std.Io, root: ?[]const u8, config_pat
     defer loaded.deinit();
     const name = options.model orelse loaded.config.decide.model;
     const located = try decision_catalog.locate(arena, io, root, loaded.config.models, name, true, diag);
-    return decide.run(alloc, io, located.location(), located.identity, options, out, ui, diag);
+    return decide.run(alloc, io, located.path, located.identity, options, out, ui, diag);
 }
 
 /// `embed`: its own flags, and a model of the embedding kind only.
@@ -1570,7 +1570,7 @@ test "agent parses sampling and effort flags without a prompt" {
     // A forced prompt profile is a common option of every command that renders.
     try std.testing.expectEqual(.gemma4, (try parseArgs(&.{ "agent", "--prompt-profile", "gemma4" })).flags.prompt_profile.?);
     try std.testing.expectEqual(.gemma4, (try parseArgs(&.{ "tokenize", "--prompt", "a", "--prompt-profile", "gemma4" })).flags.prompt_profile.?);
-    try std.testing.expectEqual(.qwen38, (try parseArgs(&.{ "bench", "--prompt", "a", "--prompt-profile", "qwen38" })).flags.prompt_profile.?);
+    try std.testing.expectEqual(.qwen4, (try parseArgs(&.{ "bench", "--prompt", "a", "--prompt-profile", "qwen4" })).flags.prompt_profile.?);
     try std.testing.expectError(error.UnknownPromptProfile, parseArgs(&.{ "generate", "--prompt", "a", "--prompt-profile", "llama" }));
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "generate", "--prompt", "a", "--prompt-profile", "gemma4", "--prompt-profile", "gemma4" }));
     try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "agent", "--raw", "--think", "low" }));
@@ -1614,7 +1614,7 @@ test "sampling flags are per-option overrides shared by generate, bench, and the
     // options) applies untouched.
     const plain = try parseArgs(&.{ "generate", "--prompt", "a" });
     try std.testing.expectEqual(config.Flags{}, plain.flags);
-    try std.testing.expectEqual(inference.sampling.Options{ .temperature = 0.7, .top_p = 0.8, .top_k = 20, .presence_penalty = 1.5 }, inference.profiles.Profile.qwen38.samplingOptions(.off, plain.flags.sampling));
+    try std.testing.expectEqual(inference.sampling.Options{ .temperature = 0.7, .top_p = 0.8, .top_k = 20, .presence_penalty = 1.5 }, inference.profiles.Profile.qwen4.samplingOptions(.off, plain.flags.sampling));
     const flagged = try parseArgs(&.{ "agent", "--min-p", "0.05", "--presence-penalty", "0.5", "--repetition-penalty", "1.1" });
     try std.testing.expectEqual(@as(f32, 0.05), flagged.flags.sampling.min_p.?);
     try std.testing.expectEqual(@as(f32, 0.5), flagged.flags.sampling.presence_penalty.?);
@@ -1632,7 +1632,7 @@ test "sampling flags are per-option overrides shared by generate, bench, and the
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "generate", "--prompt", "a", "--repetition-penalty" }));
     // Range validation of flags is the sampler's job (it runs before the model loads), not the parser's.
     try std.testing.expectEqual(@as(f32, 5), (try parseArgs(&.{ "generate", "--prompt", "a", "--min-p", "5" })).flags.sampling.min_p.?);
-    try std.testing.expectError(error.InvalidSamplingOptions, inference.sampling.Sampler.init(0, inference.profiles.Profile.qwen38.samplingOptions(.off, .{ .min_p = 5 })));
+    try std.testing.expectError(error.InvalidSamplingOptions, inference.sampling.Sampler.init(0, inference.profiles.Profile.qwen4.samplingOptions(.off, .{ .min_p = 5 })));
 }
 
 test "config parses its positional action and rejects the model and generation flags" {
@@ -1730,10 +1730,10 @@ test "config init and show run against NUCLIS_HOME without touching the real roo
 }
 
 test "model parses its action, the positional repository, and its own flags only" {
-    const pull = try parseArgs(&.{ "model", "pull", "unsloth/Qwen3.8-27B-GGUF", "--file", "MTP/mtp.gguf", "--revision", "main", "--role", "mtp", "--force", "--json" });
+    const pull = try parseArgs(&.{ "model", "pull", "unsloth/Qwen4-35B-A3B-GGUF", "--file", "MTP/mtp.gguf", "--revision", "main", "--role", "mtp", "--force", "--json" });
     try std.testing.expectEqual(.model, pull.command);
     try std.testing.expectEqual(.pull, pull.model_action);
-    try std.testing.expectEqualStrings("unsloth/Qwen3.8-27B-GGUF", pull.pull.repo);
+    try std.testing.expectEqualStrings("unsloth/Qwen4-35B-A3B-GGUF", pull.pull.repo);
     try std.testing.expectEqualStrings("MTP/mtp.gguf", pull.pull.file.?);
     try std.testing.expectEqualStrings("main", pull.pull.revision.?);
     // `mtp` is the old name of the draft role: it parses, with a notice.
@@ -1743,21 +1743,21 @@ test "model parses its action, the positional repository, and its own flags only
     const plain = try parseArgs(&.{ "model", "pull", "a/b" });
     try std.testing.expect(plain.pull.file == null and plain.pull.revision == null and plain.pull.role == null and !plain.pull.force and !plain.json);
     try std.testing.expect(plain.pull.with.count() == 0 and !plain.pull.all);
-    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--dry-run" }));
-    const with = try parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "mmproj,draft" });
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--dry-run" }));
+    const with = try parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "mmproj,draft" });
     try std.testing.expect(with.pull.with.contains(.mmproj) and with.pull.with.contains(.draft) and !with.pull.with.contains(.imatrix));
     try std.testing.expect(with.old_spelling == null and with.pull.draft_variant == null);
-    const old = try parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "mtp" });
+    const old = try parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "mtp" });
     try std.testing.expect(old.pull.with.contains(.draft) and old.old_spelling != null);
-    const variant = try parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "mmproj,draft=dflash2" });
-    try std.testing.expectEqualStrings("dflash2", variant.pull.draft_variant.?);
-    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "mmproj=x" }));
-    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "draft=" }));
-    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "rm", "qwen3.8-27b", "--with", "draft=dflash2" }));
-    try std.testing.expect((try parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--all" })).pull.all);
-    const every = try parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--all", "--variants" });
+    const variant = try parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "mmproj,draft=dspark" });
+    try std.testing.expectEqualStrings("dspark", variant.pull.draft_variant.?);
+    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "mmproj=x" }));
+    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "draft=" }));
+    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "rm", "qwen4-35b-a3b", "--with", "draft=dspark" }));
+    try std.testing.expect((try parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--all" })).pull.all);
+    const every = try parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--all", "--variants" });
     try std.testing.expect(every.pull.all and every.pull.variants);
-    try std.testing.expectError(error.ConflictingOptions, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--variants" }));
+    try std.testing.expectError(error.ConflictingOptions, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--variants" }));
     const registered = try parseArgs(&.{ "model", "pull", "HauhauCS/Gemma4", "--file", "g.gguf", "--register", "hauhau", "--profile", "gemma4" });
     try std.testing.expectEqualStrings("hauhau", registered.pull.register.?);
     try std.testing.expectEqual(.gemma4, registered.pull.profile.?);
@@ -1765,10 +1765,10 @@ test "model parses its action, the positional repository, and its own flags only
     try std.testing.expectError(error.UnknownPromptProfile, parseArgs(&.{ "model", "pull", "a/b", "--register", "x", "--profile", "llama" }));
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "model", "pull", "a/b", "--register", "--json" }));
     try std.testing.expectError(error.ConflictingOptions, parseArgs(&.{ "model", "inspect", "a/b", "--register", "x" }));
-    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "main" }));
-    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "mmproj,eagle" }));
-    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--with", "mtp", "--with", "mmproj" }));
-    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "model", "pull", "qwen3.8-27b", "--all", "--all" }));
+    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "main" }));
+    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "mmproj,eagle" }));
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--with", "mtp", "--with", "mmproj" }));
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "model", "pull", "qwen4-35b-a3b", "--all", "--all" }));
     const ls = try parseArgs(&.{ "model", "ls", "--json" });
     try std.testing.expectEqual(.ls, ls.model_action);
     try std.testing.expect(ls.json and !ls.ls.long and !ls.ls.available);
@@ -1787,17 +1787,17 @@ test "model parses its action, the positional repository, and its own flags only
     try std.testing.expectError(error.MissingModelAction, parseArgs(&.{"model"}));
     try std.testing.expectError(error.UnknownModelAction, parseArgs(&.{ "model", "delete" }));
     // rm: the name, the companion choice, --json; nothing else of pull's.
-    const rm = try parseArgs(&.{ "model", "rm", "qwen3.8-27b", "--with", "mmproj,draft", "--json" });
+    const rm = try parseArgs(&.{ "model", "rm", "qwen4-35b-a3b", "--with", "mmproj,draft", "--json" });
     try std.testing.expectEqual(.rm, rm.model_action);
-    try std.testing.expectEqualStrings("qwen3.8-27b", rm.pull.repo);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", rm.pull.repo);
     try std.testing.expect(rm.pull.with.contains(.mmproj) and rm.pull.with.contains(.draft) and rm.json);
     try std.testing.expect((try parseArgs(&.{ "model", "rm", "laya", "--all" })).pull.all);
     try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "rm" }));
     try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "rm", "--all" }));
-    try std.testing.expectError(error.ConflictingOptions, parseArgs(&.{ "model", "rm", "qwen3.8-27b", "--all", "--with", "mtp" }));
-    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "model", "rm", "qwen3.8-27b", "--force" }));
-    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "model", "rm", "qwen3.8-27b", "--file", "x.gguf" }));
-    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "rm", "qwen3.8-27b", "--with", "main" }));
+    try std.testing.expectError(error.ConflictingOptions, parseArgs(&.{ "model", "rm", "qwen4-35b-a3b", "--all", "--with", "mtp" }));
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "model", "rm", "qwen4-35b-a3b", "--force" }));
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "model", "rm", "qwen4-35b-a3b", "--file", "x.gguf" }));
+    try std.testing.expectError(error.UnknownRole, parseArgs(&.{ "model", "rm", "qwen4-35b-a3b", "--with", "main" }));
     try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "pull" }));
     try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "pull", "--file", "x.gguf" }));
     // --catalogue stands in for the name and takes only --extra, --force,
@@ -1830,7 +1830,7 @@ test "model parses its action, the positional repository, and its own flags only
     try std.testing.expectEqualStrings("x.gguf", inspect.pull.file.?);
     try std.testing.expectEqualStrings("v1", inspect.pull.revision.?);
     try std.testing.expect(inspect.json);
-    try std.testing.expectEqualStrings("qwen3.8-27b", (try parseArgs(&.{ "model", "inspect", "qwen3.8-27b" })).pull.repo);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", (try parseArgs(&.{ "model", "inspect", "qwen4-35b-a3b" })).pull.repo);
     try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "inspect" }));
     try std.testing.expectError(error.MissingRepository, parseArgs(&.{ "model", "inspect", "--file", "x.gguf" }));
     try std.testing.expectError(error.ConflictingOptions, parseArgs(&.{ "model", "inspect", "a/b", "--force" }));
@@ -1865,7 +1865,7 @@ test "model ls runs against NUCLIS_HOME and needs no configuration file" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models", .{}));
     out.clearRetainingCapacity();
     try run(alloc, io, &environ, try parseArgs(&.{ "model", "ls", "--available" }), &out.writer, &diag);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "qwen3.8-27b ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "qwen4-35b-a3b ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "not pulled") != null);
     var empty: std.process.Environ.Map = .init(alloc);
     defer empty.deinit();
@@ -2074,10 +2074,10 @@ test "inspect --pull takes pull's flags; without --pull they conflict" {
     const pulled = try parseModelArgs(&.{ "inspect", "o/r", "--file", "m.gguf", "--pull", "--register", "mine", "--force" }, &at);
     try std.testing.expect(pulled.inspect_pull and pulled.pull.force);
     try std.testing.expectEqualStrings("mine", pulled.pull.register.?);
-    const index = try parseModelArgs(&.{ "inspect", "qwen3.8-27b", "--with", "draft", "--pull" }, &at);
+    const index = try parseModelArgs(&.{ "inspect", "qwen4-35b-a3b", "--with", "draft", "--pull" }, &at);
     try std.testing.expect(index.inspect_pull and index.pull.with.count() == 1);
     try std.testing.expectError(error.ConflictingOptions, parseModelArgs(&.{ "inspect", "o/r", "--register", "mine" }, &at));
-    try std.testing.expectError(error.ConflictingOptions, parseModelArgs(&.{ "inspect", "qwen3.8-27b", "--all" }, &at));
+    try std.testing.expectError(error.ConflictingOptions, parseModelArgs(&.{ "inspect", "qwen4-35b-a3b", "--all" }, &at));
     try std.testing.expectError(error.DuplicateOption, parseModelArgs(&.{ "inspect", "o/r", "--pull", "--pull" }, &at));
     const url = try parseArgs(&.{ "inspect", "--model", "https://hf.co/o/r", "--pull" });
     try std.testing.expect(url.inspect_pull);

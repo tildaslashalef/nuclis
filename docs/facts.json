@@ -39,7 +39,7 @@
     },
     {
       "command": "decide",
-      "summary": "Typed questions about text or JSON, by Laya or clef-flash"
+      "summary": "Typed questions about text or JSON, by Laya"
     },
     {
       "command": "embed",
@@ -472,9 +472,8 @@
     "  models.<name>.*  Path, or repo + file + revision; mmproj, draft (a file; mtp",
     "                   is its old name), profile, ctx_size, generation.*, agent.*",
     "                   for that model only, and generation.draft: an index model's",
-    "                   draft variant (qwen3.8-27b: mtp, dflash2). Entries are",
-    "                   created by init, sync, and model pull --register, never by",
-    "                   set.",
+    "                   draft variant (inkling-2-mini: dspark). Entries are created",
+    "                   by init, sync, and model pull --register, never by set.",
     "  A null sampling key takes the profile's value. agent.instructions is auto",
     "  (AGENTS.md then CLAUDE.md), off, or a path."
   ],
@@ -547,28 +546,10 @@
       "bytes_per_block": 210
     },
     {
-      "id": 16,
-      "name": "IQ2_XXS",
-      "elements_per_block": 256,
-      "bytes_per_block": 66
-    },
-    {
-      "id": 17,
-      "name": "IQ2_XS",
-      "elements_per_block": 256,
-      "bytes_per_block": 74
-    },
-    {
       "id": 18,
       "name": "IQ3_XXS",
       "elements_per_block": 256,
       "bytes_per_block": 98
-    },
-    {
-      "id": 19,
-      "name": "IQ1_S",
-      "elements_per_block": 256,
-      "bytes_per_block": 50
     },
     {
       "id": 20,
@@ -583,28 +564,10 @@
       "bytes_per_block": 110
     },
     {
-      "id": 22,
-      "name": "IQ2_S",
-      "elements_per_block": 256,
-      "bytes_per_block": 82
-    },
-    {
       "id": 23,
       "name": "IQ4_XS",
       "elements_per_block": 256,
       "bytes_per_block": 136
-    },
-    {
-      "id": 27,
-      "name": "I64",
-      "elements_per_block": 1,
-      "bytes_per_block": 8
-    },
-    {
-      "id": 29,
-      "name": "IQ1_M",
-      "elements_per_block": 256,
-      "bytes_per_block": 56
     },
     {
       "id": 30,
@@ -617,25 +580,9 @@
       "name": "NVFP4",
       "elements_per_block": 64,
       "bytes_per_block": 36
-    },
-    {
-      "id": 142,
-      "name": "PQ2_0",
-      "elements_per_block": 128,
-      "bytes_per_block": 34
-    },
-    {
-      "id": 143,
-      "name": "PTQ1_0",
-      "elements_per_block": 128,
-      "bytes_per_block": 28
     }
   ],
   "profiles": [
-    {
-      "name": "qwen38",
-      "template_sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce"
-    },
     {
       "name": "qwen4",
       "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"

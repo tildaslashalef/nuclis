@@ -971,7 +971,7 @@ test "speech: every refusal before the GPU is a typed error body with its field"
         .{ .body = "{\"input\": \"Hi.\", \"response_format\": \"mp3\"}", .status = .bad_request, .code = "unsupported_feature", .param = "response_format" },
         .{ .body = "{\"input\": \"Hi.\", \"speed\": 2}", .status = .bad_request, .code = "unsupported_feature", .param = "speed" },
         .{ .body = "{\"input\": \"Hi.\", \"model\": \"nemotron-asr-0.6b\"}", .status = .bad_request, .code = "not_a_speech_model", .param = "model" },
-        .{ .body = "{\"input\": \"Hi.\", \"model\": \"qwen3.8-27b\"}", .status = .bad_request, .code = "not_a_speech_model", .param = "model" },
+        .{ .body = "{\"input\": \"Hi.\", \"model\": \"qwen4-35b-a3b\"}", .status = .bad_request, .code = "not_a_speech_model", .param = "model" },
         .{ .body = "{\"input\": \"Hi.\", \"model\": \"laya\"}", .status = .bad_request, .code = "not_a_speech_model", .param = "model" },
         .{ .body = "{\"input\": \"Hi.\", \"model\": \"tts-1\"}", .status = .not_found, .code = "model_not_found", .param = "model" },
         .{ .body = "{\"input\": \"Hi.\", \"model\": \"/etc/voice\"}", .status = .not_found, .code = "model_not_found", .param = "model" },

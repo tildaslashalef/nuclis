@@ -10,47 +10,6 @@ kernel void nu_embed(device const uchar * weights [[buffer(0)]],
     for (uint i = 0; i < 16; ++i) output[segment*16+i] = values[i];
 }
 
-// ---------------------------------------------------------------------------
-// The activation side of a folded Hadamard rotation (cpu/hadamard.zig,
-// docs/models/bonsai.md): per block of 1,024 consecutive elements,
-// forward x = H (s ⊙ x) and inverse x = s ⊙ (H x), H the normalized
-// Sylvester Walsh-Hadamard matrix (scale 1/32 exactly). One 256-thread group
-// per block of one row; each thread owns four consecutive values, does the
-// first two butterfly stages in registers and the other eight through
-// threadgroup memory, two pairs per stage. The signs are the width's vector.
-struct HadamardParams { uint width; uint stride; uint rows; uint blocks; uint inverse; };
-#define NU_HADAMARD_BLOCK 1024
-kernel void nu_hadamard(device float * data [[buffer(0)]],
-                        device const float * signs [[buffer(1)]],
-                        constant HadamardParams & p [[buffer(7)]],
-                        uint group [[threadgroup_position_in_grid]],
-                        uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float v[NU_HADAMARD_BLOCK];
-    const uint row = group / p.blocks, block = group % p.blocks;
-    if (row >= p.rows) return;
-    device float * x = data + ulong(row) * p.stride + block * NU_HADAMARD_BLOCK;
-    device const float * s = signs + block * NU_HADAMARD_BLOCK;
-    const uint i = tid * 4;
-    float4 a = *(device float4 *)(x + i);
-    if (!p.inverse) a *= *(device const float4 *)(s + i);
-    float4 b = float4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
-    a = float4(b.x + b.z, b.y + b.w, b.x - b.z, b.y - b.w);
-    v[i] = a.x; v[i + 1] = a.y; v[i + 2] = a.z; v[i + 3] = a.w;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint span = 4; span < NU_HADAMARD_BLOCK; span *= 2) {
-        for (uint j = tid; j < NU_HADAMARD_BLOCK / 2; j += 256) {
-            uint lo = (j / span) * 2 * span + (j % span), hi = lo + span;
-            float u = v[lo], w = v[hi];
-            v[lo] = u + w;
-            v[hi] = u - w;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float4 out = float4(v[i], v[i + 1], v[i + 2], v[i + 3]) * (1.0f / 32.0f);
-    if (p.inverse) out *= *(device const float4 *)(s + i);
-    *(device float4 *)(x + i) = out;
-}
-
 // A fixed permutation of the `groups` vectors of `width` inside every row:
 // dst[r][g] = src[r][map[g]]. 2-D grid `(ceil(units / 256), rows)`; bit 0 of
 // `flags` selects coalesced `float4` loads/stores (width & strides multiples of 4).
@@ -383,22 +342,6 @@ kernel void nu_silu_mul(device float * gate [[buffer(0)]], device const float * 
         return;
     }
     for (uint i = at; i < p.count; ++i) gate[i] = nu_silu(gate[i]) * up[i];
-}
-// DFlash2's two-tap dynamic convolution over a block's rows (`dflash2.convolve`):
-// out[t][c] = Σ_{tap ≤ min(t, 1)} (base[half][tap][c] + taps[t][half][tap][c / group]) · in[t − tap][c].
-struct DflashConvParams { uint rows; uint width; uint half_index; uint group; uint groups; uint taps_stride; };
-kernel void nu_dflash_conv(device const float * base [[buffer(0)]], device const float * taps [[buffer(1)]],
-                           device const float * input [[buffer(2)]], device float * output [[buffer(3)]],
-                           constant DflashConvParams & p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
-    if (i >= p.rows * p.width) return;
-    uint t = i / p.width, c = i % p.width;
-    float sum = 0.0f;
-    for (uint tap = 0; tap < 2 && tap <= t; ++tap) {
-        uint which = p.half_index * 2 + tap;
-        float w = base[which * p.width + c] + taps[t * p.taps_stride + which * p.groups + c / p.group];
-        sum += w * input[(t - tap) * p.width + c];
-    }
-    output[i] = sum;
 }
 // The DSpark drafter's tap mix (`dspark.mixTaps`): out[r][e] = Σ_t mix[t] ·
 // in[r · in_stride + t · width + e], in tap order.

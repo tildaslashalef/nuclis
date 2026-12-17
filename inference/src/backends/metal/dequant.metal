@@ -8,9 +8,7 @@
 // Block sizes in bytes / elements per block:
 //   F32 4/1  F16 2/1  BF16 2/1  Q8_0 34/32  IQ4_NL 18/32  Q4_0 18/32  Q5_0 22/32  Q5_1 24/32
 //   Q3_K 110/256  Q4_K 144/256  Q5_K 176/256  Q6_K 210/256  IQ3_S 110/256  IQ4_XS 136/256
-//   Q2_K 84/256  IQ2_XXS 66/256  IQ2_XS 74/256  IQ2_S 82/256  IQ3_XXS 98/256
-//   IQ1_S 50/256  IQ1_M 56/256 (codebooks: quant/iq-codebooks.zig)
-//   PQ2_0 34/128  PTQ1_0 28/128 (the PrismML fork's ternary blocks; docs/models/bonsai.md)
+//   IQ3_XXS 98/256 (codebook: quant/iq-codebooks.zig)
 //   NVFP4 36/64 (four UE4M3 scales, then E2M1 codes; docs/engine/quantization.md)
 
 inline float nu_half(device const uchar * b) {
@@ -30,39 +28,6 @@ inline void nu_dequant_f16(device const uchar * row, uint first, thread float * 
 inline void nu_dequant_bf16(device const uchar * row, uint first, thread float * out) {
     device const ushort * x = (device const ushort *)row + first;
     for (uint j = 0; j < 16; ++j) out[j] = as_type<float>(uint(x[j]) << 16);
-}
-
-// PQ2_0: half scale, then 32 bytes of four two-bit codes each, low bits
-// first; the value is d * (q - 1).
-inline void nu_dequant_pq2_0(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b);
-    for (uint j = 0; j < 16; ++j) {
-        uint i = first + j;
-        out[j] = d * float(int((b[2 + i / 4] >> (2 * (i % 4))) & 3) - 1);
-    }
-}
-// PTQ1_0: 24 base-3 bytes (five trits each, the leading digit in the top
-// bits) in runs of 16 and 8 emitted digit-major, two four-trit tail bytes,
-// then the half scale; digit n of a byte is ((byte * 3^n mod 256) * 3) >> 8
-// and the value d * (digit - 1). Element i of the block: run 1 holds
-// i < 80 as digit i / 16 of byte i % 16, run 2 holds 80 <= i < 120 as
-// digit (i - 80) / 8 of byte 16 + (i - 80) % 8, the tail 120 <= i as digit
-// (i - 120) / 2 of byte 24 + (i - 120) % 2.
-constant uint nu_pow3[5] = { 1, 3, 9, 27, 81 };
-inline float nu_trit(uint byte, uint digit) {
-    uint q = (byte * nu_pow3[digit]) & 255u;
-    return float(int((q * 3u) >> 8) - 1);
-}
-inline void nu_dequant_ptq1_0(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b + 26);
-    for (uint j = 0; j < 16; ++j) {
-        uint i = first + j;
-        uint byte, digit;
-        if (i < 80) { byte = i % 16; digit = i / 16; }
-        else if (i < 120) { byte = 16 + (i - 80) % 8; digit = (i - 80) / 8; }
-        else { byte = 24 + (i - 120) % 2; digit = (i - 120) / 2; }
-        out[j] = d * nu_trit(b[byte], digit);
-    }
 }
 
 // Q8_0: half scale, then 32 signed bytes.
@@ -238,21 +203,7 @@ inline void nu_dequant_iq3_s(device const uchar * b, uint first, thread float * 
     }
 }
 
-// Q2_K: sixteen four-bit scale/minimum pairs, then four bit planes of 32 bytes
-// per 128-value half, then d and dmin. Mirrors decode.zig's q2Block.
-inline void nu_dequant_q2_k(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b + 80), dmin = nu_half(b + 82);
-    uint group = first / 16;
-    float multiplier = d * float(b[group] & 15);
-    float offset = dmin * float(b[group] >> 4);
-    for (uint j = 0; j < 16; ++j) {
-        uint i = first + j;
-        uint code = (b[16 + (i / 128) * 32 + i % 32] >> (2 * ((i % 128) / 32))) & 3;
-        out[j] = multiplier * float(code) - offset;
-    }
-}
-
-// The IQ2/IQ3_XXS sign byte: a 7-bit index whose eighth sign is its parity.
+// The IQ3_XXS sign byte: a 7-bit index whose eighth sign is its parity.
 inline uint nu_signs7(uint index) {
     uint low = index & 127;
     return low | ((popcount(low) & 1) << 7);
@@ -269,50 +220,6 @@ inline void nu_signed_octet(ulong grid, uint signs, float multiplier, thread flo
 inline uint nu_u16(device const uchar * b) { return uint(b[0]) | (uint(b[1]) << 8); }
 inline uint nu_u32(device const uchar * b) { return nu_u16(b) | (nu_u16(b + 2) << 16); }
 
-// IQ2_XXS: per 32 values four grid bytes, then a word of four 7-bit sign
-// indices with a four-bit scale on top: d * (0.5 + s) / 4.
-inline void nu_dequant_iq2_xxs(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b);
-    uint group = first / 32;
-    device const uchar * data = b + 2 + group * 8;
-    uint word = nu_u32(data + 4);
-    float multiplier = d * ((0.5f + float(word >> 28)) * 0.25f);
-    for (uint h = 0; h < 2; ++h) {
-        uint l = (first % 32) / 8 + h;
-        nu_signed_octet(nu_iq2_xxs_grid[data[l]], nu_signs7(word >> (7 * l)), multiplier, out + 8 * h);
-    }
-}
-
-// IQ2_XS: 16-bit codes (9-bit grid index, 7-bit sign index); one scale
-// nibble per 16 values, low nibble first.
-inline void nu_dequant_iq2_xs(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b);
-    uint group = first / 32;
-    uint half16 = (first % 32) / 16;
-    uint scale = half16 == 0 ? (b[66 + group] & 15) : (b[66 + group] >> 4);
-    float multiplier = d * ((0.5f + float(scale)) * 0.25f);
-    for (uint h = 0; h < 2; ++h) {
-        uint l = half16 * 2 + h;
-        uint code = nu_u16(b + 2 + 2 * (group * 4 + l));
-        nu_signed_octet(nu_iq2_xs_grid[code & 511], nu_signs7(code >> 9), multiplier, out + 8 * h);
-    }
-}
-
-// IQ2_S: a 10-bit index (a low byte plus two bits per octet in qh) and a full
-// sign byte per octet; scales as IQ2_XS.
-inline void nu_dequant_iq2_s(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b);
-    uint group = first / 32;
-    uint half16 = (first % 32) / 16;
-    uint scale = half16 == 0 ? (b[74 + group] & 15) : (b[74 + group] >> 4);
-    float multiplier = d * ((0.5f + float(scale)) * 0.25f);
-    for (uint h = 0; h < 2; ++h) {
-        uint l = half16 * 2 + h;
-        uint index = uint(b[2 + group * 4 + l]) | (((b[66 + group] >> (2 * l)) & 3) << 8);
-        nu_signed_octet(nu_iq2_s_grid[index], b[34 + group * 4 + l], multiplier, out + 8 * h);
-    }
-}
-
 // IQ3_XXS: two four-magnitude entries per octet, then per 32 values a word of
 // four 7-bit sign indices and a scale: d * (0.5 + s) / 2.
 inline void nu_dequant_iq3_xxs(device const uchar * b, uint first, thread float * out) {
@@ -324,47 +231,6 @@ inline void nu_dequant_iq3_xxs(device const uchar * b, uint first, thread float 
         uint l = (first % 32) / 8 + h;
         ulong grid = ulong(nu_iq3_xxs_grid[b[2 + group * 8 + 2 * l]]) | (ulong(nu_iq3_xxs_grid[b[2 + group * 8 + 2 * l + 1]]) << 32);
         nu_signed_octet(grid, nu_signs7(word >> (7 * l)), multiplier, out + 8 * h);
-    }
-}
-
-// IQ1: a ternary grid entry shifted by +-1/8, times an odd multiple of d.
-inline void nu_shifted_octet(uint index, bool negative_shift, float multiplier, thread float * out) {
-    ulong grid = nu_iq1_s_grid[index];
-    float delta = negative_shift ? -0.125f : 0.125f;
-    for (uint j = 0; j < 8; ++j) out[j] = multiplier * (float(char(uchar(grid >> (8 * j)))) + delta);
-}
-
-// IQ1_S: per 32 values a 16-bit word: four 3-bit high index parts, a 3-bit
-// scale (bits 12-14), and the shift's sign (bit 15).
-inline void nu_dequant_iq1_s(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b);
-    uint group = first / 32;
-    uint word = nu_u16(b + 34 + 2 * group);
-    float multiplier = d * float(2 * ((word >> 12) & 7) + 1);
-    for (uint h = 0; h < 2; ++h) {
-        uint l = (first % 32) / 8 + h;
-        uint index = uint(b[2 + group * 4 + l]) | (((word >> (3 * l)) & 7) << 8);
-        nu_shifted_octet(index, (word & 0x8000) != 0, multiplier, out + 8 * h);
-    }
-}
-
-// IQ1_M: no header; the f16 scale is spread over the top nibbles of the four
-// scale words, each 16 values have a 3-bit scale, and each qh nibble holds an
-// index's three high bits and its shift's sign.
-inline void nu_dequant_iq1_m(device const uchar * b, uint first, thread float * out) {
-    uint w0 = nu_u16(b + 48), w1 = nu_u16(b + 50), w2 = nu_u16(b + 52), w3 = nu_u16(b + 54);
-    ushort bits = ushort((w0 >> 12) | ((w1 >> 8) & 0x00f0) | ((w2 >> 4) & 0x0f00) | (w3 & 0xf000));
-    float d = float(as_type<half>(bits));
-    uint group = first / 32;
-    uint half16 = (first % 32) / 16;
-    uint words[4] = { w0, w1, w2, w3 };
-    uint scale = (words[group / 2] >> (6 * (group % 2) + 3 * half16)) & 7;
-    float multiplier = d * float(2 * scale + 1);
-    for (uint h = 0; h < 2; ++h) {
-        uint l = half16 * 2 + h;
-        uint nibble = (b[32 + group * 2 + l / 2] >> (4 * (l % 2))) & 15;
-        uint index = uint(b[group * 4 + l]) | ((nibble & 7) << 8);
-        nu_shifted_octet(index, (nibble & 8) != 0, multiplier, out + 8 * h);
     }
 }
 
@@ -412,22 +278,14 @@ inline void nu_segment(device const uchar * row, uint encoding, uint segment, th
         case 6: nu_dequant_five<false>(block, first, out); break;
         case 7: nu_dequant_five<true>(block, first, out); break;
         case 8: nu_dequant_q8_0(block, first, out); break;
-        case 10: nu_dequant_q2_k(block, first, out); break;
         case 11: nu_dequant_q3_k(block, first, out); break;
         case 12: nu_dequant_q4_k(block, first, out); break;
         case 13: nu_dequant_q5_k(block, first, out); break;
         case 14: nu_dequant_q6_k(block, first, out); break;
-        case 16: nu_dequant_iq2_xxs(block, first, out); break;
-        case 17: nu_dequant_iq2_xs(block, first, out); break;
         case 18: nu_dequant_iq3_xxs(block, first, out); break;
-        case 19: nu_dequant_iq1_s(block, first, out); break;
         case 20: nu_dequant_iq4_nl(block, first, out); break;
         case 21: nu_dequant_iq3_s(block, first, out); break;
-        case 22: nu_dequant_iq2_s(block, first, out); break;
         case 23: nu_dequant_iq4_xs(block, first, out); break;
-        case 29: nu_dequant_iq1_m(block, first, out); break;
-        case 142: nu_dequant_pq2_0(block, first, out); break;
-        case 143: nu_dequant_ptq1_0(block, first, out); break;
         case 40: nu_dequant_nvfp4(block, first, out); break;
         default: for (uint j = 0; j < 16; ++j) out[j] = 0; break;
     }

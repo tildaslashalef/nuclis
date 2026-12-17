@@ -43,9 +43,6 @@ PREFIX_DIR = SPEED / "prefix"
 CANDIDATE = ROOT / "zig-out" / "bin" / "nuclis"
 FIXTURES = ROOT / "tests" / "fixtures"
 ACCEPTANCE = (512, 4096, 16384, 32639)
-# Qwen's 32,639-token array is the reference's boundary run, kept apart from
-# the run directory the acceptance workload names.
-EXTRA_RUNS = {"run-2026-09-06": ["boundary-2026-09-06"]}
 KEEP_PERCENT = 2.0
 # A smaller gain keeps when the interleaved pairs agree: every pair faster,
 # none further than the spread from the median change.
@@ -129,10 +126,9 @@ def overall(rows):
     return "KEEP" if "KEEP" in verdicts else "NOISE"
 
 
-def prompt_candidates(run, context):
-    """Token-array files for `context` in the family's run, most specific first."""
-    names = [run] + EXTRA_RUNS.get(run, [])
-    return [FIXTURES / name / f"prompt-{context}.json" for name in names]
+def prompt_array(run, context):
+    """The token-array file for `context` in the family's run."""
+    return FIXTURES / run / f"prompt-{context}.json"
 
 
 def bench_argv(nuclis, model, prompt, tokens, verify_rows=None, accept=0, kv="f16"):
@@ -201,13 +197,13 @@ def family_run(model_key):
 
 
 def prompt_for(run, context):
-    for path in prompt_candidates(run, context):
-        if path.exists():
-            return path
+    path = prompt_array(run, context)
+    if path.exists():
+        return path
     if context > max(ACCEPTANCE):
         sys.exit(f"no token array holds {context} tokens")
-    source = next((p for p in prompt_candidates(run, max(ACCEPTANCE)) if p.exists()), None)
-    if source is None:
+    source = prompt_array(run, max(ACCEPTANCE))
+    if not source.exists():
         sys.exit(f"no {max(ACCEPTANCE)}-token array for {run}")
     ids = json.loads(source.read_text())[:context]
     path = SPEED / "prompts" / run / f"prompt-{context}.json"
@@ -235,7 +231,7 @@ def main():
     ap.add_argument("--verify-rows", help="also compare the verify batch cost at these row counts, e.g. 1,4,8")
     ap.add_argument("--accept", type=int, help="drafts each verify batch accepts (default: half the drafts)")
     ap.add_argument("--no-decode", action="store_true", help="only the verify rows")
-    ap.add_argument("--model", default="qwen38", help="the gates.json model key (default: %(default)s)")
+    ap.add_argument("--model", default="inkling2", help="the gates.json model key (default: %(default)s)")
     ap.add_argument(
         "--kv", default="f16", choices=manifest.KV_PRECISIONS, help="attention cache (default: %(default)s)"
     )
@@ -376,10 +372,12 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(acceptance_run(workloads, "gemma4_qat"), "r1")
         self.assertIsNone(acceptance_run(workloads, "muse"))
 
-    def test_prompt_candidates(self):
-        paths = prompt_candidates("run-2026-09-06", 32639)
-        self.assertEqual([p.parent.name for p in paths], ["run-2026-09-06", "boundary-2026-09-06"])
-        self.assertTrue(any(p.exists() for p in paths) or not FIXTURES.exists())
+    def test_default_model_has_every_acceptance_array(self):
+        run = family_run("inkling2")
+        for context in ACCEPTANCE:
+            path = prompt_array(run, context)
+            self.assertEqual(path.parent.name, run)
+            self.assertTrue(path.exists(), path)
 
 
 if __name__ == "__main__":

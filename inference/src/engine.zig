@@ -29,7 +29,7 @@ pub const Backend = enum { cpu, metal };
 /// memory plan (docs/spec.md § Speculative decoding).
 pub const DraftRequest = union(enum) {
     none,
-    /// The artifact's own embedded prediction block (the Qwen3.8 release);
+    /// The artifact's own embedded prediction block (the Qwen4 release);
     /// a family without one is `DraftSourceMissing`.
     embedded,
     /// The embedded block when the family has one, otherwise no drafter:
@@ -1013,10 +1013,8 @@ pub const Engine = struct {
                 // A companion draft source is a second GGUF; it is mapped
                 // here and must outlive the model. A family that declares
                 // `attachDraft` reads the companion and decides itself whether
-                // it overrides the file's own block (Qwen: a DFlash2 drafter
-                // does, its MTP companion does not under `preferred`);
-                // otherwise `preferred` keeps a file's own block and takes the
-                // companion only for a file without one.
+                // it takes it; otherwise `preferred` keeps a file's own block
+                // and takes the companion only for a file without one.
                 const attaches = comptime @hasDecl(Family, "attachDraft");
                 const companion_path: ?[]const u8 = switch (draft) {
                     .file => |path| path,
@@ -1043,9 +1041,9 @@ pub const Engine = struct {
                         }
                     } else return error.DraftSourceUnsupported;
                 }
-                // A file whose family embeds a block may still lack one
-                // (Bonsai, Saluki): ask the executor only for a bound block,
-                // so the refusal below is the typed one.
+                // A file whose family embeds a block may still lack one: ask
+                // the executor only for a bound block, so the refusal below
+                // is the typed one.
                 const want_draft = switch (draft) {
                     .none => false,
                     .embedded, .optional_embedded => wantsEmbedded(Family, &binding),
@@ -1222,7 +1220,7 @@ pub const Engine = struct {
         return self.vocab.tokenId(profile.audioPlaceholder() orelse return null);
     }
     /// The image placeholder id the profile renders (`<|image_pad|>` for
-    /// Qwen3.8, `<|image|>` for Gemma 4), or null without a profile, a
+    /// Qwen4, `<|image|>` for Gemma 4), or null without a profile, a
     /// placeholder, or its token.
     pub fn imagePadId(self: *const Engine) ?u32 {
         const profile = self.profile orelse return null;
@@ -1327,7 +1325,7 @@ pub const Engine = struct {
     }
 
     /// Whether `token` ends the turn: one of the profile's stop tokens (for
-    /// Qwen3.8 `<|im_end|>` and `<|endoftext|>`, for Gemma 4 `<turn|>` and
+    /// Qwen4 `<|im_end|>` and `<|endoftext|>`, for Gemma 4 `<turn|>` and
     /// `<eos>`), or the file's EOS when no profile matched.
     pub fn isStop(self: *const Engine, token: u32) bool {
         return std.mem.indexOfScalar(u32, self.stop_ids[0..self.stop_count], token) != null;
@@ -2301,15 +2299,13 @@ fn hooks_need_logits(hooks: ?Hooks) bool {
     return if (hooks) |h| h.prefill != null else false;
 }
 
-test "a Qwen file without its own block takes the companion; one with keeps its own" {
-    const qwen = models.registry.family(.qwen35);
-    const inventory = @import("models/inventory.zig");
-    var own = try models.qwen35.inventoryDocument(std.testing.allocator);
+test "a binding with its own block is asked for it; one without is not" {
+    const qwen = models.registry.family(.qwen4exp);
+    var own = try models.qwen4.inventoryDocument(std.testing.allocator);
     defer own.deinit();
-    var saluki = try inventory.document(std.testing.allocator, @embedFile("models/fixtures/saluki-27b.json"));
-    defer saluki.deinit();
     const with = try qwen.bind(std.testing.allocator, &own);
-    const without = try qwen.bind(std.testing.allocator, &saluki);
+    var without = with;
+    without.draft = null;
     try std.testing.expect(embeddedBlock(qwen, &with) and wantsEmbedded(qwen, &with));
     try std.testing.expect(!embeddedBlock(qwen, &without) and !wantsEmbedded(qwen, &without));
     // A companion-only family is left to its executor, as before.

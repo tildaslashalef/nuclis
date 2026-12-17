@@ -13,7 +13,6 @@ pub const attention = @import("attention.zig");
 pub const recurrent = @import("recurrent.zig");
 pub const depth = @import("depth.zig");
 pub const experts = @import("experts.zig");
-pub const hadamard = @import("hadamard.zig");
 pub const hyper = @import("hyper.zig");
 pub const engram = @import("engram.zig");
 pub const sparse = @import("sparse.zig");
@@ -52,7 +51,6 @@ test {
     _ = recurrent;
     _ = depth;
     _ = experts;
-    _ = hadamard;
     _ = hyper;
     _ = engram;
     _ = sparse;

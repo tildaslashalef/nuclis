@@ -17,8 +17,9 @@ const Value = std.json.Value;
 /// Output tokens a request may ask for; a larger `max_tokens` is capped, not
 /// refused, since clients size it from their own idea of the window.
 pub const max_output_tokens = 16384;
-pub const max_images = inference.decide.max_images;
-pub const max_image_bytes = inference.decide.max_image_bytes;
+/// Images one request may carry, each at most `max_image_bytes` encoded.
+pub const max_images = 8;
+pub const max_image_bytes = 16 * 1024 * 1024;
 /// Clips one request may carry, each at most `max_audio_bytes` encoded and
 /// `inference.engine.max_audio_seconds` long (checked once decoded).
 pub const max_clips = 8;

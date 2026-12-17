@@ -61,21 +61,6 @@
     }
   },
   "models": {
-    "qwen38": {
-      "model": "qwen38",
-      "run": "run-2026-09-06",
-      "reference_records": "reference-2026-10-04-qwen38.json",
-      "record_suffix": "",
-      "shapes": [
-        "prose512",
-        "prose4096",
-        "code",
-        "prose512-draft",
-        "code-draft",
-        "acceptance",
-        "acceptance64"
-      ]
-    },
     "gemma4-26b-a4b": {
       "model": "gemma4_26b_a4b",
       "run": "run-2026-09-18-gemma4-26b-a4b",

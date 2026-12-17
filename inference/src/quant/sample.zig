@@ -18,15 +18,12 @@ const Fields = struct { d: usize, offset: ?struct { at: usize, ratio: f32 } = nu
 
 fn fields(id: u32) ?Fields {
     return switch (id) {
-        2, 6, 8, 16, 17, 18, 19, 20, 21, 22, 23, 142 => .{ .d = 0 },
+        2, 6, 8, 18, 20, 21, 23 => .{ .d = 0 },
         7 => .{ .d = 0, .offset = .{ .at = 2, .ratio = -15.5 } },
-        10 => .{ .d = 80, .offset = .{ .at = 82, .ratio = 1.5 } },
         11 => .{ .d = 108 },
         12 => .{ .d = 0, .offset = .{ .at = 2, .ratio = 7.5 } },
         13 => .{ .d = 0, .offset = .{ .at = 2, .ratio = 15.5 } },
         14 => .{ .d = 208 },
-        // IQ1_M (29) spreads its scale over four words: `writeSpreadScale`.
-        143 => .{ .d = 26 },
         else => null,
     };
 }
@@ -36,24 +33,11 @@ fn writeHalf(bytes: []u8, value: f32) void {
     std.mem.writeInt(u16, bytes[0..2], @bitCast(half), .little);
 }
 
-/// IQ1_M's f16 scale: one nibble in the top of each of the four scale words.
-fn writeSpreadScale(target: []u8, d: f32) void {
-    const half: f16 = @floatCast(d);
-    const bits: u16 = @bitCast(half);
-    for (0..4) |k| {
-        const shift: u4 = @intCast(4 * k);
-        const nibble: u16 = (bits >> shift) & 15;
-        const word = std.mem.readInt(u16, target[48 + 2 * k ..][0..2], .little);
-        std.mem.writeInt(u16, target[48 + 2 * k ..][0..2], (word & 0x0fff) | (nibble << 12), .little);
-    }
-}
-
 /// One random block whose scale is `d` (for NVFP4, the nearest UE4M3 in
-/// all four sub-blocks). The two restrictions are the writers': Q8_0 never
-/// stores -128 and PQ2_0 never stores code 3.
+/// all four sub-blocks). Q8_0 never holds -128, a code its writers never
+/// store.
 fn block(id: u32, random: std.Random, d: f32, bytes: []u8) void {
     random.bytes(bytes);
-    if (id == 29) return writeSpreadScale(bytes, d);
     if (id == 40) {
         bytes[0..4].* = @splat(nearestUe4m3(d));
         return;
@@ -62,11 +46,6 @@ fn block(id: u32, random: std.Random, d: f32, bytes: []u8) void {
     if (id == 8) {
         for (bytes[2..]) |*code| if (code.* == 0x80) {
             code.* = 0x81;
-        };
-    } else if (id == 142) {
-        for (bytes[2..]) |*codes| for (0..4) |k| {
-            const shift: u3 = @intCast(2 * k);
-            if ((codes.* >> shift) & 3 == 3) codes.* ^= @as(u8, 3 - @as(u8, @intCast(k % 3))) << shift;
         };
     }
     writeHalf(bytes[at.d..], d);
@@ -107,7 +86,7 @@ pub fn row(id: u32, random: std.Random, rms: f32, bytes: []u8) Error!void {
     const layout = encoding.layout(id) orelse return error.UnsupportedTensorEncoding;
     const width = layout.bytes_per_block;
     if (bytes.len == 0 or bytes.len % width != 0) return error.InvalidByteLength;
-    if (layout.elements_per_block != 1 and id != 29 and id != 40 and fields(id) == null) return error.UnsupportedTensorEncoding;
+    if (layout.elements_per_block != 1 and id != 40 and fields(id) == null) return error.UnsupportedTensorEncoding;
     const d = try scaleFor(id, rms);
     var offset: usize = 0;
     while (offset < bytes.len) : (offset += width) {
@@ -125,7 +104,8 @@ pub fn row(id: u32, random: std.Random, rms: f32, bytes: []u8) Error!void {
     }
 }
 
-const all_layouts = [_]u32{ 0, 1, 2, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40, 142, 143 };
+/// Every layout `decode.row` decodes.
+const all_layouts = [_]u32{ 0, 1, 2, 6, 7, 8, 11, 12, 13, 14, 18, 20, 21, 23, 30, 40 };
 
 fn sampleRow(id: u32, seed: u64, rms: f32, bytes: []u8, output: []f32) !void {
     var prng: std.Random.DefaultPrng = .init(seed);
@@ -184,7 +164,7 @@ test "a row is a function of its seed" {
 
 test "the scale lands in the field the decoder reads" {
     // Rewriting only `d` must rescale the decoded row by the same factor,
-    // which pins each layout's offsets, the spread IQ1_M word included.
+    // which pins each layout's offsets.
     for (all_layouts) |id| {
         const layout = encoding.layout(id).?;
         if (layout.elements_per_block == 1) continue;
@@ -204,16 +184,12 @@ test "the scale lands in the field the decoder reads" {
     }
 }
 
-test "the writers' restrictions hold and bad requests are refused" {
+test "Q8_0 never holds -128 and bad requests are refused" {
     var bytes: [34 * 8]u8 = undefined;
     var prng: std.Random.DefaultPrng = .init(3);
     try row(8, prng.random(), 0.1, &bytes);
     for (0..8) |b| for (bytes[b * 34 + 2 ..][0..32]) |code| try std.testing.expect(code != 0x80);
-    try row(142, prng.random(), 0.1, &bytes);
-    for (0..8) |b| for (bytes[b * 34 + 2 ..][0..32]) |codes| for (0..4) |k| {
-        const shift: u3 = @intCast(2 * k);
-        try std.testing.expect((codes >> shift) & 3 != 3);
-    };
     try std.testing.expectError(error.UnsupportedTensorEncoding, row(999, prng.random(), 0.1, &bytes));
+    try std.testing.expectError(error.UnsupportedTensorEncoding, row(10, prng.random(), 0.1, bytes[0..84]));
     try std.testing.expectError(error.InvalidByteLength, row(8, prng.random(), 0.1, bytes[0..33]));
 }

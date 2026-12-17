@@ -3,7 +3,7 @@
 //! see THIRD_PARTY_NOTICES.md), keyed by the pinned GGUF's compatibility
 //! `tokenizer.chat_template` digest.
 //!
-//! Differs from `qwen38`: always prepends a synthetic system turn carrying
+//! Always prepends a synthetic system turn carrying
 //! `"Reasoning effort is set to <effort>."` (and the tools block when tools are
 //! supplied), renders user-supplied system/developer turns separately, uses a
 //! tight `<think>...</think>` block with no padding newlines, places calls

@@ -364,7 +364,7 @@ def main():
         "--run",
         action="append",
         metavar="NAME",
-        help="workloads by name or glob (repeatable): qwen38/prose512-draft, 'gemma4-e4b/*'",
+        help="workloads by name or glob (repeatable): inkling2/prose512, 'gemma4-e4b/*'",
     )
     ap.add_argument("--save-dir", default=SAVE_ROOT, help=f"where bench reports go (default {SAVE_ROOT}/<workload>/)")
     ap.add_argument("--dry-run", action="store_true")

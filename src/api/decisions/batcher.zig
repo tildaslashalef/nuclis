@@ -20,10 +20,8 @@ pub const Job = struct {
     /// The request's arena: the job's sequences and results live here, and
     /// its connection leaves it alone until `wait` returns.
     arena: std.mem.Allocator,
-    /// Laya's directory or clef's GGUF.
+    /// The checkpoint directory.
     path: []const u8,
-    /// clef's projector, when the catalogue names one and it is pulled.
-    mmproj: ?[]const u8 = null,
     /// The name the request used (the pool remembers the opener's).
     name: []const u8,
     states: []const decide.State,
@@ -63,7 +61,7 @@ pub const Batcher = batch.Batcher(Job, pool_mod.Pool, struct {
 /// job); the rest stay for the next.
 fn answer(self: *Batcher, io: std.Io, taken: []const *Job) void {
     const first = taken[0];
-    const acquired = self.pool.acquire(io, .{ .path = first.path, .mmproj = first.mmproj }, first.name) catch |err| {
+    const acquired = self.pool.acquire(io, first.path, first.name) catch |err| {
         // A generation holds the memory this model needs: the jobs wait for
         // it to end instead of failing.
         if (err == error.Pinned) return;
@@ -84,7 +82,7 @@ fn answer(self: *Batcher, io: std.Io, taken: []const *Job) void {
             job.prepare_ns = timing.lap(io, &clock);
         }
         const job_rows = job.prepared.?.rows; // checked: prepared above, or the loop continued
-        if (count > 0 and rows + job_rows > @min(decide.batch_rows, acquired.decider.batchRows())) break;
+        if (count > 0 and rows + job_rows > decide.batch_rows) break;
         jobs[count] = &job.prepared.?; // checked: prepared above, or the loop continued
         owners[count] = job;
         count += 1;
@@ -111,10 +109,6 @@ fn answer(self: *Batcher, io: std.Io, taken: []const *Job) void {
 pub fn failure(arena: std.mem.Allocator, name: []const u8, err: anyerror) ApiError {
     return switch (err) {
         error.OptionsExceedBudget => .init(.unprocessable_entity, "options_exceed_budget", "a question's options do not fit in the model's budget; shorten them or ask fewer"),
-        error.SchemaExceedsBudget => .init(.unprocessable_entity, "options_exceed_budget", "the questions and their options do not fit in the model's 16,384 tokens; ask fewer"),
-        error.ImagesUnsupported => .init(.unprocessable_entity, "images_unsupported", arena.print("{s} reads no images; clef-flash does", .{name}) catch "this model reads no images"),
-        error.NoVision => .init(.unprocessable_entity, "images_unsupported", arena.print("{s} has no projector pulled (`nuclis model pull {s} --with mmproj`)", .{ name, name }) catch "no projector pulled"),
-        error.UnsupportedImageFormat, error.MalformedImage, error.ImageTooLarge, error.TooManyImages => .init(.unprocessable_entity, "invalid_image", arena.print("an image could not be read ({s})", .{@errorName(err)}) catch "an image could not be read"),
         error.OutOfMemory => .init(.internal_server_error, "internal", "out of memory"),
         error.InvalidUtf8, error.LimitExceeded, error.WorkLimitExceeded => .init(.unprocessable_entity, "invalid_request", arena.print("a text could not be tokenized ({s})", .{@errorName(err)}) catch "a text could not be tokenized"),
         else => .init(.internal_server_error, "internal", arena.print("{s}: {s}", .{ name, @errorName(err) }) catch @errorName(err)),

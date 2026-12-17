@@ -833,16 +833,15 @@ fn tiledMatrixRows(alloc: std.mem.Allocator, sample_bytes: []const u8, encoding:
 /// half operands of the matmul tiles. The CPU reference reads the same
 /// bytes, so the comparison stays exact. Positions are format facts
 /// (dequant.metal header): Q4_K/Q5_K d and dmin at 0/2, Q6_K d at 208,
-/// Q3_K d at 108, IQ3_S, IQ4_XS, Q4_0, Q5_0, Q8_0, and PQ2_0 d at 0, Q5_1 d and m
-/// at 0/2, PTQ1_0 d at 26.
+/// Q3_K d at 108, IQ3_S, IQ4_XS, Q4_0, Q5_0, and Q8_0 d at 0, Q5_1 d and m
+/// at 0/2.
 fn tameScales(region: []u8, encoding: u32) void {
     const layout = inference.encoding.layout(encoding) orelse return;
     const positions: []const usize = switch (encoding) {
         7, 12, 13 => &.{ 0, 2 },
         14 => &.{208},
         11 => &.{108},
-        143 => &.{26},
-        2, 6, 8, 20, 21, 23, 142 => &.{0},
+        2, 6, 8, 20, 21, 23 => &.{0},
         else => return,
     };
     var offset: usize = 0;
@@ -859,11 +858,11 @@ fn downSample(q4_0: []const u8, five: QuantFixture, encoding: u32) ![]const u8 {
     return error.FixtureMissing;
 }
 
-/// Whether `randomCodebookBlocks` serves the encoding: Q2_K and the
-/// grid encodings (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S).
+/// Whether `randomCodebookBlocks` serves the encoding: the grid encodings
+/// (IQ3_XXS, IQ3_S).
 fn randomizable(encoding: u32) bool {
     return switch (encoding) {
-        10, 16, 17, 18, 19, 21, 22, 29 => true,
+        18, 21 => true,
         else => false,
     };
 }
@@ -871,23 +870,14 @@ fn randomizable(encoding: u32) bool {
 /// seeded random bytes and F16 scales of 2^-6: every index is
 /// in range, and the codebook reads spread over the table as a real
 /// tensor's do, where the two tiled fixture blocks would reuse a few
-/// entries and flatter a `constant` table. IQ1_M spreads its scale over the
-/// top nibbles of the words at 48..55.
+/// entries and flatter a `constant` table.
 fn randomCodebookBlocks(region: []u8, encoding: u32) void {
     var prng: std.Random.DefaultPrng = .init(encoding);
     prng.random().bytes(region);
     const layout = inference.encoding.layout(encoding) orelse return;
     var offset: usize = 0;
     while (offset + layout.bytes_per_block <= region.len) : (offset += layout.bytes_per_block) {
-        const block = region[offset..][0..layout.bytes_per_block];
-        switch (encoding) {
-            10 => for ([_]usize{ 80, 82 }) |at| std.mem.writeInt(u16, block[at..][0..2], 0x2400, .little),
-            29 => for (0..4) |k| {
-                const nibble: u8 = @truncate((@as(u16, 0x2400) >> @intCast(4 * k)) & 0xf);
-                block[49 + 2 * k] = (block[49 + 2 * k] & 0x0f) | (nibble << 4);
-            },
-            else => std.mem.writeInt(u16, block[0..2], 0x2400, .little),
-        }
+        std.mem.writeInt(u16, region[offset..][0..2], 0x2400, .little);
     }
 }
 
@@ -934,15 +924,7 @@ fn matvecBench(alloc: std.mem.Allocator, only: ?[]const u8, only_shape: ?[]const
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
         .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
         .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
-        .{ .id = 142, .fixture = "ternary", .name = "PQ2_0" },
-        .{ .id = 143, .fixture = "ternary", .name = "PTQ1_0" },
-        .{ .id = 10, .fixture = "codebook", .name = "Q2_K" },
-        .{ .id = 16, .fixture = "codebook", .name = "IQ2_XXS" },
-        .{ .id = 17, .fixture = "codebook", .name = "IQ2_XS" },
-        .{ .id = 22, .fixture = "codebook", .name = "IQ2_S" },
         .{ .id = 18, .fixture = "codebook", .name = "IQ3_XXS" },
-        .{ .id = 19, .fixture = "codebook", .name = "IQ1_S" },
-        .{ .id = 29, .fixture = "codebook", .name = "IQ1_M" },
         .{ .id = 40, .fixture = "nvfp4", .name = "NVFP4" },
         .{ .id = 8, .fixture = "simple", .name = "Q8_0" },
     };
@@ -959,7 +941,7 @@ fn matvecBench(alloc: std.mem.Allocator, only: ?[]const u8, only_shape: ?[]const
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(248320 * 4);
     std.debug.print("{s:<8} {s:<26} {s:>9} {s:>8} {s:>9} {s:>9}  rounds (GB/s)\n", .{ "encoding", "shape", "MB", "path", "best", "mean" });
-    inline for (.{ "k-affine", "k-signed", "iq", "simple", "ternary", "codebook", "five-bit", "nvfp4" }) |fixture_name| {
+    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "five-bit", "nvfp4" }) |fixture_name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
@@ -1233,15 +1215,7 @@ fn matmulBench(alloc: std.mem.Allocator, tokens: usize) !void {
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
         .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
         .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
-        .{ .id = 142, .fixture = "ternary", .name = "PQ2_0" },
-        .{ .id = 143, .fixture = "ternary", .name = "PTQ1_0" },
-        .{ .id = 10, .fixture = "codebook", .name = "Q2_K" },
-        .{ .id = 16, .fixture = "codebook", .name = "IQ2_XXS" },
-        .{ .id = 17, .fixture = "codebook", .name = "IQ2_XS" },
-        .{ .id = 22, .fixture = "codebook", .name = "IQ2_S" },
         .{ .id = 18, .fixture = "codebook", .name = "IQ3_XXS" },
-        .{ .id = 19, .fixture = "codebook", .name = "IQ1_S" },
-        .{ .id = 29, .fixture = "codebook", .name = "IQ1_M" },
         .{ .id = 8, .fixture = "simple", .name = "Q8_0" },
     };
     const rounds = 5;
@@ -1259,7 +1233,7 @@ fn matmulBench(alloc: std.mem.Allocator, tokens: usize) !void {
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(Backend.matmulPadded(tokens) * 17408 * 4);
     std.debug.print("{s:<8} {s:<24} {s:<11} {s:>8} {s:>9} {s:>10} {s:>8} {s:>8}  rounds (ms), {d} tokens, {d}/round\n", .{ "encoding", "shape", "tile", "MB", "best ms", "GFLOP/s", "tok/s*", "GB/s", tokens, repeats });
-    inline for (.{ "k-affine", "k-signed", "iq", "simple", "ternary", "codebook", "five-bit" }) |fixture_name| {
+    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "five-bit" }) |fixture_name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
@@ -1381,9 +1355,6 @@ fn matvecRowsBench(alloc: std.mem.Allocator, max_rows: usize, with_head: bool) !
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
         .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
         .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
-        .{ .id = 142, .fixture = "ternary", .name = "PQ2_0" },
-        .{ .id = 143, .fixture = "ternary", .name = "PTQ1_0" },
-        .{ .id = 16, .fixture = "codebook", .name = "IQ2_XXS" },
     };
     const rounds = 3;
     const repeats: usize = 16;
@@ -1405,7 +1376,7 @@ fn matvecRowsBench(alloc: std.mem.Allocator, max_rows: usize, with_head: bool) !
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(Backend.matmulPadded(max_rows) * (if (with_head) head_shape.rows else 17408) * 4);
     std.debug.print("{s:<8} {s:<13} {s:>5} {s:>10} {s:>8} {s:>10} {s:>8} {s:>10} {s:>8}  ms/dispatch, GB/s ({d} rounds, {d}/round)\n", .{ "encoding", "shape", "rows", "16x8 ms", "16x8 GB/s", "frag ms", "frag GB/s", "rows ms", "rows GB/s", rounds, repeats });
-    inline for (.{ "k-affine", "k-signed", "iq", "simple", "ternary", "codebook", "five-bit" }) |fixture_name| {
+    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "five-bit" }) |fixture_name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
@@ -1582,44 +1553,15 @@ fn checkDspark(alloc: std.mem.Allocator) !void {
     std.debug.print("DSpark tap mix and Markov step vs CPU: max abs {e:.3} (bound 1e-5)\n", .{worst.shown()});
 }
 
-/// DFlash2's convolution kernel against `dflash2.convolve` on random rows,
-/// both halves, every block length.
-fn checkDflashConv(alloc: std.mem.Allocator) !void {
-    const dflash2 = inference.models.dflash2;
+/// Q8_0's fragment tile, called by name, against the CPU matvec of each
+/// token row, 1-24 tokens; weights are rounded to half in the tile, so the
+/// bound is relative to the products' mass.
+fn checkQ8FragmentTile(alloc: std.mem.Allocator) !void {
     var backend = try openBackend(alloc);
     defer backend.deinit();
     const b = &backend;
     var prng = std.Random.DefaultPrng.init(0xdf1a5);
     const random = prng.random();
-    const width = dflash2.embedding;
-    const rows = dflash2.block_size;
-    const base = try b.create(4 * width * 4);
-    const taps = try b.create(rows * dflash2.conv_projection * 4);
-    const input = try b.create(rows * width * 4);
-    const output = try b.create(rows * width * 4);
-    for (base.floats()) |*v| v.* = random.float(f32) * 2 - 1;
-    for (taps.floats()) |*v| v.* = random.float(f32) * 2 - 1;
-    for (input.floats()) |*v| v.* = random.float(f32) * 4 - 2;
-    const expected = try alloc.alloc(f32, rows * width);
-    defer alloc.free(expected);
-    var worst: check_stats.Worst = .{};
-    for (1..rows + 1) |count| for (0..2) |half| {
-        dflash2.convolve(half, base.floats()[0 .. 4 * width], taps.floats(), input.floats(), expected, count);
-        try b.begin();
-        try b.dflashConv(base, taps, input, output, count, width, half, dflash2.conv_group, dflash2.conv_projection);
-        try b.commit();
-        if (inject_nan and count == rows and half == 1) output.floats()[width / 2] = std.math.nan(f32);
-        for (output.floats()[0 .. count * width], expected[0 .. count * width]) |got, want| worst.observe(@abs(got - want));
-    };
-    if (!worst.within(1e-5)) {
-        std.debug.print("dflash_conv: max abs {e} (bound 1e-5)\n", .{worst.shown()});
-        return error.MetalMismatch;
-    }
-    std.debug.print("DFlash2 convolution vs CPU on 1-8 rows, both halves: max abs {e:.3} (bound 1e-5)\n", .{worst.shown()});
-
-    // Q8_0's fragment tile (the drafter calls it by name) against the CPU
-    // matvec of each token row, 1-24 tokens; weights are rounded to half in
-    // the tile, so the bound is relative to the products' mass.
     const rows_q8: usize = 40;
     const columns: usize = 1024;
     const stride = columns / 32 * 34;
@@ -1715,8 +1657,6 @@ fn fragBench(alloc: std.mem.Allocator, max_rows: usize) !void {
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
         .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
         .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
-        .{ .id = 142, .fixture = "ternary", .name = "PQ2_0" },
-        .{ .id = 143, .fixture = "ternary", .name = "PTQ1_0" },
         .{ .id = 20, .fixture = "simple", .name = "IQ4_NL" },
     };
     const weights = try b.create(17408 * 5120);
@@ -1724,7 +1664,7 @@ fn fragBench(alloc: std.mem.Allocator, max_rows: usize) !void {
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(Backend.matmulPadded(max_rows) * 17408 * 4);
     for (cases) |case| {
-        const json = if (std.mem.eql(u8, case.fixture, "k-affine")) @embedFile("src/quant/fixtures/k-affine.json") else if (std.mem.eql(u8, case.fixture, "k-signed")) @embedFile("src/quant/fixtures/k-signed.json") else if (std.mem.eql(u8, case.fixture, "iq")) @embedFile("src/quant/fixtures/iq.json") else if (std.mem.eql(u8, case.fixture, "simple")) @embedFile("src/quant/fixtures/simple.json") else @embedFile("src/quant/fixtures/ternary.json");
+        const json = if (std.mem.eql(u8, case.fixture, "k-affine")) @embedFile("src/quant/fixtures/k-affine.json") else if (std.mem.eql(u8, case.fixture, "k-signed")) @embedFile("src/quant/fixtures/k-signed.json") else if (std.mem.eql(u8, case.fixture, "iq")) @embedFile("src/quant/fixtures/iq.json") else if (std.mem.eql(u8, case.fixture, "simple")) @embedFile("src/quant/fixtures/simple.json") else @embedFile("src/quant/fixtures/five-bit.json");
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, json, .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         const frag = Backend.specializedMatmulFrag(case.id, 0, 0, 1) orelse return error.UnknownEncoding;
@@ -3377,7 +3317,7 @@ fn checkSegments(alloc: std.mem.Allocator) !void {
     const packed_output = try b.create(24 * rows * 4); // one slice per fixture encoding
     var list: std.ArrayList(Backend.Segment) = .empty;
     defer list.deinit(alloc);
-    inline for (.{ "simple", "k-affine", "k-signed", "iq", "ternary", "codebook", "five-bit", "nvfp4" }) |name| {
+    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         var seen: [256]bool = @splat(false);
@@ -3490,112 +3430,7 @@ fn checkSegments(alloc: std.mem.Allocator) !void {
     }
 }
 
-/// The attention geometry Gemma 4 adds — the sliding window on prefill
-/// chunks (`window`), 16 query heads of 512 channels over one KV head (the
-/// 12B) or two (the 26B-A4B): the wide decode instantiation and the chunk
-/// kernel's value-column splits — against the F64 CPU reference per query
-/// row, both cache precisions (F16 over the rounded operands, as in 8d).
-/// Scores are unscaled as in the model. For the window, the reference sees
-/// only the cache rows `[pos + 1 − window, pos]` of each row.
-/// `--hadamard-bench`: GPU time of the transforms one Bonsai token needs
-/// at batch 1 — per layer the four rotated activations (5,120, 6,144,
-/// 5,120, 17,408) over 64 layers plus the embedding inverse and the
-/// output-head input — as 258 dispatches in one command buffer, best and
-/// mean of five after two warm-ups; and the time per 1,024-block from a
-/// 17,408-wide, 64-row dispatch. What the separate kernel costs a token,
-/// against which any fusion is judged.
-fn hadamardBench(alloc: std.mem.Allocator) !void {
-    var backend = try openBackend(alloc);
-    defer backend.deinit();
-    const b = &backend;
-    const data = try b.create(17408 * 64 * 4);
-    for (data.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
-    const signs = try b.create(17408 * 4);
-    for (signs.floats(), 0..) |*s, i| s.* = if (i % 3 == 0) -1 else 1;
-    const rounds = 5;
-    var best: f64 = 1e9;
-    var total: f64 = 0;
-    for (0..rounds + 2) |i| {
-        const before = b.gpuSeconds();
-        try b.begin();
-        try b.hadamard(data, signs, 5120, 1, 5120, true);
-        for (0..64) |_| {
-            for ([_]usize{ 5120, 6144, 5120, 17408 }) |width| try b.hadamard(data, signs, width, 1, width, false);
-        }
-        try b.hadamard(data, signs, 5120, 1, 5120, false);
-        try b.commit();
-        const ms = (b.gpuSeconds() - before) * 1e3;
-        if (i < 2) continue;
-        best = @min(best, ms);
-        total += ms;
-    }
-    var block_best: f64 = 1e9;
-    for (0..rounds + 2) |i| {
-        const before = b.gpuSeconds();
-        try b.begin();
-        for (0..8) |_| try b.hadamard(data, signs, 17408, 64, 17408, false);
-        try b.commit();
-        const us = (b.gpuSeconds() - before) * 1e6 / (8 * 64 * 17);
-        if (i < 2) continue;
-        block_best = @min(block_best, us);
-    }
-    std.debug.print("hadamard: one token's 258 transforms (64 x {{5120, 6144, 5120, 17408}} + 2 x 5120, 2,197,504 elements) best {d:.3} ms, mean {d:.3} ms over {d} command buffers; {d:.3} us per 1,024-block in a 64-row 17,408-wide dispatch\n", .{ best, total / rounds, rounds, block_best });
-}
-
-/// The Hadamard transform against `cpu.hadamard` on the model's three widths
-/// over strided rows, forward and inverse, and the round trip; F32
-/// butterflies against the F64 reference within rounding.
-fn checkHadamard(alloc: std.mem.Allocator) !void {
-    var backend = try openBackend(alloc);
-    defer backend.deinit();
-    const b = &backend;
-    var prng = std.Random.DefaultPrng.init(0x4ada);
-    const random = prng.random();
-    const rows: usize = 3;
-    var worst: check_stats.Worst = .{};
-    for ([_]usize{ 5120, 6144, 17408 }) |width| {
-        const stride = width + 64;
-        const signs = try alloc.alloc(f32, width);
-        defer alloc.free(signs);
-        for (signs) |*s| s.* = if (random.boolean()) 1 else -1;
-        const original = try alloc.alloc(f32, rows * stride);
-        defer alloc.free(original);
-        for (original) |*x| x.* = random.float(f32) * 4 - 2;
-        const expected = try alloc.dupe(f32, original);
-        defer alloc.free(expected);
-        for (0..rows) |r| try inference.cpu.hadamard.forward(expected[r * stride ..][0..width], signs, Backend.hadamard_block);
-        const data = try upload(b, original);
-        const sign_buffer = try upload(b, signs);
-        try b.begin();
-        try b.hadamard(data, sign_buffer, width, rows, stride, false);
-        try b.commit();
-        for (0..rows) |r| for (0..stride) |c| {
-            const got = data.floats()[r * stride + c];
-            const want = expected[r * stride + c];
-            // Ten F32 butterfly stages over values up to 2 in magnitude, against F64.
-            if (c < width) worst.observe(@abs(@as(f64, got) - want));
-            try expectClose("hadamard forward", got, want, 3e-5);
-        };
-        try b.begin();
-        try b.hadamard(data, sign_buffer, width, rows, stride, true);
-        try b.commit();
-        for (data.floats(), original) |got, want| try expectClose("hadamard round trip", got, want, 3e-5);
-        // The inverse alone against the CPU (the embedding path).
-        @memcpy(data.floats(), original);
-        for (0..rows) |r| try inference.cpu.hadamard.inverse(expected[r * stride ..][0..width], signs, Backend.hadamard_block);
-        @memcpy(expected[0..], original);
-        for (0..rows) |r| try inference.cpu.hadamard.inverse(expected[r * stride ..][0..width], signs, Backend.hadamard_block);
-        try b.begin();
-        try b.hadamard(data, sign_buffer, width, rows, stride, true);
-        try b.commit();
-        for (data.floats(), expected) |got, want| try expectClose("hadamard inverse", got, want, 3e-5);
-        if (b.hadamard(data, sign_buffer, width - 64, rows, stride, false)) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
-        if (b.hadamard(data.slice(4, data.len - 4), sign_buffer, width, rows, stride, false)) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
-    }
-    std.debug.print("Hadamard transform vs cpu.hadamard on 5,120 / 6,144 / 17,408 over strided rows, forward, inverse, and the round trip: max abs {e:.3} (bound 3e-5)\n", .{worst.shown()});
-}
-
-/// The row gather on the Bonsai value-head regrouping (48 heads of 128,
+/// The row gather on a value-head regrouping (48 heads of 128,
 /// tiled `rep * 16 + nk` to grouped `nk * 3 + rep`) over strided rows,
 /// exact, plus the overlap and map-size refusals.
 fn checkGatherRows(alloc: std.mem.Allocator) !void {
@@ -4050,6 +3885,13 @@ fn checkGeluErfRows(alloc: std.mem.Allocator, b: *Backend) !void {
     std.debug.print("exact-GELU gate over strided fused rows vs the CPU: within gelu_erf's bound times the gate; an aliased output refused\n", .{});
 }
 
+/// The attention geometry Gemma 4 adds — the sliding window on prefill
+/// chunks (`window`), 16 query heads of 512 channels over one KV head (the
+/// 12B) or two (the 26B-A4B): the wide decode instantiation and the chunk
+/// kernel's value-column splits — against the F64 CPU reference per query
+/// row, both cache precisions (F16 over the rounded operands, as in 8d).
+/// Scores are unscaled as in the model. For the window, the reference sees
+/// only the cache rows `[pos + 1 − window, pos]` of each row.
 fn checkWindowedAndWideAttention(alloc: std.mem.Allocator, b: *Backend, reuse: bool) !void {
     const saved_max_rows = b.attention_reuse_max_rows;
     defer b.attention_reuse_max_rows = saved_max_rows;
@@ -4859,11 +4701,11 @@ fn checkFusedNorms(alloc: std.mem.Allocator, b: *Backend) !void {
     std.debug.print("Fused norms vs the unfused pair and the CPU: max abs fused-vs-unfused {e:.3} (bound 2e-5), vs CPU {e:.3} (bound 2e-4)\n", .{ worst_fused.shown(), worst_cpu.shown() });
 }
 
-/// The dense encodings the quant fixtures lack (F32, F16, BF16: Bonsai's
-/// recurrent gates, the vision projectors, the 26B-A4B router, Laya) through
-/// matvec and every matmul tile size, against the F64 CPU matvec per token
-/// row: 40 rows of random weights by 1,280 and 5,120 columns. Bound as the
-/// fixture loops: Σ|w·x|·4e-6 for F32 arithmetic, 2e-4 for half tiles.
+/// The dense encodings the quant fixtures lack (F32, F16, BF16: the vision
+/// projectors, the 26B-A4B router, Laya) through matvec and every matmul
+/// tile size, against the F64 CPU matvec per token row: 40 rows of random
+/// weights by 1,280 and 5,120 columns. Bound as the fixture loops:
+/// Σ|w·x|·4e-6 for F32 arithmetic, 2e-4 for half tiles.
 fn checkDenseEncodings(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
     var prng = std.Random.DefaultPrng.init(0xbf16);
     const random = prng.random();
@@ -5033,7 +4875,7 @@ fn checkWideRows(alloc: std.mem.Allocator, io: std.Io, b: *Backend, random: std.
         for (input) |*x| x.* = random.float(f32) * 2 - 1;
         const decoded = try alloc.alloc(f32, columns);
         defer alloc.free(decoded);
-        inline for (.{ "simple", "k-affine", "k-signed", "iq", "ternary", "codebook", "five-bit", "nvfp4" }) |name| {
+        inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
             const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
             defer fixtures.deinit();
             var seen: [256]bool = @splat(false);
@@ -5261,7 +5103,6 @@ pub fn main(init: std.process.Init) !void {
         const with_head = args.len > 3 and std.mem.eql(u8, args[3], "head");
         return matvecRowsBench(alloc, max_rows, with_head);
     }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "--hadamard-bench")) return hadamardBench(alloc);
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--attention-bench") and std.mem.eql(u8, args[2], "gemma")) return gemmaAttentionBench(alloc, if (args.len > 3) args[3] else null);
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--attention-bench") and std.mem.eql(u8, args[2], "materialized")) return materializedAttentionBench(alloc);
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--attention-bench")) return attentionBench(alloc);
@@ -5283,17 +5124,16 @@ pub fn main(init: std.process.Init) !void {
     try checkFragmentLayout(alloc);
     try checkUnwrap(alloc);
     try checkCreated(alloc);
-    try checkDflashConv(alloc);
+    try checkQ8FragmentTile(alloc);
     try checkDspark(alloc);
     try checkDiscard(alloc);
     try checkTick(alloc);
     try checkSegments(alloc);
-    try checkHadamard(alloc);
     try checkGatherRows(alloc);
 
     // 1. Every quantized fixture column through the GPU matvec, exact. The
     // backend is recreated per fixture file to exercise object cleanup.
-    inline for (.{ "simple", "k-affine", "k-signed", "iq", "ternary", "codebook", "five-bit", "nvfp4" }) |name| {
+    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
         var backend = try openBackend(alloc);
         defer backend.deinit();
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
@@ -5471,7 +5311,7 @@ pub fn main(init: std.process.Init) !void {
                 const generic_out = try b.create(padded * mm_rows * 4);
                 const decoded = try alloc.alloc(f32, columns);
                 defer alloc.free(decoded);
-                inline for (.{ "simple", "k-affine", "k-signed", "iq", "ternary", "codebook", "five-bit", "nvfp4" }) |name| {
+                inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
                     const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
                     defer fixtures.deinit();
                     var seen: [256]bool = @splat(false);
@@ -5590,11 +5430,6 @@ pub fn main(init: std.process.Init) !void {
             if (Backend.specializedMatvec(encoding, 0, 111, 0) != null) return error.MisalignedWeightsAccepted;
         }
         if (Backend.specializedMatvec(12, 8, 2880, 0) != null or Backend.specializedMatvec(23, 8, 2880, 0) == null or Backend.specializedMatvec(14, 2, 2880, 0) == null) return error.AlignmentRuleMismatch;
-        // Ternary: any whole-block row at two-byte (PQ2_0) or four-byte (PTQ1_0) alignment.
-        if (Backend.specializedMatvec(142, 0, 42 * 34, 0) == null or Backend.specializedMatvec(142, 2, 42 * 34, 0) == null or Backend.specializedMatvec(142, 1, 42 * 34, 0) != null) return error.AlignmentRuleMismatch;
-        if (Backend.specializedMatvec(143, 0, 42 * 28, 0) == null or Backend.specializedMatvec(143, 4, 42 * 28, 0) == null or Backend.specializedMatvec(143, 2, 42 * 28, 0) != null) return error.AlignmentRuleMismatch;
-        if (Backend.specializedMatmul(142, 0, 42 * 34, 64) == null or Backend.specializedMatmul(143, 0, 42 * 28, 32) == null or Backend.matmulGeometry(Backend.specializedMatmul(143, 0, 42 * 28, 32).?).tokens != 32) return error.AlignmentRuleMismatch;
-        if (Backend.matmulGeometry(Backend.specializedMatmul(142, 0, 42 * 34, 8).?).tokens != 8 or Backend.matmulGeometry(Backend.specializedMatmul(143, 0, 42 * 28, 8).?).tokens != 8) return error.AlignmentRuleMismatch;
         // Q4_0: both kernels take any whole-block row (a 42-block row here), at 2-byte alignment.
         if (Backend.specializedMatvec(2, 0, 756, 0) == null or Backend.specializedMatmul(2, 0, 756, 64) == null or Backend.specializedMatvec(2, 2, 2880, 0) == null) return error.AlignmentRuleMismatch;
         // Q8_0: any whole-block row at 2-byte alignment (Inkling's 72-block row), none at an odd offset.
@@ -5649,7 +5484,7 @@ pub fn main(init: std.process.Init) !void {
                     for (activations.floats()) |*x| x.* = random.float(f32) * 2 - 1;
                     const decoded = try alloc.alloc(f32, columns);
                     defer alloc.free(decoded);
-                    inline for (.{ "simple", "k-affine", "k-signed", "iq", "ternary", "codebook", "five-bit", "nvfp4" }) |name| {
+                    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
                         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
                         defer fixtures.deinit();
                         var seen: [256]bool = @splat(false);
@@ -7132,5 +6967,5 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    std.debug.print("Metal fixtures passed: exact quantized decode for all encodings, randomized 1,280/5,120/17,408-column rows through specialized and generic matvec kernels with alignment fallback, subnormal Q4_K, dense F32/F16/BF16 through matvec and every matmul tile, LayerNorm and per-row bias, pinned DeltaNet/convolution steps, multihead state, grouped value heads through the step and the chunk, the gated shared-expert add, pinned and long attention, causal chunk attention against F64 per row with poisoned future rows, the F16 KV cache (exact half packing, half decode and chunk attention against the CPU over the rounded operands), flash-decoding attention on the pinned fixtures and up to 32,000 visible rows in both precisions, chunkwise DeltaNet against the F64 chunk reference and sequential steps with NaN past the chunk, the verify rows and their tape replay bit-identical to decode steps, the convolution history after every prefix, windowed and wide chunk attention with the wide decode instantiation and bidirectional image spans up to 9,900 rows, the windowed image attention on a slice with NaN outside it, attention over packed sequences with and without windows, norms, RoPE at 32767 with and without factors and in both pairings, activations (the quick GELU gate, the exact erf GELU, and its gate over fused rows among them) and the epilogues, buffer release, wrap/unwrap releasing the bridge's buffers, gates, argmax reporting non-finite logits, partial top-k with exp-sum, the history penalties on the device against the CPU sampler for every logit sign, the split-K matvec at 6,656 rows and the four-segment merge at 2 and 4 splits against the F64 reference, batched matmul tiles for every encoding (half tiles against the generic F32 tile), chunk kernels equal to their sequential forms, the expert router with ties, the gathered expert matvec on both paths with NaN in the unselected experts and the decode chain against the F64 reference, the prefill lists and gathered tiles over a skewed chunk against the F64 reference and the decode path, repeated bridge lifetimes, the signed Hadamard transform and its inverse against the CPU on the rotated widths, Gemma 4's audio attention and light convolution against the CPU, Nemotron ASR's kernels against the CPU functions, and per-dispatch profiling with capacity overflow.\n", .{});
+    std.debug.print("Metal fixtures passed: exact quantized decode for all encodings, randomized 1,280/5,120/17,408-column rows through specialized and generic matvec kernels with alignment fallback, subnormal Q4_K, dense F32/F16/BF16 through matvec and every matmul tile, LayerNorm and per-row bias, pinned DeltaNet/convolution steps, multihead state, grouped value heads through the step and the chunk, the gated shared-expert add, pinned and long attention, causal chunk attention against F64 per row with poisoned future rows, the F16 KV cache (exact half packing, half decode and chunk attention against the CPU over the rounded operands), flash-decoding attention on the pinned fixtures and up to 32,000 visible rows in both precisions, chunkwise DeltaNet against the F64 chunk reference and sequential steps with NaN past the chunk, the verify rows and their tape replay bit-identical to decode steps, the convolution history after every prefix, windowed and wide chunk attention with the wide decode instantiation and bidirectional image spans up to 9,900 rows, the windowed image attention on a slice with NaN outside it, attention over packed sequences with and without windows, norms, RoPE at 32767 with and without factors and in both pairings, activations (the quick GELU gate, the exact erf GELU, and its gate over fused rows among them) and the epilogues, buffer release, wrap/unwrap releasing the bridge's buffers, gates, argmax reporting non-finite logits, partial top-k with exp-sum, the history penalties on the device against the CPU sampler for every logit sign, the split-K matvec at 6,656 rows and the four-segment merge at 2 and 4 splits against the F64 reference, batched matmul tiles for every encoding (half tiles against the generic F32 tile), chunk kernels equal to their sequential forms, the expert router with ties, the gathered expert matvec on both paths with NaN in the unselected experts and the decode chain against the F64 reference, the prefill lists and gathered tiles over a skewed chunk against the F64 reference and the decode path, repeated bridge lifetimes, Gemma 4's audio attention and light convolution against the CPU, Nemotron ASR's kernels against the CPU functions, and per-dispatch profiling with capacity overflow.\n", .{});
 }

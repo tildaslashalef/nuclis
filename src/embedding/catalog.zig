@@ -107,7 +107,7 @@ test "names resolve: embedding entries, the catalogue, paths; other kinds refuse
     const registry: config.Models = .{ .entries = &.{
         .{ .name = "bf16", .entry = .{ .kind = .embedding, .repo = "unsloth/embeddinggemma-2-GGUF", .file = "embeddinggemma-2-BF16.gguf", .mmproj = "mmproj-BF16.gguf" } },
         .{ .name = "local", .entry = .{ .kind = .embedding, .path = "/data/e.gguf" } },
-        .{ .name = "qwen", .entry = .{ .repo = "unsloth/Qwen3.8-27B-GGUF", .file = "Qwen3.8-27B-UD-Q4_K_M.gguf" } },
+        .{ .name = "qwen", .entry = .{ .repo = "me/Qwen-GGUF", .file = "q.gguf" } },
         .{ .name = "multi", .entry = .{ .kind = .decision, .path = "/data/laya" } },
     } };
     const pinned = try resolve(arena, "/r", registry, "embeddinggemma-2", &diag);
@@ -123,7 +123,7 @@ test "names resolve: embedding entries, the catalogue, paths; other kinds refuse
     try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "qwen", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "language") != null);
     try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "multi", &diag));
-    try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "qwen3.8-27b", &diag));
+    try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "qwen4-35b-a3b", &diag));
     try std.testing.expectError(error.NotAnEmbeddingModel, resolve(arena, "/r", registry, "laya", &diag));
     try std.testing.expectError(error.MissingHome, resolve(arena, null, registry, "embeddinggemma-2", &diag));
 }

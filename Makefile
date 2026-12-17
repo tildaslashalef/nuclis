@@ -37,7 +37,7 @@ METAL    := -Dmetal=true -Doptimize=$(OPT)
 
 .DEFAULT_GOAL := build
 .PHONY: help build index debug build-cpu build-linux metal install uninstall test test-metal test-tiny test-tiny-all fuzz input-safety kernel-hashes-check check check-gpu check-all watch ci-test scripts-validate gates-tool verify-auto verify verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
-        fmt fmt-check fmt-py lint-py inspect validate generate bench bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-hadamard bench-experts bench-attention \
+        fmt fmt-check fmt-py lint-py inspect validate generate bench bench-profile bench-kernels bench-matvec-split bench-matmul bench-matvec-rows bench-experts bench-attention \
         workload workloads-list workloads-validate speed speed-base spec-matrix \
         agent agent-eval api-check shot playground model-ls eval-corpus speech-corpus trace capture clean clean-cache distclean hf-downloader test-hf release-draft tag site-check site-serve docs-check docs-gen docs-facts-bin docs-facts-check
 
@@ -279,9 +279,6 @@ bench-matmul: ## Throughput of the batched prefill matmul on model shapes, 256 t
 
 bench-matvec-rows: ## Multi-row matvec vs the 16x8 tile at 1-8 rows, or ARGS="<max rows> [head|frag|gemma|inkling]" (no model)
 	$(CAPTURE_ENV) $(ZIG) build bench-matvec-rows $(METAL) $(if $(ARGS),-- $(ARGS))
-
-bench-hadamard: ## GPU time of one token's 258 Hadamard transforms on the Bonsai schedule, and per block (no model; docs/engine/metal-backend.md)
-	$(ZIG) build bench-hadamard $(METAL)
 
 bench-experts: ## GB/s of the gathered expert kernels on model shapes, 8 of 128 experts; prefill tiles over ARGS=<chunk> [encoding] (no model)
 	$(ZIG) build bench-experts $(METAL) $(if $(ARGS),-- $(ARGS))

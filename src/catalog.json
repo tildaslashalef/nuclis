@@ -3,67 +3,6 @@
  "schema_version": 2,
  "artifacts": [
   {
-   "name": "qwen3.8-27b",
-   "title": "Qwen3.8 27B",
-   "kind": "generation",
-   "role": "extra",
-   "support": "verified",
-   "summary": "where nuclis started: a dense 27B coder with DFlash2 and MTP drafters",
-   "base": null,
-   "repo": "unsloth/Qwen3.8-27B-GGUF",
-   "revision": "ce331efc48d5722b4b8041f72793e530eae18d9b",
-   "architecture": "qwen35",
-   "quantization": "UD-Q4_K_M",
-   "defaults": {
-    "profile": "qwen38",
-    "draft": "dflash2"
-   },
-   "files": [
-    {
-     "role": "main",
-     "variant": null,
-     "local": "unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf",
-     "size": 16564259744,
-     "sha256": "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529",
-     "verdict": null
-    },
-    {
-     "role": "mmproj",
-     "variant": null,
-     "local": "unsloth/Qwen3.8-27B-GGUF/mmproj-BF16.gguf",
-     "size": 931146432,
-     "sha256": "83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53",
-     "verdict": null
-    },
-    {
-     "role": "draft",
-     "variant": "mtp",
-     "local": "unsloth/Qwen3.8-27B-GGUF/MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
-     "size": 1369590656,
-     "sha256": "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
-     "verdict": {
-      "speculative": true,
-      "draft_length": 7,
-      "max_depth": null,
-      "stop": null
-     }
-    },
-    {
-     "role": "draft",
-     "variant": "dflash2",
-     "local": "unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf",
-     "size": 2056414816,
-     "sha256": "c18e800daedc59ca68fd13b6a856d795746af6d399a9279ac6a277d1d422f87e",
-     "verdict": {
-      "speculative": true,
-      "draft_length": 7,
-      "max_depth": null,
-      "stop": null
-     }
-    }
-   ]
-  },
-  {
    "name": "gemma-4-12b-qat",
    "title": "Gemma 4 12B QAT",
    "kind": "generation",
@@ -394,41 +333,6 @@
      "local": "convaiinnovations/laya/multilingual/model.safetensors",
      "size": 643835514,
      "sha256": "9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204",
-     "verdict": null
-    }
-   ]
-  },
-  {
-   "name": "clef-flash",
-   "title": "Cloudflare clef-flash",
-   "kind": "decision",
-   "role": "extra",
-   "support": "verified",
-   "summary": "typed answers about long states and images, on a Qwen3.5 backbone",
-   "base": null,
-   "repo": "ggml-org/Clef-Flash-GGUF",
-   "revision": "c3d925454595d792d5333da8b35f3c09911f7568",
-   "architecture": "clef",
-   "quantization": "Q4_K_M",
-   "defaults": {
-    "profile": null,
-    "draft": null
-   },
-   "files": [
-    {
-     "role": "main",
-     "variant": null,
-     "local": "ggml-org/Clef-Flash-GGUF/Clef-Flash-Q4_K_M.gguf",
-     "size": 6732781824,
-     "sha256": "eef2968c238a80d49d340430f22410ea3db9934ad1c6fdb233a503cbf9a9b54e",
-     "verdict": null
-    },
-    {
-     "role": "mmproj",
-     "variant": null,
-     "local": "ggml-org/Clef-Flash-GGUF/mmproj-Clef-Flash-BF16.gguf",
-     "size": 921704928,
-     "sha256": "477598b2425d3aea55fefb895c414e04bda1ee2ec55878d78e850cb8b420d8d6",
      "verdict": null
     }
    ]

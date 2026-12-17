@@ -242,18 +242,18 @@ test "Inkling 2's CPU runtime frees on every failed allocation" {
 
 test "a tiny file is a function of its seed" {
     const gpa = std.testing.allocator;
-    const variant = tiny.find("saluki").?;
-    const a = try tiny.generate(gpa, variant, 18, default_seed);
+    const variant = tiny.find("inkling2").?;
+    const a = try tiny.generate(gpa, variant, 8, default_seed);
     defer gpa.free(a);
-    const b = try tiny.generate(gpa, variant, 18, default_seed);
+    const b = try tiny.generate(gpa, variant, 8, default_seed);
     defer gpa.free(b);
-    const c = try tiny.generate(gpa, variant, 18, default_seed + 1);
+    const c = try tiny.generate(gpa, variant, 8, default_seed + 1);
     defer gpa.free(c);
     try std.testing.expectEqualSlices(u8, a, b);
     try std.testing.expect(!std.mem.eql(u8, a, c));
 }
 
-test "a two-shard qwen35 tiny model matches the single file bit for bit" {
+test "a two-shard tiny model matches the single file bit for bit" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -261,18 +261,18 @@ test "a two-shard qwen35 tiny model matches the single file bit for bit" {
     const prefix = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer gpa.free(prefix);
 
-    const variant = tiny.find("qwen35").?;
+    const variant = tiny.find("gemma4-e4b").?;
     const single_bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
     defer gpa.free(single_bytes);
     const split_bytes = try tiny.generateSplit(gpa, variant, variant.encodings[0], default_seed, null);
     defer gpa.free(split_bytes[0]);
     defer gpa.free(split_bytes[1]);
 
-    const single_path = try writeFile(gpa, io, tmp.dir, prefix, "qwen35.gguf", single_bytes);
+    const single_path = try writeFile(gpa, io, tmp.dir, prefix, "tiny.gguf", single_bytes);
     defer gpa.free(single_path);
-    const shard1_path = try writeFile(gpa, io, tmp.dir, prefix, "qwen35-00001-of-00002.gguf", split_bytes[0]);
+    const shard1_path = try writeFile(gpa, io, tmp.dir, prefix, "tiny-00001-of-00002.gguf", split_bytes[0]);
     defer gpa.free(shard1_path);
-    const shard2_path = try writeFile(gpa, io, tmp.dir, prefix, "qwen35-00002-of-00002.gguf", split_bytes[1]);
+    const shard2_path = try writeFile(gpa, io, tmp.dir, prefix, "tiny-00002-of-00002.gguf", split_bytes[1]);
     defer gpa.free(shard2_path);
 
     var eng_single = try Engine.open(gpa, io, single_path, .cpu, capacity, .f32, null, .none);
@@ -603,7 +603,7 @@ const Tokenizer = struct {
 
 test "each tokenizer path decodes what it encoded" {
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "qwen35", "gemma4-dense", "inkling2", "qwen4" }) |name| {
+    for ([_][]const u8{ "gemma4-dense", "inkling2", "qwen4" }) |name| {
         const variant = tiny.find(name).?;
         const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
         defer gpa.free(bytes);
@@ -696,12 +696,6 @@ const Bounds = struct {
     q8_refused: bool = false,
 };
 
-const qwen_bounds: Bounds = .{
-    .step = .{ .max_abs = 6e-5, .rel_rms = 1.5e-5 },
-    .chunk = .{ .max_abs = 4e-2, .rel_rms = 1e-2 },
-    .half = .{ .max_abs = 3e-2, .rel_rms = 1e-2 },
-    .q8 = .{ .max_abs = 4e-2, .rel_rms = 1e-2 },
-};
 const gemma_bounds: Bounds = .{
     .step = .{ .max_abs = 1.5e-4, .rel_rms = 3e-5 },
     .chunk = .{ .max_abs = 2e-2, .rel_rms = 6e-3 },
@@ -745,8 +739,7 @@ fn boundsOf(variant: *const tiny.Variant) *const Bounds {
     if (std.mem.eql(u8, variant.name, "qwen4")) return &qwen4_bounds;
     if (std.mem.eql(u8, variant.name, "inkling2")) return &inkling_bounds;
     if (std.mem.eql(u8, variant.name, "gemma4-experts")) return &gemma_experts_bounds;
-    if (std.mem.startsWith(u8, variant.name, "gemma4")) return &gemma_bounds;
-    return &qwen_bounds;
+    return &gemma_bounds;
 }
 
 /// The reference's logits at every prompt position, row after row.

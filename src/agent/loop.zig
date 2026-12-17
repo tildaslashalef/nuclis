@@ -3557,12 +3557,11 @@ test "the tools block the profile renders is pinned to its measured size" {
         .{ .role = .system, .content = sys },
         .{ .role = .user, .content = "read a then run it" },
     };
-    const with_tools = try Profile.qwen38.render(a, &messages, defs, .low, .{});
-    const without = try Profile.qwen38.render(a, &messages, &.{}, .low, .{});
-    // The six tools' block in the pinned Qwen rendering, in bytes; its
-    // measured sizes are in docs/benchmarks/record/agent.md. Pinned so a
+    const with_tools = try Profile.qwen4.render(a, &messages, defs, .low, .{});
+    const without = try Profile.qwen4.render(a, &messages, &.{}, .low, .{});
+    // The six tools' block in the Qwen4 rendering, in bytes. Pinned so a
     // tool description edit cannot grow the context silently.
-    try testing.expectEqual(@as(usize, 5362), with_tools.len - without.len);
+    try testing.expectEqual(@as(usize, 4826), with_tools.len - without.len);
 }
 
 test "every step that reasoned closes its own thinking block" {
@@ -3988,8 +3987,8 @@ test "the primed prefix is what the first turn's rendering starts with" {
     const defs = try toolDefs(a, .off);
     const sys = try system_prompt.build(a, .{ .root = "/w" });
     inline for (.{ .off, .low, .xhigh }) |effort| {
-        const head = try Profile.qwen38.prefix(a, &.{.{ .role = .system, .content = sys }}, defs, effort, .{});
-        const full = try Profile.qwen38.render(a, &.{ .{ .role = .system, .content = sys }, .{ .role = .user, .content = "hello" } }, defs, effort, .{});
+        const head = try Profile.qwen4.prefix(a, &.{.{ .role = .system, .content = sys }}, defs, effort, .{});
+        const full = try Profile.qwen4.render(a, &.{ .{ .role = .system, .content = sys }, .{ .role = .user, .content = "hello" } }, defs, effort, .{});
         // The first turn is an increment over the primed text, never a replay.
         try testing.expect(increment(head, full) != null);
         try testing.expect(head.len > 2000);

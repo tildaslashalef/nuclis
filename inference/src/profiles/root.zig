@@ -3,7 +3,7 @@
 //! This root is the profile registry. The conversation types every
 //! profile renders (`Role`, `Message`, `Effort`, `Limits`) are shared so
 //! the executable's configuration and chat speak one vocabulary; each
-//! profile decides what a value means for its template (Qwen3.8 has four
+//! profile decides what a value means for its template (Qwen4 has four
 //! reasoning efforts, a profile whose template only switches thinking on
 //! or off maps `off` to off and everything else to on). A profile is
 //! selected by the SHA-256 of the artifact's `tokenizer.chat_template`,
@@ -16,7 +16,6 @@ const vocabulary = @import("../tokenizer/vocabulary.zig");
 const bpe = @import("../tokenizer/bpe.zig");
 pub const stream = @import("stream.zig");
 
-pub const qwen38 = @import("qwen38.zig");
 pub const qwen4 = @import("qwen4.zig");
 pub const gemma4 = @import("gemma4.zig");
 pub const gemma4_e = @import("gemma4_e.zig");
@@ -24,15 +23,12 @@ pub const inkling2 = @import("inkling2.zig");
 /// Laya's input contract and calibration: a decision model, not a chat
 /// template, so not in the registry below.
 pub const laya = @import("laya.zig");
-/// clef-flash's input contract: a decision model beside Laya.
-pub const clef = @import("clef.zig");
-/// The question shape and JSON text every decision model shares.
+/// The question shape and JSON text of a decision request.
 pub const decision = @import("decision.zig");
 
 pub const Role = enum { system, developer, user, assistant, tool };
-/// The reasoning control shared by every profile. Named after Qwen3.8's
-/// levels because it was the first (its template folds `high` into
-/// `xhigh`); profiles with fewer levels collapse them.
+/// The reasoning control shared by every profile; a profile with fewer
+/// levels collapses them.
 pub const Effort = enum { off, low, medium, high, xhigh };
 
 /// One assistant request to call a tool. `id` is host correlation data: a
@@ -190,7 +186,6 @@ pub const StreamMarkers = struct {
 /// profile by adding its tag and module here; nothing else in the tree lists
 /// them.
 pub const Profile = enum {
-    qwen38,
     qwen4,
     gemma4,
     gemma4_e,
@@ -254,7 +249,6 @@ pub const Profile = enum {
     /// The module behind a tag, for `inline` dispatch below.
     fn module(comptime self: Profile) type {
         return switch (self) {
-            .qwen38 => qwen38,
             .qwen4 => qwen4,
             .gemma4 => gemma4,
             .gemma4_e => gemma4_e,
@@ -539,24 +533,23 @@ fn nextJson(scanner: *std.json.Scanner) Error!?std.json.Token {
 }
 
 test "profiles are selected by template digest" {
-    try std.testing.expectEqual(Profile.qwen38, forTemplate(qwen38.template_sha256).?);
     try std.testing.expectEqual(Profile.qwen4, forTemplate(qwen4.template_sha256).?);
     try std.testing.expectEqual(Profile.gemma4, forTemplate(gemma4.template_sha256).?);
     try std.testing.expectEqual(Profile.gemma4_e, forTemplate(gemma4_e.template_sha256).?);
     try std.testing.expect(forTemplate("") == null);
     try std.testing.expect(forTemplate("0000000000000000000000000000000000000000000000000000000000000000") == null);
-    try std.testing.expectEqualStrings(qwen38.template_sha256, Profile.qwen38.templateSha256());
+    try std.testing.expectEqualStrings(qwen4.template_sha256, Profile.qwen4.templateSha256());
     // An alias selects the profile as the pinned digest does.
     for (gemma4.template_aliases) |alias| try std.testing.expectEqual(Profile.gemma4, forTemplate(alias).?);
-    try std.testing.expectEqual(@as(usize, 0), Profile.qwen38.templateAliases().len);
+    try std.testing.expectEqual(@as(usize, 0), Profile.qwen4.templateAliases().len);
 }
 
 test "profile dispatch reaches the module's defaults and renderer" {
-    try std.testing.expectEqual(qwen38.samplingDefaults(.off), Profile.qwen38.samplingDefaults(.off));
-    try std.testing.expectEqual(qwen38.samplingDefaults(.low).override(.{ .top_k = 3 }), Profile.qwen38.samplingOptions(.low, .{ .top_k = 3 }));
-    const text = try Profile.qwen38.render(std.testing.allocator, &.{.{ .role = .user, .content = "hi" }}, &.{}, .off, .{});
+    try std.testing.expectEqual(qwen4.samplingDefaults(.off), Profile.qwen4.samplingDefaults(.off));
+    try std.testing.expectEqual(qwen4.samplingDefaults(.low).override(.{ .top_k = 3 }), Profile.qwen4.samplingOptions(.low, .{ .top_k = 3 }));
+    const text = try Profile.qwen4.render(std.testing.allocator, &.{.{ .role = .user, .content = "hi" }}, &.{}, .off, .{});
     defer std.testing.allocator.free(text);
-    const direct = try qwen38.render(std.testing.allocator, &.{.{ .role = .user, .content = "hi" }}, &.{}, .off, .{});
+    const direct = try qwen4.render(std.testing.allocator, &.{.{ .role = .user, .content = "hi" }}, &.{}, .off, .{});
     defer std.testing.allocator.free(direct);
     try std.testing.expectEqualStrings(direct, text);
 }
@@ -566,10 +559,10 @@ test "every profile names at least one stop token and both reasoning markers" {
         try std.testing.expect(p.stopTokens().len >= 1);
         try std.testing.expect(p.reasoning().open.len > 0 and p.reasoning().close.len > 0);
     }
-    try std.testing.expectEqualStrings("<|im_end|>", Profile.qwen38.stopTokens()[0]);
+    try std.testing.expectEqualStrings("<|im_end|>", Profile.qwen4.stopTokens()[0]);
     try std.testing.expectEqualStrings("<turn|>", Profile.gemma4.stopTokens()[0]);
     try std.testing.expectEqualStrings("<|tool_response>", Profile.gemma4.stopTokens()[2]);
-    try std.testing.expectEqualStrings("</think>", Profile.qwen38.reasoning().close);
+    try std.testing.expectEqualStrings("</think>", Profile.qwen4.reasoning().close);
     try std.testing.expectEqualStrings("<channel|>", Profile.gemma4.reasoning().close);
 }
 
@@ -584,7 +577,6 @@ test "every profile offers its distinct efforts in order, and the nearest is sup
             try std.testing.expect(std.mem.indexOfScalar(Effort, levels, nearest) != null);
         }
     }
-    try std.testing.expectEqual(Effort.xhigh, Profile.qwen38.nearestEffort(.high));
     try std.testing.expectEqual(Effort.high, Profile.qwen4.nearestEffort(.medium));
     try std.testing.expectEqual(Effort.medium, Profile.gemma4.nearestEffort(.xhigh));
 }
@@ -603,8 +595,6 @@ test "a next turn starts with the prompt end; with the generated text only when 
     const Case = struct { profile: Profile, effort: Effort, generated: []const u8, reasoning: []const u8 = "", tools: bool = false, said: bool = false };
     const gemma_thought = "<|channel>thought\nPlan.\n<channel|>Done.";
     const cases = [_]Case{
-        .{ .profile = .qwen38, .effort = .off, .generated = "Done." },
-        .{ .profile = .qwen38, .effort = .low, .generated = "Plan.\n</think>\n\nDone.", .reasoning = "Plan." },
         .{ .profile = .qwen4, .effort = .off, .generated = "Done." },
         .{ .profile = .qwen4, .effort = .high, .generated = "Plan.</think>Done.", .reasoning = "Plan." },
         .{ .profile = .qwen4, .effort = .low, .generated = "Plan.</think>Done.", .reasoning = "Plan.", .tools = true },
@@ -647,7 +637,7 @@ test "a next turn starts with the prompt end; with the generated text only when 
 }
 
 test "a raw text's BOS is the template's opening token" {
-    try std.testing.expect(Profile.qwen38.bosToken() == null);
+    try std.testing.expect(Profile.qwen4.bosToken() == null);
     try std.testing.expectEqualStrings("<bos>", Profile.gemma4.bosToken().?);
     // A rendering opens with the same token, so text and chat agree.
     const rendered = try Profile.gemma4.render(std.testing.allocator, &.{.{ .role = .user, .content = "hi" }}, &.{}, .off, .{});
@@ -666,7 +656,7 @@ test "structurally valid tool history validates and both profiles render it nati
         .{ .role = .tool, .content = "contents", .tool_call_id = read_call.id },
     };
     try validate(alloc, &history, &.{}, .{});
-    const qwen = try qwen38.render(alloc, &history, &.{}, .off, .{});
+    const qwen = try qwen4.render(alloc, &history, &.{}, .off, .{});
     defer alloc.free(qwen);
     try std.testing.expect(std.mem.indexOf(u8, qwen, "<function=read_file>") != null);
     const gemma = try gemma4.render(alloc, &history, &.{}, .medium, .{});
@@ -675,7 +665,7 @@ test "structurally valid tool history validates and both profiles render it nati
 
     const tool = ToolDefinition{ .name = "read_file", .description = "Read a file.", .parameters = "{\"type\":\"object\"}" };
     try validate(alloc, &.{user_message}, &.{tool}, .{});
-    const qwen_tools = try qwen38.render(alloc, &.{user_message}, &.{tool}, .off, .{});
+    const qwen_tools = try qwen4.render(alloc, &.{user_message}, &.{tool}, .off, .{});
     defer alloc.free(qwen_tools);
     try std.testing.expect(std.mem.indexOf(u8, qwen_tools, "<tools>") != null);
     const gemma_tools = try gemma4.render(alloc, &.{user_message}, &.{tool}, .medium, .{});
@@ -767,13 +757,11 @@ test "leading-system counting and UTF-8 checking are shared" {
 
 test {
     _ = stream;
-    _ = qwen38;
     _ = qwen4;
     _ = gemma4;
     _ = inkling2;
     _ = gemma4_e;
     _ = laya;
-    _ = clef;
     _ = decision;
 }
 
@@ -848,7 +836,7 @@ test "an assistant call re-renders unframed, as the bytes the model generated" {
         const text = try profile.render(alloc, &conversation, &.{}, .medium, .{ .literal_marks = true });
         defer alloc.free(text);
         const want = switch (profile) {
-            .qwen38, .qwen4 => "<parameter=content>\nx\n</parameter>",
+            .qwen4 => "<parameter=content>\nx\n</parameter>",
             .gemma4, .gemma4_e => "call:write_file{content:<|\"|>x<|\"|>}",
             .inkling2 => "<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"x\"}}<|end_message|>",
         };

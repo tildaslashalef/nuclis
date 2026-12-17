@@ -1,4 +1,4 @@
-//! The output readout the chat Metal plans share (Qwen3.8's and Gemma 4's):
+//! The output readout the chat Metal plans share (Gemma 4's and Qwen4's):
 //! the logits buffer, the penalties' history upload, the argmax and top-k
 //! selections over it, their readbacks, and the verify batch's per-row
 //! readbacks. The head matmul that fills `logits` and any shaping of it (a

@@ -24,7 +24,6 @@ pub fn render(arena: std.mem.Allocator, path: []const u8, summary: Summary, out:
     try fields.append(arena, .{ .key = "Text weights", .value = try std.fmt.allocPrint(arena, "{f} · {f}", .{ v.count(summary.text_tensors, "tensor"), v.size(summary.text_tensor_bytes) }) });
     if (summary.auxiliary_prediction_layers > 0)
         try fields.append(arena, .{ .key = "Draft head", .value = try std.fmt.allocPrint(arena, "embedded: {f}, {f} · {f}; {s}", .{ v.count(summary.auxiliary_prediction_layers, "prediction layer"), v.count(summary.auxiliary_tensors, "tensor"), v.size(summary.auxiliary_tensor_bytes), if (summary.draft_executable) "runs on CPU and Metal" else "bound only: no runtime drafts with it" }) });
-    if (summary.rotated_basis) |basis| try fields.append(arena, .{ .key = "Rotated basis", .value = try std.fmt.allocPrint(arena, "{s} (the runtimes transform every projection input)", .{basis}) });
     try kit.blocks.detail(out, ui, &.{.{ .fields = fields.items }});
     try out.writeByte('\n');
     if (summary.inference_available and summary.metal_available)
@@ -41,12 +40,12 @@ test "validation JSON reports structural check kind and executable binding" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     try render(arena_state.allocator(), "model.gguf", .{
-        .profile = "qwen35_27b",
-        .decoder_layers = 64,
-        .layer_kinds = &.{ .{ .kind = "full_attention", .count = 16 }, .{ .kind = "delta_net", .count = 48 } },
+        .profile = "synthetic",
+        .decoder_layers = 40,
+        .layer_kinds = &.{ .{ .kind = "sparse_attention", .count = 10 }, .{ .kind = "recurrent", .count = 30 } },
         .auxiliary_prediction_layers = 1,
-        .text_tensors = 851,
-        .auxiliary_tensors = 15,
+        .text_tensors = 20,
+        .auxiliary_tensors = 5,
         .text_tensor_bytes = 10,
         .auxiliary_tensor_bytes = 2,
     }, &out.writer, true, .plain);

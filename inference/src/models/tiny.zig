@@ -14,7 +14,6 @@ const gguf = @import("../formats/gguf.zig");
 const gguf_writer = @import("../formats/gguf_writer.zig");
 const sample = @import("../quant/sample.zig");
 const layouts = @import("../tensor/encoding.zig");
-const qwen35 = @import("qwen35.zig");
 const gemma4 = @import("gemma4.zig");
 const inkling2 = @import("inkling2.zig");
 const qwen4 = @import("qwen4.zig");
@@ -121,21 +120,13 @@ pub const Variant = struct {
 
 pub const Forward = enum { none, cpu, both };
 
-/// The shapes that mirror a released file: qwen35's are the smallest the
-/// adapter accepts from the file; the others are the pinned tiny constants.
+/// The shapes that mirror a released file, at the pinned tiny constants.
 pub const variants = [_]Variant{
-    .{ .name = "qwen35", .emit = emitQwen35, .encodings = &.{ 8, 0, 11, 12, 13, 14, 20, 21, 23, 30 } },
-    // Saluki's IQ2 mix: one file per encoding the mix uses (archived).
-    .{ .name = "saluki", .emit = emitQwen35, .encodings = &.{ 18, 10, 16, 17, 19, 22, 29 }, .active = false },
-    // Bonsai: the rotated basis at the shape the rotation contract pins, its
-    // two ternary files with the BF16 `ssm_alpha` / `ssm_beta` pair (archived).
-    .{ .name = "bonsai", .emit = emitBonsai, .encodings = &.{ 142, 143 }, .active = false },
     // Gemma 4 dense (archived): representative encodings plus the mixed file;
     // `gemma4-experts` sweeps the full Gemma encoding matrix.
     .{ .name = "gemma4-dense", .emit = emitGemmaDense, .encodings = &.{ 12, 0 }, .active = false },
     .{ .name = "gemma4-experts", .emit = emitGemmaExperts, .encodings = &.{ 2, 0, 6, 7, 8, 11, 12, 13, 14, 20, 21, 23 } },
     .{ .name = "gemma4-e4b", .emit = emitGemmaE4b, .encodings = &.{ 2, 12, 0 } },
-    .{ .name = "saluki-mix", .emit = emitQwen35, .encodings = &.{16}, .cycle = &.{ 16, 10, 17, 18, 19, 22, 29 }, .active = false },
     // NVFP4 experts with scales but on the last four blocks, which take the
     // file's matrix encoding; BF16 sink and conv projections.
     .{ .name = "inkling2", .emit = emitInkling2, .encodings = &.{ 8, 0 } },
@@ -325,119 +316,6 @@ fn spmTokenizer(b: *Builder, vocabulary: usize) Allocator.Error!void {
     try b.set("tokenizer.ggml.eos_token_id", .{ .uint32 = 1 });
     try b.set("tokenizer.ggml.padding_token_id", .{ .uint32 = 0 });
     try setTokens(b, &tokens, &kinds, vocabulary);
-}
-
-// --- qwen35: Qwen3.5/3.8, Saluki, Bonsai --------------------------------
-
-/// The smallest shape `qwen35.bind` reads from a file.
-const qwen35_shape: qwen35.Shape = .{ .hidden = 256, .ffn = 256, .heads = 4, .layers = 4, .value_heads = 16 };
-
-/// `alpha_beta`: the encoding of the DeltaNet gate pair, the file's own or
-/// the mix's (`null` is the file's).
-fn qwen35Tensors(b: *Builder, shape: qwen35.Shape, alpha_beta: ?u32) Allocator.Error!void {
-    const S = qwen35.Shape;
-    const d: u64 = shape.hidden;
-    const ff: u64 = shape.ffn;
-    try b.matrix("token_embd.weight", &.{ d, qwen35.vocabulary });
-    try b.gain("output_norm.weight", &.{d});
-    try b.matrix("output.weight", &.{ d, qwen35.vocabulary });
-    for (0..shape.layers) |i| {
-        try b.gain(try b.label("blk.{d}.attn_norm.weight", .{i}), &.{d});
-        try b.gain(try b.label("blk.{d}.post_attention_norm.weight", .{i}), &.{d});
-        try b.matrix(try b.label("blk.{d}.ffn_gate.weight", .{i}), &.{ d, ff });
-        try b.matrix(try b.label("blk.{d}.ffn_up.weight", .{i}), &.{ d, ff });
-        try b.matrix(try b.label("blk.{d}.ffn_down.weight", .{i}), &.{ ff, d });
-        if ((i + 1) % 4 == 0) {
-            try b.matrix(try b.label("blk.{d}.attn_q.weight", .{i}), &.{ d, shape.queryGateWidth() });
-            try b.matrix(try b.label("blk.{d}.attn_k.weight", .{i}), &.{ d, S.kv_width });
-            try b.matrix(try b.label("blk.{d}.attn_v.weight", .{i}), &.{ d, S.kv_width });
-            try b.matrix(try b.label("blk.{d}.attn_output.weight", .{i}), &.{ shape.queryWidth(), d });
-            try b.gain(try b.label("blk.{d}.attn_q_norm.weight", .{i}), &.{S.head_width});
-            try b.gain(try b.label("blk.{d}.attn_k_norm.weight", .{i}), &.{S.head_width});
-        } else {
-            try b.matrix(try b.label("blk.{d}.attn_qkv.weight", .{i}), &.{ d, shape.qkvWidth() });
-            try b.matrix(try b.label("blk.{d}.attn_gate.weight", .{i}), &.{ d, shape.innerWidth() });
-            try b.noise(try b.label("blk.{d}.ssm_conv1d.weight", .{i}), &.{ S.conv_kernel, shape.qkvWidth() }, 0.25);
-            try b.noise(try b.label("blk.{d}.ssm_dt.bias", .{i}), &.{shape.value_heads}, 0.5);
-            // A log-decay's factor: the recurrence refuses a growing state.
-            try b.uniform(try b.label("blk.{d}.ssm_a", .{i}), &.{shape.value_heads}, -1, -0.1);
-            try b.encoded(try b.label("blk.{d}.ssm_beta.weight", .{i}), &.{ d, shape.value_heads }, alpha_beta orelse b.encoding);
-            try b.encoded(try b.label("blk.{d}.ssm_alpha.weight", .{i}), &.{ d, shape.value_heads }, alpha_beta orelse b.encoding);
-            try b.gain(try b.label("blk.{d}.ssm_norm.weight", .{i}), &.{S.state_width});
-            try b.matrix(try b.label("blk.{d}.ssm_out.weight", .{i}), &.{ shape.innerWidth(), d });
-        }
-    }
-}
-
-fn qwen35Metadata(b: *Builder, shape: qwen35.Shape) Allocator.Error!void {
-    const S = qwen35.Shape;
-    try b.set("general.architecture", .{ .string = qwen35.architecture });
-    try b.set("general.name", .{ .string = "tiny qwen35" });
-    try b.set("general.quantization_version", .{ .uint32 = 2 });
-    for ([_]struct { []const u8, usize }{
-        .{ "context_length", 262144 },
-        .{ "block_count", shape.layers },
-        .{ "embedding_length", shape.hidden },
-        .{ "feed_forward_length", shape.ffn },
-        .{ "attention.head_count", shape.heads },
-        .{ "attention.head_count_kv", S.kv_heads },
-        .{ "attention.key_length", S.head_width },
-        .{ "attention.value_length", S.head_width },
-        .{ "ssm.conv_kernel", S.conv_kernel },
-        .{ "ssm.state_size", S.state_width },
-        .{ "ssm.group_count", S.key_heads },
-        .{ "ssm.time_step_rank", shape.value_heads },
-        .{ "ssm.inner_size", shape.innerWidth() },
-        .{ "full_attention_interval", 4 },
-        .{ "rope.dimension_count", 64 },
-    }) |entry| try b.setf("qwen35.{s}", .{entry[0]}, .{ .uint32 = @intCast(entry[1]) });
-    try b.set("qwen35.rope.freq_base", .{ .float32 = 10_000_000 });
-    try b.set("qwen35.attention.layer_norm_rms_epsilon", .{ .float32 = 1e-6 });
-    try b.set("qwen35.rope.dimension_sections", .{ .int32s = &.{ 11, 11, 10, 0 } });
-    const recurrent = try b.arena.alloc(bool, shape.layers);
-    for (recurrent, 0..) |*flag, i| flag.* = (i + 1) % 4 != 0;
-    try b.set("qwen35.attention.recurrent_layers", .{ .booleans = recurrent });
-    try byteLevelTokenizer(b, "qwen35", qwen35.vocabulary);
-}
-
-fn emitQwen35(b: *Builder, _: u64) Allocator.Error!void {
-    try qwen35Metadata(b, qwen35_shape);
-    try qwen35Tensors(b, qwen35_shape, null);
-}
-
-fn emitBonsai(b: *Builder, seed: u64) Allocator.Error!void {
-    const shape = qwen35.qwen38_shape;
-    try qwen35Metadata(b, shape);
-    try qwen35Tensors(b, shape, 30);
-    const R = qwen35.Rotation;
-    try b.set("prism.hadamard.version", .{ .uint32 = 1 });
-    try b.set("prism.hadamard.block_size", .{ .uint32 = R.block_size });
-    try b.set("prism.hadamard.transform", .{ .string = "normalized-sylvester-walsh-hadamard" });
-    try b.set("prism.hadamard.axis", .{ .string = "input-last-dimension" });
-    try b.set("prism.hadamard.sign_mode", .{ .string = "explicit" });
-    try b.set("prism.hadamard.gdn_v_grouped", .{ .boolean = true });
-    var widths: [R.widths.len]i32 = undefined;
-    var total: usize = 0;
-    for (&widths, R.widths) |*width, value| {
-        width.* = @intCast(value);
-        total += value;
-    }
-    try b.set("prism.hadamard.sign_widths", .{ .int32s = try b.arena.dupe(i32, &widths) });
-    const signs = try b.arena.alloc(i32, total);
-    var prng: std.Random.DefaultPrng = .init(seed);
-    for (signs) |*sign| sign.* = if (prng.random().boolean()) 1 else -1;
-    try b.set("prism.hadamard.sign_values", .{ .int32s = signs });
-    var names: std.ArrayList([]const u8) = .empty;
-    for (0..shape.layers) |i| {
-        const kinds: []const []const u8 = if ((i + 1) % 4 == 0)
-            &.{ "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down" }
-        else
-            &.{ "attn_qkv", "attn_gate", "ssm_out", "ffn_gate", "ffn_up", "ffn_down" };
-        for (kinds) |kind| try names.append(b.arena, try b.label("blk.{d}.{s}.weight", .{ i, kind }));
-    }
-    try names.append(b.arena, "output.weight");
-    try b.set("prism.hadamard.weight_names", .{ .strings = names.items });
-    try b.set("prism.hadamard.inverse_weight_names", .{ .strings = &.{"token_embd.weight"} });
 }
 
 // --- inkling2 -----------------------------------------------------------
@@ -887,14 +765,6 @@ fn emitGemmaE4b(b: *Builder, _: u64) Allocator.Error!void {
 
 // These run in the ordinary test binary, against the constants the
 // application links.
-test "the tiny Qwen shape passes the production validators" {
-    var doc = try directoryDocument(std.testing.allocator, find("qwen35").?, 8);
-    defer doc.deinit();
-    const binding = try qwen35.bind(std.testing.allocator, &doc);
-    try std.testing.expectEqualStrings("qwen35", binding.summary.profile);
-    try std.testing.expectEqual(@as(u32, 4), binding.summary.decoder_layers);
-}
-
 test "the inkling2 emitter at the production constants writes the pinned directory" {
     var doc = try directoryDocument(std.testing.allocator, find("inkling2").?, 8);
     defer doc.deinit();

@@ -177,8 +177,7 @@ pub const Config = struct {
         model: []const u8 = catalog.defaultFor(.generation).name,
         backend: Backend = if (inference.metal.enabled) .metal else .cpu,
         /// 64K, the supported ceiling: the agent's long tasks were tuned in
-        /// this window, and Qwen3.8's session is about 4.5 GB in it
-        /// (docs/benchmarks/record/benchmarks.md, 2026-11-20).
+        /// this window (docs/benchmarks/record/benchmarks.md, 2026-11-20).
         ctx_size: usize = 65536,
         /// Attention cache precision on the GPU; the CPU reference keeps
         /// F32 unless `--kv` asks a runtime that can round to (Inkling 2).
@@ -271,7 +270,7 @@ pub const Config = struct {
         /// (docs/guide/api.md § The request log).
         request_log: bool = true,
         /// Seconds a request on any route may wait for the GPU before `529
-        /// timeout`; a clef-flash decision alone can hold it for minutes.
+        /// timeout`; one long generation can hold it for minutes.
         timeout: u32 = 300,
         /// The memory every open model may hold together, decision and
         /// language alike; null is physical memory less a third, at most 16 GiB.
@@ -301,8 +300,8 @@ pub const Config = struct {
     };
 };
 
-/// `agent.thinking_budget`'s default, measured on Qwen3.8 and Gemma 4: 1,024
-/// cut Gemma's longer steps and failed tasks on it, 4,096 cut no more and
+/// `agent.thinking_budget`'s default, measured on Gemma 4: 1,024
+/// cut its longer steps and failed tasks on it, 4,096 cut no more and
 /// cost compaction (docs/benchmarks/record/agent.md § The thinking budget).
 pub const default_thinking_budget: usize = 2048;
 
@@ -343,7 +342,7 @@ pub const ModelEntry = struct {
         max_tokens: ?usize = null,
         think: ?Effort = null,
         speculative: ?bool = null,
-        /// The index artifact's draft variant (`mtp`, `dflash2`) to run
+        /// The index artifact's draft variant (`dspark`) to run
         /// with instead of its default; `draft` names a file instead.
         draft: ?[]const u8 = null,
         draft_length: ?usize = null,
@@ -948,10 +947,9 @@ pub fn thinkingBudget(budget: usize, effort: Effort, max_tokens: usize) ?usize {
 /// The sampling profile belongs to the checkpoint. The catalogue records it
 /// per entry so `config show` can name it without opening the file: the
 /// profile a catalogue entry pins onto its file, or null for a registry
-/// entry or a bare path. The pin is
-/// forced at open, so a catalogue file whose own template is not pinned
-/// (Bonsai renders the Qwen3.8 protocol) still renders; a file whose digest
-/// is pinned detects the same profile anyway, so nothing is reported forced.
+/// entry or a bare path. The pin is forced at open, so a catalogue file
+/// whose own template is not pinned still renders; a file whose digest is
+/// pinned detects the same profile anyway, so nothing is reported forced.
 fn pinnedProfile(model: []const u8) ?Profile {
     return if (catalog.find(model)) |entry| entry.defaults.profile else null;
 }
@@ -1756,8 +1754,8 @@ test "defaults round-trip through init and load, and a missing file never writes
     try std.testing.expectEqualStrings("sub/nuclis.json", missing.path);
     try std.testing.expectEqualDeep(Config{}, missing.config);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "sub", .{}));
-    const entries = [_]NamedModel{.{ .name = "qwen3.8-27b", .entry = registryEntry(catalog.find("qwen3.8-27b").?) }};
-    const written = initial(&entries, "qwen3.8-27b");
+    const entries = [_]NamedModel{.{ .name = "gemma-4-e4b-qat", .entry = registryEntry(catalog.find("gemma-4-e4b-qat").?) }};
+    const written = initial(&entries, "gemma-4-e4b-qat");
     try std.testing.expectEqual(.created, try init(io, tmp.dir, "sub/nuclis.json", written));
     try std.testing.expectEqual(.exists, try init(io, tmp.dir, "sub/nuclis.json", initial(&.{}, "x")));
     var loaded = try load(alloc, io, tmp.dir, "sub/nuclis.json", &diag);
@@ -1765,9 +1763,10 @@ test "defaults round-trip through init and load, and a missing file never writes
     try std.testing.expect(loaded.found);
     // The written file is the defaults, the installed model as an entry, and the model it names.
     try std.testing.expectEqualDeep(written, loaded.config);
-    try std.testing.expectEqualStrings("unsloth/Qwen3.8-27B-GGUF", loaded.config.models.find("qwen3.8-27b").?.repo.?);
-    try std.testing.expectEqualStrings("mmproj-BF16.gguf", loaded.config.models.find("qwen3.8-27b").?.mmproj.?);
-    try std.testing.expect(loaded.config.models.find("qwen3.8-27b").?.ctx_size == null);
+    const entry = loaded.config.models.find("gemma-4-e4b-qat").?;
+    try std.testing.expectEqualStrings("unsloth/gemma-4-E4B-it-qat-GGUF", entry.repo.?);
+    try std.testing.expectEqualStrings("mmproj-BF16.gguf", entry.mmproj.?);
+    try std.testing.expect(entry.ctx_size == null);
     // Every key was present in the written file, so every source is `file`.
     for (loaded.origin) |source| try std.testing.expectEqual(.file, source);
     var no_root = try load(alloc, io, tmp.dir, null, &diag);
@@ -1917,11 +1916,11 @@ test "registry entries parse by name with their overrides and companions" {
     const local = resolve(&loaded, "local", .{}, .generate);
     try std.testing.expectEqual(.gemma4, local.forced_profile.?);
     try std.testing.expectEqual(.gemma4, local.profile);
-    const flagged = resolve(&loaded, "local", .{ .prompt_profile = .qwen38 }, .agent);
-    try std.testing.expectEqual(.qwen38, flagged.forced_profile.?);
-    try std.testing.expectEqual(.qwen38, flagged.profile);
+    const flagged = resolve(&loaded, "local", .{ .prompt_profile = .qwen4 }, .agent);
+    try std.testing.expectEqual(.qwen4, flagged.forced_profile.?);
+    try std.testing.expectEqual(.qwen4, flagged.profile);
     try std.testing.expect(resolve(&loaded, "gemma", .{}, .generate).forced_profile == null);
-    try std.testing.expect(loaded.config.models.find("qwen3.8-27b") == null);
+    try std.testing.expect(loaded.config.models.find("qwen4-35b-a3b") == null);
     // The registry has no origin slots; the global keys are untouched
     // (the version is a key of the file like any other).
     try std.testing.expectEqual(.file, loaded.source("schema_version"));
@@ -2145,7 +2144,7 @@ test "a registry entry layers between the file's globals and the flags, for its 
     try std.testing.expectEqual(.off, agent.think);
     try std.testing.expectEqual(.model, agent.source("agent.think"));
     // Another model: the entry does not apply, the globals do.
-    const other = resolve(&loaded, "qwen3.8-27b", .{}, .generate);
+    const other = resolve(&loaded, "qwen4-35b-a3b", .{}, .generate);
     try std.testing.expect(other.entry == null);
     try std.testing.expectEqual(@as(usize, 8192), other.ctx_size);
     try std.testing.expectEqual(.file, other.source("engine.ctx_size"));
@@ -2153,7 +2152,7 @@ test "a registry entry layers between the file's globals and the flags, for its 
     try std.testing.expectEqual(.off, other.think);
     try std.testing.expectEqual(Overrides{ .temperature = 0.5, .top_k = 40 }, other.sampling);
     try std.testing.expect(other.fold_thinking);
-    try std.testing.expectEqual(.xhigh, resolve(&loaded, "qwen3.8-27b", .{}, .agent).think);
+    try std.testing.expectEqual(.xhigh, resolve(&loaded, "qwen4-35b-a3b", .{}, .agent).think);
     // bench takes the entry's context, nothing else from it.
     const bench = resolve(&loaded, null, .{}, .bench);
     try std.testing.expectEqual(@as(usize, 4096), bench.ctx_size);
@@ -2202,7 +2201,7 @@ test "the image token cap: auto by default, an entry's count over it, the flag o
     try std.testing.expectEqual(ImageMaxTokens.auto, flagged.image_max_tokens);
     try std.testing.expectEqual(@as(?usize, null), flagged.image_max_tokens.count());
     try std.testing.expectEqual(.flag, flagged.source("generation.image_max_tokens"));
-    const other = resolve(&loaded, "qwen3.8-27b", .{}, .generate);
+    const other = resolve(&loaded, "qwen4-35b-a3b", .{}, .generate);
     try std.testing.expectEqual(ImageMaxTokens.auto, other.image_max_tokens);
     try std.testing.expectEqual(.default, other.source("generation.image_max_tokens"));
     // A global count in the file, and `config set` of the word and a count.
@@ -2305,28 +2304,28 @@ test "register writes a new entry, fills a companion or a profile, and refuses a
     // The result always passes the loader: a name the schema refuses fails here.
     try std.testing.expectError(error.InvalidConfigValue, register(alloc, text, "t.json", "bad/name", .{ .repo = "a/b", .revision = "0000000000000000000000000000000000000000", .file = "f.gguf" }, &diag));
     // A catalogue name may only be registered with the catalogue's own file.
-    const qwen = catalog.find("qwen3.8-27b").?;
-    try std.testing.expectError(error.RegistryConflict, register(alloc, text, "t.json", "qwen3.8-27b", .{ .repo = "a/b", .revision = qwen.revision, .file = "f.gguf" }, &diag));
+    const inkling = catalog.find("inkling-2-mini").?;
+    try std.testing.expectError(error.RegistryConflict, register(alloc, text, "t.json", "inkling-2-mini", .{ .repo = "a/b", .revision = inkling.revision, .file = "f.gguf" }, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "catalogue name") != null);
-    const own = try register(alloc, text, "t.json", "qwen3.8-27b", .{ .repo = qwen.repo, .revision = qwen.revision, .file = qwen.main().path, .draft = "MTP/mtp-Qwen3.8-27B-Q4_0.gguf" }, &diag);
+    const own = try register(alloc, text, "t.json", "inkling-2-mini", .{ .repo = inkling.repo, .revision = inkling.revision, .file = inkling.main().path, .draft = "dspark-Inkling-2-Mini-Q8_0.gguf" }, &diag);
     defer alloc.free(own);
-    try std.testing.expect(std.mem.indexOf(u8, own, "\"qwen3.8-27b\": {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, own, "\"draft\": \"MTP/mtp-Qwen3.8-27B-Q4_0.gguf\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, own, "\"inkling-2-mini\": {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, own, "\"draft\": \"dspark-Inkling-2-Mini-Q8_0.gguf\"") != null);
 }
 
 test "an entry named as a catalogue entry may not locate another file" {
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
     try std.testing.expectError(error.InvalidConfigValue, fromText(alloc,
-        \\{ "schema_version": 1, "models": { "qwen3.8-27b": { "repo": "a/b", "file": "f.gguf" } } }
+        \\{ "schema_version": 1, "models": { "inkling-2-mini": { "repo": "a/b", "file": "f.gguf" } } }
     , "t.json", &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "models.qwen3.8-27b: qwen3.8-27b is a catalogue name") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "models.inkling-2-mini: inkling-2-mini is a catalogue name") != null);
     try std.testing.expectError(error.InvalidConfigValue, fromText(alloc,
-        \\{ "schema_version": 1, "models": { "qwen3.8-27b": { "path": "/x.gguf" } } }
+        \\{ "schema_version": 1, "models": { "inkling-2-mini": { "path": "/x.gguf" } } }
     , "t.json", &diag));
     // The catalogue's own location, as `init` writes it, is fine.
     var ok = try fromText(alloc,
-        \\{ "schema_version": 1, "models": { "qwen3.8-27b": { "repo": "unsloth/Qwen3.8-27B-GGUF", "file": "Qwen3.8-27B-UD-Q4_K_M.gguf", "ctx_size": 4096 } } }
+        \\{ "schema_version": 1, "models": { "inkling-2-mini": { "repo": "unsloth/Inkling-2-Mini-GGUF", "file": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "ctx_size": 4096 } } }
     , "t.json", &diag);
     ok.deinit();
 }
@@ -2335,7 +2334,7 @@ test "show prints the effective value of every key with its source in both forms
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
     var loaded = try fromText(alloc,
-        \\{ "schema_version": 1, "engine": { "ctx_size": 4096, "model": "qwen3.8-27b" }, "generation": { "sampling": { "top_k": 40 } },
+        \\{ "schema_version": 1, "engine": { "ctx_size": 4096, "model": "qwen4-35b-a3b" }, "generation": { "sampling": { "top_k": 40 } },
         \\  "models": { "mine": { "path": "custom/m.gguf", "ctx_size": 2048, "generation": { "sampling": { "top_p": 0.5 } } } } }
     , "/r/nuclis.json", &diag);
     defer loaded.deinit();
@@ -2345,9 +2344,9 @@ test "show prints the effective value of every key with its source in both forms
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try show(arena, &loaded, &out.writer, false, .plain);
-    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · qwen3.8-27b (catalogue name, profile qwen38)\n\nengine\n  model "));
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · qwen4-35b-a3b (catalogue name, profile qwen4)\n\nengine\n  model "));
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "\n\n→ values are effective (a sampling key left null takes the profile's); nuclis config show --json has the file as written\n"));
-    try expectRow(out.written(), "engine.model", "qwen3.8-27b", "file");
+    try expectRow(out.written(), "engine.model", "qwen4-35b-a3b", "file");
     try expectRow(out.written(), "engine.ctx_size", "4096", "file");
     // The profile's instruct values fill the unset sampling keys.
     try expectRow(out.written(), "generation.sampling.temperature", "0.7", "profile");
@@ -2373,7 +2372,7 @@ test "show prints the effective value of every key with its source in both forms
     try std.testing.expectEqualStrings("custom/m.gguf", object.get("config").?.object.get("models").?.object.get("mine").?.object.get("path").?.string);
     const effective = object.get("effective").?.object;
     try std.testing.expectEqualStrings("catalogue", effective.get("model_kind").?.string);
-    try std.testing.expectEqualStrings("qwen38", effective.get("profile").?.string);
+    try std.testing.expectEqualStrings("qwen4", effective.get("profile").?.string);
     try std.testing.expectEqual(@as(i64, 40), effective.get("generation").?.object.get("sampling").?.object.get("top_k").?.integer);
     try std.testing.expectApproxEqAbs(@as(f64, 0.8), effective.get("generation").?.object.get("sampling").?.object.get("top_p").?.float, 1e-6);
     try std.testing.expectEqualStrings("file", object.get("sources").?.object.get("engine.ctx_size").?.string);
@@ -2412,18 +2411,18 @@ test "the written initial file parses back exactly and shows the entry shape" {
     const alloc = std.testing.allocator;
     const entries = [_]NamedModel{
         .{ .name = "gemma-4-26b-a4b", .entry = registryEntry(catalog.find("gemma-4-26b-a4b").?) },
-        .{ .name = "qwen3.8-27b", .entry = registryEntry(catalog.find("qwen3.8-27b").?) },
+        .{ .name = "gemma-4-e4b-qat", .entry = registryEntry(catalog.find("gemma-4-e4b-qat").?) },
     };
-    const written = initial(&entries, "qwen3.8-27b");
+    const written = initial(&entries, "gemma-4-e4b-qat");
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try writeConfig(&out.writer, written);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"schema_version\": 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"temperature\": null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"qwen3.8-27b\": {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"revision\": \"ce331efc48d5722b4b8041f72793e530eae18d9b\"") != null);
-    // The default draft variant's file, under the key that replaced `mtp`.
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"draft\": \"MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"gemma-4-e4b-qat\": {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"revision\": \"8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265\"") != null);
+    // The default drafter's file, under the key that replaced `mtp`.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"draft\": \"MTP/mtp-gemma-4-E4B-it-Q4_0.gguf\"") != null);
     var diag: Diagnostic = .{};
     var loaded = try fromText(alloc, out.written(), "d.json", &diag);
     defer loaded.deinit();
@@ -2431,14 +2430,14 @@ test "the written initial file parses back exactly and shows the entry shape" {
     // The entry resolves like the catalogue name it mirrors: same globals, same profile.
     const gen = resolve(&loaded, null, .{}, .generate);
     try std.testing.expect(gen.entry != null);
-    try std.testing.expectEqual(.qwen38, gen.profile);
+    try std.testing.expectEqual(.gemma4_e, gen.profile);
     try std.testing.expectEqual(@as(usize, 65536), gen.ctx_size);
-    // The entry carries the measured speculative verdict: Qwen's
-    // embedded head pays at draft 7, the mixture-of-experts Gemma's at 4.
+    // The entry carries the measured speculative verdict: the E4B's
+    // drafter pays at draft 6, the mixture-of-experts Gemma's at 4.
     try std.testing.expectEqual(true, gen.entry.?.generation.speculative.?);
-    try std.testing.expectEqual(@as(usize, 7), gen.entry.?.generation.draft_length.?);
+    try std.testing.expectEqual(@as(usize, 6), gen.entry.?.generation.draft_length.?);
     try std.testing.expect(gen.speculative);
-    try std.testing.expectEqualStrings("MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", (try gen.draftFile()).?);
+    try std.testing.expectEqualStrings("MTP/mtp-gemma-4-E4B-it-Q4_0.gguf", (try gen.draftFile()).?);
     const moe = resolve(&loaded, "gemma-4-26b-a4b", .{}, .generate);
     try std.testing.expectEqual(true, moe.entry.?.generation.speculative.?);
     try std.testing.expectEqual(@as(usize, 4), moe.entry.?.generation.draft_length.?);
@@ -2451,16 +2450,16 @@ test "a draft variant selects its file and its measured verdict" {
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
     var loaded = try fromText(alloc,
-        \\{ "schema_version": 1, "models": { "q": { "repo": "unsloth/Qwen3.8-27B-GGUF", "file": "Qwen3.8-27B-UD-Q4_K_M.gguf", "generation": { "draft": "dflash2" } } } }
+        \\{ "schema_version": 1, "models": { "i": { "repo": "unsloth/Inkling-2-Mini-GGUF", "file": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "generation": { "draft": "dspark" } } } }
     , "t.json", &diag);
     defer loaded.deinit();
-    const by_entry = resolve(&loaded, "q", .{}, .generate);
-    try std.testing.expectEqualStrings("MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", (try by_entry.draftFile()).?);
-    try std.testing.expect(by_entry.speculative and by_entry.draft_length == 7);
-    const by_flag = resolve(&loaded, "qwen3.8-27b", .{ .draft = "dflash2" }, .generate);
-    try std.testing.expectEqualStrings("MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", (try by_flag.draftFile()).?);
-    try std.testing.expectEqualStrings("MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", (try resolve(&loaded, "qwen3.8-27b", .{}, .generate).draftFile()).?);
-    try std.testing.expectError(error.NoSuchDraft, resolve(&loaded, "qwen3.8-27b", .{ .draft = "eagle" }, .generate).draftFile());
+    const by_entry = resolve(&loaded, "i", .{}, .generate);
+    try std.testing.expectEqualStrings("dspark-Inkling-2-Mini-Q8_0.gguf", (try by_entry.draftFile()).?);
+    try std.testing.expect(by_entry.speculative and by_entry.draft_length == 3);
+    const by_flag = resolve(&loaded, "inkling-2-mini", .{ .draft = "dspark" }, .generate);
+    try std.testing.expectEqualStrings("dspark-Inkling-2-Mini-Q8_0.gguf", (try by_flag.draftFile()).?);
+    try std.testing.expectEqualStrings("dspark-Inkling-2-Mini-Q8_0.gguf", (try resolve(&loaded, "inkling-2-mini", .{}, .generate).draftFile()).?);
+    try std.testing.expectError(error.NoSuchDraft, resolve(&loaded, "inkling-2-mini", .{ .draft = "eagle" }, .generate).draftFile());
     try std.testing.expectError(error.NoSuchDraft, resolve(&loaded, "/x.gguf", .{ .draft = "mtp" }, .generate).draftFile());
 }
 
@@ -2486,15 +2485,16 @@ test "a draft variant on the command line brings its verdict over the entry's co
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
     var loaded = try fromText(alloc,
-        \\{ "schema_version": 1, "models": { "qwen3.8-27b": { "repo": "unsloth/Qwen3.8-27B-GGUF", "file": "Qwen3.8-27B-UD-Q4_K_M.gguf", "draft": "MTP/mtp-Qwen3.8-27B-Q4_0.gguf", "generation": { "speculative": false, "draft_length": 3 } } } }
+        \\{ "schema_version": 1, "models": { "inkling-2-mini": { "repo": "unsloth/Inkling-2-Mini-GGUF", "file": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "draft": "mine.gguf", "generation": { "speculative": false, "draft_length": 5 } } } }
     , "t.json", &diag);
     defer loaded.deinit();
-    const kept = resolve(&loaded, "qwen3.8-27b", .{}, .generate);
-    try std.testing.expect(!kept.speculative and kept.draft_length == 3);
-    const asked = resolve(&loaded, "qwen3.8-27b", .{ .draft = "dflash2" }, .generate);
-    try std.testing.expect(asked.speculative and asked.draft_length == 7);
-    try std.testing.expectEqualStrings("MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", (try asked.draftFile()).?);
-    const flagged = resolve(&loaded, "qwen3.8-27b", .{ .draft = "dflash2", .draft_length = 2 }, .generate);
+    const kept = resolve(&loaded, "inkling-2-mini", .{}, .generate);
+    try std.testing.expect(!kept.speculative and kept.draft_length == 5);
+    try std.testing.expectEqualStrings("mine.gguf", (try kept.draftFile()).?);
+    const asked = resolve(&loaded, "inkling-2-mini", .{ .draft = "dspark" }, .generate);
+    try std.testing.expect(asked.speculative and asked.draft_length == 3);
+    try std.testing.expectEqualStrings("dspark-Inkling-2-Mini-Q8_0.gguf", (try asked.draftFile()).?);
+    const flagged = resolve(&loaded, "inkling-2-mini", .{ .draft = "dspark", .draft_length = 2 }, .generate);
     try std.testing.expectEqual(@as(usize, 2), flagged.draft_length);
 }
 
@@ -2517,7 +2517,7 @@ test "the depth cap: the draft file's verdict, overridden off or to a value at e
     try std.testing.expectEqual(@as(?usize, null), flag_off.draft_max_depth);
     try std.testing.expectEqual(Source.flag, flag_off.origin[comptime leafIndex(Config, "generation.draft_max_depth")]);
     // A drafter with no measured cap, and a global setting under the entry's.
-    try std.testing.expectEqual(@as(?usize, null), resolve(&loaded, "qwen3.8-27b", .{}, .generate).draft_max_depth);
+    try std.testing.expectEqual(@as(?usize, null), resolve(&loaded, "qwen4-35b-a3b", .{}, .generate).draft_max_depth);
     var global = try fromText(alloc,
         \\{ "schema_version": 1, "generation": { "draft_max_depth": 0 } }
     , "t.json", &diag);
@@ -2566,7 +2566,7 @@ test "registered entries are written under free names with only their stated key
     try std.testing.expect(loose.profile == null and loose.generation.speculative == null);
     // An existing entry is refused; the loader refuses an index name locating another file.
     try std.testing.expectError(error.RegistryConflict, registerEntries(alloc, text, "/r/nuclis.json", &.{.{ .name = "fine", .entry = .{ .path = "p.gguf" } }}, .{}, &diag));
-    try std.testing.expectError(error.InvalidConfigValue, registerEntries(alloc, text, "/r/nuclis.json", &.{.{ .name = "qwen3.8-27b", .entry = .{ .path = "p.gguf" } }}, .{}, &diag));
+    try std.testing.expectError(error.InvalidConfigValue, registerEntries(alloc, text, "/r/nuclis.json", &.{.{ .name = "qwen4-35b-a3b", .entry = .{ .path = "p.gguf" } }}, .{}, &diag));
     // Pruning removes the named entries and keeps the rest.
     const pruned = try registerEntries(alloc, text, "/r/nuclis.json", &.{}, .{ .prune = &.{ "loose", "absent" } }, &diag);
     defer alloc.free(pruned);

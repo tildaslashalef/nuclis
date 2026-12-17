@@ -109,9 +109,6 @@ pub fn build(b: *std.Build) void {
     const laya_check = b.addRunArtifact(inference.artifact("laya-check"));
     laya_check.addPassthruArgs();
     b.step("test-laya", "Check Laya's forward against the oracle's fixtures (-- LAYA_DIR [--backend cpu|metal] [--profile])").dependOn(&laya_check.step);
-    const clef_check = b.addRunArtifact(inference.artifact("clef-check"));
-    clef_check.addPassthruArgs();
-    b.step("test-clef", "Check clef-flash against the oracle's fixtures, or run it whole (-- sequences|head|run CLEF_DIR ...)").dependOn(&clef_check.step);
     const embeddinggemma_check = b.addRunArtifact(inference.artifact("embeddinggemma-check"));
     embeddinggemma_check.addPassthruArgs();
     b.step("test-embeddinggemma", "Check EmbeddingGemma 2 against the oracles, or time it (-- MODEL traces|vectors|google|images|audio|bench [--backend cpu|metal] [--mmproj MMPROJ] [--only CASE])").dependOn(&embeddinggemma_check.step);
@@ -138,8 +135,8 @@ pub fn build(b: *std.Build) void {
     b.step("dump-tensor", "Decode GGUF tensors (or selected rows) to little-endian F32 (-- MODEL.gguf --tensor NAME --out FILE [--rows ...]|--manifest FILE)").dependOn(&dump_tensor.step);
     // Compiles the check tools without running them, so the gate runner
     // can time the build apart from the checks.
-    const check_tools = b.step("check-tools", "Install the vocabulary, Laya, clef, EmbeddingGemma, Qwen3-TTS, Nemotron ASR, generation, cross-encoding, and Qwen4 module check tools");
-    for ([_][]const u8{ "vocabulary-check", "laya-check", "clef-check", "embeddinggemma-check", "qwen3-tts-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check", "qwen4-modules-check" }) |name|
+    const check_tools = b.step("check-tools", "Install the vocabulary, Laya, EmbeddingGemma, Qwen3-TTS, Nemotron ASR, generation, cross-encoding, and Qwen4 module check tools");
+    for ([_][]const u8{ "vocabulary-check", "laya-check", "embeddinggemma-check", "qwen3-tts-check", "nemotron-asr-check", "cohere-transcribe-check", "generation-check", "cross-encoding-check", "qwen4-modules-check" }) |name|
         check_tools.dependOn(&b.addInstallArtifact(inference.artifact(name), .{}).step);
     const metal_check = b.addRunArtifact(inference.artifact("metal-check"));
     metal_check.addPassthruArgs();
@@ -163,9 +160,6 @@ pub fn build(b: *std.Build) void {
     matvec_rows_bench.addArg("--matvec-rows-bench");
     matvec_rows_bench.addPassthruArgs();
     b.step("bench-matvec-rows", "Multi-row matvec vs the 16x8 tile at 1-8 rows (-Dmetal=true)").dependOn(&matvec_rows_bench.step);
-    const hadamard_bench = b.addRunArtifact(inference.artifact("metal-check"));
-    hadamard_bench.addArg("--hadamard-bench");
-    b.step("bench-hadamard", "GPU time of one token's Hadamard transforms on the Bonsai schedule (-Dmetal=true)").dependOn(&hadamard_bench.step);
     const experts_bench = b.addRunArtifact(inference.artifact("metal-check"));
     experts_bench.addArg("--experts-bench");
     experts_bench.addPassthruArgs();

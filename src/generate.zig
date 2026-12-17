@@ -620,7 +620,7 @@ test "a bracket-grammar turn paints the reasoning on a terminal and leaves the a
     defer out.deinit();
     // Qwen's thinking prompt ends inside `<think>`.
     var turn: Turn = .{
-        .decoder = try inference.profiles.Profile.qwen38.decoder(alloc, &vocab, .medium, &.{vocab.tokenId("<think>").?}),
+        .decoder = try inference.profiles.Profile.qwen4.decoder(alloc, &vocab, .medium, &.{vocab.tokenId("<think>").?}),
         .split = .{ .alloc = alloc, .out = &out.writer, .paint = paint },
     };
     defer turn.deinit();
@@ -638,7 +638,7 @@ test "a bracket-grammar turn paints the reasoning on a terminal and leaves the a
     var plain: std.Io.Writer.Allocating = .init(alloc);
     defer plain.deinit();
     var off: Turn = .{
-        .decoder = try inference.profiles.Profile.qwen38.decoder(alloc, &vocab, .off, &.{ vocab.tokenId("<think>").?, vocab.tokenId("</think>").? }),
+        .decoder = try inference.profiles.Profile.qwen4.decoder(alloc, &vocab, .off, &.{ vocab.tokenId("<think>").?, vocab.tokenId("</think>").? }),
         .split = .{ .alloc = alloc, .out = &plain.writer, .paint = paint },
     };
     defer off.deinit();

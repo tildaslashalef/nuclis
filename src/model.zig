@@ -79,7 +79,7 @@ pub const max_listed_files = 10_000;
 pub const max_depth_below_repo = 4;
 
 pub const PullOptions = struct {
-    /// An index name (`qwen3.8-27b`) or a repository id (`owner/repo`).
+    /// An index name (`qwen4-35b-a3b`) or a repository id (`owner/repo`).
     repo: []const u8 = "",
     /// Companions to add to an index pull, by role; `all` takes each role's
     /// default file, and every draft variant with `variants`. Meaningless
@@ -1681,7 +1681,7 @@ fn installedNote(arena: Allocator, i: Installed) ![]const u8 {
     return std.mem.join(arena, ", ", parts.items);
 }
 
-/// `mmproj, draft dflash2 mtp, codec`: the companions beside the main file.
+/// `mmproj, draft dspark, codec`: the companions beside the main file.
 fn companionList(arena: Allocator, files: []const InstalledFile) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     const order = [_]Role{ .mmproj, .draft, .codec, .imatrix };
@@ -1698,7 +1698,7 @@ fn companionList(arena: Allocator, files: []const InstalledFile) ![]const u8 {
     return std.mem.join(arena, ", ", parts.items);
 }
 
-/// A role and its variant as one label: `draft dflash2`.
+/// A role and its variant as one label: `draft dspark`.
 fn roleLabel(arena: Allocator, role: Role, variant: ?[]const u8) ![]const u8 {
     return if (variant) |v| std.fmt.allocPrint(arena, "{s} {s}", .{ @tagName(role), v }) else @tagName(role);
 }
@@ -1781,7 +1781,8 @@ fn renderAvailableLong(arena: Allocator, out: *std.Io.Writer, a: Available, ui: 
     if (a.defaults) |d| try renderDefaults(arena, out, d, ui);
 }
 
-/// `Runs with  speculative on (draft dflash2, length 7), think low, …`
+/// `Runs with  speculative on (length 3), think medium, …`; the draft
+/// variant is named when the artifact has several.
 fn renderDefaults(arena: Allocator, out: *std.Io.Writer, d: RunDefaults, ui: kit.Ui) !void {
     var w: std.Io.Writer.Allocating = .init(arena);
     try w.writer.print("speculative {s}", .{if (d.speculative) "on" else "off"});
@@ -2779,7 +2780,7 @@ pub const Verdict = struct {
     pub const Binding = struct { profile: []const u8, layers: []const inference.models.LayerKind };
 };
 
-/// "profile qwen35_27b: 48 delta_net + 16 full_attention".
+/// "profile inkling2_mini: 40 sliding_attention + 8 global_attention".
 fn bindingText(arena: Allocator, b: Verdict.Binding) ![]const u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.print(arena, "profile {s}", .{b.profile});
@@ -3456,8 +3457,8 @@ test "a pasted URL fills the repository, file, and revision; a disagreeing flag 
     const same = try fromReference(arena, .{ .repo = url, .file = "m-Q8_0.gguf" }, &diag);
     try std.testing.expectEqualStrings("m-Q8_0.gguf", same.file.?);
     try std.testing.expectError(error.ConflictingOptions, fromReference(arena, .{ .repo = url, .revision = "main" }, &diag));
-    const name = try fromReference(arena, .{ .repo = "qwen3.8-27b" }, &diag);
-    try std.testing.expectEqualStrings("qwen3.8-27b", name.repo);
+    const name = try fromReference(arena, .{ .repo = "qwen4-35b-a3b" }, &diag);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", name.repo);
     try std.testing.expectError(error.NotAModelRepository, fromReference(arena, .{ .repo = "https://hf.co/spaces/o/r" }, &diag));
 }
 
@@ -3961,14 +3962,14 @@ test "sidecar round trip, absence, and rejection of what nuclis did not write" {
     try std.testing.expectEqualStrings("model.gguf.nuclis.json", name);
     try std.testing.expect(try readSidecar(arena, io, tmp.dir, name) == null);
     const written: Sidecar = .{
-        .repo = "unsloth/Qwen3.8-27B-GGUF",
+        .repo = "unsloth/Inkling-2-Mini-GGUF",
         .file = "model.gguf",
         .revision = "0123456789abcdef0123456789abcdef01234567",
         .sha256 = "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529",
         .size = 16,
         .role = .draft,
-        .artifact = "qwen3.8-27b",
-        .variant = "mtp",
+        .artifact = "inkling-2-mini",
+        .variant = "dspark",
         .downloaded_at = "2026-09-11T00:00:00Z",
         .nuclis_version = version,
     };
@@ -3979,8 +3980,8 @@ test "sidecar round trip, absence, and rejection of what nuclis did not write" {
     try std.testing.expectEqualStrings(written.sha256, read.sha256);
     try std.testing.expectEqual(written.size, read.size);
     try std.testing.expectEqual(Role.draft, read.role);
-    try std.testing.expectEqualStrings("mtp", read.variant.?);
-    try std.testing.expectEqualStrings("qwen3.8-27b", read.artifact.?);
+    try std.testing.expectEqualStrings("dspark", read.variant.?);
+    try std.testing.expectEqualStrings("inkling-2-mini", read.artifact.?);
     try std.testing.expectEqualStrings(written.downloaded_at.?, read.downloaded_at.?);
     try std.testing.expect(read.git_blob == null);
     // A plain git file records its blob id; a sidecar without the field
@@ -4180,19 +4181,19 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     for (&catalog.artifacts) |*a| listed += @intFromBool(a.listed(false));
     try std.testing.expectEqual(listed, empty.available);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models", .{}));
-    const qwen = catalog.find("qwen3.8-27b").?;
-    const q = "models/unsloth/Qwen3.8-27B-GGUF/";
-    try tmp.dir.createDirPath(io, q ++ "MTP");
+    const inkling = catalog.find("inkling-2-mini").?;
+    const i = "models/unsloth/Inkling-2-Mini-GGUF/";
+    try tmp.dir.createDirPath(io, i);
     try tmp.dir.createDirPath(io, "models/unsloth/Repo-GGUF/MTP");
     try tmp.dir.createDirPath(io, "models/other/Loose-GGUF");
     try tmp.dir.createDirPath(io, "models/qwen");
-    // The pinned main file with a matching sidecar, the MTP head with a
-    // wrong one, the DFlash2 drafter placed by hand (no sidecar).
-    try tmp.dir.writeFile(io, .{ .sub_path = q ++ "Qwen3.8-27B-UD-Q4_K_M.gguf", .data = "GGUF" });
-    try writeSidecar(arena, io, tmp.dir, q ++ "Qwen3.8-27B-UD-Q4_K_M.gguf.nuclis.json", .{ .repo = qwen.repo, .file = qwen.main().path, .revision = qwen.revision, .sha256 = qwen.main().sha256, .size = qwen.main().size, .role = .main, .artifact = qwen.name, .downloaded_at = "2026-09-11T00:00:00Z", .nuclis_version = version });
-    try tmp.dir.writeFile(io, .{ .sub_path = q ++ "MTP/mtp-Qwen3.8-27B-Q4_0.gguf", .data = "GGUF" });
-    try writeSidecar(arena, io, tmp.dir, q ++ "MTP/mtp-Qwen3.8-27B-Q4_0.gguf.nuclis.json", .{ .repo = qwen.repo, .file = "MTP/mtp-Qwen3.8-27B-Q4_0.gguf", .revision = qwen.revision, .sha256 = "0000000000000000000000000000000000000000000000000000000000000000", .size = 4, .role = .draft, .downloaded_at = "2026-09-11T00:00:00Z", .nuclis_version = version });
-    try tmp.dir.writeFile(io, .{ .sub_path = q ++ "MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", .data = "GGUF" });
+    // The pinned main file with a matching sidecar, the projector with a
+    // wrong one, the DSpark drafter placed by hand (no sidecar).
+    try tmp.dir.writeFile(io, .{ .sub_path = i ++ "Inkling-2-Mini-UD-Q4_K_XL.gguf", .data = "GGUF" });
+    try writeSidecar(arena, io, tmp.dir, i ++ "Inkling-2-Mini-UD-Q4_K_XL.gguf.nuclis.json", .{ .repo = inkling.repo, .file = inkling.main().path, .revision = inkling.revision, .sha256 = inkling.main().sha256, .size = inkling.main().size, .role = .main, .artifact = inkling.name, .downloaded_at = "2026-09-11T00:00:00Z", .nuclis_version = version });
+    try tmp.dir.writeFile(io, .{ .sub_path = i ++ "mmproj-F16.gguf", .data = "GGUF" });
+    try writeSidecar(arena, io, tmp.dir, i ++ "mmproj-F16.gguf.nuclis.json", .{ .repo = inkling.repo, .file = "mmproj-F16.gguf", .revision = inkling.revision, .sha256 = "0000000000000000000000000000000000000000000000000000000000000000", .size = 4, .role = .mmproj, .downloaded_at = "2026-09-11T00:00:00Z", .nuclis_version = version });
+    try tmp.dir.writeFile(io, .{ .sub_path = i ++ "dspark-Inkling-2-Mini-Q8_0.gguf", .data = "GGUF" });
     // Outside the index: a main file with a sidecar and its drafter beside
     // it, a loose file, a safetensors set of no known layout, two above the layout.
     try tmp.dir.writeFile(io, .{ .sub_path = "models/unsloth/Repo-GGUF/Repo-Q4.gguf", .data = "GGUFxxxx" });
@@ -4219,26 +4220,26 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     // file, one whose file is absent, and a path.
     const entries = [_]config.NamedModel{
         .{ .name = "repo", .entry = .{ .repo = "unsloth/Repo-GGUF", .file = "Repo-Q4.gguf", .profile = .gemma4 } },
-        .{ .name = "qwen3.8-27b", .entry = .{ .repo = qwen.repo, .file = qwen.main().path } },
-        .{ .name = "big", .entry = .{ .repo = qwen.repo, .file = qwen.main().path } },
+        .{ .name = "inkling-2-mini", .entry = .{ .repo = inkling.repo, .file = inkling.main().path } },
+        .{ .name = "big", .entry = .{ .repo = inkling.repo, .file = inkling.main().path } },
         .{ .name = "gone", .entry = .{ .repo = "unsloth/Gone-GGUF", .file = "gone.gguf" } },
         .{ .name = "local", .entry = .{ .path = "other/Loose-GGUF/Loose-Q8_0.gguf" } },
     };
-    const listing = try list(arena, io, root, .{ .entries = &entries }, "qwen3.8-27b");
+    const listing = try list(arena, io, root, .{ .entries = &entries }, "inkling-2-mini");
     // Chat first, in name order (the registry names the files outside the
     // index), then what nothing says runs.
     try std.testing.expectEqual(@as(usize, 4), listing.installed.len);
-    const names = [_][]const u8{ "local", "qwen3.8-27b", "repo", "acme/encoder" };
+    const names = [_][]const u8{ "inkling-2-mini", "local", "repo", "acme/encoder" };
     for (names, listing.installed) |name, row| try std.testing.expectEqualStrings(name, row.name);
-    const row = listing.find("qwen3.8-27b").?;
+    const row = listing.find("inkling-2-mini").?;
     try std.testing.expect(row.configured and row.kind == .generation and row.artifact != null);
     try std.testing.expectEqualStrings("big", row.registered.?.name);
-    // The present files only: the projector is not pulled.
     try std.testing.expectEqual(@as(usize, 3), row.files.len);
     try std.testing.expectEqual(catalog.Status.present, row.files[0].status);
-    try std.testing.expectEqualStrings("mtp", row.files[1].variant.?);
+    try std.testing.expectEqual(Role.mmproj, row.files[1].role);
     try std.testing.expectEqual(catalog.Status.mismatch, row.files[1].status);
-    try std.testing.expectEqualStrings("unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", row.files[2].path);
+    try std.testing.expectEqualStrings("dspark", row.files[2].variant.?);
+    try std.testing.expectEqualStrings("unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf", row.files[2].path);
     try std.testing.expectEqual(catalog.Status.unverified, row.files[2].status);
     try std.testing.expectEqual(@as(u64, 12), row.size);
     const repo = listing.find("repo").?;
@@ -4264,56 +4265,56 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expectEqual(@as(usize, 4), offered.len);
     try std.testing.expectEqualStrings("repo", offered[0].name);
     try std.testing.expectEqualStrings("Repo-Q4.gguf", offered[0].detail);
-    try std.testing.expectEqualStrings("qwen3.8-27b", offered[1].name);
-    try std.testing.expectEqualStrings("qwen35 · UD-Q4_K_M · 12 B", offered[1].detail);
+    try std.testing.expectEqualStrings("inkling-2-mini", offered[1].name);
+    try std.testing.expectEqualStrings("inkling2_loop · UD-Q4_K_XL · 12 B", offered[1].detail);
     try std.testing.expectEqualStrings("big", offered[2].name);
     try std.testing.expectEqualStrings("local", offered[3].name);
     // Without the registry, the present index model is offered by name.
     const bare = try runnableModels(arena, try list(arena, io, root, .{}, null), .{});
     try std.testing.expectEqual(@as(usize, 1), bare.len);
-    try std.testing.expectEqualStrings("qwen3.8-27b", bare[0].name);
+    try std.testing.expectEqualStrings("inkling-2-mini", bare[0].name);
     // An embedding entry is never offered to the text engine.
     const embedding_only = [_]config.NamedModel{.{ .name = "vectors", .entry = .{ .kind = .embedding, .path = "unsloth/Repo-GGUF/Repo-Q4.gguf" } }};
     const without = try runnableModels(arena, try list(arena, io, root, .{ .entries = &embedding_only }, null), .{ .entries = &embedding_only });
     try std.testing.expectEqual(@as(usize, 1), without.len);
-    try std.testing.expectEqualStrings("qwen3.8-27b", without[0].name);
+    try std.testing.expectEqualStrings("inkling-2-mini", without[0].name);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try listing.render(arena, &out.writer, .{}, false, .plain);
     const text = out.written();
     try std.testing.expect(std.mem.startsWith(u8, text, "◆ "));
-    try std.testing.expect(std.mem.indexOf(u8, text, "/models · 4 models · 38 B\n\nNAME          KIND   QUANT        SIZE  COMPANIONS         STATUS          NOTE\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\nqwen3.8-27b   chat   UD-Q4_K_M    12 B  draft mtp dflash2  ✗ mismatch      engine.model, registered as big\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\nrepo          chat   Q4           12 B  draft              ▲ not runnable  not in the catalogue\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\nacme/encoder  other  safetensors  10 B                     ▲ not runnable  not in the catalogue\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "MTP/mtp-Qwen3.8-27B-Q4_0.gguf: its sidecar records other content than the index pins") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "/models · 4 models · 38 B\n\nNAME            KIND   QUANT        SIZE  COMPANIONS            STATUS          NOTE\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\ninkling-2-mini  chat   UD-Q4_K_XL   12 B  mmproj, draft dspark  ✗ mismatch      engine.model, registered as big\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nrepo            chat   Q4           12 B  draft                 ▲ not runnable  not in the catalogue\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nacme/encoder    other  safetensors  10 B                        ▲ not runnable  not in the catalogue\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "mmproj-F16.gguf: its sidecar records other content than the index pins") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\nRegistry entries without a file\n  NAME  PATH\n  gone  unsloth/Gone-GGUF/gone.gguf\n→ nuclis config sync --prune removes them\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 4 files without a sidecar\n→ nuclis model adopt <path> verifies one and writes it\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\n▲ 2 model files outside the <owner>/<repo>/ layout, not listed\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "\n→ 10 more in the catalogue: nuclis model ls --available\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n→ 8 more in the catalogue: nuclis model ls --available\n"));
     // No digest without -l; with it, 12 characters of each and the defaults.
-    try std.testing.expect(std.mem.indexOf(u8, text, "1bce504dfecd") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "e64276656f07") == null);
     out.clearRetainingCapacity();
     try listing.render(arena, &out.writer, .{ .long = true }, false, .plain);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nqwen3.8-27b chat · UD-Q4_K_M · 12 B  ✗ mismatch  engine.model, registered as big\n  where nuclis started: a dense 27B coder with DFlash2 and MTP drafters\n  ROLE           SIZE  COMMIT        SHA256        STATUS        PATH\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  main            4 B  ce331efc48d5  1bce504dfecd  ✓ verified    unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  draft dflash2   4 B  --            --            ▲ unverified  unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  Runs with  speculative on (draft dflash2, length 7), think low, thinking budget 2048, profile qwen38\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\ninkling-2-mini chat · UD-Q4_K_XL · 12 B  ✗ mismatch  engine.model, registered as big\n  the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n  ROLE          SIZE  COMMIT        SHA256        STATUS        PATH\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  main           4 B  8078d149286e  e64276656f07  ✓ verified    unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  draft dspark   4 B  --            --            ▲ unverified  unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  Runs with  speculative on (length 3), think medium, thinking budget 2048, profile inkling2\n") != null);
     out.clearRetainingCapacity();
     try listing.render(arena, &out.writer, .{}, true, .plain);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 8), parsed.value.object.get("schema_version").?.integer);
     const rows = parsed.value.object.get("installed").?.array.items;
-    try std.testing.expectEqualStrings("qwen3.8-27b", rows[1].object.get("name").?.string);
-    try std.testing.expectEqualStrings("extra", rows[1].object.get("role").?.string);
-    try std.testing.expectEqualStrings("verified", rows[1].object.get("support").?.string);
-    try std.testing.expect(rows[1].object.get("legacy") == null);
+    try std.testing.expectEqualStrings("inkling-2-mini", rows[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("default", rows[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("verified", rows[0].object.get("support").?.string);
+    try std.testing.expect(rows[0].object.get("legacy") == null);
     // `configured` is engine.model naming it; `role` is the catalogue's.
-    try std.testing.expect(rows[1].object.get("configured").?.bool and rows[1].object.get("default") == null);
+    try std.testing.expect(rows[0].object.get("configured").?.bool and rows[0].object.get("default") == null);
     // The JSON keeps whole digests.
-    try std.testing.expectEqualStrings(qwen.main().sha256, rows[1].object.get("files").?.array.items[0].object.get("sha256").?.string);
+    try std.testing.expectEqualStrings(inkling.main().sha256, rows[0].object.get("files").?.array.items[0].object.get("sha256").?.string);
     try std.testing.expectEqualStrings("gone", parsed.value.object.get("missing").?.array.items[0].object.get("name").?.string);
 
     // The index view: grouped by kind, each kind's default first, installed
@@ -4321,13 +4322,12 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true }, false, &out.writer, .plain);
     const view = out.written();
-    try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 11 entries, pinned and verified by name\n\nNAME   "));
-    try std.testing.expect(std.mem.indexOf(u8, view, "\nqwen3.8-27b                 chat           extra    UD-Q4_K_M   16.56 GB  ✓ installed\n") != null);
+    try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 9 entries, pinned and verified by name\n\nNAME   "));
+    try std.testing.expect(std.mem.indexOf(u8, view, "\ninkling-2-mini              chat           default  UD-Q4_K_XL  17.63 GB  ✓ installed\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nlaya                        decision       default  F16         842.6 MB  – not pulled\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, view, "\nclef-flash                  decision       extra    Q4_K_M      ") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "gemma-4-12b-qat") == null);
-    const order = [_][]const u8{ "\ninkling-2-mini ", "\ngemma-4-e4b-qat ", "\nqwen3.8-27b ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nclef-flash ", "\nembeddinggemma-2 " };
+    const order = [_][]const u8{ "\ninkling-2-mini ", "\ngemma-4-e4b-qat ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
     try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 7 archived entries hidden: nuclis model ls --available --all\n") != null);
     // With --all the archived rows join their kind after its default, marked.
@@ -4339,8 +4339,8 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true, .all = true, .long = true }, false, &out.writer, .plain);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "gemma-4-12b-qat") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  extra\n  where nuclis started: a dense 27B coder with DFlash2 and MTP drafters\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  default\n  the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "  – not pulled  extra · archived\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "; fine-tuned from google/medgemma-2-E4B-it\n") != null);
     out.clearRetainingCapacity();
@@ -4375,6 +4375,7 @@ const StubRange = struct {
 const Mutation = struct {
     architecture: ?[]const u8 = null,
     encoding: ?struct { tensor: []const u8, id: u32 } = null,
+    rename: ?struct { tensor: []const u8, to: []const u8 } = null,
 };
 
 fn writeGgufString(w: *std.Io.Writer, text: []const u8) !void {
@@ -4384,8 +4385,9 @@ fn writeGgufString(w: *std.Io.Writer, text: []const u8) !void {
 
 /// Serializes a hydrated directory (the adapter's inventory fixture) back
 /// into GGUF wire format, with an optional edit, so the inspection path is
-/// tested on the real tensor set without a model download. The vocabulary
-/// array keeps its count with empty strings (the binding checks the count).
+/// tested on the real tensor set without a model download. The tokenizer's
+/// arrays, whose values the fixture omits, keep their counts with empty
+/// strings and zeros (the binding checks the vocabulary's count).
 fn serializeDirectory(alloc: Allocator, doc: inference.gguf.Document, mutation: Mutation) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -4410,18 +4412,19 @@ fn serializeDirectory(alloc: Allocator, doc: inference.gguf.Document, mutation: 
                     for (values) |value| switch (array.element_type) {
                         .int32 => try w.writeInt(i32, @intCast(value.signed), .little),
                         .uint32 => try w.writeInt(u32, @intCast(value.unsigned), .little),
+                        .boolean => try w.writeInt(u8, @intFromBool(value.boolean), .little),
                         else => return error.UnsupportedFixtureValue,
                     };
-                } else if (array.element_type == .string) {
-                    // The vocabulary: its count is validated, its strings are
-                    // not read here, so empty ones keep the count honest.
-                    for (0..@intCast(array.count)) |_| try w.writeInt(u64, 0, .little);
-                } else return error.UnsupportedFixtureValue;
+                } else switch (array.element_type) {
+                    .string => for (0..@intCast(array.count)) |_| try w.writeInt(u64, 0, .little),
+                    .int32 => for (0..@intCast(array.count)) |_| try w.writeInt(i32, 0, .little),
+                    else => return error.UnsupportedFixtureValue,
+                }
             },
         }
     }
     for (doc.tensors) |tensor| {
-        try writeGgufString(w, tensor.name);
+        try writeGgufString(w, if (mutation.rename != null and std.mem.eql(u8, tensor.name, mutation.rename.?.tensor)) mutation.rename.?.to else tensor.name);
         try w.writeInt(u32, @intCast(tensor.dimensions.len), .little);
         for (tensor.dimensions) |dim| try w.writeInt(u64, dim, .little);
         const id = if (mutation.encoding != null and std.mem.eql(u8, tensor.name, mutation.encoding.?.tensor)) mutation.encoding.?.id else tensor.encoding_id;
@@ -4469,12 +4472,12 @@ test "inspect knows Nemotron ASR's GGUF from its header and names the key its bi
 }
 
 fn inspectFixture(arena: Allocator, gpa: Allocator, mutation: Mutation, sha256: []const u8, chunk: usize) !InspectReport {
-    var inventory = try inference.models.qwen35.inventoryDocument(gpa);
+    var inventory = try inference.models.inkling2.inventoryDocument(gpa);
     defer inventory.deinit();
     const directory = try serializeDirectory(arena, inventory, mutation);
     var stub: StubRange = .{ .gpa = gpa, .bytes = directory, .chunk = chunk };
     var diag: config.Diagnostic = .{};
-    const entry = catalog.find("qwen3.8-27b").?;
+    const entry = catalog.find("inkling-2-mini").?;
     return inspectDirectory(arena, gpa, &stub, .{
         .name = null,
         .repo = entry.repo,
@@ -4542,7 +4545,7 @@ test "a verified file whose encoding this build does not store still gets its ro
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = std.testing.io;
-    var inventory = try inference.models.qwen35.inventoryDocument(gpa);
+    var inventory = try inference.models.inkling2.inventoryDocument(gpa);
     defer inventory.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4559,18 +4562,18 @@ test "inspect judges the pinned directory supported, runnable, or not, from the 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const entry = catalog.find("qwen3.8-27b").?;
+    const entry = catalog.find("inkling-2-mini").?;
     // The real inventory with the pinned digest: supported, assembled from
     // several windows, nothing read past the directory.
     const supported = try inspectFixture(arena, gpa, .{}, entry.main().sha256, 256 * 1024);
     if (supported.verdict.status != .supported) std.debug.print("verdict: {s}\n", .{supported.verdict.reason});
     try std.testing.expectEqual(.supported, supported.verdict.status);
-    try std.testing.expectEqualStrings("qwen3.8-27b", supported.verdict.catalog.?);
+    try std.testing.expectEqualStrings("inkling-2-mini", supported.verdict.catalog.?);
     try std.testing.expectEqual(Role.main, supported.verdict.role.?);
     try std.testing.expect(supported.requests > 1);
     try std.testing.expect(supported.bytes_read >= supported.directory.?.directory_bytes and supported.bytes_read < supported.directory.?.directory_bytes + 256 * 1024);
-    try std.testing.expectEqualStrings("qwen35", supported.directory.?.architecture.?);
-    try std.testing.expectEqual(@as(usize, 866), supported.directory.?.tensor_count);
+    try std.testing.expectEqualStrings("inkling2_loop", supported.directory.?.architecture.?);
+    try std.testing.expectEqual(@as(usize, 744), supported.directory.?.tensor_count);
     // The fixture's size is what its offsets imply, not the artifact's.
     try std.testing.expectEqual(supported.directory.?.data_offset + supported.directory.?.tensor_bytes, supported.size);
     // Another digest of the same file: runnable, not supported.
@@ -4579,18 +4582,18 @@ test "inspect judges the pinned directory supported, runnable, or not, from the 
     try std.testing.expect(runnable.verdict.catalog == null);
     try std.testing.expect(std.mem.indexOf(u8, runnable.verdict.reason, "pins another digest") != null);
     try std.testing.expect(runnable.requests < supported.requests);
-    // A storable encoding outside the adapter's executable set (Q4_0, the
-    // same 144 bytes per 256 elements as Q4_K, so the offsets still hold).
-    const stored = try inspectFixture(arena, gpa, .{ .encoding = .{ .tensor = "token_embd.weight", .id = 2 } }, entry.main().sha256, 1 << 20);
+    // A storable encoding outside the adapter's executable set (F16, the
+    // same two bytes per element as BF16, so the offsets still hold).
+    const stored = try inspectFixture(arena, gpa, .{ .encoding = .{ .tensor = "blk.0.attn_sink_proj.weight", .id = 1 } }, entry.main().sha256, 1 << 20);
     try std.testing.expectEqual(.not_runnable, stored.verdict.status);
-    try std.testing.expectEqualStrings("token_embd.weight", stored.verdict.tensor.?);
-    try std.testing.expectEqualStrings("Q4_0 (id 2)", stored.verdict.encoding.?);
-    try std.testing.expect(std.mem.indexOf(u8, stored.verdict.reason, "outside the qwen35 adapter's executable set") != null);
+    try std.testing.expectEqualStrings("blk.0.attn_sink_proj.weight", stored.verdict.tensor.?);
+    try std.testing.expectEqualStrings("F16 (id 1)", stored.verdict.encoding.?);
+    try std.testing.expect(std.mem.indexOf(u8, stored.verdict.reason, "outside the inkling2_loop adapter's executable set") != null);
     try std.testing.expect(stored.directory != null);
     // An encoding nuclis does not store: rejected by the parser, named anyway.
-    const unknown = try inspectFixture(arena, gpa, .{ .encoding = .{ .tensor = "blk.0.ffn_up.weight", .id = 24 } }, entry.main().sha256, 1 << 20);
+    const unknown = try inspectFixture(arena, gpa, .{ .encoding = .{ .tensor = "blk.0.attn_q.weight", .id = 24 } }, entry.main().sha256, 1 << 20);
     try std.testing.expectEqual(.not_runnable, unknown.verdict.status);
-    try std.testing.expectEqualStrings("blk.0.ffn_up.weight", unknown.verdict.tensor.?);
+    try std.testing.expectEqualStrings("blk.0.attn_q.weight", unknown.verdict.tensor.?);
     try std.testing.expectEqualStrings("id 24", unknown.verdict.encoding.?);
     try std.testing.expect(std.mem.indexOf(u8, unknown.verdict.reason, "does not store") != null);
     try std.testing.expect(unknown.directory == null);
@@ -4599,29 +4602,29 @@ test "inspect judges the pinned directory supported, runnable, or not, from the 
     try std.testing.expectEqual(.not_runnable, foreign.verdict.status);
     try std.testing.expect(std.mem.startsWith(u8, foreign.verdict.reason, "no adapter for architecture \"gemma3\"; `--against"));
     try std.testing.expect(foreign.verdict.tensor == null);
-    // An architecture with an adapter that rejects this directory (the
-    // Gemma adapter over the Qwen tensor list).
-    const rejected = try inspectFixture(arena, gpa, .{ .architecture = "gemma4" }, entry.main().sha256, 1 << 20);
+    // An architecture with an adapter that rejects this directory (a
+    // tensor its binding needs, under another name).
+    const rejected = try inspectFixture(arena, gpa, .{ .rename = .{ .tensor = "blk.0.ffn_norm.weight", .to = "blk.0.ffn_renamed.weight" } }, entry.main().sha256, 1 << 20);
     try std.testing.expectEqual(.not_runnable, rejected.verdict.status);
-    try std.testing.expect(std.mem.startsWith(u8, rejected.verdict.reason, "the gemma4 adapter rejects the file: "));
+    try std.testing.expect(std.mem.startsWith(u8, rejected.verdict.reason, "the inkling2_loop adapter rejects the file: "));
     // Both renderings carry the verdict.
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try renderInspect(arena, &out.writer, supported, false, .plain);
-    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ unsloth/Qwen3.8-27B-GGUF @ main (ce331efc48d5)\n\nFile          Qwen3.8-27B-UD-Q4_K_M.gguf\nSHA256        1bce504d"));
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nArchitecture  qwen35\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nQ4_K          104   4.20 GB\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n✓ supported  index entry qwen3.8-27b") != null);
-    try std.testing.expect(std.mem.endsWith(u8, out.written(), "\ndirectory read: 2.0 MB in 8 requests; no weights downloaded\n"));
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ unsloth/Inkling-2-Mini-GGUF @ main (8078d149286e)\n\nFile          Inkling-2-Mini-UD-Q4_K_XL.gguf\nSHA256        e6427665"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nArchitecture  inkling2_loop\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nNVFP4          40  11.47 GB\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n✓ supported  index entry inkling-2-mini") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), try arena.print("\ndirectory read: {f} in 23 requests; no weights downloaded\n", .{kit.values.size(supported.bytes_read)})));
     out.clearRetainingCapacity();
     try renderInspect(arena, &out.writer, stored, false, .plain);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n✗ not runnable  tensor token_embd.weight uses encoding Q4_0 (id 2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n✗ not runnable  tensor blk.0.attn_sink_proj.weight uses encoding F16 (id 1)") != null);
     out.clearRetainingCapacity();
     try renderInspect(arena, &out.writer, unknown, true, .plain);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("not_runnable", parsed.value.object.get("verdict").?.object.get("status").?.string);
-    try std.testing.expectEqualStrings("blk.0.ffn_up.weight", parsed.value.object.get("verdict").?.object.get("tensor").?.string);
+    try std.testing.expectEqualStrings("blk.0.attn_q.weight", parsed.value.object.get("verdict").?.object.get("tensor").?.string);
     try std.testing.expect(parsed.value.object.get("directory").? == .null);
     try std.testing.expect(parsed.value.object.get("requests").?.integer >= 1);
 }
@@ -4647,10 +4650,10 @@ test "registry entries translate into repository pulls with their companions" {
     try std.testing.expectError(error.NoSuchCompanion, fromRegistry(.{ .repo = "gemma", .with = with }, &gemma, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "no draft companion") != null);
     // A draft variant is the index's, never a registry entry's.
-    try std.testing.expectError(error.ConflictingOptions, fromRegistry(.{ .repo = "gemma", .with = with, .draft_variant = "dflash2" }, &.{ .repo = "a/b", .file = "f.gguf", .draft = "d.gguf" }, &diag));
+    try std.testing.expectError(error.ConflictingOptions, fromRegistry(.{ .repo = "gemma", .with = with, .draft_variant = "dspark" }, &.{ .repo = "a/b", .file = "f.gguf", .draft = "d.gguf" }, &diag));
     try std.testing.expectError(error.NotPullable, fromRegistry(.{ .repo = "local" }, &.{ .path = "/scratch/x.gguf" }, &diag));
     try std.testing.expectError(error.ConflictingOptions, fromRegistry(.{ .repo = "gemma", .file = "other.gguf" }, &gemma, &diag));
-    try std.testing.expect(isRegistryName("gemma") and !isRegistryName("qwen3.8-27b") and !isRegistryName("embeddinggemma-2") and !isRegistryName("a/b") and !isRegistryName(""));
+    try std.testing.expect(isRegistryName("gemma") and !isRegistryName("qwen4-35b-a3b") and !isRegistryName("embeddinggemma-2") and !isRegistryName("a/b") and !isRegistryName(""));
 }
 
 /// A file and, unless `role` is null, its sidecar, for the `rm` tests.
@@ -4699,7 +4702,7 @@ test "rm removes an entry's files, sidecars, and support files, then the directo
     // Nothing left: an error naming the entry.
     try std.testing.expectError(error.NotPulled, remove(arena, io, root, .{}, "laya", .{}, &diag));
     try std.testing.expect(std.mem.startsWith(u8, diag.message(), "laya has nothing pulled"));
-    try std.testing.expectError(error.NotPulled, remove(arena, io, root, .{}, "qwen3.8-27b", .{}, &diag));
+    try std.testing.expectError(error.NotPulled, remove(arena, io, root, .{}, "qwen4-35b-a3b", .{}, &diag));
     try std.testing.expectError(error.UnknownModel, remove(arena, io, root, .{}, "nothing-by-this-name", .{}, &diag));
 }
 
@@ -4714,18 +4717,18 @@ test "rm keeps a file another entry uses, takes companions only when asked, and 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diag: config.Diagnostic = .{};
-    const qwen = catalog.find("qwen3.8-27b").?;
-    const main = try std.mem.concat(arena, u8, &.{ "models/", qwen.repo, "/", qwen.main().path });
-    const mmproj = try std.mem.concat(arena, u8, &.{ "models/", qwen.repo, "/", qwen.companion(.mmproj).?.path });
-    const mtp = try std.mem.concat(arena, u8, &.{ "models/", qwen.repo, "/", qwen.draft(null).?.path });
-    try plant(arena, io, tmp.dir, main, qwen.repo, .main);
-    try plant(arena, io, tmp.dir, mmproj, qwen.repo, .mmproj);
-    try plant(arena, io, tmp.dir, mtp, qwen.repo, .draft);
-    const twin: config.NamedModel = .{ .name = "qwen3.8-27b", .entry = config.registryEntry(qwen) };
+    const inkling = catalog.find("inkling-2-mini").?;
+    const main = try std.mem.concat(arena, u8, &.{ "models/", inkling.repo, "/", inkling.main().path });
+    const mmproj = try std.mem.concat(arena, u8, &.{ "models/", inkling.repo, "/", inkling.companion(.mmproj).?.path });
+    const draft = try std.mem.concat(arena, u8, &.{ "models/", inkling.repo, "/", inkling.draft(null).?.path });
+    try plant(arena, io, tmp.dir, main, inkling.repo, .main);
+    try plant(arena, io, tmp.dir, mmproj, inkling.repo, .mmproj);
+    try plant(arena, io, tmp.dir, draft, inkling.repo, .draft);
+    const twin: config.NamedModel = .{ .name = "inkling-2-mini", .entry = config.registryEntry(inkling) };
 
     // Another name for the same file keeps it; the twin does not.
-    const shared = [_]config.NamedModel{ twin, .{ .name = "big", .entry = .{ .repo = qwen.repo, .file = qwen.main().path } } };
-    const blocked = try remove(arena, io, root, .{ .entries = &shared }, "qwen3.8-27b", .{}, &diag);
+    const shared = [_]config.NamedModel{ twin, .{ .name = "big", .entry = .{ .repo = inkling.repo, .file = inkling.main().path } } };
+    const blocked = try remove(arena, io, root, .{ .entries = &shared }, "inkling-2-mini", .{}, &diag);
     try std.testing.expectEqual(@as(usize, 0), blocked.removed.len);
     try std.testing.expectEqual(@as(usize, 1), blocked.kept.len);
     try std.testing.expectEqualStrings("big", blocked.kept[0].used_by);
@@ -4733,16 +4736,16 @@ test "rm keeps a file another entry uses, takes companions only when asked, and 
 
     // The default leaves the companions; --with takes the one named.
     const registry: config.Models = .{ .entries = &.{twin} };
-    const bare = try remove(arena, io, root, registry, "qwen3.8-27b", .{}, &diag);
+    const bare = try remove(arena, io, root, registry, "inkling-2-mini", .{}, &diag);
     try std.testing.expectEqual(@as(usize, 2), bare.removed.len);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, main, .{}));
     try tmp.dir.access(io, mmproj, .{});
-    try std.testing.expectError(error.NotPulled, remove(arena, io, root, registry, "qwen3.8-27b", .{}, &diag));
+    try std.testing.expectError(error.NotPulled, remove(arena, io, root, registry, "inkling-2-mini", .{}, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "--all") != null);
-    const projector = try remove(arena, io, root, registry, "qwen3.8-27b", .{ .with = .initOne(.mmproj) }, &diag);
+    const projector = try remove(arena, io, root, registry, "inkling-2-mini", .{ .with = .initOne(.mmproj) }, &diag);
     try std.testing.expectEqual(@as(usize, 2), projector.removed.len);
-    try tmp.dir.access(io, mtp, .{});
-    _ = try remove(arena, io, root, registry, "qwen3.8-27b", .{ .all = true }, &diag);
+    try tmp.dir.access(io, draft, .{});
+    _ = try remove(arena, io, root, registry, "inkling-2-mini", .{ .all = true }, &diag);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models/unsloth", .{}));
     try tmp.dir.access(io, "models", .{});
 }
@@ -4843,33 +4846,33 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectEqual(std.enums.values(catalog.ModelKind).len, defaults.len);
     for (defaults) |e| try std.testing.expect(e.artifact.role == .default and e.present == 0);
     const empty = try catalogueSelection(arena, io, models, true);
-    try std.testing.expectEqual(@as(usize, 11), empty.len);
+    try std.testing.expectEqual(@as(usize, 9), empty.len);
     for (empty) |e| {
         try std.testing.expect(e.artifact.support != .archived);
         try std.testing.expectEqual(@as(u64, 0), e.present);
     }
-    const qwen = empty[0];
-    try std.testing.expectEqualStrings("qwen3.8-27b", qwen.artifact.name);
-    try std.testing.expectEqual(@as(usize, 3), qwen.files.len);
-    try std.testing.expectEqualStrings("dflash2", qwen.files[2].variant.?);
-    const e4b = for (empty) |e| {
-        if (std.mem.eql(u8, e.artifact.name, "gemma-4-e4b-qat")) break e;
-    } else unreachable;
+    const e4b = empty[0];
+    try std.testing.expectEqualStrings("gemma-4-e4b-qat", e4b.artifact.name);
     try std.testing.expectEqual(@as(usize, 3), e4b.files.len);
+    const inkling = for (empty) |e| {
+        if (std.mem.eql(u8, e.artifact.name, "inkling-2-mini")) break e;
+    } else unreachable;
+    try std.testing.expectEqual(@as(usize, 3), inkling.files.len);
+    try std.testing.expectEqualStrings("dspark", inkling.files[2].variant.?);
     // A matching sidecar counts the file as here; a stale one does not.
-    const files = [_]*const catalog.File{ qwen.files[0], qwen.files[1] };
+    const files = [_]*const catalog.File{ e4b.files[0], e4b.files[1] };
     for (files, [_][]const u8{ files[0].sha256, &@as([64]u8, @splat('0')) }) |f, sha| {
-        const local = try catalog.localPath(arena, models, qwen.artifact, f);
+        const local = try catalog.localPath(arena, models, e4b.artifact, f);
         try tmp.dir.createDirPath(io, std.fs.path.dirname(local[models.len + 1 ..]).?);
-        try writeSidecar(arena, io, .cwd(), try sidecarPath(arena, local), .{ .repo = qwen.artifact.repo, .file = f.path, .revision = qwen.artifact.revision, .sha256 = sha, .size = f.size, .role = f.role, .downloaded_at = "2026-11-20T00:00:00Z", .nuclis_version = "test" });
+        try writeSidecar(arena, io, .cwd(), try sidecarPath(arena, local), .{ .repo = e4b.artifact.repo, .file = f.path, .revision = e4b.artifact.revision, .sha256 = sha, .size = f.size, .role = f.role, .downloaded_at = "2026-11-20T00:00:00Z", .nuclis_version = "test" });
     }
     const after = try catalogueSelection(arena, io, models, true);
     try std.testing.expectEqual(files[0].size, after[0].present);
     var out: std.Io.Writer.Allocating = .init(arena);
     try renderCataloguePlan(arena, &out.writer, after, .plain);
-    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 11 entries, 23 files, 102.44 GB · ");
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nqwen3.8-27b                 main mmproj dflash2  19.55 GB  ○ partly here\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya                        main                 842.6 MB  – to fetch\n") != null);
+    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 9 entries, 18 files, 75.23 GB · ");
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\ngemma-4-e4b-qat             main mmproj draft    5.27 GB  ○ partly here\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya                        main                842.6 MB  – to fetch\n") != null);
 }
 
 test "a pull takes each role's default draft, a named variant, or every one, grouped by origin" {
@@ -4877,7 +4880,24 @@ test "a pull takes each role's default draft, a named variant, or every one, gro
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diag: config.Diagnostic = .{};
-    const qwen = catalog.find("qwen3.8-27b").?;
+    const verdict: catalog.Verdict = .{ .speculative = true, .draft_length = 4 };
+    const two: catalog.Artifact = .{
+        .name = "two-drafters",
+        .title = "Two Drafters",
+        .kind = .generation,
+        .summary = "a model with a drafter of its own and another repository's",
+        .repo = "o/r",
+        .revision = "0123456789abcdef0123456789abcdef01234567",
+        .architecture = "test",
+        .quantization = "Q8_0",
+        .defaults = .{ .draft = "other" },
+        .files = &.{
+            .{ .role = .main, .path = "M.gguf", .size = 9, .sha256 = "" },
+            .{ .role = .mmproj, .path = "mmproj.gguf", .size = 3, .sha256 = "" },
+            .{ .role = .draft, .variant = "own", .path = "D/own.gguf", .size = 1, .sha256 = "", .verdict = verdict },
+            .{ .role = .draft, .variant = "other", .path = "D/other.gguf", .repo = "p/drafters", .revision = "89abcdef0123456789abcdef0123456789abcdef", .remote = "M-drafter.gguf", .size = 2, .sha256 = "", .verdict = verdict },
+        },
+    };
     const Paths = struct {
         fn of(a: Allocator, files: []const *const catalog.File) ![]const u8 {
             var out: std.ArrayList(u8) = .empty;
@@ -4888,26 +4908,26 @@ test "a pull takes each role's default draft, a named variant, or every one, gro
             return out.items;
         }
     };
-    try std.testing.expectEqualStrings("main", try Paths.of(arena, try selectFiles(arena, qwen, .{}, &diag)));
-    try std.testing.expectEqualStrings("main dflash2", try Paths.of(arena, try selectFiles(arena, qwen, .{ .with = .initOne(.draft) }, &diag)));
-    try std.testing.expectEqualStrings("main mtp", try Paths.of(arena, try selectFiles(arena, qwen, .{ .with = .initOne(.draft), .draft_variant = "mtp" }, &diag)));
-    try std.testing.expectEqualStrings("main mmproj dflash2", try Paths.of(arena, try selectFiles(arena, qwen, .{ .all = true }, &diag)));
-    const every = try selectFiles(arena, qwen, .{ .all = true, .variants = true }, &diag);
-    try std.testing.expectEqualStrings("main mmproj mtp dflash2", try Paths.of(arena, every));
-    try std.testing.expectError(error.NoSuchCompanion, selectFiles(arena, qwen, .{ .with = .initOne(.draft), .draft_variant = "eagle" }, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "it has: mtp, dflash2") != null);
+    try std.testing.expectEqualStrings("main", try Paths.of(arena, try selectFiles(arena, &two, .{}, &diag)));
+    try std.testing.expectEqualStrings("main other", try Paths.of(arena, try selectFiles(arena, &two, .{ .with = .initOne(.draft) }, &diag)));
+    try std.testing.expectEqualStrings("main own", try Paths.of(arena, try selectFiles(arena, &two, .{ .with = .initOne(.draft), .draft_variant = "own" }, &diag)));
+    try std.testing.expectEqualStrings("main mmproj other", try Paths.of(arena, try selectFiles(arena, &two, .{ .all = true }, &diag)));
+    const every = try selectFiles(arena, &two, .{ .all = true, .variants = true }, &diag);
+    try std.testing.expectEqualStrings("main mmproj own other", try Paths.of(arena, every));
+    try std.testing.expectError(error.NoSuchCompanion, selectFiles(arena, &two, .{ .with = .initOne(.draft), .draft_variant = "eagle" }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "it has: own, other") != null);
     try std.testing.expectError(error.NoSuchCompanion, selectFiles(arena, catalog.find("laya").?, .{ .with = .initOne(.draft) }, &diag));
-    // The drafter from z-lab's repository is its own plan, after the model's own.
-    const groups = try groupByOrigin(arena, qwen, every);
+    // The drafter from another repository is its own plan, after the model's own.
+    const groups = try groupByOrigin(arena, &two, every);
     try std.testing.expectEqual(@as(usize, 2), groups.len);
-    try std.testing.expectEqualStrings(qwen.repo, groups[0].repo);
+    try std.testing.expectEqualStrings("o/r", groups[0].repo);
     try std.testing.expectEqual(@as(usize, 3), groups[0].files.len);
-    try std.testing.expectEqualStrings("z-lab/Qwen3.8-27B-DFlash2-GGUF", groups[1].repo);
-    try std.testing.expectEqualStrings("2d9571f8ce46e151f61c6499c99dee6079e1d610", groups[1].revision);
+    try std.testing.expectEqualStrings("p/drafters", groups[1].repo);
+    try std.testing.expectEqualStrings("89abcdef0123456789abcdef0123456789abcdef", groups[1].revision);
     // It lands beside the model it drafts for.
-    const local = try catalog.localPath(arena, "/m", qwen, groups[1].files[0]);
-    try std.testing.expectEqualStrings("/m/unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", local);
-    try std.testing.expectEqualStrings("Qwen3.8-27B-DFlash2-Q8_0.gguf", catalog.Artifact.hubName(groups[1].files[0]));
+    const local = try catalog.localPath(arena, "/m", &two, groups[1].files[0]);
+    try std.testing.expectEqualStrings("/m/o/r/D/other.gguf", local);
+    try std.testing.expectEqualStrings("M-drafter.gguf", catalog.Artifact.hubName(groups[1].files[0]));
 }
 
 test "inspect --pull refuses what does not run, before any request" {

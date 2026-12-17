@@ -308,13 +308,14 @@ test "layouts of files nuclis runs, from their fixtures" {
             return compare.fromGguf(arena, doc);
         }
     };
-    const qwen = try layout(a, try Fixture.load(a, inference.models.qwen35.inventoryDocument));
-    // Three delta-net blocks to one attention block, then the MTP block.
-    try testing.expectEqualStrings("(A A A B) × 16 · C", qwen.schedule);
-    try testing.expectEqual(@as(u32, 65), qwen.block_count);
+    const qwen = try layout(a, try Fixture.load(a, inference.models.qwen4.inventoryDocument));
+    // Three recurrent blocks (A) to one attention block (C), then the MTP
+    // block (D); block 1 alone holds the n-gram embedding's tensors (B).
+    try testing.expectEqualStrings("A · B · (A C A A) × 9 · A · C · D", qwen.schedule);
+    try testing.expectEqual(@as(u32, 41), qwen.block_count);
     var named = false;
     for (qwen.outside) |e| if (std.mem.eql(u8, e.name, "token_embd.weight")) {
-        try testing.expect(std.mem.indexOf(u8, e.dims, "5120 (embedding_length") != null);
+        try testing.expect(std.mem.indexOf(u8, e.dims, "2048 (embedding_length") != null);
         named = true;
     };
     try testing.expect(named);

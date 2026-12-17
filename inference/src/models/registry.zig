@@ -53,9 +53,6 @@ pub const Summary = struct {
     /// Whether a runtime drafts with those layers; false while they are
     /// bound and validated but no executor runs them.
     draft_executable: bool = true,
-    /// The weights sit in a rotated basis the runtimes must undo per
-    /// activation (Bonsai's Hadamard fold); the adapter names the transform.
-    rotated_basis: ?[]const u8 = null,
     text_tensors: u32,
     auxiliary_tensors: u32,
     text_tensor_bytes: u64,
@@ -189,8 +186,8 @@ test "a registry over stub families derives its tags and dispatch from the table
     try std.testing.expectEqual(2, @typeInfo(Stub.Adapter).@"enum".field_names.len);
     try std.testing.expectEqualStrings("alpha", @tagName(Stub.adapterFor("alpha").?));
     try std.testing.expectEqualStrings("beta", @tagName(Stub.adapterFor("beta").?));
-    try std.testing.expect(Stub.adapterFor("qwen35") == null);
-    try std.testing.expectError(error.UnknownArchitecture, Stub.select("qwen35"));
+    try std.testing.expect(Stub.adapterFor("gamma") == null);
+    try std.testing.expectError(error.UnknownArchitecture, Stub.select("gamma"));
     try std.testing.expectEqualStrings("alpha", Stub.known[0]);
     try std.testing.expectEqualStrings("beta", Stub.known[1]);
     const alpha = Stub.adapterFor("alpha").?;

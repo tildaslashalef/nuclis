@@ -1471,9 +1471,9 @@ test "a windowed region keeps its checkpoint, truncates across a compaction, and
 }
 
 test "a session past the byte limit is refused by name" {
-    // Qwen3.8's 16 attention layers (1,024-wide keys and values) at the
-    // release ceiling with an F32 cache are 16 GiB of rows; its recurrent
-    // state takes the block past the limit.
+    // Sixteen attention layers (1,024-wide keys and values) at the release
+    // ceiling with an F32 cache are 16 GiB of rows; one recurrent state
+    // takes the block past the limit.
     var layouts: [17]Layout = @splat(.{ .attention = .{ .key_row = 1024, .value_row = 1024, .precision = .f32 } });
     layouts[16] = .{ .recurrent = .{ .history = 1 << 20, .matrix = 1 << 20 } };
     if (max_capacity < 131072) return error.SkipZigTest;

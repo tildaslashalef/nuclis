@@ -99,14 +99,13 @@ pub const Service = struct {
             return fail(arena, .unprocessable_entity, "invalid_request", "systemone takes one \"state\"; POST /v1/decisions takes \"states\"");
         const located = catalog.locate(arena, io, self.root, self.registry, name, false, &diag) catch |err|
             return locateFailure(arena, err, diag.message());
-        const decision = wire.fromJson(arena, io, root, "the request body", .refused, inference.decide.Family.of(located.path), &diag) catch |err|
+        const decision = wire.fromJson(arena, io, root, "the request body", .refused, &diag) catch |err|
             return requestFailure(arena, err, diag.message());
         wire.checkLimits(decision, &diag) catch |err| return requestFailure(arena, err, diag.message());
 
         var job: batcher_mod.Job = .{
             .arena = arena,
             .path = located.path,
-            .mmproj = located.mmproj,
             .name = name,
             .states = wire.decisionStates(arena, decision) catch return fail(arena, .internal_server_error, "internal", "out of memory"),
             .questions = decision.questions,
@@ -151,7 +150,7 @@ pub const Service = struct {
     /// Opens `name` now (the `--model` of `nuclis serve`), through the GPU.
     pub fn preload(self: *Service, arena: std.mem.Allocator, io: std.Io, name: []const u8, diag: *config.Diagnostic) !void {
         const located = try catalog.locate(arena, io, self.root, self.registry, name, false, diag);
-        var opening: slot_mod.Opening(pool_mod.Pool.acquire) = .{ .target = &self.pool, .args = .{ located.location(), name } };
+        var opening: slot_mod.Opening(pool_mod.Pool.acquire) = .{ .target = &self.pool, .args = .{ located.path, name } };
         try self.executor.submit(io, &opening.item);
         opening.item.done.waitUncancelable(io);
         if (opening.failed) |err| {
@@ -172,17 +171,18 @@ pub const Service = struct {
             try details.put(arena, "quantization", if (pinned) |p| .{ .string = p.quantization } else .null);
             try details.put(arena, "size_bytes", if (pinned) |p| .{ .integer = @intCast(p.totalSize()) } else .null); // checked: a catalogue size, compiled in
             try details.put(arena, "source", .{ .string = if (registered) "registry" else "catalogue" });
-            // What `nuclis model pull <name>` fetches: the weights and a backbone, not the projector.
+            // What `nuclis model pull <name>` fetches.
             try details.put(arena, "download_bytes", if (pinned) |p| .{ .integer = @intCast(p.totalSize()) } else .null); // checked: a catalogue size, compiled in
             try details.put(arena, "present", .{ .bool = l.present });
             try details.put(arena, "loaded", .{ .bool = if (l.directory) |d| self.pool.isOpen(io, d) else false });
             try models.putMemory(arena, io, &details, self.pool.budget, l.name, 0, if (pinned) |p| p.totalSize() else null);
             try details.put(arena, "default", .{ .bool = std.mem.eql(u8, l.name, self.default_model) });
-            try details.put(arena, "family", .{ .string = @tagName(l.family) });
-            try details.put(arena, "packs", .{ .bool = l.family.packs() });
-            try details.put(arena, "images", .{ .bool = l.images });
-            const clef_budget: ?std.json.Value = if (l.family == .clef) .{ .integer = inference.profiles.clef.max_length } else null;
-            try details.put(arena, "max_len", clef_budget orelse if (l.budget) |b| .{ .integer = @intCast(b.max_len) } else .null); // checked: a model's own bound, a `u32`
+            // Laya is the one decision family: its sequences pack into a
+            // pass, and it reads no images.
+            try details.put(arena, "family", .{ .string = "laya" });
+            try details.put(arena, "packs", .{ .bool = true });
+            try details.put(arena, "images", .{ .bool = false });
+            try details.put(arena, "max_len", if (l.budget) |b| .{ .integer = @intCast(b.max_len) } else .null); // checked: a model's own bound, a `u32`
             try details.put(arena, "head_max_len", if (l.budget) |b| .{ .integer = @intCast(b.head_max_len) } else .null); // checked: a model's own bound, a `u32`
             // A decision request's fields describe the task, not the model: none to choose.
             try details.put(arena, "options", .{ .object = .empty });
@@ -207,6 +207,7 @@ fn locateFailure(arena: std.mem.Allocator, err: anyerror, message: []const u8) h
 fn requestFailure(arena: std.mem.Allocator, err: anyerror, message: []const u8) http.Response {
     return switch (err) {
         error.FileStateRefused => fail(arena, .unprocessable_entity, "file_state_refused", message),
+        error.ImagesUnsupported => fail(arena, .unprocessable_entity, "images_unsupported", message),
         error.RequestTooLarge, error.StateTooLarge, error.TooManyOptions => fail(arena, .unprocessable_entity, "request_too_large", message),
         error.OutOfMemory => fail(arena, .internal_server_error, "internal", "out of memory"),
         // InvalidRequest, InvalidQuestion, MissingQuestions: the request's own fault.
@@ -335,7 +336,7 @@ test "decisions: the response is what `nuclis decide --json` writes" {
         var diag: config.Diagnostic = .{};
         const args: []const []const u8 = if (explain) &.{ "--request", path, "--json", "--backend", "cpu", "--explain" } else &.{ "--request", path, "--json", "--backend", "cpu" };
         var cli: std.Io.Writer.Allocating = .init(arena);
-        try decide.run(std.testing.allocator, io, .{ .path = f.directory }, .{ .name = "tiny" }, try decide.parseArgs(arena, args, &diag), &cli.writer, .plain, &diag);
+        try decide.run(std.testing.allocator, io, f.directory, .{ .name = "tiny" }, try decide.parseArgs(arena, args, &diag), &cli.writer, .plain, &diag);
         try std.testing.expectEqualStrings(try withoutTimings(arena, cli.written()), try withoutTimings(arena, served.body));
     }
 
@@ -366,13 +367,6 @@ test "decisions: the response is what `nuclis decide --json` writes" {
     try std.testing.expectEqual(@as(i64, 256), tiny.details.object.get("max_len").?.integer);
     try std.testing.expectEqualStrings("laya", tiny.details.object.get("family").?.string);
     try std.testing.expect(tiny.details.object.get("packs").?.bool and !tiny.details.object.get("images").?.bool);
-    // clef-flash is not pulled here, and still reports how it runs.
-    const clef = for (listing.items) |e| {
-        if (std.mem.eql(u8, e.id, "clef-flash")) break e;
-    } else return error.TestExpectedClef;
-    try std.testing.expectEqualStrings("clef", clef.details.object.get("family").?.string);
-    try std.testing.expect(!clef.details.object.get("packs").?.bool);
-    try std.testing.expectEqual(@as(i64, 16384), clef.details.object.get("max_len").?.integer);
     try std.testing.expectEqualStrings("local", tiny.owned_by);
 }
 
@@ -396,8 +390,9 @@ test "decisions: every refusal is a typed error body" {
         .{ .body = "{" ++ q ++ ",\"state\":\"s\",\"model\":\"/etc\"}", .status = .unprocessable_entity, .code = "model_not_found" },
         .{ .body = "{" ++ q ++ ",\"state\":\"s\",\"model\":\"../../etc\"}", .status = .unprocessable_entity, .code = "model_not_found" },
         .{ .body = "{" ++ q ++ ",\"state\":\"s\",\"model\":7}", .status = .unprocessable_entity, .code = "invalid_request" },
-        .{ .body = "{" ++ q ++ ",\"state\":\"s\",\"model\":\"qwen3.8-27b\"}", .status = .unprocessable_entity, .code = "not_a_decision_model" },
+        .{ .body = "{" ++ q ++ ",\"state\":\"s\",\"model\":\"qwen4-35b-a3b\"}", .status = .unprocessable_entity, .code = "not_a_decision_model" },
         .{ .body = "{" ++ q ++ ",\"state\":{\"file\":\"/etc/passwd\"}}", .status = .unprocessable_entity, .code = "file_state_refused" },
+        .{ .body = "{" ++ q ++ ",\"state\":\"s\",\"images\":[\"UDYK\"]}", .status = .unprocessable_entity, .code = "images_unsupported" },
         .{ .body = "{" ++ q ++ "}", .status = .unprocessable_entity, .code = "invalid_request" },
         .{ .body = "{\"questions\":{\"a\":{\"type\":\"maybe\",\"instructions\":\"x\"}},\"state\":\"s\"}", .status = .unprocessable_entity, .code = "invalid_request" },
         .{ .body = "{\"questions\":{},\"state\":\"s\"}", .status = .unprocessable_entity, .code = "invalid_request" },

@@ -1071,7 +1071,7 @@ test "a file the catalogue pins is found by its place in the models directory" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const qwen = catalog.find("qwen3.8-27b").?;
+    const qwen = catalog.find("qwen4-35b-a3b").?;
     const main = try std.fs.path.join(arena, &.{ "/r/models", qwen.repo, qwen.main().path });
     try std.testing.expectEqual(qwen, pinned(arena, "/r", main).?);
     const companion = try std.fs.path.join(arena, &.{ "/r/models", qwen.repo, qwen.companion(.mmproj).?.path });

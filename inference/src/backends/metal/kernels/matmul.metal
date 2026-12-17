@@ -175,70 +175,12 @@ inline void nu_tile_nvfp4(device const uchar * b, uint first, thread float4 * q)
     q[2] = nu_e2m1_bits(w.x >> 4) * d;
     q[3] = nu_e2m1_bits(w.y >> 4) * d;
 }
-// PQ2_0 segment: four bytes at 2 + first/4 (two-byte aligned), each four
-// consecutive codes; PTQ1_0 segment: digit first/16 of the 16-byte run for
-// the first five segments, then the 8-byte run's digit pairs (0,1), (2,3),
-// and (4, tail). The expressions are the generic decoders' in the same order.
-inline void nu_tile_pq2_0(device const uchar * b, uint first, thread float4 * q) {
-    float d = float(as_type<half>(*(device const ushort *)b));
-    packed_ushort2 l = *(device const packed_ushort2 *)(b + 2 + first / 4);
-    uint w = uint(l.x) | (uint(l.y) << 16);
-    // Field k holds elements k, 4+k, 8+k, 12+k; transpose back to element order.
-    float4 c0 = nu_two_bit_field(w, 0), c1 = nu_two_bit_field(w, 1), c2 = nu_two_bit_field(w, 2), c3 = nu_two_bit_field(w, 3);
-    q[0] = float4(c0.x, c1.x, c2.x, c3.x); q[1] = float4(c0.y, c1.y, c2.y, c3.y); q[2] = float4(c0.z, c1.z, c2.z, c3.z); q[3] = float4(c0.w, c1.w, c2.w, c3.w);
-    for (uint i = 0; i < 4; ++i) q[i] = d * (q[i] - 1.0f);
-}
-inline void nu_tile_ptq1_0(device const uchar * b, uint first, thread float4 * q) {
-    float d = float(as_type<half>(*(device const ushort *)(b + 26)));
-    if (first < 80) {
-        uint digit = first / 16;
-        for (uint i = 0; i < 4; ++i) q[i] = nu_trits(*(device const uint *)(b + 4 * i), digit);
-    } else {
-        uint w0 = *(device const uint *)(b + 16), w1 = *(device const uint *)(b + 20);
-        uint digit = (first - 80) / 8; // 0, 2, or 4
-        q[0] = nu_trits(w0, digit); q[1] = nu_trits(w1, digit);
-        if (digit < 4) { q[2] = nu_trits(w0, digit + 1); q[3] = nu_trits(w1, digit + 1); }
-        else {
-            uint h = uint(*(device const ushort *)(b + 24));
-            float4 h0 = nu_trits(h, 0), h1 = nu_trits(h, 1), h2 = nu_trits(h, 2), h3 = nu_trits(h, 3);
-            q[2] = float4(h0.x, h0.y, h1.x, h1.y); q[3] = float4(h2.x, h2.y, h3.x, h3.y);
-        }
-    }
-    for (uint i = 0; i < 4; ++i) q[i] = d * (q[i] - 1.0f);
-}
-// The codebook segments: two octets, each `multiplier * magnitude` negated
-// by its sign bits, as the generic decoders compute them.
+// The IQ3_XXS segment: two octets, each `multiplier * magnitude` negated
+// by its sign bits, as the generic decoder computes them.
 inline void nu_tile_octet(ulong grid, uint signs, float multiplier, thread float4 * q) {
     float4 lo = multiplier * nu_bytes(uint(grid)), hi = multiplier * nu_bytes(uint(grid >> 32));
     q[0] = select(lo, -lo, bool4(signs & 1u, signs & 2u, signs & 4u, signs & 8u));
     q[1] = select(hi, -hi, bool4(signs & 16u, signs & 32u, signs & 64u, signs & 128u));
-}
-inline void nu_tile_iq2_xxs(device const uchar * b, uint first, thread float4 * q) {
-    uint group = first / 32, l = (first % 32) / 8;
-    device const uchar * data = b + 2 + group * 8;
-    uint word = uint(*(device const ushort *)(data + 4)) | (uint(*(device const ushort *)(data + 6)) << 16);
-    float multiplier = nu_half(b) * ((0.5f + float(word >> 28)) * 0.25f);
-    nu_tile_octet(nu_iq2_xxs_grid[data[l]], nu_signs7(word >> (7 * l)), multiplier, q);
-    nu_tile_octet(nu_iq2_xxs_grid[data[l + 1]], nu_signs7(word >> (7 * l + 7)), multiplier, q + 2);
-}
-inline void nu_tile_iq2_xs(device const uchar * b, uint first, thread float4 * q) {
-    uint group = first / 32, half16 = (first % 32) / 16;
-    uint scale = half16 == 0 ? (b[66 + group] & 15u) : (b[66 + group] >> 4);
-    float multiplier = nu_half(b) * ((0.5f + float(scale)) * 0.25f);
-    device const ushort * codes = (device const ushort *)(b + 2 + 8 * group + 4 * half16);
-    uint c0 = codes[0], c1 = codes[1];
-    nu_tile_octet(nu_iq2_xs_grid[c0 & 511u], nu_signs7(c0 >> 9), multiplier, q);
-    nu_tile_octet(nu_iq2_xs_grid[c1 & 511u], nu_signs7(c1 >> 9), multiplier, q + 2);
-}
-inline void nu_tile_iq2_s(device const uchar * b, uint first, thread float4 * q) {
-    uint group = first / 32, l = (first % 32) / 8;
-    uint scale = l < 2 ? (b[74 + group] & 15u) : (b[74 + group] >> 4);
-    float multiplier = nu_half(b) * ((0.5f + float(scale)) * 0.25f);
-    uint high = b[66 + group];
-    for (uint h = 0; h < 2; ++h) {
-        uint index = uint(b[2 + group * 4 + l + h]) | (((high >> (2 * (l + h))) & 3u) << 8);
-        nu_tile_octet(nu_iq2_s_grid[index], b[34 + group * 4 + l + h], multiplier, q + 2 * h);
-    }
 }
 inline void nu_tile_iq3_xxs(device const uchar * b, uint first, thread float4 * q) {
     uint group = first / 32, l = (first % 32) / 8;
@@ -247,40 +189,6 @@ inline void nu_tile_iq3_xxs(device const uchar * b, uint first, thread float4 * 
     for (uint h = 0; h < 2; ++h) {
         device const uchar * pair = b + 2 + group * 8 + 2 * (l + h);
         nu_tile_octet(ulong(nu_iq3_xxs_grid[pair[0]]) | (ulong(nu_iq3_xxs_grid[pair[1]]) << 32), nu_signs7(word >> (7 * (l + h))), multiplier, q + 2 * h);
-    }
-}
-// Q2_K segment: sixteen code bytes at the same shift (four-byte aligned).
-inline void nu_tile_q2_k(device const uchar * b, uint first, thread float4 * q) {
-    uint group = first / 16, shift = 2 * ((first % 128) / 32);
-    float multiplier = nu_half(b + 80) * float(b[group] & 15u), offset = nu_half(b + 82) * float(b[group] >> 4);
-    device const uint * w = (device const uint *)(b + 16 + (first / 128) * 32 + first % 32);
-    for (uint i = 0; i < 4; ++i) q[i] = multiplier * nu_bytes((w[i] >> shift) & 0x03030303u) - offset;
-}
-// IQ1 segments: two shifted ternary octets, `multiplier * (t + delta)`.
-inline void nu_tile_shifted(uint index, bool negative, float multiplier, thread float4 * q) {
-    ulong grid = nu_iq1_s_grid[index];
-    float delta = negative ? -0.125f : 0.125f;
-    q[0] = multiplier * (float4(as_type<char4>(uint(grid))) + delta);
-    q[1] = multiplier * (float4(as_type<char4>(uint(grid >> 32))) + delta);
-}
-inline void nu_tile_iq1_s(device const uchar * b, uint first, thread float4 * q) {
-    uint group = first / 32, l = (first % 32) / 8;
-    uint word = *(device const ushort *)(b + 34 + 2 * group);
-    float multiplier = nu_half(b) * float(2 * ((word >> 12) & 7u) + 1);
-    for (uint h = 0; h < 2; ++h)
-        nu_tile_shifted(uint(b[2 + group * 4 + l + h]) | (((word >> (3 * (l + h))) & 7u) << 8), (word & 0x8000u) != 0, multiplier, q + 2 * h);
-}
-inline void nu_tile_iq1_m(device const uchar * b, uint first, thread float4 * q) {
-    device const ushort * w = (device const ushort *)(b + 48);
-    uint w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    float d = float(as_type<half>(ushort((w0 >> 12) | ((w1 >> 8) & 0x00f0u) | ((w2 >> 4) & 0x0f00u) | (w3 & 0xf000u))));
-    uint group = first / 32, half16 = (first % 32) / 16;
-    uint word = group < 2 ? w0 : group < 4 ? w1 : group < 6 ? w2 : w3;
-    float multiplier = d * float(2 * ((word >> (6 * (group % 2) + 3 * half16)) & 7u) + 1);
-    for (uint h = 0; h < 2; ++h) {
-        uint l = half16 * 2 + h;
-        uint nibble = (b[32 + group * 2 + l / 2] >> (4 * (l % 2))) & 15u;
-        nu_tile_shifted(uint(b[group * 4 + l]) | ((nibble & 7u) << 8), (nibble & 8u) != 0, multiplier, q + 2 * h);
     }
 }
 // Sixteen decoded values of `segment` of an encoded row, as four float4.
@@ -311,16 +219,8 @@ inline void nu_tile_segment(device const uchar * row, uint encoding, uint segmen
         case 13: nu_tile_k<true>(b, first, q); break;
         case 14: nu_tile_q6_k(b, first, q); break;
         case 21: nu_tile_iq3_s(b, first, q); break;
-        case 142: nu_tile_pq2_0(b, first, q); break;
-        case 143: nu_tile_ptq1_0(b, first, q); break;
         case 40: nu_tile_nvfp4(b, first, q); break;
-        case 10: nu_tile_q2_k(b, first, q); break;
-        case 16: nu_tile_iq2_xxs(b, first, q); break;
-        case 17: nu_tile_iq2_xs(b, first, q); break;
         case 18: nu_tile_iq3_xxs(b, first, q); break;
-        case 19: nu_tile_iq1_s(b, first, q); break;
-        case 22: nu_tile_iq2_s(b, first, q); break;
-        case 29: nu_tile_iq1_m(b, first, q); break;
         default: nu_tile_iq4_xs(b, first, q); break;
     }
 }
@@ -831,24 +731,8 @@ template [[host_name("nu_matmul_iq4_xs_32")]] kernel void nu_matmul_t<23, 32, 32
 template [[host_name("nu_matmul_q4_0_32")]] kernel void nu_matmul_t<2, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_0_32")]] kernel void nu_matmul_t<6, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_1_32")]] kernel void nu_matmul_t<7, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_pq2_0")]] kernel void nu_matmul_t<142, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_ptq1_0")]] kernel void nu_matmul_t<143, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_pq2_0_32")]] kernel void nu_matmul_t<142, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_ptq1_0_32")]] kernel void nu_matmul_t<143, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q2_k")]] kernel void nu_matmul_t<10, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q2_k_32")]] kernel void nu_matmul_t<10, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xxs")]] kernel void nu_matmul_t<16, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xxs_32")]] kernel void nu_matmul_t<16, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xs")]] kernel void nu_matmul_t<17, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xs_32")]] kernel void nu_matmul_t<17, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs")]] kernel void nu_matmul_t<18, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs_32")]] kernel void nu_matmul_t<18, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_s")]] kernel void nu_matmul_t<19, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_s_32")]] kernel void nu_matmul_t<19, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_s")]] kernel void nu_matmul_t<22, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_s_32")]] kernel void nu_matmul_t<22, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_m")]] kernel void nu_matmul_t<29, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_m_32")]] kernel void nu_matmul_t<29, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 // The `_8` set (16 rows × 8 tokens) serves chunks of at most
 // `small_chunk_tokens` tokens, where even the 32-row tile leaves too few
 // threadgroups.
@@ -862,15 +746,7 @@ template [[host_name("nu_matmul_q4_0_8")]] kernel void nu_matmul_split_t<2, half
 template [[host_name("nu_matmul_q5_0_8")]] kernel void nu_matmul_split_t<6, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_1_8")]] kernel void nu_matmul_split_t<7, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q8_0_8")]] kernel void nu_matmul_split_t<8, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_pq2_0_8")]] kernel void nu_matmul_split_t<142, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_ptq1_0_8")]] kernel void nu_matmul_split_t<143, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q2_k_8")]] kernel void nu_matmul_split_t<10, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xxs_8")]] kernel void nu_matmul_split_t<16, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xs_8")]] kernel void nu_matmul_split_t<17, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs_8")]] kernel void nu_matmul_split_t<18, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_s_8")]] kernel void nu_matmul_split_t<19, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_s_8")]] kernel void nu_matmul_split_t<22, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_m_8")]] kernel void nu_matmul_split_t<29, half>(NU_MATMUL_ARGS);
 // Register-fragment tiles (`_f2`: 16 rows × 8 tokens; half weights, F32
 // activations), routed by `specializedMatmulFrag`.
 template [[host_name("nu_matmul_q4_k_f2")]] kernel void nu_matmul_frag_t<12, 2, half, float>(NU_MATMUL_ARGS);
@@ -882,16 +758,8 @@ template [[host_name("nu_matmul_iq3_s_f2")]] kernel void nu_matmul_frag_t<21, 2,
 template [[host_name("nu_matmul_q4_0_f2")]] kernel void nu_matmul_frag_t<2, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_0_f2")]] kernel void nu_matmul_frag_t<6, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_1_f2")]] kernel void nu_matmul_frag_t<7, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_pq2_0_f2")]] kernel void nu_matmul_frag_t<142, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_ptq1_0_f2")]] kernel void nu_matmul_frag_t<143, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq4_nl_f2")]] kernel void nu_matmul_frag_t<20, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q2_k_f2")]] kernel void nu_matmul_frag_t<10, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xxs_f2")]] kernel void nu_matmul_frag_t<16, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_xs_f2")]] kernel void nu_matmul_frag_t<17, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs_f2")]] kernel void nu_matmul_frag_t<18, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_s_f2")]] kernel void nu_matmul_frag_t<19, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq2_s_f2")]] kernel void nu_matmul_frag_t<22, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_iq1_m_f2")]] kernel void nu_matmul_frag_t<29, 2, half, float>(NU_MATMUL_ARGS);
 // Q8_0's tile is called by name (the DFlash2 drafter), never routed by `matmul`.
 template [[host_name("nu_matmul_q8_0_f2")]] kernel void nu_matmul_frag_t<8, 2, half, float>(NU_MATMUL_ARGS);
 // Gathered expert tiles: 64×64, 64×32, and 64×16 half tiles for Q4_0, Q5_0,

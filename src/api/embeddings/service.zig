@@ -336,7 +336,7 @@ test "embeddings: every refusal before the GPU is a typed error body with its fi
         .{ .body = "{\"input\":", .status = .bad_request, .code = "invalid_json", .param = null },
         .{ .body = "{\"input\":[1,2]}", .status = .bad_request, .code = "unsupported_feature", .param = "input" },
         .{ .body = "{\"input\":\"x\",\"dimensions\":100}", .status = .bad_request, .code = "unsupported_feature", .param = "dimensions" },
-        .{ .body = "{\"input\":\"x\",\"model\":\"qwen3.8-27b\"}", .status = .bad_request, .code = "not_an_embedding_model", .param = "model" },
+        .{ .body = "{\"input\":\"x\",\"model\":\"qwen4-35b-a3b\"}", .status = .bad_request, .code = "not_an_embedding_model", .param = "model" },
         .{ .body = "{\"input\":\"x\",\"model\":\"laya\"}", .status = .bad_request, .code = "not_an_embedding_model", .param = "model" },
         .{ .body = "{\"input\":\"x\",\"model\":\"chat\"}", .status = .bad_request, .code = "not_an_embedding_model", .param = "model" },
         .{ .body = "{\"input\":\"x\",\"model\":\"nope\"}", .status = .not_found, .code = "model_not_found", .param = "model" },

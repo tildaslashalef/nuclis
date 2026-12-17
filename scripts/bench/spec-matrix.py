@@ -47,8 +47,6 @@ SAMPLING = {
     "card": {"instruct": {"temperature": 1.0, "top-p": 0.95, "top-k": 64}},
     "inkling": {"instruct": {"temperature": 1.0, "top-p": 1.0, "top-k": 0}},
 }
-# Re-encodings of Qwen3.8 that run its profile, and so its sampling.
-QWEN_FILES = {"saluki", "bonsai"}
 
 
 # ---- pure functions (covered by --self-test) --------------------------------
@@ -69,7 +67,7 @@ def parse_ints(text):
 def sampling_flags(model_key, sampling):
     if sampling == "greedy":
         return []
-    if model_key.startswith("qwen") or model_key in QWEN_FILES:
+    if model_key.startswith("qwen"):
         table = SAMPLING["qwen"]
     else:
         table = SAMPLING["inkling" if model_key.startswith("inkling") else "card"]
@@ -191,7 +189,7 @@ def table_line(cell, row):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="qwen38", help="the gates.json model key (default: %(default)s)")
+    ap.add_argument("--model", default="qwen4", help="the gates.json model key (default: %(default)s)")
     ap.add_argument("--contexts", default="512,4096", help="prompt lengths and/or `code` (default: %(default)s)")
     ap.add_argument("--sampling", default="greedy,instruct", help="greedy, instruct, thinking (Qwen)")
     ap.add_argument("--drafts", default="2-7", help="draft lengths, e.g. 2-7 or 2,4,7 (default: %(default)s)")
@@ -310,7 +308,7 @@ class SelfTest(unittest.TestCase):
 
     def test_sampling_flags(self):
         self.assertEqual(sampling_flags("muse", "greedy"), [])
-        self.assertIn("1.5", sampling_flags("qwen38", "instruct"))
+        self.assertIn("1.5", sampling_flags("qwen4", "instruct"))
         self.assertIn("64", sampling_flags("gemma4_qat", "instruct"))
         self.assertEqual(
             sampling_flags("inkling2_dspark_pair", "instruct")[:6],
@@ -320,11 +318,11 @@ class SelfTest(unittest.TestCase):
             sampling_flags("muse", "thinking")
 
     def test_bench_argv(self):
-        code = bench_argv("nuclis", "m", "qwen38", None, "greedy", 4, None, 3, 128)
+        code = bench_argv("nuclis", "m", "qwen4", None, "greedy", 4, None, 3, 128)
         self.assertIn("--raw", code)
         self.assertNotIn("--prefix-cache", code)
         self.assertNotIn("--draft-p-min", code)
-        deep = bench_argv("nuclis", "m", "qwen38", Path("p.json"), "thinking", 7, 0.5, 3, 128)
+        deep = bench_argv("nuclis", "m", "qwen4", Path("p.json"), "thinking", 7, 0.5, 3, 128)
         self.assertEqual(deep[deep.index("--draft-length") + 1], "7")
         self.assertEqual(deep[deep.index("--draft-max-depth") + 1], "0")
         self.assertEqual(deep[deep.index("--draft-p-min") + 1], "0.5")
@@ -334,7 +332,7 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(cut[cut.index("--draft-chain-min") + 1], "0.4")
 
     def test_baseline_argv(self):
-        base = bench_argv("nuclis", "m", "qwen38", Path("p.json"), "instruct", None, None, 3, 128, "dflash2")
+        base = bench_argv("nuclis", "m", "qwen4", Path("p.json"), "instruct", None, None, 3, 128, "dflash2")
         self.assertEqual(base[base.index("--speculative") + 1], "off")
         for flag in ("--draft-length", "--draft", "--draft-p-min"):
             self.assertNotIn(flag, base)

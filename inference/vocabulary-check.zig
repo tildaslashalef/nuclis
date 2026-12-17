@@ -38,16 +38,6 @@ fn select(doc: inference.gguf.Document) error{UnsupportedPromptTemplate}!Selecti
 /// The pinned facts of a profile's files.
 fn expectations(profile: inference.profiles.Profile) Expect {
     return switch (profile) {
-        .qwen38 => .{
-            .tokens = 248_320,
-            .merges = 247_587,
-            .bos = 248044,
-            .eos = &.{248046},
-            .texts = &.{ "<|im_start|>", "<|im_end|>", "<think>", "</think>", "user", "assistant" },
-            .ids = &.{ 248045, 248046, 248068, 248069, 846, 74455 },
-            .fixture = @embedFile("src/profiles/fixtures/qwen38-text.json"),
-            .byte_level = true,
-        },
         .qwen4 => .{
             .tokens = 248_320,
             .merges = 247_587,

@@ -67,7 +67,7 @@ pub const exports_dir = "exports";
 /// `configured` (the file's `engine.model`) is tried in order as a
 /// registry entry name (`registry`, the file's `models` map: its `path`
 /// under `<root>/models` unless absolute, or `<root>/models/<repo>/<file>`),
-/// as a catalogue name (`qwen3.8-27b` → the entry's file under
+/// as a catalogue name (`qwen4-35b-a3b` → the entry's file under
 /// `<root>/models`), and last as a path: an explicit value is a path as
 /// given, relative to the working directory like any command-line path
 /// and needing no root, and a configured value resolves against
@@ -211,14 +211,14 @@ test "the agent's data root is <root>/agent, with its files inside it" {
 
 test "catalogue names resolve to the entry's file under <root>/models, flagged or configured" {
     const alloc = std.testing.allocator;
-    const flagged = try modelPath(alloc, "qwen3.8-27b", "other.gguf", "/tmp/nuclis", .{});
+    const flagged = try modelPath(alloc, "qwen4-35b-a3b", "other.gguf", "/tmp/nuclis", .{});
     defer alloc.free(flagged);
-    try std.testing.expectEqualStrings("/tmp/nuclis/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf", flagged);
-    const configured = try modelPath(alloc, null, "qwen3.8-27b", "/tmp/nuclis", .{});
+    try std.testing.expectEqualStrings("/tmp/nuclis/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", flagged);
+    const configured = try modelPath(alloc, null, "qwen4-35b-a3b", "/tmp/nuclis", .{});
     defer alloc.free(configured);
     try std.testing.expectEqualStrings(flagged, configured);
-    try std.testing.expectError(error.MissingHome, modelPath(alloc, "qwen3.8-27b", "x", null, .{}));
-    try std.testing.expectError(error.MissingHome, modelPath(alloc, null, "qwen3.8-27b", null, .{}));
+    try std.testing.expectError(error.MissingHome, modelPath(alloc, "qwen4-35b-a3b", "x", null, .{}));
+    try std.testing.expectError(error.MissingHome, modelPath(alloc, null, "qwen4-35b-a3b", null, .{}));
 }
 
 test "configured model names resolve under <root>/models unless absolute" {
@@ -239,7 +239,7 @@ test "registry entries resolve before the catalogue and before paths" {
         .{ .name = "rel", .entry = .{ .path = "custom/m.gguf" } },
         .{ .name = "abs", .entry = .{ .path = "/scratch/m.gguf" } },
         // Shadows the catalogue name on purpose: the file wins.
-        .{ .name = "qwen3.8-27b", .entry = .{ .path = "mine/q.gguf" } },
+        .{ .name = "qwen4-35b-a3b", .entry = .{ .path = "mine/q.gguf" } },
     };
     const registry: config.Models = .{ .entries = &entries };
     const by_repo = try modelPath(alloc, null, "gemma", "/tmp/nuclis", registry);
@@ -251,7 +251,7 @@ test "registry entries resolve before the catalogue and before paths" {
     const absolute = try modelPath(alloc, null, "abs", null, registry);
     defer alloc.free(absolute);
     try std.testing.expectEqualStrings("/scratch/m.gguf", absolute);
-    const shadowed = try modelPath(alloc, null, "qwen3.8-27b", "/tmp/nuclis", registry);
+    const shadowed = try modelPath(alloc, null, "qwen4-35b-a3b", "/tmp/nuclis", registry);
     defer alloc.free(shadowed);
     try std.testing.expectEqualStrings("/tmp/nuclis/models/mine/q.gguf", shadowed);
     try std.testing.expectError(error.MissingHome, modelPath(alloc, "gemma", "x", null, registry));

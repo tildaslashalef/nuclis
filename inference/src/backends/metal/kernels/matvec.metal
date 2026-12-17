@@ -24,8 +24,8 @@ kernel void nu_matvec(device const uchar * weights [[buffer(0)]],
 // Specialized matrix-vector kernels for Q4_K, Q5_K, Q6_K, and IQ4_XS: the four
 // encodings holding 96 % of Qwen's bytes, so these decide decode speed; then
 // Q3_K, Q4_0 (the QAT Gemma checkpoint's only weight encoding), Q5_0 and Q5_1
-// (K-quant files' fallback where a row is not a multiple of 256), the ternary
-// blocks, and the codebook encodings further down (Saluki's).
+// (K-quant files' fallback where a row is not a multiple of 256), and the
+// codebook encodings (matvec_codebook.metal).
 //
 // Geometry: 128-thread groups of four SIMD groups. Each SIMD group owns ROWS
 // consecutive output rows and walks their 256-value blocks four at a time,
@@ -473,108 +473,6 @@ kernel void nu_matvec_five(device const uchar * weights [[buffer(0)]], device co
                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     float acc[ROWS];
     nu_matvec_five_body<ROWS, OFFSET>(weights, input, p, group_index, sg, lane, acc);
-    if ((group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS < p.rows)
-        nu_store_rows<ROWS>(acc, output, (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS, p.rows, lane);
-}
-
-// ---------------------------------------------------------------------------
-// Ternary blocks of 128 (PQ2_0 34 B, PTQ1_0 28 B; docs/models/bonsai.md):
-// w = d * t with t in {-1, 0, +1}, so per lane Σ d·(t−1)·x = d·(Σt·x − Σx)
-// with the codes 0..2 (or 0..3 for PQ2_0's unused +2) as t. Four lanes per
-// block, eight blocks per iteration (1,024 values), every lane running the
-// same code on its quarter: the widths 5,120 / 6,144 / 17,408 divide evenly.
-// PQ2_0's quarter is 32 consecutive values (eight bytes, a packed_ushort4 at
-// two-byte alignment); PTQ1_0's is four bytes of the 16-byte run (one uint,
-// four-byte alignment: 28-byte blocks keep it), two bytes of the 8-byte run,
-// and one digit of the two tail bytes — 20 + 10 + 2 values in the strided
-// order the digit-major layout gives them.
-// Field `k` (bits 2k, 2k+1) of the four bytes of `w`: elements k, 4+k, 8+k,
-// 12+k of the sixteen the word holds. One mask serves four values; the
-// caller pairs the result with the inputs in the same strided order, which
-// is a free re-labelling of registers (the GPU is scalar per lane).
-inline float4 nu_two_bit_field(uint w, uint k) { return nu_bytes((w >> (2 * k)) & 0x03030303u); }
-// Digit `digit` of four packed base-3 bytes, as consecutive values: the
-// fixed-point extraction two bytes at a time in 16-bit slots (byte · 3ⁿ < 2¹⁵
-// never crosses a slot), then the trit of each slot from bits 8-9 of q · 3.
-inline float4 nu_trits(uint w, uint digit) {
-    uint p = nu_pow3[digit];
-    uint even = ((w & 0x00ff00ffu) * p) & 0x00ff00ffu;
-    uint odd = (((w >> 8) & 0x00ff00ffu) * p) & 0x00ff00ffu;
-    return nu_bytes((((even * 3u) & 0x03000300u) >> 8) | ((odd * 3u) & 0x03000300u));
-}
-template <uint ROWS>
-inline void nu_matvec_pq2_0_body(device const uchar * weights, device const float * input, MatvecBlockParams p, uint group_index, uint sg, uint lane, thread float * acc) {
-    uint row0 = (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS;
-    if (row0 >= p.rows) return;
-    for (uint r = 0; r < ROWS; ++r) acc[r] = 0;
-    const uint quarter = lane & 3;
-    for (uint block = lane >> 2; block < p.columns / 128; block += 8) {
-        device const float4 * x = (device const float4 *)(input + block * 128 + quarter * 32);
-        float4 x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3], x4 = x[4], x5 = x[5], x6 = x[6], x7 = x[7];
-        float sx = nu_sum4(((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)));
-        uint base = block * 34;
-        for (uint r = 0; r < ROWS; ++r) {
-            device const uchar * b = weights + ulong(min(row0 + r, p.rows - 1)) * p.stride + base;
-            float d = float(as_type<half>(*(device const ushort *)b));
-            packed_ushort4 l = *(device const packed_ushort4 *)(b + 2 + quarter * 8);
-            uint w0 = nu_word(l, 0), w1 = nu_word(l, 1);
-            // Field k of a word pairs with inputs k, 4+k, 8+k, 12+k: the
-            // columns of the four loaded float4.
-            float sum = nu_dot(nu_two_bit_field(w0, 0), float4(x0.x, x1.x, x2.x, x3.x), nu_dot(nu_two_bit_field(w0, 1), float4(x0.y, x1.y, x2.y, x3.y), nu_dot(nu_two_bit_field(w0, 2), float4(x0.z, x1.z, x2.z, x3.z), nu_dot(nu_two_bit_field(w0, 3), float4(x0.w, x1.w, x2.w, x3.w), 0.0f))));
-            sum = nu_dot(nu_two_bit_field(w1, 0), float4(x4.x, x5.x, x6.x, x7.x), nu_dot(nu_two_bit_field(w1, 1), float4(x4.y, x5.y, x6.y, x7.y), nu_dot(nu_two_bit_field(w1, 2), float4(x4.z, x5.z, x6.z, x7.z), nu_dot(nu_two_bit_field(w1, 3), float4(x4.w, x5.w, x6.w, x7.w), sum))));
-            acc[r] += d * fma(-1.0f, sx, sum);
-        }
-    }
-}
-template <uint ROWS>
-kernel void nu_matvec_pq2_0(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
-                            constant MatvecBlockParams & p [[buffer(7)]], uint group_index [[threadgroup_position_in_grid]],
-                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    float acc[ROWS];
-    nu_matvec_pq2_0_body<ROWS>(weights, input, p, group_index, sg, lane, acc);
-    if ((group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS < p.rows)
-        nu_store_rows<ROWS>(acc, output, (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS, p.rows, lane);
-}
-template <uint ROWS>
-inline void nu_matvec_ptq1_0_body(device const uchar * weights, device const float * input, MatvecBlockParams p, uint group_index, uint sg, uint lane, thread float * acc) {
-    uint row0 = (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS;
-    if (row0 >= p.rows) return;
-    for (uint r = 0; r < ROWS; ++r) acc[r] = 0;
-    const uint quarter = lane & 3;
-    for (uint block = lane >> 2; block < p.columns / 128; block += 8) {
-        device const float * x = input + block * 128;
-        // Run 1: digit n of bytes 4q..4q+3 are values 16n + 4q .. +3.
-        float4 a0 = *(device const float4 *)(x + quarter * 4), a1 = *(device const float4 *)(x + 16 + quarter * 4), a2 = *(device const float4 *)(x + 32 + quarter * 4), a3 = *(device const float4 *)(x + 48 + quarter * 4), a4 = *(device const float4 *)(x + 64 + quarter * 4);
-        // Run 2: digit n of bytes 16 + 2q, 17 + 2q are values 80 + 8n + 2q, +1.
-        float2 c0 = *(device const float2 *)(x + 80 + quarter * 2), c1 = *(device const float2 *)(x + 88 + quarter * 2), c2 = *(device const float2 *)(x + 96 + quarter * 2), c3 = *(device const float2 *)(x + 104 + quarter * 2), c4 = *(device const float2 *)(x + 112 + quarter * 2);
-        // Tail: digit q of bytes 24, 25 are values 120 + 2q, +1.
-        float2 t = *(device const float2 *)(x + 120 + quarter * 2);
-        float sx = nu_sum4(((a0 + a1) + (a2 + a3)) + a4) + ((c0.x + c0.y) + (c1.x + c1.y)) + ((c2.x + c2.y) + (c3.x + c3.y)) + ((c4.x + c4.y) + (t.x + t.y));
-        uint base = block * 28;
-        for (uint r = 0; r < ROWS; ++r) {
-            device const uchar * b = weights + ulong(min(row0 + r, p.rows - 1)) * p.stride + base;
-            float d = float(as_type<half>(*(device const ushort *)(b + 26)));
-            uint w = *(device const uint *)(b + quarter * 4);
-            uint v = uint(*(device const ushort *)(b + 16 + quarter * 2));
-            uint h = uint(*(device const ushort *)(b + 24));
-            float sum = nu_dot(nu_trits(w, 0), a0, nu_dot(nu_trits(w, 1), a1, nu_dot(nu_trits(w, 2), a2, nu_dot(nu_trits(w, 3), a3, nu_dot(nu_trits(w, 4), a4, 0.0f)))));
-            for (uint n = 0; n < 5; ++n) {
-                float2 tr = nu_trits(v, n).xy;
-                float2 xc = n == 0 ? c0 : n == 1 ? c1 : n == 2 ? c2 : n == 3 ? c3 : c4;
-                sum = fma(tr.y, xc.y, fma(tr.x, xc.x, sum));
-            }
-            float2 th = nu_trits(h, quarter).xy;
-            sum = fma(th.y, t.y, fma(th.x, t.x, sum));
-            acc[r] += d * fma(-1.0f, sx, sum);
-        }
-    }
-}
-template <uint ROWS>
-kernel void nu_matvec_ptq1_0(device const uchar * weights [[buffer(0)]], device const float * input [[buffer(1)]], device float * output [[buffer(2)]],
-                             constant MatvecBlockParams & p [[buffer(7)]], uint group_index [[threadgroup_position_in_grid]],
-                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    float acc[ROWS];
-    nu_matvec_ptq1_0_body<ROWS>(weights, input, p, group_index, sg, lane, acc);
     if ((group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS < p.rows)
         nu_store_rows<ROWS>(acc, output, (group_index * NU_MATVEC_SIMDGROUPS + sg) * ROWS, p.rows, lane);
 }

@@ -43,15 +43,9 @@ pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Mod
 }
 
 pub const Located = struct {
-    /// Laya's checkpoint directory or clef's GGUF.
+    /// The checkpoint directory.
     path: []const u8,
     identity: response.Identity,
-    /// clef's projector when the catalogue entry names one and it is pulled.
-    mmproj: ?[]const u8 = null,
-
-    pub fn location(self: Located) inference.decide.Location {
-        return .{ .path = self.path, .mmproj = self.mmproj };
-    }
 };
 
 /// `resolve`, then the weights' presence (`ModelFileNotFound` names the
@@ -59,9 +53,7 @@ pub const Located = struct {
 pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry: config.Models, name: []const u8, paths: bool, diag: *config.Diagnostic) !Located {
     const path = try resolve(arena, root, registry, name, paths, diag);
     const entry = if (registry.find(name) == null) catalog.findKind(name, .decision) else null;
-    const models = try catalog.underModels(arena, root, "", diag);
-    // clef's location is its weights; Laya's directory holds them.
-    const weights = if (inference.decide.Family.of(path) == .clef) path else try std.fs.path.join(arena, &.{ path, if (entry) |e| std.fs.path.basename(e.main().path) else "model.safetensors" });
+    const weights = try std.fs.path.join(arena, &.{ path, if (entry) |e| std.fs.path.basename(e.main().path) else "model.safetensors" });
     std.Io.Dir.cwd().access(io, weights, .{}) catch {
         if (entry) |e|
             diag.set("{s}: not pulled yet (`nuclis model pull {s}` fetches it, {d} MB)", .{ name, e.name, e.totalSize() / 1_000_000 })
@@ -74,10 +66,7 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry:
         identity.repo = sidecar.repo;
         identity.revision = sidecar.revision;
     }
-    // The projector is optional: without it a request with images is refused.
-    const mmproj = if (entry) |e| if (e.companion(.mmproj)) |m| try catalog.localPath(arena, models, e, m) else null else null;
-    const pulled_mmproj = if (mmproj) |p| if (std.Io.Dir.cwd().access(io, p, .{})) |_| p else |_| null else null;
-    return .{ .path = path, .identity = identity, .mmproj = pulled_mmproj };
+    return .{ .path = path, .identity = identity };
 }
 
 /// A decision model of the catalogue or the registry, as it stands on disk.
@@ -91,10 +80,6 @@ pub const Listed = struct {
     present: bool,
     /// From `rl_agent_config.json` when it is present and valid.
     budget: ?profile.Budget,
-    /// From the catalogue entry's main file (a GGUF means clef), else the location.
-    family: inference.decide.Family = .laya,
-    /// clef with its projector pulled.
-    images: bool = false,
 };
 
 /// Every decision model: the catalogue's, then the registry's decision
@@ -115,10 +100,6 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry: c
 
 fn describe(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry: config.Models, name: []const u8, repo: ?[]const u8, revision: ?[]const u8) !Listed {
     var listed: Listed = .{ .name = name, .repo = repo, .revision = revision, .directory = null, .present = false, .budget = null };
-    // Known before anything is pulled, so a client plans for it either way.
-    if (registry.find(name) == null) if (catalog.findKind(name, .decision)) |e| {
-        listed.family = inference.decide.Family.of(e.main().path);
-    };
     var diag: config.Diagnostic = .{};
     const located = locate(arena, io, root, registry, name, false, &diag) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -130,11 +111,8 @@ fn describe(arena: std.mem.Allocator, io: std.Io, root: ?[]const u8, registry: c
     };
     listed.directory = located.path;
     listed.present = true;
-    if (listed.family == .laya) listed.family = inference.decide.Family.of(located.path);
-    listed.images = listed.family == .clef and located.mmproj != null;
     if (located.identity.repo) |r| listed.repo = r;
     if (located.identity.revision) |r| listed.revision = r;
-    if (listed.family != .laya) return listed;
     const agent_path = try std.fs.path.join(arena, &.{ located.path, "rl_agent_config.json" });
     if (std.Io.Dir.cwd().readFileAlloc(io, agent_path, arena, .limited(1024 * 1024))) |bytes| {
         if (profile.parseAgentConfig(arena, bytes)) |agent| listed.budget = agent.budget else |_| {}
@@ -150,7 +128,7 @@ test "model names resolve: decision entries, the catalogue, paths; text models r
     const registry: config.Models = .{ .entries = &.{
         .{ .name = "multi", .entry = .{ .kind = .decision, .repo = "convaiinnovations/laya", .file = "multilingual/model.safetensors" } },
         .{ .name = "local", .entry = .{ .kind = .decision, .path = "/data/laya" } },
-        .{ .name = "qwen", .entry = .{ .repo = "unsloth/Qwen3.8-27B-GGUF", .file = "Qwen3.8-27B-UD-Q4_K_M.gguf" } },
+        .{ .name = "qwen", .entry = .{ .repo = "unsloth/Qwen4-35B-A3B-GGUF", .file = "Qwen4-35B-A3B-UD-Q4_K_XL.gguf" } },
     } };
     try std.testing.expectEqualStrings("/r/models/convaiinnovations/laya", try resolve(arena, "/r", registry, "laya", true, &diag));
     try std.testing.expectEqualStrings("/r/models/convaiinnovations/laya/multilingual", try resolve(arena, "/r", registry, "multi", true, &diag));
@@ -158,7 +136,7 @@ test "model names resolve: decision entries, the catalogue, paths; text models r
     try std.testing.expectEqualStrings("/r/models/me/finetune", try resolve(arena, "/r", registry, "me/finetune", true, &diag));
     try std.testing.expectEqualStrings("./here", try resolve(arena, null, registry, "./here", true, &diag));
     try std.testing.expectError(error.NotADecisionModel, resolve(arena, "/r", registry, "qwen", true, &diag));
-    try std.testing.expectError(error.NotADecisionModel, resolve(arena, "/r", registry, "qwen3.8-27b", true, &diag));
+    try std.testing.expectError(error.NotADecisionModel, resolve(arena, "/r", registry, "qwen4-35b-a3b", true, &diag));
     try std.testing.expectError(error.NotADecisionModel, resolve(arena, "/r", registry, "embeddinggemma-2", true, &diag));
     try std.testing.expectError(error.MissingHome, resolve(arena, null, registry, "laya", true, &diag));
     // The server names no path: an absolute, a dotted, or a climbing name is unknown.
@@ -177,7 +155,7 @@ test "the listing: catalogue then registry, nothing pulled under an empty root" 
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
     const registry: config.Models = .{ .entries = &.{
         .{ .name = "laya", .entry = .{ .kind = .decision, .path = "/nowhere/laya" } },
-        .{ .name = "qwen", .entry = .{ .repo = "unsloth/Qwen3.8-27B-GGUF", .file = "q.gguf" } },
+        .{ .name = "qwen", .entry = .{ .repo = "unsloth/Qwen4-35B-A3B-GGUF", .file = "q.gguf" } },
     } };
     const listed = try list(arena, std.testing.io, root, registry);
     var decisions: usize = 0;
@@ -186,6 +164,5 @@ test "the listing: catalogue then registry, nothing pulled under an empty root" 
     try std.testing.expectEqualStrings("laya-multilingual", listed[0].name);
     try std.testing.expectEqualStrings("laya", listed[listed.len - 1].name);
     try std.testing.expectEqualStrings("/nowhere/laya", listed[listed.len - 1].directory.?);
-    for (listed) |l| try std.testing.expect(!l.present and l.budget == null and !l.images);
-    for (listed) |l| try std.testing.expectEqual(std.mem.eql(u8, l.name, "clef-flash"), l.family == .clef);
+    for (listed) |l| try std.testing.expect(!l.present and l.budget == null);
 }

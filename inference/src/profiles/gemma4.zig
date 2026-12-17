@@ -914,7 +914,7 @@ fn roleName(role: Role) []const u8 {
 /// 0.95, `general.sampling.top_k` 64; the QAT file carries the same keys).
 /// The header states one setting for both thinking modes; no penalties and
 /// no `min_p` are declared. Recorded as the file's claim: no published
-/// per-mode table was pinned for it, unlike Qwen3.8's.
+/// per-mode table was pinned for it.
 pub fn samplingDefaults(effort: Effort) sampling.Options {
     _ = effort;
     return .{ .temperature = 1.0, .top_p = 0.95, .top_k = 64, .min_p = 0, .presence_penalty = 0, .repetition_penalty = 1 };

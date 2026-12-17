@@ -402,7 +402,7 @@ test "names resolve by kind; another kind's name is refused by name; the server 
     try std.testing.expectEqualStrings("/r/models/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf", ears.directory);
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "nemotron-asr-0.6b", .speech, true, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "transcription model") != null);
-    try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "qwen3.8-27b", .speech, true, &diag));
+    try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "qwen4-35b-a3b", .speech, true, &diag));
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "laya", .transcription, true, &diag));
     try std.testing.expectError(error.WrongKind, resolve(arena, "/r", .{}, "embeddinggemma-2", .speech, true, &diag));
     try std.testing.expectError(error.ModelNotFound, resolve(arena, "/r", .{}, "/etc/voice", .speech, false, &diag));

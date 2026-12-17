@@ -1,4 +1,4 @@
-//! Row-wise operations: embedding lookup, norms, RoPE, activations, the Hadamard transform: the host side of `kernels/rowwise.metal`. Methods of `Backend`,
+//! Row-wise operations: embedding lookup, norms, RoPE, activations: the host side of `kernels/rowwise.metal`. Methods of `Backend`,
 //! which `root.zig` aliases so callers write `backend.embed(…)`.
 const std = @import("std");
 const root = @import("../root.zig");
@@ -138,21 +138,6 @@ pub fn rmsNormRope(self: *Backend, input: Buffer, weight: Buffer, table: Buffer,
     const p: NormRopeParams = .{ .width = @intCast(spec.width), .in_stride = @intCast(spec.in_stride), .out_stride = @intCast(spec.out_stride), .dims = @intCast(dims), .position = @intCast(position), .pairing = @backingInt(pairing), .eps = spec.eps };
     try self.dispatch(.rmsnorm_rope, &.{ input, weight, table, output }, p, @intCast(spec.rows), 256, .{});
 }
-pub const HadamardParams = extern struct { width: u32, stride: u32, rows: u32, blocks: u32, inverse: u32 };
-/// The block the transform is written for (`cpu.hadamard`'s contract).
-pub const hadamard_block = 1024;
-/// In place over `rows` rows of `width` floats at `stride`: per 1,024-block,
-/// forward `x = H (signs ⊙ x)`, inverse `x = signs ⊙ (H x)`
-/// (`cpu.hadamard.forward` / `.inverse`). `signs` holds `width` floats of
-/// ±1; data and signs must be float4-aligned, `width` a multiple of the block.
-pub fn hadamard(self: *Backend, data: Buffer, signs: Buffer, width: usize, rows: usize, stride: usize, inverse: bool) !void {
-    if (rows == 0 or width == 0 or width % hadamard_block != 0 or stride < width or stride % 4 != 0) return error.InvalidShape;
-    if (data.offset % 16 != 0 or signs.offset % 16 != 0 or signs.len < width * 4 or data.len < ((rows - 1) * stride + width) * 4) return error.InvalidShape;
-    const blocks = width / hadamard_block;
-    if (rows * blocks > std.math.maxInt(u32)) return error.InvalidShape;
-    const p: HadamardParams = .{ .width = @intCast(width), .stride = @intCast(stride), .rows = @intCast(rows), .blocks = @intCast(blocks), .inverse = @intFromBool(inverse) };
-    try self.dispatch(.hadamard, &.{ data, signs }, p, @intCast(rows * blocks), 256, .{});
-}
 pub const GatherParams = extern struct { width: u32, groups: u32, rows: u32, in_stride: u32, out_stride: u32, flags: u32 };
 /// dst[r][g][0..width] = src[r][map[g]][0..width] over `rows` rows of
 /// `groups` vectors: a fixed permutation of the vectors inside every row.
@@ -239,18 +224,6 @@ pub fn copy(self: *Backend, dst: Buffer, src: Buffer, count: usize) !void {
 pub fn siluMul(self: *Backend, gate: Buffer, up: Buffer, count: usize) !void {
     if (count == 0 or gate.len < count * 4 or up.len < count * 4) return error.InvalidShape;
     try self.dispatch(.silu_mul, &.{ gate, up }, CountParams{ .count = @intCast(count) }, perElement(@divCeil(count, 16)), 256, .{});
-}
-pub const DflashConvParams = extern struct { rows: u32, width: u32, half_index: u32, group: u32, groups: u32, taps_stride: u32 };
-/// DFlash2's two-tap dynamic convolution over `rows` rows of `width`
-/// (`dflash2.convolve`): `base` is `[2][2][width]`, `taps` holds each
-/// row's `taps_stride` projected taps (`[half][tap][width / group]`).
-/// `input` and `output` must not alias.
-pub fn dflashConv(self: *Backend, base: Buffer, taps: Buffer, input: Buffer, output: Buffer, rows: usize, width: usize, half: usize, group: usize, taps_stride: usize) !void {
-    if (rows == 0 or half > 1 or group == 0 or width % group != 0) return error.InvalidShape;
-    const groups = width / group;
-    if (base.len < 4 * width * 4 or taps_stride < 4 * groups or taps.len < rows * taps_stride * 4 or input.len < rows * width * 4 or output.len < rows * width * 4) return error.InvalidShape;
-    const p: DflashConvParams = .{ .rows = @intCast(rows), .width = @intCast(width), .half_index = @intCast(half), .group = @intCast(group), .groups = @intCast(groups), .taps_stride = @intCast(taps_stride) };
-    try self.dispatch(.dflash_conv, &.{ base, taps, input, output }, p, perElement(rows * width), 256, .{});
 }
 pub const DsparkMixParams = extern struct { rows: u32, width: u32, taps: u32, in_stride: u32, out_stride: u32 };
 /// The DSpark drafter's tap mix (`dspark.mixTaps`): for each of `rows`

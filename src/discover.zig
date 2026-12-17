@@ -460,11 +460,11 @@ test "a file takes the verdict of the index artifact its layer count matches" {
     // An unknown layer count, or none, falls back to the architecture's first artifact.
     try testing.expectEqualStrings("gemma-4-12b-qat", familyOf("gemma4", 7).?.name);
     try testing.expectEqualStrings("gemma-4-12b-qat", familyOf("gemma4", null).?.name);
-    try testing.expectEqualStrings("qwen3.8-27b", familyOf("qwen35", 64).?.name);
-    try testing.expectEqualStrings("qwen3.8-27b", familyOf("qwen35", null).?.name);
+    try testing.expectEqualStrings("qwen4-35b-a3b", familyOf("qwen4exp", 41).?.name);
+    try testing.expectEqualStrings("qwen4-35b-a3b", familyOf("qwen4exp", null).?.name);
     try testing.expect(familyOf("llama", 32) == null);
-    // A decision model's GGUF is not a chat artifact.
-    try testing.expect(familyOf("clef", null) == null);
+    // A decision model is in the index but is not a chat artifact.
+    try testing.expect(familyOf(catalog.find("laya").?.architecture, null) == null);
 }
 
 test "a companion is named relative to its main file's directory" {
@@ -542,7 +542,7 @@ test "a plan registers installed chat artifacts and judges the rest" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // An index chat model, a legacy one, a decision model, and a file outside the index that does not parse.
-    for ([_][]const u8{ "qwen3.8-27b", "gemma-4-12b-qat", "laya" }) |name| {
+    for ([_][]const u8{ "gemma-4-e4b-qat", "gemma-4-12b-qat", "laya" }) |name| {
         const a = catalog.find(name).?;
         const local = try std.fs.path.join(arena, &.{ "models", a.repo, a.main().path });
         try tmp.dir.createDirPath(io, std.fs.path.dirname(local).?);
@@ -555,11 +555,11 @@ test "a plan registers installed chat artifacts and judges the rest" {
     const report = try plan(arena, testing.allocator, io, root, registry, "old");
     // Only the current chat artifact needs an entry; it carries the index's pins and verdict.
     try testing.expectEqual(@as(usize, 1), report.registered.len);
-    const qwen = report.registered[0];
-    try testing.expectEqualStrings("qwen3.8-27b", qwen.name);
-    try testing.expectEqualStrings("qwen3.8-27b", qwen.artifact.?);
-    try testing.expectEqualStrings("MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", qwen.entry.draft.?);
-    try testing.expect(qwen.entry.generation.speculative.? and qwen.entry.generation.draft_length.? == 7);
+    const gemma = report.registered[0];
+    try testing.expectEqualStrings("gemma-4-e4b-qat", gemma.name);
+    try testing.expectEqualStrings("gemma-4-e4b-qat", gemma.artifact.?);
+    try testing.expectEqualStrings("MTP/mtp-gemma-4-E4B-it-Q4_0.gguf", gemma.entry.draft.?);
+    try testing.expect(gemma.entry.generation.speculative.? and gemma.entry.generation.draft_length.? == 6);
     // The file that does not parse is skipped with its reason; the gone entry is reported.
     try testing.expectEqual(@as(usize, 1), report.skipped.len);
     try testing.expectEqualStrings("acme/Thing-GGUF/Thing-Q4_K_M.gguf", report.skipped[0].path);
@@ -568,10 +568,10 @@ test "a plan registers installed chat artifacts and judges the rest" {
     try testing.expectEqualStrings("old", report.model_absent.?);
     // The index's default is not installed, so a fresh file names the chat model that is.
     try testing.expect(!report.default_installed);
-    try testing.expectEqualStrings("qwen3.8-27b", defaultModel(report.registered, report.default_installed));
+    try testing.expectEqualStrings("gemma-4-e4b-qat", defaultModel(report.registered, report.default_installed));
     // Once registered, a second plan has nothing to add.
     const entries = try toEntries(arena, report.registered);
-    const again = try plan(arena, testing.allocator, io, root, .{ .entries = entries }, "qwen3.8-27b");
+    const again = try plan(arena, testing.allocator, io, root, .{ .entries = entries }, "gemma-4-e4b-qat");
     try testing.expectEqual(@as(usize, 0), again.registered.len);
     try testing.expect(again.model_absent == null);
 }
@@ -585,7 +585,7 @@ test "sync refreshes what an index entry states and the index now says otherwise
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const a = catalog.find("qwen3.8-27b").?;
+    const a = catalog.find("gemma-4-e4b-qat").?;
     const local = try std.fs.path.join(arena, &.{ "models", a.repo, a.main().path });
     try tmp.dir.createDirPath(io, std.fs.path.dirname(local).?);
     try tmp.dir.writeFile(io, .{ .sub_path = local, .data = "GGUF" });
@@ -596,7 +596,7 @@ test "sync refreshes what an index entry states and the index now says otherwise
     entry.draft = "MTP/old-draft.gguf";
     entry.generation.speculative = false;
     entry.generation.draft_length = null;
-    const registry: config.Models = .{ .entries = &.{.{ .name = "qwen3.8-27b", .entry = entry }} };
+    const registry: config.Models = .{ .entries = &.{.{ .name = "gemma-4-e4b-qat", .entry = entry }} };
     const report = try plan(arena, testing.allocator, io, root, registry, null);
     try testing.expectEqual(@as(usize, 0), report.registered.len);
     try testing.expectEqual(@as(usize, 1), report.refreshed.len);

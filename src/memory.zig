@@ -212,21 +212,22 @@ test "the cache counts blocks with their own K and V, at the engine's precisions
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const models = inference.models;
-    // Qwen 3.5: 16 attention blocks and the MTP block hold K/V; the 48
-    // delta-net blocks hold constant state.
-    const qwen = try estimate(a, try fixture(a, models.qwen35.inventoryDocument), 1000, "4096,max", null);
-    try testing.expectEqual(@as(u32, 17), qwen.cache_blocks);
-    try testing.expectEqual(@as(u32, 48), qwen.recurrent_blocks);
-    try testing.expectEqual(@as(u64, 17 * 2 * 1024), qwen.values_per_token);
-    try testing.expectEqual(@as(u64, 4096 * 17 * 2 * 1024 * 2), qwen.rows[0].cache_f16);
+    // Qwen4: 10 attention blocks and the MTP block hold K/V, 512 values each
+    // and the sparse attention's 128-value index key; the 30 recurrent
+    // blocks hold constant state.
+    const qwen = try estimate(a, try fixture(a, models.qwen4.inventoryDocument), 1000, "4096,max", null);
+    try testing.expectEqual(@as(u32, 11), qwen.cache_blocks);
+    try testing.expectEqual(@as(u32, 30), qwen.recurrent_blocks);
+    try testing.expectEqual(@as(u64, 11 * (2 * 512 + 128)), qwen.values_per_token);
+    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 + 128) * 2), qwen.rows[0].cache_f16);
     try testing.expectEqual(qwen.rows[0].cache_f16 + 1000, qwen.rows[0].total_f16);
-    try testing.expectEqual(@as(u64, 262144), qwen.rows[1].context);
+    try testing.expectEqual(@as(u64, 1048576), qwen.rows[1].context);
     try testing.expect(qwen.rows[0].cache_q8_0 < qwen.rows[0].cache_f16);
     // Gemma 4 E4B: the shared-KV blocks add nothing; a window is declared.
     const e4b = try estimate(a, try fixture(a, models.gemma4.inventoryDocumentE4b), 0, "1024", null);
     try testing.expect(e4b.cache_blocks > 0 and e4b.cache_blocks < 42);
     try testing.expect(e4b.sliding_window != null);
-    try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen35.inventoryDocument), 0, "0", null));
-    try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen35.inventoryDocument), 0, "4k", null));
-    try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen35.inventoryDocument), 0, "1,2,3,4,5,6,7,8,9", null));
+    try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen4.inventoryDocument), 0, "0", null));
+    try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen4.inventoryDocument), 0, "4k", null));
+    try testing.expectError(error.InvalidContext, estimate(a, try fixture(a, models.qwen4.inventoryDocument), 0, "1,2,3,4,5,6,7,8,9", null));
 }

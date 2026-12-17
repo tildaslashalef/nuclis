@@ -14,47 +14,9 @@ fn codebookSource(comptime msl_type: []const u8, comptime suffix: []const u8, co
     }
     return text ++ "};\n";
 }
-/// An IQ2 grid as 2-bit codes: magnitude 8, 25, 43 of component j as 0, 1, 2 at bits 2j.
-fn iq2Codes(comptime grid: anytype) [grid.len]u16 {
-    @setEvalBranchQuota(20_000_000);
-    var codes: [grid.len]u16 = undefined;
-    for (&codes, grid) |*code, entry| {
-        code.* = 0;
-        for (0..8) |j| {
-            const magnitude: u8 = @truncate(entry >> @intCast(8 * j));
-            const c: u16 = switch (magnitude) {
-                8 => 0,
-                25 => 1,
-                43 => 2,
-                else => @compileError("IQ2 magnitude outside {8, 25, 43}"),
-            };
-            code.* |= c << @intCast(2 * j);
-        }
-    }
-    return codes;
-}
-/// The IQ1 grid as 2-bit codes: component j + 1 (0, 1, 2) at bits 2j.
-fn iq1Codes() [2048]u16 {
-    @setEvalBranchQuota(20_000_000);
-    var codes: [2048]u16 = undefined;
-    for (&codes, codebooks.iq1_s) |*code, entry| {
-        code.* = 0;
-        for (0..8) |j| {
-            const component: i8 = @bitCast(@as(u8, @truncate(entry >> @intCast(8 * j))));
-            code.* |= @as(u16, @intCast(component + 1)) << @intCast(2 * j);
-        }
-    }
-    return codes;
-}
 const codebooks = @import("../../quant/iq-codebooks.zig");
 const codebook_source = codebookSource("uint", "u", "nu_iq3_grid", @import("../../quant/iq3-grid.zig").values) ++
-    codebookSource("ulong", "ul", "nu_iq2_xxs_grid", codebooks.iq2_xxs) ++
-    codebookSource("ulong", "ul", "nu_iq2_xs_grid", codebooks.iq2_xs) ++
-    codebookSource("ulong", "ul", "nu_iq2_s_grid", codebooks.iq2_s) ++
-    codebookSource("uint", "u", "nu_iq3_xxs_grid", codebooks.iq3_xxs) ++
-    codebookSource("ulong", "ul", "nu_iq1_s_grid", codebooks.iq1_s) ++
-    codebookSource("ushort", "", "nu_iq1_codes", iq1Codes()) ++
-    codebookSource("ushort", "", "nu_iq2_s_codes", iq2Codes(codebooks.iq2_s));
+    codebookSource("uint", "u", "nu_iq3_xxs_grid", codebooks.iq3_xxs);
 /// The kernels, one file per kind of operation, joined in this order into one
 /// library: later files call helpers defined in earlier ones (`common.metal`
 /// first), so the order is part of the source.
@@ -108,7 +70,6 @@ const shipped = enum(u32) {
     rope,
     add,
     silu_mul,
-    dflash_conv,
     dspark_mix,
     dspark_markov,
     silu_inplace,
@@ -195,19 +156,12 @@ const shipped = enum(u32) {
     expert_lists,
     matmul_experts,
     matmul_experts_q4_0,
-    matvec_pq2_0,
-    matvec_ptq1_0,
     matvec_nvfp4,
     matvec_q8_0,
     matvec_f32,
     matvec_f32_r1,
     matvec_bf16,
     matvec_bf16_r1,
-    matmul_pq2_0,
-    matmul_ptq1_0,
-    matmul_pq2_0_32,
-    matmul_ptq1_0_32,
-    hadamard,
     gather_rows,
     matmul_q3_k_8,
     matmul_q4_k_8,
@@ -217,8 +171,6 @@ const shipped = enum(u32) {
     matmul_iq4_xs_8,
     matmul_q4_0_8,
     matmul_q8_0_8,
-    matmul_pq2_0_8,
-    matmul_ptq1_0_8,
     matvec_rows,
     matvec_rows_q4_k_t2,
     matvec_rows_q4_k_t3,
@@ -248,13 +200,6 @@ const shipped = enum(u32) {
     matvec_rows_iq4_xs_t6,
     matvec_rows_iq4_xs_t7,
     matvec_rows_iq4_xs_t8,
-    matvec_rows_iq2_xxs_t2,
-    matvec_rows_iq2_xxs_t3,
-    matvec_rows_iq2_xxs_t4,
-    matvec_rows_iq2_xxs_t5,
-    matvec_rows_iq2_xxs_t6,
-    matvec_rows_iq2_xxs_t7,
-    matvec_rows_iq2_xxs_t8,
     attention_chunk_reuse,
     attention_chunk_reuse_h,
     rmsnorm_add,
@@ -277,8 +222,6 @@ const shipped = enum(u32) {
     matmul_iq3_s_f2,
     matmul_q4_0_f2,
     matmul_q8_0_f2,
-    matmul_pq2_0_f2,
-    matmul_ptq1_0_f2,
     matmul_iq4_nl_f2,
     delta_rows,
     delta_replay,
@@ -287,41 +230,11 @@ const shipped = enum(u32) {
     segments_values,
     audio_attention,
     glu_conv,
-    matvec_iq2_xxs,
-    matvec_iq2_xs,
-    matvec_iq2_s,
     matvec_iq3_xxs,
-    matvec_q2_k,
-    matvec_iq1_s,
-    matvec_iq1_m,
-    matmul_q2_k,
-    matmul_q2_k_32,
-    matmul_q2_k_8,
-    matmul_q2_k_f2,
-    matmul_iq2_xxs,
-    matmul_iq2_xxs_32,
-    matmul_iq2_xxs_8,
-    matmul_iq2_xxs_f2,
-    matmul_iq2_xs,
-    matmul_iq2_xs_32,
-    matmul_iq2_xs_8,
-    matmul_iq2_xs_f2,
     matmul_iq3_xxs,
     matmul_iq3_xxs_32,
     matmul_iq3_xxs_8,
     matmul_iq3_xxs_f2,
-    matmul_iq1_s,
-    matmul_iq1_s_32,
-    matmul_iq1_s_8,
-    matmul_iq1_s_f2,
-    matmul_iq2_s,
-    matmul_iq2_s_32,
-    matmul_iq2_s_8,
-    matmul_iq2_s_f2,
-    matmul_iq1_m,
-    matmul_iq1_m_32,
-    matmul_iq1_m_8,
-    matmul_iq1_m_f2,
     pack_q8_0,
     unpack_q8_0,
     attention_decode_q8,

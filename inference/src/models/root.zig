@@ -11,9 +11,6 @@
 const std = @import("std");
 pub const registry_module = @import("registry.zig");
 
-pub const qwen35 = @import("qwen35.zig");
-pub const qwen35_runtime = @import("qwen35_runtime.zig");
-pub const qwen35_metal = @import("qwen35_metal.zig");
 pub const gemma4 = @import("gemma4.zig");
 pub const gemma4_runtime = @import("gemma4_runtime.zig");
 pub const gemma4_metal = @import("gemma4_metal.zig");
@@ -24,10 +21,6 @@ pub const inkling2_runtime = @import("inkling2_runtime.zig");
 pub const qwen4 = @import("qwen4.zig");
 pub const qwen4_runtime = @import("qwen4_runtime.zig");
 pub const qwen4_metal = @import("qwen4_metal.zig");
-/// Qwen3.8's DFlash2 draft companion (an architecture of its own, not a
-/// registry family: the target binds it).
-pub const dflash2 = @import("dflash2.zig");
-pub const dflash2_runtime = @import("dflash2_runtime.zig");
 /// Inkling 2 Mini's DSpark draft companion (bound by `inkling2.attachDraft`).
 pub const dspark = @import("dspark.zig");
 pub const dspark_runtime = @import("dspark_runtime.zig");
@@ -40,7 +33,6 @@ pub const modernbert = @import("modernbert.zig");
 pub const modernbert_runtime = @import("modernbert_runtime.zig");
 pub const laya = @import("laya.zig");
 pub const laya_metal = @import("laya_metal.zig");
-pub const clef = @import("clef.zig");
 /// EmbeddingGemma 2, the embedding model. Not a registry family: it decodes nothing.
 pub const embeddinggemma = @import("embeddinggemma.zig");
 pub const embeddinggemma_runtime = @import("embeddinggemma_runtime.zig");
@@ -52,7 +44,7 @@ pub const qwen3_tts_metal = @import("qwen3_tts_metal.zig");
 
 /// The registered families, in lookup order. Each registers itself through
 /// its `family` declaration.
-pub const table = [_]type{ qwen35.family, gemma4.family, inkling2.family, qwen4.family };
+pub const table = [_]type{ gemma4.family, inkling2.family, qwen4.family };
 
 pub const Registry = registry_module.Registry;
 pub const BindError = registry_module.BindError;
@@ -88,16 +80,15 @@ test "image spans must be ordered, non-empty, and inside the prompt" {
 }
 
 test "adapters are looked up by architecture id" {
-    try std.testing.expectEqual(Adapter.qwen35, adapterFor("qwen35").?);
+    try std.testing.expectEqual(Adapter.gemma4, adapterFor("gemma4").?);
     try std.testing.expect(adapterFor("clip") == null);
     try std.testing.expect(adapterFor("") == null);
     try std.testing.expectEqual(Adapter.gemma4, try select("gemma4"));
     try std.testing.expectError(error.UnknownArchitecture, select("gemma3"));
-    try std.testing.expect(registry.executableEncoding(.qwen35, 12) and !registry.executableEncoding(.qwen35, 2));
     try std.testing.expect(registry.executableEncoding(.gemma4, 2) and registry.executableEncoding(.gemma4, 30) and !registry.executableEncoding(.gemma4, 10));
-    try std.testing.expectEqual(4, known.len);
-    try std.testing.expectEqualStrings("qwen35", known[0]);
-    try std.testing.expectEqualStrings("gemma4", known[1]);
+    try std.testing.expectEqual(3, known.len);
+    try std.testing.expectEqualStrings("gemma4", known[0]);
+    try std.testing.expectEqualStrings("inkling2_loop", known[1]);
     try std.testing.expectEqual(Adapter.inkling2_loop, try select("inkling2_loop"));
     // The first encoding, which the Hub no longer serves, is refused.
     try std.testing.expectError(error.UnknownArchitecture, select("inkling2"));
@@ -107,12 +98,12 @@ test "adapters are looked up by architecture id" {
 }
 
 test "validate through the registry is the adapter's binding summary" {
-    var doc = try qwen35.inventoryDocument(std.testing.allocator);
+    var doc = try qwen4.inventoryDocument(std.testing.allocator);
     defer doc.deinit();
-    const summary = try registry.validate(.qwen35, std.testing.allocator, &doc);
-    try std.testing.expectEqual(@as(u32, 64), summary.decoder_layers);
-    try std.testing.expectEqual(@as(u32, 851), summary.text_tensors);
-    try std.testing.expectEqualStrings("delta_net", summary.layer_kinds[1].kind);
+    const summary = try registry.validate(.qwen4exp, std.testing.allocator, &doc);
+    try std.testing.expectEqual(@as(u32, 40), summary.decoder_layers);
+    try std.testing.expectEqual(@as(u32, 1), summary.auxiliary_prediction_layers);
+    try std.testing.expectEqual(@as(u32, 912), summary.text_tensors + summary.auxiliary_tensors);
 }
 
 test "validate through the registry reaches the second family" {
@@ -121,15 +112,13 @@ test "validate through the registry reaches the second family" {
     const summary = try registry.validate(.gemma4, std.testing.allocator, &doc);
     try std.testing.expectEqual(@as(u32, 48), summary.decoder_layers);
     try std.testing.expectEqualStrings("global_attention", summary.layer_kinds[1].kind);
-    try std.testing.expectError(error.UnsupportedArchitecture, registry.validate(.qwen35, std.testing.allocator, &doc));
+    try std.testing.expectError(error.UnsupportedArchitecture, registry.validate(.qwen4exp, std.testing.allocator, &doc));
 }
 
 test {
     _ = registry_module;
     _ = inventory;
     _ = tiny;
-    _ = qwen35;
-    _ = qwen35_runtime;
     _ = gemma4;
     _ = gemma4_runtime;
     _ = gemma4_metal;
@@ -142,14 +131,11 @@ test {
     _ = modernbert_runtime;
     _ = laya;
     _ = laya_metal;
-    _ = clef;
     _ = embeddinggemma;
     _ = embeddinggemma_runtime;
     _ = qwen3_tts;
     _ = qwen3_tts_runtime;
     _ = qwen3_tts_metal;
-    _ = dflash2;
-    _ = dflash2_runtime;
     _ = dspark;
     _ = dspark_runtime;
 }

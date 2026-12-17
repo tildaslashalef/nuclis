@@ -104,7 +104,7 @@ pub fn parseQuestion(arena: std.mem.Allocator, id: []const u8, value: std.json.V
             }
         },
     }
-    return .{ .id = id, .kind = kind, .instructions = instructions, .keys = keys.items, .texts = texts.items, .legend = legend };
+    return .{ .kind = kind, .instructions = instructions, .keys = keys.items, .texts = texts.items, .legend = legend };
 }
 
 fn fail(diag: *Diagnostic, comptime fmt: []const u8, args: anytype) error{InvalidQuestion} {

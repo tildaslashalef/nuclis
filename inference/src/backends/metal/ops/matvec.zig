@@ -47,17 +47,14 @@ fn matvecSplitsImpl(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: 
 pub fn matvecRowsPerSimdgroup(kernel: Kernel) usize {
     return switch (kernel) {
         .matvec_f32_r1, .matvec_bf16_r1 => 1,
-        .matvec_iq2_xxs, .matvec_iq2_xs, .matvec_iq2_s, .matvec_q2_k, .matvec_iq1_m => 2,
         else => rows_per_simdgroup,
     };
 }
 /// SIMD groups per threadgroup of a standalone specialized matvec; must
-/// match its kernel in kernels/. IQ2_S's 16 share one copy of its
-/// 8 KiB grid (2.5–4 % over 4, docs/engine/apple-gpu.md).
+/// match its kernel in kernels/.
 pub fn matvecSimdgroups(kernel: Kernel) usize {
     return switch (kernel) {
         .matvec_f32_r1, .matvec_bf16_r1 => 1,
-        .matvec_iq2_s => 16,
         else => simdgroups_per_matvec_group,
     };
 }
@@ -269,8 +266,8 @@ pub fn matvecMultiRows(self: *Backend, weights: Buffer, input: Buffer, out0: Buf
     }
     try self.dispatch(.matvec_multi_rows, &.{ weights, input, out0, out1 }, p, total_groups, 128, .{ .rows = total_rows, .columns = @intCast(columns), .bytes = bytes });
 }
-/// The multi-row bodies that exist (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS: see
-/// the switch), one per token count 2..8; every other encoding takes the
+/// The multi-row bodies that exist (Q4_K, Q5_K, Q6_K, IQ4_XS: see the
+/// switch), one per token count 2..8; every other encoding takes the
 /// generic `nu_matvec_rows` above.
 /// The token count is a template parameter so the body's accumulator loops
 /// are compile-time bound (see kernels/).
@@ -281,7 +278,6 @@ pub fn specializedMatvecRows(encoding: u32, tokens: usize, weight_offset: usize,
         13 => comptime matvecRowsBodies("q5_k"),
         14 => comptime matvecRowsBodies("q6_k"),
         23 => comptime matvecRowsBodies("iq4_xs"),
-        16 => comptime matvecRowsBodies("iq2_xxs"),
         else => return null,
     };
     return bodies[tokens - 2];
@@ -296,9 +292,9 @@ fn matvecRowsBodies(comptime name: []const u8) [matvec_rows_max - 1]Kernel {
 /// (`blockAligned`) and the input vector is float4-aligned. Otherwise
 /// `null`: generic path. Every encoding `blockAligned` accepts has one (see
 /// the switch). The K-quant and codebook kernels walk 256-value strides;
-/// the Q4_0, Q5_0, and Q5_1 kernels walk 32-value blocks, the ternary
-/// kernels 128-value blocks, and NVFP4 its sub-blocks (lanes past the last
-/// unit idle), so any whole-block row serves those six.
+/// the Q4_0, Q5_0, and Q5_1 kernels walk 32-value blocks and NVFP4 its
+/// sub-blocks (lanes past the last unit idle), so any whole-block row
+/// serves those four.
 pub fn specializedMatvec(encoding: u32, weight_offset: usize, stride: usize, input_offset: usize) ?Kernel {
     if (input_offset % 16 != 0 or !blockAligned(encoding, weight_offset, stride)) return null;
     return switch (encoding) {
@@ -306,8 +302,6 @@ pub fn specializedMatvec(encoding: u32, weight_offset: usize, stride: usize, inp
         2 => .matvec_q4_0,
         6 => .matvec_q5_0,
         7 => .matvec_q5_1,
-        142 => .matvec_pq2_0,
-        143 => .matvec_ptq1_0,
         40 => .matvec_nvfp4,
         8 => .matvec_q8_0,
         11 => .matvec_q3_k,
@@ -316,13 +310,7 @@ pub fn specializedMatvec(encoding: u32, weight_offset: usize, stride: usize, inp
         13 => .matvec_q5_k,
         14 => .matvec_q6_k,
         23 => .matvec_iq4_xs,
-        16 => .matvec_iq2_xxs,
-        17 => .matvec_iq2_xs,
-        22 => .matvec_iq2_s,
         18 => .matvec_iq3_xxs,
-        10 => .matvec_q2_k,
-        19 => .matvec_iq1_s,
-        29 => .matvec_iq1_m,
         30 => .matvec_bf16,
         else => unreachable,
     };
@@ -355,13 +343,13 @@ fn segmentSlot(bindings: *[7]Buffer, used: *usize, buffer: Buffer) !u32 {
 pub fn matvecSegments(self: *Backend, segments: []const Segment, input: Buffer, mode: SegmentMode) !void {
     return matvecSegmentsImpl(self, segments, input, mode, null);
 }
-/// The seven 2-bit encodings' standalone kernels beat their bodies inside
-/// the merged kernel by 11–23 % on the gate+up pair, even with the two
-/// extra dispatches and `siluMul` (docs/benchmarks/record/apple-gpu.md § Saluki's
-/// 2-bit matvecs on the `ffn_down` shape), so a merge holding one is declined.
+/// IQ3_XXS's standalone kernel beats its body inside the merged kernel on
+/// the gate+up pair, even with the two extra dispatches and `siluMul`
+/// (docs/benchmarks/record/apple-gpu.md § Saluki's 2-bit matvecs on the
+/// `ffn_down` shape), so a merge holding one is declined.
 pub fn mergeDeclined(kernel: Kernel) bool {
     return switch (kernel) {
-        .matvec_iq2_xxs, .matvec_iq2_xs, .matvec_iq2_s, .matvec_iq3_xxs, .matvec_q2_k, .matvec_iq1_s, .matvec_iq1_m => true,
+        .matvec_iq3_xxs => true,
         else => false,
     };
 }

@@ -755,14 +755,16 @@ test "--model names sort by kind, each within what its service keeps open" {
     const arena = arena_state.allocator();
     const io = std.testing.io;
     var diag: config.Diagnostic = .{};
-    const named = try byKind(arena, io, .{}, &.{ "embeddinggemma-2", "laya", "qwen3.8-27b", "clef-flash" }, &diag);
+    const named = try byKind(arena, io, .{}, &.{ "embeddinggemma-2", "laya", "qwen4-35b-a3b", "laya-multilingual" }, &diag);
     try std.testing.expectEqual(@as(usize, 2), named.decision.items.len);
-    try std.testing.expectEqualStrings("clef-flash", named.decision.items[1]);
-    try std.testing.expectEqualStrings("qwen3.8-27b", named.language.?);
+    try std.testing.expectEqualStrings("laya-multilingual", named.decision.items[1]);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", named.language.?);
     try std.testing.expectEqualStrings("embeddinggemma-2", named.embedding.?);
     try std.testing.expectEqual(Named{}, try byKind(arena, io, .{}, &.{}, &diag));
-    try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, .{}, &.{ "laya", "laya-multilingual", "clef-flash" }, &diag));
-    try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, .{}, &.{ "qwen3.8-27b", "other.gguf" }, &diag));
+    const tuned: config.Models = .{ .entries = &.{.{ .name = "tuned", .entry = .{ .kind = .decision, .path = "/data/laya" } }} };
+    try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, tuned, &.{ "laya", "laya-multilingual", "tuned" }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "decision models") != null);
+    try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, .{}, &.{ "qwen4-35b-a3b", "other.gguf" }, &diag));
     try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, .{}, &.{ "embeddinggemma-2", "embeddinggemma-2" }, &diag));
     // One of each kind together: the voice assistant's set.
     const voice = try byKind(arena, io, .{}, &.{ "gemma-4-e4b-qat", "qwen3-tts-1.7b-customvoice", "nemotron-asr-0.6b" }, &diag);
@@ -825,7 +827,7 @@ test "serve arguments" {
     const arena = arena_state.allocator();
     var diag: config.Diagnostic = .{};
     const configured: config.Config.Serve = .{};
-    const o = try parseArgs(arena, &.{ "--port", "9000", "--model", "laya", "--model", "qwen3.8-27b", "--backend", "cpu", "--host", "0.0.0.0", "--quiet" }, configured, &diag);
+    const o = try parseArgs(arena, &.{ "--port", "9000", "--model", "laya", "--model", "qwen4-35b-a3b", "--backend", "cpu", "--host", "0.0.0.0", "--quiet" }, configured, &diag);
     try std.testing.expectEqual(@as(?u64, 20 << 30), (try parseArgs(arena, &.{ "--memory", "20" }, configured, &diag)).memory_bytes);
     try std.testing.expectEqual(@as(?u64, 7), (try parseArgs(arena, &.{}, .{ .memory_bytes = 7 }, &diag)).memory_bytes);
     try std.testing.expect(!o.log);
@@ -863,13 +865,13 @@ test "serve arguments" {
 test "health reports the queue and the open models" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try writeHealth(&out.writer, "0.1.0-dev", .cpu, &.{"laya"}, .{ .language = "qwen3.8-27b", .embedding = "embeddinggemma-2", .speech = "qwen3-tts-1.7b-customvoice" }, "off", .{ .limit = 100, .models = &.{ .{ .kind = .language, .name = "qwen3.8-27b", .bytes = 60, .pinned = true }, .{ .kind = .decision, .name = "laya", .bytes = 10, .in_use = true } } }, .{ .queued = 2, .running = true, .completed = 7 }, .{ .waiting = 5, .passes = 3, .jobs = 9 }, .{ .waiting = 1, .passes = 4, .jobs = 2 }, .{ .waiting = 2, .speaking = true, .requests = 11 }, 3, &.{.{ .id = "019a3412-6f1e-7c2a-9b4d-0e5f6a7b8c9d", .client_id = "turn-41", .method = "POST", .path = "/v1/audio/speech", .running_ms = 812.5, .fields = &.{.{ .name = "model", .value = .{ .text = "qwen3-tts-0.6b-base" } }} }});
+    try writeHealth(&out.writer, "0.1.0-dev", .cpu, &.{"laya"}, .{ .language = "qwen4-35b-a3b", .embedding = "embeddinggemma-2", .speech = "qwen3-tts-1.7b-customvoice" }, "off", .{ .limit = 100, .models = &.{ .{ .kind = .language, .name = "qwen4-35b-a3b", .bytes = 60, .pinned = true }, .{ .kind = .decision, .name = "laya", .bytes = 10, .in_use = true } } }, .{ .queued = 2, .running = true, .completed = 7 }, .{ .waiting = 5, .passes = 3, .jobs = 9 }, .{ .waiting = 1, .passes = 4, .jobs = 2 }, .{ .waiting = 2, .speaking = true, .requests = 11 }, 3, &.{.{ .id = "019a3412-6f1e-7c2a-9b4d-0e5f6a7b8c9d", .client_id = "turn-41", .method = "POST", .path = "/v1/audio/speech", .running_ms = 812.5, .fields = &.{.{ .name = "model", .value = .{ .text = "qwen3-tts-0.6b-base" } }} }});
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("cpu", parsed.value.object.get("backend").?.string);
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("queue").?.object.get("queued").?.integer);
     try std.testing.expectEqualStrings("laya", parsed.value.object.get("loaded").?.array.items[0].string);
-    try std.testing.expectEqualStrings("qwen3.8-27b", parsed.value.object.get("language").?.string);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", parsed.value.object.get("language").?.string);
     const flight = parsed.value.object.get("in_flight").?.array.items[0].object;
     try std.testing.expectEqualStrings("turn-41", flight.get("client_id").?.string);
     try std.testing.expectEqualStrings("qwen3-tts-0.6b-base", flight.get("model").?.string);

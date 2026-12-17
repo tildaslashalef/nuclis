@@ -322,11 +322,11 @@ fn engineOptions(p: *Page) !void {
     try row(p, "--kv f16|f32|q8_0", "attention cache precision on the GPU; default f16 (on the CPU, Inkling 2 rounds only if given)");
     try row(p, "--max-tokens <n>", "output budget, 1..16384; default 8192 (bench: 32)");
     try row(p, "--speculative on|off", "verify drafts; default the model's verdict, else off");
-    try row(p, "--draft <variant>", "another drafter of an index model (qwen: dflash2)");
+    try row(p, "--draft <variant>", "a drafter of an index model (inkling: dspark)");
     try row(p, "--draft-length <n>", "drafts per verify batch, 1..15, capped by the");
     try more(p, "draft source; default the model entry's, else 4");
     try row(p, "--draft-max-depth <n>", "depth drafting stops at; 0 never; default measured");
-    try row(p, "--prompt-profile <p>", "force qwen38, qwen4, gemma4, gemma4_e,");
+    try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e,");
     try more(p, "or inkling2 on an unpinned template");
     try row(p, "--seed <n>", "sampler seed; default 0");
 }
@@ -358,7 +358,7 @@ fn overview(p: *Page, version: []const u8) !void {
     try row(p, "validate", "whether a file binds to its architecture's adapter");
     try row(p, "model", "pull, list, judge, and remove Hugging Face Hub artifacts");
     try row(p, "cache", "list or clear the agent's saved model states");
-    try row(p, "decide", "typed questions about text or JSON, by Laya or clef-flash");
+    try row(p, "decide", "typed questions about text or JSON, by Laya");
     try row(p, "embed", "text, images, audio into vectors, by EmbeddingGemma 2");
     try row(p, "speak", "speech from text, by Qwen3-TTS");
     try row(p, "voice", "saved voices for speak and the server");
@@ -580,7 +580,7 @@ fn eval(p: *Page) !void {
     try more(p, "engine.model of the config file (inkling-2-mini)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--kv f16|f32|q8_0", "attention cache precision on the GPU; default f16 (on the CPU, Inkling 2 rounds only if given)");
-    try row(p, "--prompt-profile <p>", "force qwen38, qwen4, gemma4, gemma4_e,");
+    try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e,");
     try more(p, "or inkling2 (its BOS)");
     try row(p, "--json", "the report: every window's running perplexity");
 
@@ -609,7 +609,7 @@ fn tokenize(p: *Page) !void {
     try row(p, "--prompt-file <path>", "the same, read from a file");
     try row(p, "--raw", "tokenize the text as written, without the template");
     try row(p, "--think <effort>", "render the turn at this effort; default off");
-    try row(p, "--prompt-profile <p>", "force qwen38, qwen4, gemma4, gemma4_e,");
+    try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e,");
     try more(p, "or inkling2");
     try row(p, "--model <name|path>", "whose vocabulary and template; default engine.model");
     try row(p, "--json", "ids, offsets, and the rendered text as JSON");
@@ -642,8 +642,6 @@ fn decide(p: *Page) !void {
     try row(p, "--questions <file>", "the questions object (id -> definition) alone");
     try row(p, "--state <text>", "a state, repeatable (a question per state each)");
     try row(p, "--state-file <path>", "a state read from a file, repeatable");
-    try row(p, "--image <path>", "an image read before every state, repeatable");
-    try more(p, "(clef-flash, pulled --with mmproj; at most 8)");
     try row(p, "--choice <text>", "a choice question; its --option key[=description]s");
     try row(p, "--score <text>", "a score question; its --level texts, 0 first");
     try row(p, "--noul <text>", "a yes/no question: the probability it holds");
@@ -652,8 +650,7 @@ fn decide(p: *Page) !void {
     try heading(p, "Options:");
     try row(p, "--model <name|path>", "a decision entry or checkpoint directory;");
     try more(p, "default decide.model (laya, English);");
-    try more(p, "laya-multilingual reads other languages;");
-    try more(p, "clef-flash: a 9B model, every question in one pass");
+    try more(p, "laya-multilingual reads other languages");
     try row(p, "--truncate head|tail", "the end of a long state that is cut; default tail,");
     try more(p, "head for a JSON list (a conversation)");
     try row(p, "--backend cpu|metal", default_backend);
@@ -671,10 +668,7 @@ fn decide(p: *Page) !void {
     try plain(p, "state (512 tokens in all, 1,024 for laya-multilingual; a longer state is");
     try plain(p, "cut and flagged). Several states rank by the first question: P(true),");
     try plain(p, "the expected score, or the first option's probability. A request's");
-    try plain(p, "\"model\" field is ignored here; `nuclis serve` reads it. clef-flash");
-    try plain(p, "reads a state and every question in one pass of up to 16,384 tokens, its");
-    try plain(p, "answers uncalibrated (a softmax per question), its images from --image or");
-    try plain(p, "a request's \"images\" (data URLs, base64, or {\"file\": path}).");
+    try plain(p, "\"model\" field is ignored here; `nuclis serve` reads it.");
     try p.end();
 }
 
@@ -932,7 +926,7 @@ fn serve(p: *Page) !void {
     try heading(p, "Examples:");
     try example(p, "nuclis serve", "listen on 127.0.0.1:9000, nothing open yet");
     try example(p, "curl -s localhost:9000/v1/decisions -d @ticket.json", "one decision request");
-    try example(p, "nuclis serve --model laya --model qwen3.8-27b", "a decision and a language model open");
+    try example(p, "nuclis serve --model laya --model qwen4-35b-a3b", "a decision and a language model open");
 
     try heading(p, "Notes:");
     try plain(p, "Requests run on the GPU one at a time in arrival order, decision and");
@@ -978,8 +972,8 @@ fn inspect(p: *Page) !void {
     try example(p, "nuclis inspect", "the configured model");
     try example(p, "nuclis inspect --model https://huggingface.co/Qwen/Qwen3-8B", "a Hub repository");
     try example(p, "nuclis inspect --model gemma-4-e4b-qat --layout", "its kinds of block and their order");
-    try example(p, "nuclis inspect --model new.gguf --against qwen3.8-27b", "which kind of new it is");
-    try example(p, "nuclis inspect --model qwen3.8-27b --context 32768,max", "whether it fits");
+    try example(p, "nuclis inspect --model new.gguf --against qwen4-35b-a3b", "which kind of new it is");
+    try example(p, "nuclis inspect --model qwen4-35b-a3b --context 32768,max", "whether it fits");
     try example(p, "nuclis inspect --model laya --tensor temperature", "one tensor's values");
 
     try heading(p, "Notes:");
@@ -1008,7 +1002,7 @@ fn validate(p: *Page) !void {
     try example(p, "nuclis validate --model gemma-4-e4b-qat", "bind an index model's weights");
 
     try heading(p, "Notes:");
-    try plain(p, "Checks the file against its architecture's adapter (qwen35, gemma4,");
+    try plain(p, "Checks the file against its architecture's adapter (gemma4,");
     try plain(p, "inkling2_loop, qwen4exp) and binds the text-layer weights, so a");
     try plain(p, "missing tensor or an unsupported encoding is named here instead of at the");
     try plain(p, "first token. A file that binds but whose family has no executor is a");
@@ -1058,13 +1052,13 @@ fn model(p: *Page) !void {
     try row(p, "--available", "ls: the index, pulled or not; SUPPORT marks a row");
     try more(p, "not verified; --all adds the archived entries");
     try row(p, "--with mmproj,draft", "also fetch (rm: also delete) those companions;");
-    try more(p, "draft=<variant> picks another drafter (qwen3.8-27b:");
-    try more(p, "mtp, dflash2); mtp is the old name of draft");
+    try more(p, "draft=<variant> picks a drafter (inkling-2-mini:");
+    try more(p, "dspark); mtp is the old name of draft");
     try row(p, "--all", "every companion the entry names, one per role;");
     try more(p, "with --variants, every draft variant");
     try row(p, "--catalogue", "pull: each kind's default, with --all (about 26 GB)");
     try row(p, "--extra", "with --catalogue: every extra not archived too");
-    try more(p, "(about 76 GB more)");
+    try more(p, "(about 49 GB more)");
     try row(p, "--file <name>", "which weight file (.gguf, .safetensors); required");
     try more(p, "when several; its support files come with it");
     try row(p, "--revision <rev>", "a branch, tag, or commit; default main");
@@ -1073,7 +1067,7 @@ fn model(p: *Page) !void {
     try more(p, "--against, --pull: as `nuclis inspect --help` says");
     try row(p, "--register <name>", "once verified, write the pull as a registry entry");
     try more(p, "(repo, file, commit); a companion fills the same entry");
-    try row(p, "--profile <p>", "with --register: force qwen38, qwen4, gemma4,");
+    try row(p, "--profile <p>", "with --register: force qwen4, gemma4,");
     try more(p, "gemma4_e, or inkling2");
     try row(p, "--force", "download every file again, replacing each once the");
     try more(p, "copy verifies; adopt: replace a sidecar already there");
@@ -1090,8 +1084,8 @@ fn model(p: *Page) !void {
     try code(p, "nuclis model inspect unsloth/gemma-4-12b-it-GGUF \\");
     try example(p, "    --file gemma-4-12b-it-UD-Q4_K_XL.gguf", "will it run, before the download");
     try example(p, "nuclis model inspect gemma-4-e4b-qat --pull", "judge, then pull at the commit read");
-    try example(p, "nuclis model adopt unsloth/Qwen3.8-27B-GGUF/MTP/Qwen3.8-27B-DFlash2-Q8_0.gguf", "a copy placed by hand");
-    try example(p, "nuclis model rm qwen3.8-27b --all", "the model, its projector and drafters");
+    try example(p, "nuclis model adopt unsloth/Inkling-2-Mini-GGUF/mmproj-F16.gguf", "a copy placed by hand");
+    try example(p, "nuclis model rm qwen4-35b-a3b --all", "the model and its projector");
 
     try heading(p, "Notes:");
     try plain(p, "Downloads go over Xet, verify the digest, publish atomically, and leave a");
@@ -1139,7 +1133,7 @@ fn config(p: *Page) !void {
     try more(p, "file; mtp is its old name), profile, ctx_size,");
     try more(p, "generation.*, agent.* for that model only, and");
     try more(p, "generation.draft: an index model's draft variant");
-    try more(p, "(qwen3.8-27b: mtp, dflash2). Entries are created by");
+    try more(p, "(inkling-2-mini: dspark). Entries are created by");
     try more(p, "init, sync, and model pull --register, never by set.");
     try plain(p, "A null sampling key takes the profile's value. agent.instructions is");
     try plain(p, "auto (AGENTS.md then CLAUDE.md), off, or a path.");
@@ -1147,7 +1141,7 @@ fn config(p: *Page) !void {
     try heading(p, "Examples:");
     try example(p, "nuclis config sync --dry-run", "what a sync would change");
     try example(p, "nuclis config set engine.model inkling-2-mini", "the default model");
-    try example(p, "nuclis config set models.qwen3.8-27b.generation.draft dflash2", "another drafter for one model");
+    try example(p, "nuclis config set models.inkling-2-mini.generation.draft dspark", "the drafter for one model");
     try example(p, "nuclis config set generation.sampling.temperature 0.7", "a sampling override");
     try example(p, "nuclis config set models.mine.profile gemma4", "force a profile on one entry");
     try example(p, "nuclis config set generation.think null", "clear an override");
