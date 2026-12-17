@@ -5,7 +5,7 @@
 (Qwen, Apache-2.0) is a text-to-speech family, kind `speech`: text in,
 24 kHz mono PCM out, streamed a chunk of frames at a time. It is the voice
 of `nuclis speak` and `POST /v1/audio/speech`
-([api-audio.md](../guide/api-audio.md)). The weights run as published
+([api.md](../guide/api.md#speech)). The weights run as published
 (BF16 talker, F32 codec), never requantized
 ([spec § 3](../spec.md#3-decisions)).
 

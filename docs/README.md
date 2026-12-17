@@ -21,7 +21,8 @@ Every document states its kind on its first line, as
   blocks; a longer subject splits into pages.
 - **A guide** gives commands that work now, in the imperative: install,
   configure, call the API, add a model. At most 450 lines outside
-  generated blocks. A README is a guide of at most 180 lines.
+  generated blocks (`README.md` at most 180; `guide/api.md` at most 1,200
+  so every HTTP and WebSocket route stays searchable on one page).
 
 Neither kind narrates how something came to be. History lives in the
 commit bodies: each commit's body records what changed and why,
@@ -80,9 +81,7 @@ the named block; every other document links there.
 | --- | --- |
 | [getting-started.md](guide/getting-started.md) | build, install, fetch models, the commands |
 | [configuration.md](guide/configuration.md) | the sparse settings file, precedence, per-model overrides |
-| [api.md](guide/api.md) | `nuclis serve`: memory, trust, conventions, errors, health, models |
-| [api-text.md](guide/api-text.md) | chat completions, decisions, embeddings |
-| [api-audio.md](guide/api-audio.md) | speech, voices, transcription by file and live |
+| [api.md](guide/api.md) | `nuclis serve`: running the server, conventions, errors, chat completions, decisions, embeddings, speech, voices, transcription, models, health, request log |
 | [development.md](guide/development.md) | toolchain, layout, make targets, fuzzing, the screenshot harness, releases |
 | [verification.md](guide/verification.md) | the own-reference chain, the gates, traces, fixtures |
 | [adding-a-model.md](guide/adding-a-model.md) | which kind of new, bring-up order, the catalogue entry |

@@ -8,7 +8,7 @@ L2-normalized vector. It decodes nothing. Its catalogue entry is
 `embeddinggemma-2`, the default of its kind, so `embed.model` names it
 unless the configuration overrides it ([catalogue.md](catalogue.md));
 `nuclis embed` and `POST /v1/embeddings`
-([api-text.md](../guide/api-text.md)) run it. A GGUF whose
+([api.md](../guide/api.md#embeddings)) run it. A GGUF whose
 header says `gemma-embedding2` registers as `"kind": "embedding"` through
 `nuclis model pull <owner/repo> --register <name>`.
 

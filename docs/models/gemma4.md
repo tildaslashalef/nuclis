@@ -109,7 +109,7 @@ An image span is one causal prefill chunk (`prefillVision`;
 [vision.md](../engine/vision.md)).
 
 **Audio** is a user message's `input_audio` part
-([api-text.md](../guide/api-text.md)) or `nuclis generate --audio`. The
+([api.md](../guide/api.md#images-and-audio)) or `nuclis generate --audio`. The
 encoder is the `gemma4a` conformer (`audio.zig`) shared with EmbeddingGemma
 2 ([embeddinggemma.md](embeddinggemma.md), [audio.md](../engine/audio.md)):
 log-mel frames, two strided 3×3 convolutions, 12 conformer blocks, one row

@@ -28,17 +28,7 @@ each one command away, with embeddings and typed decisions beside them:
   text, images, and audio into one vector space with **EmbeddingGemma 2**
   (`embeddinggemma-2`); `nuclis decide` answers typed questions (yes or no,
   a choice, a level) about text or JSON in one pass with **Laya**
-  (`laya`). `nuclis serve` keeps all of them open behind a local HTTP API:
-  OpenAI's Chat Completions, embeddings, speech, and transcription,
-  TypeSafe's Jev protocol for decisions, and live transcription over a
-  WebSocket.
-
-**Right first, then fast.** Every family starts as a plain Zig CPU
-reference; the Metal kernels are checked against it layer by layer, tiny
-generated models exercise every weight encoding with no download, and
-each family's gates hold the real files to their pinned traces. Every
-number is measured on one machine against nuclis's own previous record,
-never estimated: [docs/benchmarks.md](docs/benchmarks.md).
+  (`laya`).
 
 ![nuclis agent with Inkling 2 Mini finding and fixing a failing test, then adding one](docs/media/agent.gif)
 
@@ -72,6 +62,15 @@ x86-64 Linux build for the small models. `nuclis --help` lists every
 command and `make help` the development targets.
 [docs/guide/getting-started.md](docs/guide/getting-started.md) walks
 through the rest.
+
+## Local API
+
+`nuclis serve` exposes every model over HTTP on `http://127.0.0.1:9000/v1`,
+so any OpenAI-compatible agent, editor, or SDK works locally by changing its
+base URL: Chat Completions (streaming, tool calls, images, audio, prefix
+caching), embeddings, speech synthesis and voice cloning, whole-file and
+live WebSocket transcription, and TypeSafe's Jev decision routes. See
+[docs/guide/api.md](docs/guide/api.md) for every route and request shape.
 
 ## Models
 
@@ -127,15 +126,18 @@ adding a model, benchmarking), the model cards, and the engine and
 application references. [docs/architecture.md](docs/architecture.md) is
 the map of the packages and how a token moves through them.
 
-## Design rules
+## Verification and benchmarking
 
-Explicit allocators and I/O, typed errors instead of panics, bounded
-inputs and outputs, and numerical correctness before optimization.
-Nothing is requantized: a file the engine cannot execute exactly is
-refused. nuclis is its own reference: new work is checked against its CPU
-reference, Metal against that, and the same model in an encoding already
-validated; other implementations are never sources to copy
-([docs/guide/verification.md](docs/guide/verification.md)).
+**Right first, then fast.** Every family starts as a plain Zig CPU
+reference, Metal is checked against it layer by layer through tiny
+generated models and lossless `.nutr` trace gates, and nothing is silently
+requantized ([docs/guide/verification.md](docs/guide/verification.md)).
+Prefill, decode, TTFT, and peak RSS are measured on one M4 Pro with
+interleaved A/B pairs against nuclis's previous binary, never estimated
+([docs/guide/benchmarking.md](docs/guide/benchmarking.md)): see the current
+records for [Inkling 2 Mini](docs/benchmarks.md#inkling-2-mini),
+[Qwen4 35B-A3B](docs/benchmarks.md#qwen4-35b-a3b), and
+[Gemma 4 E4B QAT](docs/benchmarks.md#gemma-4-e4b-qat).
 
 ## Contributions
 

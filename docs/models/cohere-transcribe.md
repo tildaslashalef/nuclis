@@ -77,7 +77,7 @@ and out of `words`. A chunk with more than two labels a row cannot be
 aligned (`Source.none`): its text becomes one segment over the chunk's
 span and its words are listed as unaligned, so no time is made up and no
 text lost. Segments break as
-[Nemotron's do](../guide/api-audio.md), also across
+[Nemotron's do](../guide/api.md#transcription-from-a-file), also across
 chunks.
 
 ## Files and encodings
@@ -201,7 +201,7 @@ and speed are the benchmark driver's, not gates:
 ## Known limits
 
 - **No streaming**: the server's live route refuses it; its
-  [file route](../guide/api-audio.md) does not.
+  [file route](../guide/api.md#transcription-from-a-file) does not.
 - **Rare compatibility characters have rough labels**: only those named
   under [Word times](#word-times) are written out; others are labelled by
   their bytes or not at all, and have no time in Chinese and Japanese.

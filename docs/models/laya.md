@@ -153,7 +153,7 @@ nuclis's own fields under a `nuclis` object. The checkpoint is `--model` or
 `decide.model`: a registry entry of kind `decision`, the catalogue entry, or
 a directory. `nuclis serve` answers the same request as
 `POST /v1/decisions` and Jev's `POST /v1/systemone`
-([api-text.md](../guide/api-text.md)).
+([api.md](../guide/api.md#decisions)).
 
 ## Code map
 

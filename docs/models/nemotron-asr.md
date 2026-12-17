@@ -6,7 +6,7 @@
 `transcription`: 16 kHz mono audio in, punctuated and capitalized text out,
 with word times, in 40 locales. It is the default transcription model:
 `nuclis transcribe`, and the file route and the live WebSocket route of
-`nuclis serve` ([api-audio.md](../guide/api-audio.md)).
+`nuclis serve` ([api.md](../guide/api.md#live-transcription)).
 
 Catalogue entry `nemotron-asr-0.6b`: the Q8_0 file of
 [handy-computer's GGUF conversion](https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf),

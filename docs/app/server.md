@@ -6,8 +6,7 @@ engine runs (decision, language, embedding, speech, transcription). It is a
 library package; the executable parses nothing of it beyond handing the
 words after `serve` to `parseArgs` and calling `serve` (`runServe` in
 `cli/cli.zig`). What a client sends and receives is in
-[the API guide](../guide/api.md), [text routes](../guide/api-text.md), and
-[audio routes](../guide/api-audio.md); this page is how the package is built.
+[the API guide](../guide/api.md); this page is how the package is built.
 
 ## Where it sits
 
