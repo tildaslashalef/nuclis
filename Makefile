@@ -44,7 +44,7 @@ RUFF    := uvx ruff@0.14.11
 PYRIGHT := uvx basedpyright@1.40.1
 
 .DEFAULT_GOAL := build
-.PHONY: help build build-linux install fmt watch check check-gpu verify verify-all test-linux fuzz bench shot trace gen release-draft release clean distclean \
+.PHONY: help _build build build-linux install fmt watch check check-gpu verify verify-all test-linux fuzz bench shot trace gen release-draft release clean distclean \
         arch-check fmt-check fmt-py lint-py input-safety kernel-hashes-check scripts-validate test test-metal test-tiny test-tiny-all test-hf hf-downloader \
         gates-tool verify-auto verify-release verify-long verify-cpu verify-changed sweep gate gates-list gates-costs gates-validate \
         verify-tool verify-validate \
@@ -57,6 +57,9 @@ help: ## Show this help
 
 # ---- build -----------------------------------------------------------------
 
+_build:
+	$(ZIG) build -Doptimize=$(OPT)
+
 build: ## Release build (Metal is on by default on Apple Silicon)
 	$(ZIG) build -Doptimize=$(OPT) $(ARGS)
 
@@ -67,7 +70,7 @@ build-linux: ## Cross-compile the CPU-only Linux build into $(LINUX_PREFIX) (com
 # The old binary is removed before the copy, never overwritten in place: on
 # Apple Silicon the kernel keeps the old file's code signature cached, and a
 # binary rewritten under it is killed at launch.
-install: build ## Install the build as PREFIX/bin/nuclis (PREFIX=~/.local by default)
+install: _build ## Install the build as PREFIX/bin/nuclis (PREFIX=~/.local by default)
 	@mkdir -p "$(PREFIX)/bin"
 	@rm -f "$(PREFIX)/bin/nuclis"
 	@cp $(BIN) "$(PREFIX)/bin/nuclis"
@@ -119,10 +122,10 @@ fuzz: ## One fuzz test under the fuzzer for SECONDS (default 60): TARGET=NAME; w
 
 # ---- run and measure (always the freshly built binary) --------------------
 
-bench: build ## Repeated prefill/decode measurement of MODEL
+bench: _build ## Repeated prefill/decode measurement of MODEL
 	$(BIN) bench --backend $(BACKEND) --model "$(MODEL)" --prompt "$(PROMPT)" --max-tokens 64 --ctx-size 2048 $(ARGS)
 
-shot: build ## Drive `nuclis agent` in a Rex terminal and capture its screen: make shot ARGS='until=ready,60 capture=idle --stop' (scripts/app/tui-shot.py --help)
+shot: _build ## Drive `nuclis agent` in a Rex terminal and capture its screen: make shot ARGS='until=ready,60 capture=idle --stop' (scripts/app/tui-shot.py --help)
 	python3 scripts/app/tui-shot.py --command "$(BIN) agent --backend $(BACKEND) --model $(MODEL)" $(ARGS)
 
 # Xcode Instruments and the Metal debugger, reached per process (AGENTS.md §
@@ -134,7 +137,7 @@ TRACE_OUT   ?= .zig-cache/trace/bench.trace
 CAPTURE_OUT ?= .zig-cache/trace/decode.gputrace
 RUN ?=
 MODE ?=
-trace: build ## Metal System Trace of one `bench` run (or RUN="BINARY ARGS") under xctrace; MODE=capture: one decode step into a .gputrace for Xcode
+trace: _build ## Metal System Trace of one `bench` run (or RUN="BINARY ARGS") under xctrace; MODE=capture: one decode step into a .gputrace for Xcode
 ifeq ($(MODE),capture)
 	mkdir -p $(dir $(CAPTURE_OUT)) && rm -rf "$(CAPTURE_OUT)"
 	MTL_CAPTURE_ENABLED=1 $(if $(RUN),$(RUN) --capture "$(CAPTURE_OUT)",$(BIN) bench --backend metal --model "$(MODEL)" --prompt "$(PROMPT)" --max-tokens 8 \
@@ -277,16 +280,16 @@ workloads-validate: ## Validate workloads.json and the bench scripts' self-tests
 	python3 scripts/bench/spec-matrix.py --self-test
 	python3 scripts/bench/nuclis-baseline.py --self-test
 
-speed-base: build ## Save the built binary as the speed loop's base (.zig-cache/speed/base, with its revision)
+speed-base: _build ## Save the built binary as the speed loop's base (.zig-cache/speed/base, with its revision)
 	python3 scripts/bench/speed.py --save-base
 
-speed: build ## Interleaved A/B of the tree against the base: make speed ARGS='--contexts 512,4096 --model inkling2'
+speed: _build ## Interleaved A/B of the tree against the base: make speed ARGS='--contexts 512,4096 --model inkling2'
 	python3 scripts/bench/speed.py $(ARGS)
 
-spec-matrix: build ## Real speculation, off/on pairs per cell: make spec-matrix ARGS='--model qwen4 --drafts 2-7'
+spec-matrix: _build ## Real speculation, off/on pairs per cell: make spec-matrix ARGS='--model qwen4 --drafts 2-7'
 	python3 scripts/bench/spec-matrix.py $(ARGS)
 
-bench-profile: build ## Per-kernel GPU time per token from GPU timestamps (diagnostic)
+bench-profile: _build ## Per-kernel GPU time per token from GPU timestamps (diagnostic)
 	$(BIN) bench --backend metal --model "$(MODEL)" --prompt "$(PROMPT)" --max-tokens 64 --ctx-size 2048 --profile $(ARGS)
 
 # CAPTURE=<substring>: each matching case's last warm-up command buffer into
@@ -311,13 +314,13 @@ bench-experts: ## GB/s of the gathered expert kernels on model shapes; prefill t
 bench-attention: ## Prefill chunk attention, row-split vs register-reuse; ARGS="gemma [<case>]" for Gemma 4's shapes (no model)
 	$(CAPTURE_ENV) $(ZIG) build bench-attention $(METAL) $(if $(ARGS),-- $(ARGS))
 
-agent-eval: build ## The agent's task list against the playground: make agent-eval VARIANT=name ARGS='--seeds 1,2'
+agent-eval: _build ## The agent's task list against the playground: make agent-eval VARIANT=name ARGS='--seeds 1,2'
 	python3 scripts/app/agent-eval.py --variant $(VARIANT) $(ARGS)
 
 playground: ## Generate the agent's scratch project under .zig-cache/playground/ and print its path
 	python3 scripts/app/playground.py
 
-api-check: build ## nuclis serve's OpenAI-compatible routes against a real model (not a gate): make api-check ARGS='--model gemma-4-e4b-qat'
+api-check: _build ## nuclis serve's OpenAI-compatible routes against a real model (not a gate): make api-check ARGS='--model gemma-4-e4b-qat'
 	python3 scripts/app/api-check.py --binary $(BIN) $(ARGS)
 
 # The gates read .reference/ under the tree they run in, so a worktree links
@@ -339,7 +342,7 @@ speech-corpus: ## Fetch the speech corpus into the main checkout's .reference/sp
 	$(call link_reference,speech)
 	python3 scripts/fixtures/speech-corpus.py fetch
 
-index: build ## Write app/catalog.json, the index as data for the gate runner and the bench scripts
+index: _build ## Write app/catalog.json, the index as data for the gate runner and the bench scripts
 	$(BIN) __index > app/catalog.json
 
 # The facts the generated blocks render from, collected with a Debug build in
