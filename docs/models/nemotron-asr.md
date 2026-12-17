@@ -6,7 +6,7 @@
 `transcription`: 16 kHz mono audio in, punctuated and capitalized text out,
 with word times, in 40 locales. It is the default transcription model:
 `nuclis transcribe`, and the file route and the live WebSocket route of
-`nuclis serve` ([api-transcription.md](../guide/api-transcription.md)).
+`nuclis serve` ([api-audio.md](../guide/api-audio.md)).
 
 Catalogue entry `nemotron-asr-0.6b`: the Q8_0 file of
 [handy-computer's GGUF conversion](https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf),
@@ -139,13 +139,13 @@ utterance: the live route clears it after each final transcript and on
 ## Verification
 
 <!-- gen:gates:nemotron_asr -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `nemotron_asr-exact-cpu-trace` | `full` | `nemotron-asr-0.6b` | |
-| `nemotron_asr-exact-metal-trace` | `fast` | `nemotron-asr-0.6b` | |
-| `nemotron_asr-exact-metal-file-route` | `fast` | `nemotron-asr-0.6b` | `fixtures/corpora/speech-corpus.json` |
-| `nemotron_asr-exact-metal-stream-route` | `fast` | `nemotron-asr-0.6b` | `fixtures/corpora/speech-corpus.json` |
-| `nemotron_asr-exact-metal-languages` | `fast` | `nemotron-asr-0.6b` | |
+| `nemotron_asr-exact-cpu-trace` | `exact` | `full` | `nemotron-asr-0.6b` |
+| `nemotron_asr-exact-metal-trace` | `exact` | `fast` | `nemotron-asr-0.6b` |
+| `nemotron_asr-exact-metal-file-route` | `exact` | `fast` | `nemotron-asr-0.6b` |
+| `nemotron_asr-exact-metal-stream-route` | `exact` | `fast` | `nemotron-asr-0.6b` |
+| `nemotron_asr-exact-metal-languages` | `exact` | `fast` | `nemotron-asr-0.6b` |
 <!-- /gen -->
 
 Run them with `make verify NAME=nemotron_asr-*`, or every tier with

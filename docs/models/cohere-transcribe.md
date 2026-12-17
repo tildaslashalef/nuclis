@@ -77,7 +77,7 @@ and out of `words`. A chunk with more than two labels a row cannot be
 aligned (`Source.none`): its text becomes one segment over the chunk's
 span and its words are listed as unaligned, so no time is made up and no
 text lost. Segments break as
-[Nemotron's do](../guide/api-transcription.md#segments), also across
+[Nemotron's do](../guide/api-audio.md), also across
 chunks.
 
 ## Files and encodings
@@ -148,16 +148,16 @@ alone (`Transcriber.decodeBatch`, `Recording`).
 ## Verification
 
 <!-- gen:gates:cohere_transcribe -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `cohere_transcribe-exact-cpu-encoder` | `full` | `cohere-transcribe-2.0-nano` | |
-| `cohere_transcribe-exact-cpu-trace` | `full` | `cohere-transcribe-2.0-nano` | |
-| `cohere_transcribe-exact-cpu-times` | `full` | `cohere-transcribe-2.0-nano` | |
-| `cohere_transcribe-exact-metal-trace` | `fast` | `cohere-transcribe-2.0-nano` | |
-| `cohere_transcribe-exact-metal-times` | `fast` | `cohere-transcribe-2.0-nano` | |
-| `cohere_transcribe-exact-metal-times-batch` | `fast` | `cohere-transcribe-2.0-nano` | `fixtures/corpora/speech-corpus.json` |
-| `cohere_transcribe-exact-metal-batch` | `fast` | `cohere-transcribe-2.0-nano` | `fixtures/corpora/speech-corpus.json` |
-| `cohere_transcribe-exact-metal-file-route` | `fast` | `cohere-transcribe-2.0-nano` | `fixtures/corpora/speech-corpus.json` |
+| `cohere_transcribe-exact-cpu-encoder` | `exact` | `full` | `cohere-transcribe-2.0-nano` |
+| `cohere_transcribe-exact-cpu-trace` | `exact` | `full` | `cohere-transcribe-2.0-nano` |
+| `cohere_transcribe-exact-cpu-times` | `exact` | `full` | `cohere-transcribe-2.0-nano` |
+| `cohere_transcribe-exact-metal-trace` | `exact` | `fast` | `cohere-transcribe-2.0-nano` |
+| `cohere_transcribe-exact-metal-times` | `exact` | `fast` | `cohere-transcribe-2.0-nano` |
+| `cohere_transcribe-exact-metal-times-batch` | `exact` | `fast` | `cohere-transcribe-2.0-nano` |
+| `cohere_transcribe-exact-metal-batch` | `exact` | `fast` | `cohere-transcribe-2.0-nano` |
+| `cohere_transcribe-exact-metal-file-route` | `exact` | `fast` | `cohere-transcribe-2.0-nano` |
 <!-- /gen -->
 
 Run them with `make verify NAME=cohere_transcribe-*`, or every tier with
@@ -201,7 +201,7 @@ and speed are the benchmark driver's, not gates:
 ## Known limits
 
 - **No streaming**: the server's live route refuses it; its
-  [file route](../guide/api-transcription.md#cohere-transcribe) does not.
+  [file route](../guide/api-audio.md) does not.
 - **Rare compatibility characters have rough labels**: only those named
   under [Word times](#word-times) are written out; others are labelled by
   their bytes or not at all, and have no time in Chinese and Japanese.

@@ -9,7 +9,7 @@ full CPU forward (`inference/src/families/<family>/cpu.zig`), selected with
 `Backend.cpu` (`inference/src/core/backend.zig`). Metal is validated
 against that forward, and a new encoding of a model against the encoding
 already validated
-([models § 4](../models/README.md#4-validate-against-nuclis-itself)).
+([verification.md](../guide/verification.md)).
 
 The reference runs on any target Zig builds: it is the only backend of the
 Linux build (`make build-linux`: x86-64 with AVX2, glibc 2.35 or newer).

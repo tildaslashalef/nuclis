@@ -39,15 +39,24 @@ ZIG_SOURCES := build.zig build.zig.zon cli/ inference/ huggingface/ term/ app/ a
 # The Python scripts' tools, pinned and fetched by uv (pyproject.toml).
 RUFF    := uvx ruff@0.14.11
 PYRIGHT := uvx basedpyright@1.40.1
+BASE    ?= HEAD
+TEST_LINUX := $(MAIN_ROOT)/scripts/local/test-linux.sh
+# Xcode Instruments and the Metal debugger, reached per process (AGENTS.md §
+# Local toolchain); output stays under .zig-cache/trace.
+XCODE_DEV   ?= /Applications/Xcode.app/Contents/Developer
+TRACE_OUT   ?= .zig-cache/trace/bench.trace
+CAPTURE_OUT ?= .zig-cache/trace/decode.gputrace
+RUN  ?=
+MODE ?=
+# The facts the generated blocks render from are collected with a Debug build
+# in its own prefix, so ./zig-out keeps this machine's binary.
+DOCS_BIN := .zig-cache/docs-facts/bin/nuclis
 
 .DEFAULT_GOAL := build
-.PHONY: help _build build build-linux install fmt watch check check-gpu verify verify-all test-linux fuzz bench shot trace gen release-draft release clean distclean \
-        arch-check fmt-check fmt-py lint-py input-safety kernel-hashes-check scripts-validate test test-metal test-tiny test-tiny-all test-hf hf-downloader \
-        verify-tool verify-harness verify-validate bench-tool bench-validate \
-        index docs-facts-bin docs-gen docs-facts-check docs-check capture
+.PHONY: help _build build build-linux install fmt watch check check-gpu verify verify-all test-linux fuzz bench shot trace gen release-draft release clean distclean
 
 help: ## Show this help
-	@awk 'BEGIN{FS=":.*##"} /^# ---- transition/{print "\n  transition targets:"} /^[a-zA-Z_-]+:.*##/{printf "  \033[36m%-24s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN{FS=":.*##"} /^[a-zA-Z_-]+:.*##/{printf "  \033[36m%-14s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
 	@echo; echo "Variables: MODEL OPT BACKEND PROMPT ARGS PREFIX NAME MODE V TARGET BASE LINUX_OPT LINUX_PREFIX  (see Makefile header)"
 
 # ---- build -----------------------------------------------------------------
@@ -82,27 +91,52 @@ watch: ## Compile errors on every save, in about 0.25 s (Ctrl-C to stop)
 
 # ---- checks ----------------------------------------------------------------
 
-check: fmt-check lint-py input-safety kernel-hashes-check arch-check test verify-validate bench-validate scripts-validate docs-facts-check ## Fast check: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, benchmark records, scripts, docs facts (no GPU)
-
-# The application packages reach inference through its public root only; the
-# root build.zig already refuses any import outside the layering.
-arch-check: ## No family, audio, or vision internals of inference named in cli/, term/, app/, agent/, or server/
+# In order, cheapest first. The package boundary: the application packages
+# reach inference through its public root only (the root build.zig already
+# refuses any import outside the layering).
+check: ## Every fast check, no GPU: formats, Python lint, input safety, kernel hashes, package boundaries, unit tests, manifests, benchmark records, scripts, docs facts, generated blocks, documents
+	$(ZIG) fmt --check $(ZIG_SOURCES)
+	$(RUFF) check scripts
+	$(RUFF) format --check scripts
+	$(PYRIGHT) scripts
+	python3 scripts/repo/input-safety-check.py --self-test
+	python3 scripts/repo/input-safety-check.py
+	python3 scripts/repo/kernel-hashes-check.py --self-test
+	python3 scripts/repo/kernel-hashes-check.py
 	@if grep -rEn --include='*.zig' 'inference\.(models|audio|vision|families)\.' cli term app agent server; then \
-	  echo "arch-check: reach these through inference's public root" >&2; exit 1; \
+	  echo "check: reach these through inference's public root" >&2; exit 1; \
 	fi
+	$(ZIG) build test --summary all
+	$(ZIG) build verify-tool -Doptimize=$(OPT)
+	$(VERIFY) --validate
+	$(ZIG) build bench-tool -Doptimize=$(OPT)
+	$(BENCH) --validate
+	python3 scripts/lib/serve.py
+	python3 scripts/app/tui-shot.py --self-test
+	$(ZIG) build --prefix .zig-cache/docs-facts
+	python3 scripts/repo/docs-gen.py --self-test
+	python3 scripts/repo/docs-gen.py --check-facts $(DOCS_BIN)
+	python3 scripts/repo/docs-gen.py --check
+	python3 scripts/repo/docs-check.py --self-test
+	python3 scripts/repo/docs-check.py
 
 check-gpu: ## Metal kernel checks and active tiny-model checks (needs a Metal device, no download)
 	$(ZIG) build test-metal $(METAL) $(ARGS)
 	$(ZIG) build test-tiny $(METAL) $(ARGS)
 
-BASE ?= HEAD
-verify: _build verify-tool verify-harness ## The gates the change selects; NAME= for gates by name or pattern
+# The gate runner over one verify.zon per family and the server's. A pass is
+# remembered; ARGS=--no-cache runs it again. It fetches the corpora a selected
+# gate reads into the main checkout's .zig-cache/data/.
+verify: _build ## The gates the change selects (BASE=HEAD); NAME= for gates by name or pattern
+	$(ZIG) build verify-tool -Doptimize=$(OPT)
+	$(ZIG) build verify-harness -Doptimize=$(OPT)
 	$(if $(NAME),$(VERIFY) --gate $(NAME) $(ARGS),$(VERIFY) --changed $(BASE) $(ARGS))
 
-verify-all: _build verify-tool verify-harness ## Every gate, strict (every family, CPU, long context, full perplexities)
+verify-all: _build ## Every gate, strict (every family, CPU, long context, full perplexities)
+	$(ZIG) build verify-tool -Doptimize=$(OPT)
+	$(ZIG) build verify-harness -Doptimize=$(OPT)
 	$(VERIFY) --all --strict $(ARGS)
 
-TEST_LINUX := $(MAIN_ROOT)/scripts/local/test-linux.sh
 test-linux: ## The Linux build's tests on a Linux machine, through the main checkout's untracked scripts/local/test-linux.sh
 	@if [ ! -x "$(TEST_LINUX)" ]; then \
 	  echo "test-linux: $(TEST_LINUX) is missing or not executable; write it (untracked) to build with make build-linux and run the tests on a Linux machine" >&2; \
@@ -115,21 +149,17 @@ fuzz: ## One fuzz test under the fuzzer for SECONDS (default 60): TARGET=NAME; w
 
 # ---- run and measure (always the freshly built binary) --------------------
 
-bench: _build bench-tool ## Benchmark tool: ARGS='list | run ... | ab ... | kernels ... | report'
+# The workloads of bench/workloads.zon, the A/B speed loop against a saved
+# base, the kernel benchmarks, and docs/benchmarks.md from bench/results/.
+bench: _build ## Benchmark tool: ARGS='list | run NAME | ab ... | kernels ... | report'
+	$(ZIG) build bench-tool -Doptimize=$(OPT)
 	$(BENCH) $(ARGS)
 
 shot: _build ## Drive `nuclis agent` in a Rex terminal and capture its screen: make shot ARGS='until=ready,60 capture=idle --stop' (scripts/app/tui-shot.py --help)
 	python3 scripts/app/tui-shot.py --command "$(BIN) agent --backend $(BACKEND) --model $(MODEL)" $(ARGS)
 
-# Xcode Instruments and the Metal debugger, reached per process (AGENTS.md §
-# Local toolchain); output stays under .zig-cache/trace. RUN="BINARY ARGS"
-# launches that command instead of `bench`; under MODE=capture it must take
-# `--capture PATH`, as a family check's --bench does.
-XCODE_DEV   ?= /Applications/Xcode.app/Contents/Developer
-TRACE_OUT   ?= .zig-cache/trace/bench.trace
-CAPTURE_OUT ?= .zig-cache/trace/decode.gputrace
-RUN ?=
-MODE ?=
+# RUN="BINARY ARGS" launches that command instead of `bench`; under
+# MODE=capture it must take `--capture PATH`, as a family check's --bench does.
 trace: _build ## Metal System Trace of one `bench` run (or RUN="BINARY ARGS") under xctrace; MODE=capture: one decode step into a .gputrace for Xcode
 ifeq ($(MODE),capture)
 	mkdir -p $(dir $(CAPTURE_OUT)) && rm -rf "$(CAPTURE_OUT)"
@@ -147,7 +177,12 @@ endif
 
 # ---- generated files ---------------------------------------------------------
 
-gen: index docs-gen ## Rewrite app/catalog.json, docs/facts.json, and every generated block in the documents
+gen: _build ## Rewrite app/catalog.json, docs/facts.json, every generated block in the documents, and docs/benchmarks.md
+	$(BIN) __index > app/catalog.json
+	$(ZIG) build --prefix .zig-cache/docs-facts
+	python3 scripts/repo/docs-gen.py --facts $(DOCS_BIN)
+	$(ZIG) build bench-tool -Doptimize=$(OPT)
+	$(BENCH) report
 
 # ---- releases ----------------------------------------------------------------
 
@@ -165,96 +200,3 @@ clean: ## Remove build outputs (keeps the caches and downloaded corpora)
 
 distclean: clean ## Also remove .zig-cache (builds, traces, results, and this tree's .zig-cache/data/)
 	rm -rf .zig-cache
-
-# ---- transition targets ----------------------------------------------------
-# Still used by the gates, the manifests, and the scripts until the bench/
-# and docs/ rewrites replace them.
-
-fmt-check: ## Fail if any Zig source is not formatted
-	$(ZIG) fmt --check $(ZIG_SOURCES)
-
-fmt-py: ## Format the Python scripts in place (ruff)
-	$(RUFF) format scripts
-
-lint-py: ## Lint, format-check, and type-check the Python scripts (ruff, basedpyright)
-	$(RUFF) check scripts
-	$(RUFF) format --check scripts
-	$(PYRIGHT) scripts
-
-input-safety: ## No panic, assert, unchecked cast, or forced optional on outside input without a `// checked:` reason
-	python3 scripts/repo/input-safety-check.py --self-test
-	python3 scripts/repo/input-safety-check.py
-
-kernel-hashes-check: ## No Metal function modified or added since the baseline in the main checkout's .zig-cache (whole ones may go; passes without a baseline)
-	python3 scripts/repo/kernel-hashes-check.py --self-test
-	python3 scripts/repo/kernel-hashes-check.py
-
-scripts-validate: ## The self-tests of the script helpers: the shared server module and the screenshot harness (no model)
-	python3 scripts/lib/serve.py
-	python3 scripts/app/tui-shot.py --self-test
-
-test: ## Default unit tests (no model, no GPU)
-	$(ZIG) build test --summary all
-
-test-metal: ## GPU kernel fixture/lifecycle checks (needs a Metal device, no model)
-	$(ZIG) build test-metal $(METAL)
-
-test-tiny: ## Metal against the CPU reference on active generated models (needs a Metal device, no download)
-	$(ZIG) build test-tiny $(METAL)
-
-test-tiny-all: ## Metal against the CPU reference on every generated model, archived families included
-	$(ZIG) build test-tiny $(METAL) -- all
-
-test-hf: ## Offline tests of the huggingface package only (`make test` includes them)
-	$(ZIG) build test-hf
-
-hf-downloader: ## Build the package's standalone downloader (zig-out/bin/hf-downloader)
-	$(ZIG) build hf-downloader -Doptimize=$(OPT)
-
-# The gate runner over one verify.zon per family and the server's, and the
-# .nutr trace tools (pack, unpack, verify, inspect, compare). A pass is
-# remembered; ARGS=--no-cache runs it again. It fetches the corpora a
-# selected gate reads into the main checkout's .zig-cache/data/.
-
-verify-tool: ## Build the manifest gate runner and trace tools (zig-out/bin/nuclis-verify)
-	$(ZIG) build verify-tool -Doptimize=$(OPT)
-
-verify-harness: ## Build the checks the gates run (zig-out/bin/verify-harness)
-	$(ZIG) build verify-harness -Doptimize=$(OPT)
-
-verify-validate: verify-tool ## Validate every verify.zon manifest against the tree (no model; passes with none yet)
-	$(VERIFY) --validate
-
-# The benchmark driver: the workloads of bench/workloads.zon, the A/B speed
-# loop against a saved base, the kernel benchmarks, and docs/benchmarks.md,
-# rendered from the accepted records in bench/results/ (make bench ARGS=...).
-
-bench-tool: ## Build the benchmark driver (zig-out/bin/nuclis-bench)
-	$(ZIG) build bench-tool -Doptimize=$(OPT)
-
-bench-validate: bench-tool ## Validate bench/workloads.zon and bench/results/, and that docs/benchmarks.md is their rendering (no model)
-	$(BENCH) --validate
-
-index: _build ## Write app/catalog.json, the index as data for the gate runner and the benchmark driver
-	$(BIN) __index > app/catalog.json
-
-# The facts the generated blocks render from, collected with a Debug build in
-# its own prefix so ./zig-out keeps this machine's binary.
-DOCS_BIN := .zig-cache/docs-facts/bin/nuclis
-docs-facts-bin:
-	$(ZIG) build --prefix .zig-cache/docs-facts
-
-docs-gen: docs-facts-bin ## Collect docs/facts.json from the code and rewrite every generated block in the documents
-	python3 scripts/repo/docs-gen.py --facts $(DOCS_BIN)
-
-docs-facts-check: docs-facts-bin ## docs/facts.json agrees with the code (a new flag, key, limit, or encoding needs make gen)
-	python3 scripts/repo/docs-gen.py --check-facts $(DOCS_BIN)
-
-docs-check: ## The documents hold: links, generated blocks, kinds, budgets (not part of check until the docs rewrite); ARGS='--move old=new'
-	python3 scripts/repo/docs-check.py --self-test
-	python3 scripts/repo/docs-gen.py --self-test
-	python3 scripts/repo/docs-gen.py --check
-	python3 scripts/repo/docs-check.py $(ARGS)
-
-capture: ## Same as make trace MODE=capture
-	@$(MAKE) --no-print-directory trace MODE=capture

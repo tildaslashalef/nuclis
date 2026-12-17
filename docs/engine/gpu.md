@@ -13,7 +13,7 @@ nuclis has two executors per family: the F32 CPU reference and a
 GPU-resident plan. Both run the same schedule, own a `session.Session` of the
 same layout, and answer the same step, prefill, verify, rewind, and reset
 calls; the engine holds one of them per open model
-([architecture.md § 6](../architecture.md#6-two-executors-one-schedule)).
+([architecture.md § Two executors](../architecture.md#two-executors)).
 
 The choice is one enum, `inference/src/core/backend.zig`:
 
@@ -120,14 +120,14 @@ What 1.0 already holds that the seam reuses:
   reference and the bridge's lifecycle; [metal-kernels.md](metal-kernels.md))
   and `zig build test-tiny` (each active family's Metal plan against its CPU
   runtime on generated weights, with a negative control per variant;
-  [models/README.md § Tiny models](../models/README.md#tiny-models)).
-- `make test-tiny-all` adds the archived families' generated models.
-- The default tests (`make test`) load every tiny family on the CPU only and
-  need no GPU.
+  [adding-a-model.md](../guide/adding-a-model.md)).
+- `zig build test-tiny -Dmetal=true -- all` adds the archived families'
+  generated models.
+- The default tests (`zig build test`, part of `make check`) load every tiny
+  family on the CPU only and need no GPU.
 - `make verify` runs the gates the change selects: real artifacts, Metal
   against the CPU reference and against the same model in an encoding
-  already validated
-  ([models/README.md § 4](../models/README.md#4-validate-against-nuclis-itself)).
+  already validated ([verification.md](../guide/verification.md)).
 - `make build-linux` proves the tree builds with the backend disabled.
 
 ## Key decisions

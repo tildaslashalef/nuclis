@@ -14,7 +14,7 @@ and error lines) in [server.md](server.md).
 - **Imports of ours: none.** The root `build.zig` creates `term_mod` from
   `term/root.zig` with only `fixtures` (tests) and `build_options` (the
   panic-hook switch), so an `@import("app")` or `@import("inference")` here
-  fails to compile. `make arch-check` additionally refuses any
+  fails to compile. `make check` additionally refuses any
   `inference.(models|audio|vision|families).` name under `term/`.
 - **Imported by** `server/` (`text.printable` for request-log lines, the
   `ui` kit and `ui.values` for its startup and log output, `panic_hook`)
@@ -238,7 +238,7 @@ raw row. Previews are never in a golden test.
   drives a freshly built `nuclis agent` in a Rex terminal pinned to a size
   and fixed colours, and writes `.txt`, `.ansi`, `.tagged.txt`, and
   `.html` captures under `.zig-cache/tui/`. Any change to the chat surface
-  cites its captures; `make scripts-validate` runs the harness's
+  cites its captures; `make check` runs the harness's
   self-test. See [guide/development.md](../guide/development.md).
 - **Panic restore:** a `zig build -Dpanic-hook=true` build with
   `NUCLIS_PANIC_HOOK=terminal` panics right after the lease is taken, so a

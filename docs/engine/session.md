@@ -5,7 +5,7 @@
 inference session and nothing else: no weights, no activations, no model
 knowledge. A family's executor describes what it needs as `Layout`s; the
 session allocates one block, carves typed views, and enforces the rule
-[spec § 5.4](../spec.md#54-session-contract) insists on: recurrent state is
+[spec § 7](../spec.md#7-engine-requirements) insists on: recurrent state is
 never rewound by changing a length. `prefix_cache.zig` beside it puts a
 snapshot on disk.
 
@@ -198,7 +198,7 @@ misses by digest.
 The agent keeps snapshots and recurrent copies at turn boundaries, in
 memory and on disk, and restores the longest one a render starts with: an
 application design on top of this contract,
-[app/agent.md § 12](../app/agent.md#12-the-agents-token-cache).
+[app/agent.md § Sessions and resume](../app/agent.md#sessions-and-resume).
 
 ## How it is verified
 

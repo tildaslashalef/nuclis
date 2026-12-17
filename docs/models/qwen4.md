@@ -160,29 +160,29 @@ probabilities falls under 0.3, at any depth. `nuclis generate
 ## Verification
 
 <!-- gen:gates:qwen4 -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `qwen4-exact-vocabulary` | `fast` | `qwen4-35b-a3b` | |
-| `qwen4-exact-modules` | `full` | `qwen4-35b-a3b` | |
-| `qwen4-trace-cpu-f32` | `full` | `qwen4-35b-a3b` | `fixtures/qwen4/chat.nutr` |
-| `qwen4-trace-metal-f32` | `fast` | `qwen4-35b-a3b` | `fixtures/qwen4/chat.nutr` |
-| `qwen4-trace-metal-f16` | `fast` | `qwen4-35b-a3b` | `fixtures/qwen4/chat-f16.nutr` |
-| `qwen4-trace-metal-f32-long-history` | `fast` | `qwen4-35b-a3b` | `fixtures/qwen4/long.nutr` |
-| `qwen4-generation-metal` | `fast` | `qwen4-35b-a3b` | |
-| `qwen4-media-metal-vision` | `fast` | `qwen4-35b-a3b` | |
-| `qwen4-media-cpu-vision` | `full` | `qwen4-35b-a3b` | |
-| `qwen4-speculative-metal-draft-trace` | `fast` | `qwen4-35b-a3b` | `inference/src/models/fixtures/qwen4-mtp` |
-| `qwen4-speculative-cpu-draft-trace` | `full` | `qwen4-35b-a3b` | `inference/src/models/fixtures/qwen4-mtp` |
-| `qwen4-speculative-metal` | `fast` | `qwen4-35b-a3b` | |
-| `qwen4-speculative-cpu` | `full` | `qwen4-35b-a3b` | |
-| `qwen4-speculative-metal-draft-stats` | `full` | `qwen4-35b-a3b` | |
-| `qwen4-depth-metal-512` | `fast` | `qwen4-35b-a3b` | `fixtures/runs/qwen4/prompt-512.json` |
-| `qwen4-depth-metal-4k` | `fast` | `qwen4-35b-a3b` | `fixtures/runs/qwen4/prompt-4096.json` |
-| `qwen4-depth-metal-16k` | `full` | `qwen4-35b-a3b` | `fixtures/runs/qwen4/prompt-16384.json` |
-| `qwen4-depth-metal-32k` | `full` | `qwen4-35b-a3b` | `fixtures/runs/qwen4/prompt-32639.json` |
-| `qwen4-depth-metal-64k` | `full` | `qwen4-35b-a3b` | `fixtures/runs/qwen4/prompt-65407.json` |
-| `qwen4-perplexity-metal` | `fast` | `qwen4-35b-a3b` | `fixtures/perplexity/qwen4-35b-a3b-wikitext2-c512x8.json` |
-| `qwen4-perplexity-metal-4k` | `full` | `qwen4-35b-a3b` | `fixtures/perplexity/qwen4-35b-a3b-wikitext2-c4096x8.json` |
+| `qwen4-exact-vocabulary` | `exact` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-exact-modules` | `exact` | `full` | `qwen4-35b-a3b` |
+| `qwen4-trace-cpu-f32` | `trace` | `full` | `qwen4-35b-a3b` |
+| `qwen4-trace-metal-f32` | `trace` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-trace-metal-f16` | `trace` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-trace-metal-f32-long-history` | `trace` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-generation-metal` | `generation` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-media-metal-vision` | `media` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-media-cpu-vision` | `media` | `full` | `qwen4-35b-a3b` |
+| `qwen4-speculative-metal-draft-trace` | `speculative` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-speculative-cpu-draft-trace` | `speculative` | `full` | `qwen4-35b-a3b` |
+| `qwen4-speculative-metal` | `speculative` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-speculative-cpu` | `speculative` | `full` | `qwen4-35b-a3b` |
+| `qwen4-speculative-metal-draft-stats` | `speculative` | `full` | `qwen4-35b-a3b` |
+| `qwen4-depth-metal-512` | `depth` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-depth-metal-4k` | `depth` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-depth-metal-16k` | `depth` | `full` | `qwen4-35b-a3b` |
+| `qwen4-depth-metal-32k` | `depth` | `full` | `qwen4-35b-a3b` |
+| `qwen4-depth-metal-64k` | `depth` | `full` | `qwen4-35b-a3b` |
+| `qwen4-perplexity-metal` | `perplexity` | `fast` | `qwen4-35b-a3b` |
+| `qwen4-perplexity-metal-4k` | `perplexity` | `full` | `qwen4-35b-a3b` |
 <!-- /gen -->
 
 Run them with `make verify NAME=qwen4-*`; `make verify-all` adds the full
@@ -201,7 +201,7 @@ representative gate.
 - Profile fixtures beside the code: `qwen4-text.json`, `qwen4-tools.json`,
   `qwen4-media.json`; header inventory `qwen4.json`.
 - The tiny build (8 layers, `tiny_models`) runs this forward over two
-  shards and past the selection budget in every `make test-tiny`.
+  shards and past the selection budget in every `make check-gpu`.
 
 Speed and memory: [benchmarks.md](../benchmarks.md).
 

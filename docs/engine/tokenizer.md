@@ -208,7 +208,7 @@ contraction alternative, and punctuation that absorbs a trailing `/`
 
 ## How it is verified
 
-- **Unit tests** (`make test`, no model or GPU): synthetic GGUF
+- **Unit tests** (`zig build test`, no model or GPU): synthetic GGUF
   vocabularies for ownership after release, ids, ranks, types, malformed and
   duplicate metadata, exact limits, and allocation failures; BPE over all
   256 bytes, partial UTF-8, rank against longest match, ties, and the
@@ -223,9 +223,9 @@ contraction alternative, and punctuation that absorbs a trailing `/`
   424,413), BOS, EOS, padding, control ids and kinds, re-encodes the
   profile's prompt fixtures, and decodes them byte for byte. A Laya
   directory selects the `tokenizer.json` check against its token fixtures.
-  The gates are `qwen4-vocabulary`, `gemma4-e4b-vocabulary`,
-  `medgemma-2-e4b-vocabulary`, `inkling2-vocabulary`, and `laya-vocabulary`
-  (`make verify NAME=qwen4-vocabulary`).
+  The gates are `qwen4-exact-vocabulary`, `gemma4-exact-vocabulary`,
+  `gemma4-exact-vocabulary-medgemma`, `inkling2-exact-vocabulary`, and
+  `laya-exact-vocabulary` (`make verify NAME='*-exact-vocabulary*'`).
 - **End to end**: `nuclis tokenize --prompt 'Hi' --json` prints the ids the
   engine feeds; each family's `*-trace-*` gates compare whole rendered
   prompts' ids with the fixture's.

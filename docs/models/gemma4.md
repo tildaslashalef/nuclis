@@ -109,7 +109,7 @@ An image span is one causal prefill chunk (`prefillVision`;
 [vision.md](../engine/vision.md)).
 
 **Audio** is a user message's `input_audio` part
-([api-chat.md](../guide/api-chat.md)) or `nuclis generate --audio`. The
+([api-text.md](../guide/api-text.md)) or `nuclis generate --audio`. The
 encoder is the `gemma4a` conformer (`audio.zig`) shared with EmbeddingGemma
 2 ([embeddinggemma.md](embeddinggemma.md), [audio.md](../engine/audio.md)):
 log-mel frames, two strided 3×3 convolutions, 12 conformer blocks, one row
@@ -153,37 +153,37 @@ kinds so the default tests run every path on both executors.
 ## Verification
 
 <!-- gen:gates:gemma4 -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `gemma4-trace-cpu` | `full` | `gemma-4-e4b-qat` | `fixtures/gemma4/e4b-hello-comma.nutr` |
-| `gemma4-trace-metal-f32` | `fast` | `gemma-4-e4b-qat` | `fixtures/gemma4/e4b-hello-comma.nutr` |
-| `gemma4-trace-metal-f16` | `fast` | `gemma-4-e4b-qat` | `fixtures/gemma4/e4b-hello-comma.nutr` |
-| `gemma4-generation-metal` | `fast` | `gemma-4-e4b-qat` | |
-| `gemma4-generation-cpu` | `full` | `gemma-4-e4b-qat` | |
-| `gemma4-media-metal-vision` | `fast` | `gemma-4-e4b-qat` | |
-| `gemma4-media-cpu-vision` | `full` | `gemma-4-e4b-qat` | |
-| `gemma4-media-metal-audio` | `fast` | `gemma-4-e4b-qat` | `fixtures/embeddinggemma/embeddinggemma-inputs` |
-| `gemma4-media-metal-asr` | `fast` | `gemma-4-e4b-qat` | `fixtures/corpora/speech-corpus.json` |
-| `gemma4-speculative-metal-draft-trace` | `fast` | `gemma-4-e4b-qat` | `inference/src/models/fixtures/gemma4-mtp-e4b` |
-| `gemma4-speculative-cpu-draft-trace` | `full` | `gemma-4-e4b-qat` | `inference/src/models/fixtures/gemma4-mtp-e4b` |
-| `gemma4-exact-vocabulary` | `fast` | `gemma-4-e4b-qat` | |
-| `gemma4-perplexity-metal` | `fast` | `gemma-4-e4b-qat` | `fixtures/perplexity/gemma4-e4b-wikitext2-c512x8.json` |
-| `gemma4-perplexity-metal-full` | `full` | `gemma-4-e4b-qat` | `fixtures/perplexity/gemma4-e4b-wikitext2-c512x8.json` |
-| `gemma4-perplexity-metal-4k` | `full` | `gemma-4-e4b-qat` | `fixtures/perplexity/gemma4-e4b-wikitext2-c4096x4.json` |
-| `gemma4-depth-metal-512` | `fast` | `gemma-4-e4b-qat` | `fixtures/runs/gemma4-e4b/prompt-512.json` |
-| `gemma4-depth-metal-4k` | `fast` | `gemma-4-e4b-qat` | `fixtures/runs/gemma4-e4b/prompt-4096.json` |
-| `gemma4-depth-metal-16k` | `full` | `gemma-4-e4b-qat` | `fixtures/runs/gemma4-e4b/prompt-16384.json` |
-| `gemma4-depth-metal-32k` | `full` | `gemma-4-e4b-qat` | `fixtures/runs/gemma4-e4b/prompt-32639.json` |
-| `gemma4-depth-metal-64k` | `full` | `gemma-4-e4b-qat` | `fixtures/runs/gemma4-e4b/prompt-65407.json` |
-| `gemma4-exact-vocabulary-medgemma` | `fast` | `medgemma-2-e4b` | |
-| `gemma4-trace-metal-f16-medgemma` | `fast` | `medgemma-2-e4b` | `fixtures/gemma4/medgemma-2-e4b-hello-comma.nutr` |
-| `gemma4-perplexity-metal-medgemma` | `fast` | `medgemma-2-e4b` | `fixtures/perplexity/medgemma-2-e4b-wikitext2-c512x8.json` |
+| `gemma4-trace-cpu` | `trace` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-trace-metal-f32` | `trace` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-trace-metal-f16` | `trace` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-generation-metal` | `generation` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-generation-cpu` | `generation` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-media-metal-vision` | `media` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-media-cpu-vision` | `media` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-media-metal-audio` | `media` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-media-metal-asr` | `media` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-speculative-metal-draft-trace` | `speculative` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-speculative-cpu-draft-trace` | `speculative` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-exact-vocabulary` | `exact` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-perplexity-metal` | `perplexity` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-perplexity-metal-full` | `perplexity` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-perplexity-metal-4k` | `perplexity` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-depth-metal-512` | `depth` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-depth-metal-4k` | `depth` | `fast` | `gemma-4-e4b-qat` |
+| `gemma4-depth-metal-16k` | `depth` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-depth-metal-32k` | `depth` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-depth-metal-64k` | `depth` | `full` | `gemma-4-e4b-qat` |
+| `gemma4-exact-vocabulary-medgemma` | `exact` | `fast` | `medgemma-2-e4b` |
+| `gemma4-trace-metal-f16-medgemma` | `trace` | `fast` | `medgemma-2-e4b` |
+| `gemma4-perplexity-metal-medgemma` | `perplexity` | `fast` | `medgemma-2-e4b` |
 <!-- /gen -->
 
 Run them with `make verify NAME=gemma4-*`; the `full` tier (CPU, full
 perplexities, depths past 4,096) runs under `make verify-all`
-([gates.md](../guide/gates.md)). `gemma4-trace-metal-f16` is the family's
-representative gate.
+([verification.md](../guide/verification.md)). `gemma4-trace-metal-f16`
+is the family's representative gate.
 
 - **Traces** compare three positions of every layer against a `.nutr`
   fixture: CPU and Metal F32 within 2e-3 max-abs and 1e-4 relative RMS,

@@ -13,11 +13,12 @@ abilities; it is not a second product.
 Read [docs/architecture.md](docs/architecture.md) for the stack overview and
 [docs/spec.md](docs/spec.md) for scope and acceptance criteria. A new model, a new
 release of a family nuclis runs, or a new drafter starts at
-[docs/models/README.md](docs/models/README.md), whose first section decides
-which of those it is. Workflow and
-toolchain conventions live in [docs/development.md](docs/development.md);
-every other document is listed in [docs/README.md](docs/README.md), one
-folder per kind (`guide/`, `models/`, `engine/`, `app/`, `benchmarks/`).
+[docs/guide/adding-a-model.md](docs/guide/adding-a-model.md), whose first
+section decides which of those it is. Workflow and toolchain conventions
+live in [docs/guide/development.md](docs/guide/development.md), and the
+gates in [docs/guide/verification.md](docs/guide/verification.md); every
+other document is listed in [docs/README.md](docs/README.md), one folder
+per subject (`guide/`, `models/`, `engine/`, `app/`).
 
 ## The session protocol
 
@@ -62,12 +63,12 @@ delivered and what remains.
 user asks for during a session, belong to that unit's commit and its
 record.
 
-**`docs/` describes 0.x until milestone 9**, which rewrites it. Until then a
-unit changes there only what `make check` holds to the code
-(`docs/facts.json`), and records what milestone 9 must say in its commit
-body. Where a document contradicts the code on `v1`, the code is right. The
-lesson files under `~/Downloads/nuclis-v1-lessons/` are the map of what has
-moved meanwhile: read them, not `docs/`, to find where a 0.x path went.
+**`docs/` holds the v1.0.0 documentation**, rewritten by milestone 9, and
+`make check` holds it to the code: the generated blocks against
+`docs/facts.json` and the manifests, and every link, kind, name, and budget
+through `scripts/repo/docs-check.py`. A unit that changes what a document
+states updates that document in the same commit. Where a document
+contradicts the code on `v1`, the code is right, and the document is fixed.
 
 **External references are temporary.** A checkout read as the definition of
 a format goes under `.zig-cache/ref/`; nothing is copied from it into the
@@ -94,10 +95,6 @@ This project is also the user's way to understand Zig deeply. Teach in
 chat, not in code comments: periodically explain the component being built
 and its role in the inference stack, building on earlier explanations. The
 agent writes complete code; there is no lesson or exercise workflow.
-
-[docs/llm-guide.md](docs/llm-guide.md) is the user's companion on the
-inference stack. **Extend it only when the user asks**; then read it first
-and keep its examples grounded in what is implemented.
 
 Use [docs/spec.md](docs/spec.md) to control scope. Distinguish accepted
 decisions, proposed targets, and measured results. On `v1` the plan decides
@@ -128,8 +125,7 @@ scope where the two differ.
   ours; `huggingface/` is imported by `cli/` only; `agent/` never imports
   `term/` or `server/`; `server/` never imports `agent/` or `cli/`; only
   `cli/` imports everything. Above `inference/`, packages reach it through
-  its public root, never a family's internals (`make arch-check`, part of
-  `make check`).
+  its public root, never a family's internals (`make check` refuses one).
 - During the refactor `src/` empties into `term/`, `app/`, `agent/`,
   `server/`, and `cli/`; until it is gone, `src/main.zig` is the executable's
   root and stands in for `cli/`. Build only from the root, so the root's
@@ -161,7 +157,7 @@ scope where the two differ.
   mathematical contract, and validate new work against nuclis's
   already-validated paths: the CPU reference, Metal against it, and the
   same model in an encoding already validated
-  ([docs/models/README.md § 4](docs/models/README.md#4-validate-against-nuclis-itself)).
+  ([docs/guide/verification.md](docs/guide/verification.md)).
   External implementations are never sources to copy and are not oracles;
   read one only as the definition of a format that has no other. Fixtures
   pinned from them earlier stay. Third-party material that must be in the
@@ -219,35 +215,31 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
    never an installed copy. A change to the chat surface (`src/tui/`,
    `src/agent/root.zig`, and where they move) is exercised through the
    screenshot harness, `make shot ARGS='<steps>'`, and the record cites the
-   captures
-   ([docs/development.md § Looking at the agent without a person at the
-   keyboard](docs/development.md#looking-at-the-agent-without-a-person-at-the-keyboard)).
+   captures ([docs/guide/development.md](docs/guide/development.md)).
    `make trace` (`MODE=capture` for a `.gputrace`) looks inside a GPU run.
 4. Run the checks and gates
-   ([docs/development.md § Gates](docs/development.md#gates)). Always:
+   ([docs/guide/verification.md](docs/guide/verification.md)). Always:
    `make check` and `make build-linux`. When the unit touches Metal or a
    kernel: `make check-gpu`. When it touches platform code (I/O, threads,
    the CPU kernels' SIMD paths): `make test-linux`, which runs the Linux
    build's tests on a Linux machine through the untracked
-   `scripts/local/test-linux.sh`. Before a unit's commit: `make verify`
-   (the fast Metal tier; `NAME=` for one gate or pattern), or `make
-   verify-auto` while it remains, which selects the families the change
-   reaches and names any further tier. Run a named tier only when it
-   applies: `verify-cpu` when a unit changes what the CPU reference computes
-   (an existing CPU kernel's or decoder's arithmetic, a family's
-   `*_runtime.zig` forward, a projector's CPU `Runtime`) or brings up a
-   family or draft source; `verify-long` when it changes attention, the KV
-   cache, or a windowed schedule. `make verify-all`, every tier strict,
-   before a tag.
+   `scripts/local/test-linux.sh`. Before a unit's commit: `make verify`,
+   the `fast` gates of the families the change reaches (`NAME=` for one
+   gate or pattern). The `full` tier (the CPU executor, long context, whole
+   perplexities) runs under `make verify-all`, every tier strict: when a
+   unit changes what the CPU reference computes (an existing CPU kernel's
+   or decoder's arithmetic, a family's CPU forward, a projector's CPU
+   `Runtime`), brings up a family or draft source, or changes attention,
+   the KV cache, or a windowed schedule; and before a tag.
 5. A change to the agent's system prompt, a tool description, or the
    loop's behaviour is measured on the task list before and after
-   (`make agent-eval VARIANT=…`,
-   [docs/development.md § The agent's task list](docs/development.md#the-agents-task-list));
-   the pinned prompt is re-pinned only with the new table.
-6. Update the command help the change touches, and run `make gen` when it
-   changes the index or what `docs/facts.json` records; `docs/` otherwise
-   waits for milestone 9 (§ The session protocol). Do not claim a build or
-   test that did not run.
+   (`make bench ARGS='run agent/eval'`,
+   [docs/guide/benchmarking.md](docs/guide/benchmarking.md)); the pinned
+   prompt is re-pinned only with the new table.
+6. Update the command help and the documents the change touches, and run
+   `make gen` when it changes the index, what `docs/facts.json` records, a
+   manifest, or a benchmark record. Do not claim a build or test that did
+   not run.
 7. Report what changed, what was validated, and what remains.
 
 ## Local toolchain
@@ -267,7 +259,7 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
   Tools that ship only with Xcode are reached per process
   (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun …`);
   `make trace` (and `make trace MODE=capture`) wraps them
-  ([docs/development.md § GPU counters by capture](docs/development.md#gpu-counters-by-capture)).
+  ([docs/guide/development.md](docs/guide/development.md)).
   Keep traces under `.zig-cache/trace/`; never commit them.
 
 ## Versioning and releases
@@ -278,7 +270,7 @@ and the three packages' `build.zig.zon` `.version` is `"1.0.0"`, which no
 build reads. Semantic Versioning; until `v1.0.0` is tagged, the 0.x
 convention holds: the minor is the breaking axis. Tags never move. The Zig
 toolchain is its own axis, and a Zig upgrade is its own unit
-([docs/development.md § Versioning](docs/development.md#versioning)).
+([docs/guide/development.md](docs/guide/development.md)).
 
 When the user says "release", an agent:
 
@@ -286,8 +278,8 @@ When the user says "release", an agent:
    `.zig-cache/highlights-vX.Y.Z.txt`, at the version it suggests unless
    the user names one;
 2. runs `make check`, `make check-gpu`, `make build-linux`, and the release
-   tiers the user wants (`make verify-all`, or single tiers; the tiers may
-   be skipped when no engine code changed);
+   gates the user wants (`make verify-all`, or `make verify NAME=…` for
+   some; the gates may be skipped when no engine code changed);
 3. shows the user the highlights and stops.
 
 `make release V=X.Y.Z` happens only on the user's word for that release.
@@ -353,14 +345,14 @@ small, attributable test fixtures.
 
 `docs/` holds exactly one authoritative spec
 ([docs/spec.md](docs/spec.md)). Every document is listed in
-[docs/README.md](docs/README.md) and lives in the folder its kind names.
-Each document states its kind on its first line: a `reference` or `card`
-says what is true now, a `guide` gives commands that work now, a `record`
-is dated and never edited after; how something came to be goes to the
-record, and the reference links it
-([docs/README.md § Three kinds of document](docs/README.md#three-kinds-of-document)).
-What the code knows (commands, flags, settings, the index, gates, limits,
-encodings) is a generated block, rewritten by `make docs-gen`, never by
-hand. `make docs-check` holds every link, the kinds' rules, and the
-budgets; `make docs-check ARGS='--move old=new'` moves a document or a
+[docs/README.md](docs/README.md) and lives in the folder of its subject.
+Each document states its kind on its first line: a `reference` says what
+is true now, a `guide` gives commands that work now; how something came to
+be goes to the unit's commit record, not a document
+([docs/README.md § Two kinds of document](docs/README.md#two-kinds-of-document)).
+What the code knows (commands, flags, settings, the index, gates,
+workloads, limits, encodings) is a generated block, rewritten by `make
+gen`, never by hand. `make check` holds every link, the kinds' rules, the
+names, and the budgets (`scripts/repo/docs-check.py`);
+`python3 scripts/repo/docs-check.py --move old=new` moves a document or a
 section's anchor with its references.

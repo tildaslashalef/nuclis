@@ -214,7 +214,7 @@ belong to the backend ([metal.md](metal.md)).
 
 ## How it is verified
 
-- **Unit tests** (`make test`): `preprocess.zig` (smart size,
+- **Unit tests** (`zig build test`): `preprocess.zig` (smart size,
   letterbox, Pillow and torchvision resizes against
   `inference/src/media/fixtures/synthetic-96x64*.ppm`); each adapter's
   `bind` against its weight-free inventory
@@ -223,7 +223,7 @@ belong to the backend ([metal.md](metal.md)).
   `medgemma-2-mmproj.json`, `inkling2/fixtures/inkling2-mmproj.json`),
   including refusals for a wrong projector type or a changed shape;
   `capWithin`; `featureRow` and `addSpans`.
-- **Kernels** (`make test-metal`, part of `make check-gpu`): LayerNorm,
+- **Kernels** (`zig build test-metal`, part of `make check-gpu`): LayerNorm,
   bias, layer-scale, GELU and the segments attention against F64
   references on the encoders' shapes.
 - **Gates** (`make verify`, `nuclis-verify`): `qwen4-media-metal-vision`,

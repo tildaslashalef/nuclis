@@ -14,7 +14,7 @@ words after `serve` to `parseArgs` and calling `serve` (`runServe` in
 The root `build.zig` gives `server` exactly four imports: `app`,
 `inference`, `term`, and `fixtures` (tests only). It never imports `agent`
 or `cli`, so a compile fails the moment it tries; above `inference/` it
-reaches the engine only through its public root (`make arch-check`,
+reaches the engine only through its public root (`make check`,
 [architecture](../architecture.md)). From `app` it takes the configuration
 (`app.config`), the catalogue and registry (`app.catalog`), paths, the
 interrupt flag, the completer that continues a conversation, and the hosted

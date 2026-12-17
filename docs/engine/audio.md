@@ -193,7 +193,7 @@ CPU only.
 
 ## How it is verified
 
-- **Unit tests** (`make test`):
+- **Unit tests** (`zig build test`, part of `make check`):
   - `audio.zig`: the WAV parser and its refusals, fuzzed (`make fuzz` for
     long runs); the bridge's resampling, cut and finiteness check; a
     `Reader` giving `decode`'s samples in pieces of any size.
@@ -206,7 +206,7 @@ CPU only.
   - The two speech bindings against their weight-free inventories
   (`inference/src/families/nemotron_asr/fixtures/nemotron-asr-q8_0.json`,
   `cohere_transcribe/fixtures/cohere-transcribe-q8_0.json`).
-- **Kernels** (`make test-metal`, part of `make check-gpu`):
+- **Kernels** (`zig build test-metal`, part of `make check-gpu`):
   `inference/checks/metal/audio.zig` (`gemma4a`), `asr.zig`, `cohere.zig`
   and `tts.zig`, each against the CPU function it replaces.
 - **Gates** (`make verify`, `nuclis-verify`):

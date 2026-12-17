@@ -157,7 +157,7 @@ window, Ctrl-S speculative decoding, Ctrl-O the tool rows' view.
 ## How it is verified
 
 - **Unit tests** beside the source, run by `zig build test` with the
-  executable's root module (`make test`, part of `make check`). They need
+  executable's root module (part of `make check`). They need
   no model, GPU, or network:
   - `cli/cli.zig`: parsing per command, conflicting flags, and `config`,
     `model ls`, and `agent export` run against a temporary `NUCLIS_HOME`.
@@ -178,8 +178,8 @@ window, Ctrl-S speculative decoding, Ctrl-O the tool rows' view.
 - **The chat screen** is exercised through the screenshot harness,
   `make shot ARGS='<steps>'` (`scripts/app/tui-shot.py`), which drives
   `nuclis agent` in a Rex terminal and captures its screen; its own
-  self-test runs in `make check` (`scripts-validate`).
-- **Package boundaries**: `make arch-check` holds that `cli/` names no
+  self-test runs in `make check`.
+- **Package boundaries**: `make check` holds that `cli/` names no
   family, audio, or vision internals of `inference`.
 - **Linux**: `make build-linux` builds the executable for Linux x86-64
   (CPU only).

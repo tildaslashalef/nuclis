@@ -6,7 +6,7 @@ and the chain in one forward, the longest agreeing prefix is kept, and the
 session returns to the state after it. Three draft sources ship: Gemma 4
 E4B's assistant heads, Inkling 2 Mini's DSpark drafter, and Qwen4's own
 prediction block (block 40). The requirements are
-[spec § 5.6](../spec.md#56-speculative-decoding); the measured speedups are in
+[spec § 7](../spec.md#7-engine-requirements); the measured speedups are in
 [benchmarks.md](../benchmarks.md).
 
 ## Code map
@@ -132,7 +132,7 @@ exists. It pairs the token at `p` with the target's 8,192-float residual at
 expert layer whose KV cache and index keys follow the target's regions in
 the session. A chained draft pairs with the target's last residual plus the
 block's residuals since: nuclis's choice, by measurement
-([qwen4.md § Drafter](../models/qwen4.md#drafter)). A commit records only
+([qwen4.md § The prediction block as drafter](../models/qwen4.md#the-prediction-block-as-drafter)). A commit records only
 what later rows read, in up to 256 rows a command buffer. A verify batch
 with the drafter is at most `max_draft_rows` (8) rows, taped; without one
 `verifyGreedy` takes up to 16.

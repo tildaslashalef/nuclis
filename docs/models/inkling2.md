@@ -175,24 +175,24 @@ at 2,304. Images are padded, never resized, to a multiple of 40 pixels,
 ## Verification
 
 <!-- gen:gates:inkling2 -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `inkling2-exact-vocabulary` | `fast` | `inkling-2-mini` | |
-| `inkling2-trace-cpu` | `full` | `inkling-2-mini` | `fixtures/inkling2/quick-brown.nutr` |
-| `inkling2-trace-cpu-f16` | `full` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-f16.nutr` |
-| `inkling2-trace-cpu-q8_0` | `full` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-q8_0.nutr` |
-| `inkling2-trace-metal-f32` | `fast` | `inkling-2-mini` | `fixtures/inkling2/quick-brown.nutr` |
-| `inkling2-trace-metal-f16` | `fast` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-f16.nutr` |
-| `inkling2-trace-metal-q8_0` | `fast` | `inkling-2-mini` | `fixtures/inkling2/quick-brown-q8_0.nutr` |
-| `inkling2-speculative-cpu-dspark-trace` | `full` | `inkling-2-mini` | `fixtures/inkling2/dspark.nutr` |
-| `inkling2-speculative-metal-dspark-trace` | `fast` | `inkling-2-mini` | `fixtures/inkling2/dspark.nutr` |
-| `inkling2-speculative-metal-dspark-trace-generic` | `fast` | `inkling-2-mini` | `fixtures/inkling2/dspark.nutr` |
-| `inkling2-speculative-cpu-dspark` | `full` | `inkling-2-mini` | |
-| `inkling2-speculative-metal-dspark` | `fast` | `inkling-2-mini` | |
-| `inkling2-generation-metal` | `fast` | `inkling-2-mini` | |
-| `inkling2-perplexity-metal` | `fast` | `inkling-2-mini` | `fixtures/perplexity/inkling2-mini-wikitext2-c512x8.json` |
-| `inkling2-media-metal-vision` | `fast` | `inkling-2-mini` | |
-| `inkling2-media-cpu-vision` | `full` | `inkling-2-mini` | |
+| `inkling2-exact-vocabulary` | `exact` | `fast` | `inkling-2-mini` |
+| `inkling2-trace-cpu` | `trace` | `full` | `inkling-2-mini` |
+| `inkling2-trace-cpu-f16` | `trace` | `full` | `inkling-2-mini` |
+| `inkling2-trace-cpu-q8_0` | `trace` | `full` | `inkling-2-mini` |
+| `inkling2-trace-metal-f32` | `trace` | `fast` | `inkling-2-mini` |
+| `inkling2-trace-metal-f16` | `trace` | `fast` | `inkling-2-mini` |
+| `inkling2-trace-metal-q8_0` | `trace` | `fast` | `inkling-2-mini` |
+| `inkling2-speculative-cpu-dspark-trace` | `speculative` | `full` | `inkling-2-mini` |
+| `inkling2-speculative-metal-dspark-trace` | `speculative` | `fast` | `inkling-2-mini` |
+| `inkling2-speculative-metal-dspark-trace-generic` | `speculative` | `fast` | `inkling-2-mini` |
+| `inkling2-speculative-cpu-dspark` | `speculative` | `full` | `inkling-2-mini` |
+| `inkling2-speculative-metal-dspark` | `speculative` | `fast` | `inkling-2-mini` |
+| `inkling2-generation-metal` | `generation` | `fast` | `inkling-2-mini` |
+| `inkling2-perplexity-metal` | `perplexity` | `fast` | `inkling-2-mini` |
+| `inkling2-media-metal-vision` | `media` | `fast` | `inkling-2-mini` |
+| `inkling2-media-cpu-vision` | `media` | `full` | `inkling-2-mini` |
 <!-- /gen -->
 
 Run them with `make verify NAME=inkling2-*`; `make verify-all` runs the
@@ -212,7 +212,7 @@ representative gate a shared-engine change selects.
   `dspark-inkling2-q8_0.json`, all in the family's own `fixtures`
   directory.
 - The tiny build (`tiny_models`) keeps the schedule's shape at 24
-  applications over 18 stored blocks; `make test-tiny` holds Metal to the
+  applications over 18 stored blocks; `make check-gpu` holds Metal to the
   CPU on it with no download.
 
 Speed and memory: [benchmarks.md](../benchmarks.md).

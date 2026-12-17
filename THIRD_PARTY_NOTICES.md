@@ -96,7 +96,7 @@ are cut and rounded to 16-bit PCM.
 
 No code from these is in nuclis. Where fixtures came from running one, they
 are its outputs, pinned before nuclis became its own reference
-([docs/models/README.md § 4](docs/models/README.md#4-validate-against-nuclis-itself)).
+([docs/guide/verification.md](docs/guide/verification.md)).
 
 | Project | Read for | Fixtures from running it |
 | --- | --- | --- |

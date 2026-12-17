@@ -38,8 +38,7 @@ Rules beyond the table: `inference` and `huggingface` never import
 anything of ours; `huggingface` is imported by `cli` only; `agent` never
 imports `term` or `server`; `server` never imports `agent` or `cli`.
 Above `inference`, packages reach it through its public root, never a
-family's, vision's, or audio's internals: `make arch-check` (part of `make
-check`) fails on any `inference.models.`, `inference.families.`,
+family's, vision's, or audio's internals: `make check` fails on any `inference.models.`, `inference.families.`,
 `inference.audio.`, or `inference.vision.` named in `cli/`, `term/`,
 `app/`, `agent/`, or `server/`. `verify` and `bench` call `zig build` and
 the built binaries themselves, so nothing in the build runs them.
@@ -182,7 +181,7 @@ compares the plan against the reference with no download.
 ## Key decisions
 
 - **Graph in one file.** Layering is a compile error from `build.zig`,
-  not review; `make arch-check` closes the gap a public re-export leaves.
+  not review; `make check` closes the gap a public re-export leaves.
 - **Schedules written twice.** The CPU reference and the Metal plan are
   separate code; no shared operation list.
 - **One session block.** Attention and recurrent state share one

@@ -169,7 +169,7 @@ no decoder: `quant.validateRow` refuses it before any kernel is chosen.
   NaN is poisoned into rows a kernel must not read. Checks sharing a seeded
   PRNG stream run back to back in a fixed order. It then runs
   `zig build test-tiny`, every active family's plan against its CPU runtime.
-- **`make kernel-hashes-check`** (part of `make check`) splits every
+- **`scripts/repo/kernel-hashes-check.py`** (part of `make check`) splits every
   `.metal` file into top-level units (functions, structs, constants,
   macros, template instantiations), hashes each without comments or
   indentation, and fails when one was modified or added against the
@@ -180,7 +180,7 @@ no decoder: `quant.validateRow` refuses it before any kernel is chosen.
   (`matvec`, `split`, `matmul`, `rows`, `experts`, `attention`) through
   `metal-check`'s benchmark modes; `--capture SUBSTRING` writes a
   `.gputrace` of the dispatches whose kernel name contains it.
-- **`make test-metal`** runs only the fixture check.
+- **`zig build test-metal -Dmetal=true`** runs only the fixture check.
 
 ## Key decisions
 

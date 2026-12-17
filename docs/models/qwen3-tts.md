@@ -5,7 +5,7 @@
 (Qwen, Apache-2.0) is a text-to-speech family, kind `speech`: text in,
 24 kHz mono PCM out, streamed a chunk of frames at a time. It is the voice
 of `nuclis speak` and `POST /v1/audio/speech`
-([api-speech.md](../guide/api-speech.md)). The weights run as published
+([api-audio.md](../guide/api-audio.md)). The weights run as published
 (BF16 talker, F32 codec), never requantized
 ([spec § 3](../spec.md#3-decisions)).
 
@@ -160,15 +160,15 @@ cancelled by `deinit`; one synthesizer at a time per voice.
 ## Verification
 
 <!-- gen:gates:qwen3_tts -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `qwen3_tts-exact-cpu-codec` | `full` | `~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | |
-| `qwen3_tts-exact-cpu-talker` | `full` | `~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | |
-| `qwen3_tts-exact-metal-talker` | `fast` | `~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | |
-| `qwen3_tts-exact-metal-codec` | `fast` | `~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | |
-| `qwen3_tts-exact-metal-roundtrip` | `fast` | `qwen3-tts-1.7b-customvoice` | `fixtures/qwen3_tts/tts-roundtrip.json` |
-| `qwen3_tts-exact-cpu-clone` | `full` | `~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-Base` | |
-| `qwen3_tts-exact-cpu-design` | `full` | `~/.nuclis/models/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | |
+| `qwen3_tts-exact-cpu-codec` | `exact` | `full` | `Qwen3-TTS-12Hz-1.7B-CustomVoice` |
+| `qwen3_tts-exact-cpu-talker` | `exact` | `full` | `Qwen3-TTS-12Hz-1.7B-CustomVoice` |
+| `qwen3_tts-exact-metal-talker` | `exact` | `fast` | `Qwen3-TTS-12Hz-1.7B-CustomVoice` |
+| `qwen3_tts-exact-metal-codec` | `exact` | `fast` | `Qwen3-TTS-12Hz-1.7B-CustomVoice` |
+| `qwen3_tts-exact-metal-roundtrip` | `exact` | `fast` | `qwen3-tts-1.7b-customvoice` |
+| `qwen3_tts-exact-cpu-clone` | `exact` | `full` | `Qwen3-TTS-12Hz-1.7B-Base` |
+| `qwen3_tts-exact-cpu-design` | `exact` | `full` | `Qwen3-TTS-12Hz-1.7B-VoiceDesign` |
 <!-- /gen -->
 
 Run them with `make verify NAME=qwen3_tts-*`, or every tier with

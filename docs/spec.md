@@ -73,7 +73,7 @@ entry, the Hub repository, revision, every file's SHA-256 and size, the
 kind, profile, role, support, and companions (vision projector, draft,
 codec). Each kind has exactly one `default` (comptime-checked); the rest
 are `extra`. A `verified` entry is gated; `preview` is gated and names why
-it is not yet verified; `archived` pulls and runs by name with no gate.
+it lacks verified status; `archived` pulls and runs by name with no gate.
 
 <!-- gen:catalogue -->
 | Name | Kind | Role | Support | Encoding | Main file |
@@ -257,7 +257,7 @@ nuclis guarantees, and the gates hold:
 7. **Quality against ground truth.** Perplexity on WikiText-2, error rates
    on pinned clips, voices recognized back, embeddings and decisions
    against pinned values.
-8. **Default tests need nothing.** `make test` needs no network, GPU, or
+8. **Default tests need nothing.** `zig build test` needs no network, GPU, or
    model, and runs under a leak-checking allocator, error paths included.
 
 Gates are declared beside what they check, in each family's

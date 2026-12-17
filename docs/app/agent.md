@@ -87,7 +87,7 @@ repeats an earlier failing call, end the turn. `steer` queues up to
 **Cancellation.** A cancelled step is display-only: it is not appended to
 the history and records no calls, because a call without its result would
 make the session unloadable. A cancel between the calls of one step answers
-the calls not yet run with a typed `[not run: the user cancelled the turn]`
+the remaining unexecuted calls with a typed `[not run: the user cancelled the turn]`
 result, so every call keeps a result.
 
 ## Tools and host limits
@@ -180,7 +180,7 @@ last `boundary` (`resume.lastBoundary`, `Completer.resumeFrom`).
 
 ## Compaction and the hand-off
 
-When a render will not fit the window (`completer.Overflow`), `compact`
+When a render does not fit the window (`completer.Overflow`), `compact`
 makes one decision, cutting until the render is at or below
 `low_water_percent` (50) of the prompt ceiling, so the following steps do
 not compact again at once:

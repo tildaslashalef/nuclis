@@ -3,9 +3,8 @@
 
 A block is the text between `<!-- gen:NAME -->` and `<!-- /gen -->` (or
 `<!-- gen:NAME:ARG -->` for one command, kind, or family). Blocks render from
-`docs/facts.json` and the committed manifests (`app/catalog.json`, and the
-retired `gates.json` and `workloads.json` while present), so checking them
-needs no build.
+`docs/facts.json` and the committed manifests (`app/catalog.json`, every
+`verify.zon`, and `bench/workloads.zon`), so checking them needs no build.
 `docs/facts.json` is collected from the source tables (encodings, profiles,
 limits, `NUCLIS_*` variables) and the built binary's help pages.
 
@@ -28,6 +27,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 FACTS = "docs/facts.json"
@@ -220,6 +220,205 @@ def topics(commands):
     return out
 
 
+# ---- the ZON manifests ------------------------------------------------------------
+
+# The subset of ZON the manifests use: anonymous structs and tuples, strings,
+# numbers, enum literals, true/false/null, and line comments.
+ZON_TOKEN = re.compile(
+    r"""(?P<skip>\s+|//[^\n]*)
+    |(?P<string>"(?:[^"\\\n]|\\.)*")
+    |(?P<number>-?(?:0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?))
+    |(?P<open>\.\{)
+    |(?P<close>\})
+    |(?P<comma>,)
+    |(?P<eq>=)
+    |(?P<dot>\.[A-Za-z_]\w*)
+    |(?P<word>[A-Za-z_]\w*)""",
+    re.VERBOSE,
+)
+ZON_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)")
+ZON_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
+ZON_WORDS: dict[str, Any] = {"true": True, "false": False, "null": None}
+
+
+def zon_tokens(text):
+    """(kind, text) for each token of a ZON document; ValueError at the first stray character."""
+    out, pos = [], 0
+    while pos < len(text):
+        m = ZON_TOKEN.match(text, pos)
+        if not m or m.lastgroup is None:
+            line = text.count("\n", 0, pos) + 1
+            raise ValueError(f"ZON line {line}: unexpected {text[pos : pos + 10]!r}")
+        if m.lastgroup != "skip":
+            out.append((m.lastgroup, m[0]))
+        pos = m.end()
+    return out
+
+
+def zon_string(token):
+    def one(m):
+        e = m[1]
+        if e[0] == "x":
+            return chr(int(e[1:], 16))
+        if e[0] == "u":
+            return chr(int(e[2:-1], 16))
+        if e not in ZON_ESCAPES:
+            raise ValueError(f"ZON: unknown escape \\{e}")
+        return ZON_ESCAPES[e]
+
+    return ZON_ESCAPE.sub(one, token[1:-1])
+
+
+def zon(text: str) -> Any:
+    """A ZON document as Python values: a struct is a dict, a tuple a list, an
+    enum literal its name; ValueError on anything outside the manifests' subset."""
+    tokens = zon_tokens(text)
+    pos = 0
+
+    def peek(ahead=0):
+        return tokens[pos + ahead][0] if pos + ahead < len(tokens) else ""
+
+    def take(kind=""):
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ValueError("ZON: unexpected end")
+        tok = tokens[pos]
+        if kind and tok[0] != kind:
+            raise ValueError(f"ZON: expected {kind}, found {tok[1]!r}")
+        pos += 1
+        return tok
+
+    def value() -> Any:
+        kind, tok = take()
+        if kind == "string":
+            return zon_string(tok)
+        if kind == "number":
+            digits = tok.replace("_", "")
+            if digits.lstrip("-").startswith("0x"):
+                return int(digits, 16)
+            return float(digits) if any(c in digits for c in ".eE") else int(digits)
+        if kind == "dot":
+            return tok[1:]
+        if kind == "word" and tok in ZON_WORDS:
+            return ZON_WORDS[tok]
+        if kind == "open":
+            return aggregate()
+        raise ValueError(f"ZON: unexpected {tok!r}")
+
+    def aggregate() -> Any:
+        if peek() == "close":
+            take()
+            return []
+        is_struct = peek() == "dot" and peek(1) == "eq"
+        fields: dict[str, Any] = {}
+        items: list[Any] = []
+        while True:
+            if is_struct:
+                name = take("dot")[1][1:]
+                take("eq")
+                if name in fields:
+                    raise ValueError(f"ZON: field .{name} twice")
+                fields[name] = value()
+            else:
+                items.append(value())
+            kind, tok = take()
+            if kind == "close":
+                break
+            if kind != "comma":
+                raise ValueError(f"ZON: expected , or }}, found {tok!r}")
+            if peek() == "close":
+                take()
+                break
+        return fields if is_struct else items
+
+    out = value()
+    if pos != len(tokens):
+        raise ValueError(f"ZON: trailing {tokens[pos][1]!r}")
+    return out
+
+
+# The order verify/manifest.zig declares `Tier` in.
+TIERS = ("fast", "full")
+
+
+def gate_name(family, gate):
+    """verify/manifest.zig `derivedName`: `<family>-<template>[-<executor>][-<cache>][-<variant>]`."""
+    executor = gate.get("executor") or "metal"
+    name = f"{family}-{gate['template']}"
+    name += f"-{executor}" if executor != "none" else ""
+    name += f"-{gate['cache']}" if gate.get("cache") else ""
+    name += f"-{gate['variant']}" if gate.get("variant") else ""
+    return name
+
+
+def parse_verify_zon(text, path="verify.zon"):
+    """One manifest: {"path", "family", "gates": [{name, template, executor, tier, cache,
+    variant, model, representative}]}, each gate's model shown as its index name or file name."""
+    data = zon(text)
+    if not isinstance(data, dict) or not isinstance(data.get("family"), str):
+        raise ValueError(f"{path}: not a manifest (no .family)")
+    if not isinstance(data.get("gates"), list):
+        raise ValueError(f"{path}: not a manifest (no .gates)")
+    family: str = data["family"]
+    shown = {}
+    for ref in data.get("models") or []:
+        if not isinstance(ref, dict) or "alias" not in ref:
+            raise ValueError(f"{path}: a model without an .alias")
+        shown[ref["alias"]] = ref.get("catalog") or posixpath.basename(ref.get("path") or "")
+    gates = []
+    for spec in data["gates"]:
+        if not isinstance(spec, dict) or "template" not in spec:
+            raise ValueError(f"{path}: a gate without a .template")
+        alias = spec.get("model")
+        if alias is not None and alias not in shown:
+            raise ValueError(f"{path}: gate model {alias!r} is not an alias of .models")
+        gates.append(
+            {
+                "name": gate_name(family, spec),
+                "family": family,
+                "template": spec["template"],
+                "executor": spec.get("executor") or "metal",
+                "tier": spec.get("tier") or "fast",
+                "cache": spec.get("cache"),
+                "variant": spec.get("variant"),
+                "model": shown[alias] if alias is not None else "",
+                "representative": spec.get("representative") is True,
+            }
+        )
+    return {"path": path, "family": family, "gates": gates}
+
+
+def manifest_paths(root):
+    """Every verify.zon as verify/manifest.zig `discover` finds them: each family's, sorted, then the server's."""
+    families = root / "inference/src/families"
+    paths = sorted(p.relative_to(root).as_posix() for p in families.glob("*/verify.zon")) if families.is_dir() else []
+    return paths + (["server/verify.zon"] if (root / "server/verify.zon").is_file() else [])
+
+
+def load_verify_gates(root):
+    """The parsed manifests under `root`, in discovery order."""
+    return [parse_verify_zon((root / p).read_text(), p) for p in manifest_paths(root)]
+
+
+def parse_workloads_zon(text, path="bench/workloads.zon"):
+    """[{name, kind, model, summary}] of a workloads manifest, in its order."""
+    data = zon(text)
+    if not isinstance(data, dict) or not isinstance(data.get("workloads"), list):
+        raise ValueError(f"{path}: no .workloads")
+    out = []
+    for w in data["workloads"]:
+        if not isinstance(w, dict) or not isinstance(w.get("name"), str) or not isinstance(w.get("kind"), str):
+            raise ValueError(f"{path}: a workload without .name and .kind")
+        model, summary = w.get("model") or "", w.get("summary") or ""
+        out.append({"name": w["name"], "kind": w["kind"], "model": model, "summary": summary})
+    return out
+
+
+def load_workloads(root):
+    path = root / "bench/workloads.zon"
+    return parse_workloads_zon(path.read_text()) if path.is_file() else []
+
+
 # ---- rendering ----------------------------------------------------------------
 
 
@@ -231,14 +430,6 @@ def table(header, rows):
 
 def size(n):
     return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
-
-
-def link(source, target):
-    """A Markdown link to a `docs/…#anchor` evidence path from the file `source`."""
-    path, _, anchor = target.partition("#")
-    rel = posixpath.relpath(path, posixpath.dirname(source))
-    label = posixpath.basename(path) + (f" § {anchor}" if anchor else "")
-    return f"[{label}]({rel}{'#' + anchor if anchor else ''})"
 
 
 KIND_TITLES = {
@@ -275,14 +466,29 @@ def models_by_kind(catalog):
     return "\n\n".join(parts)
 
 
-def shape_kind(shape):
-    """A workload shape's kind; a shape with a `base` and a `pair` is a speculative pair."""
-    return shape.get("kind") or ("speculative pair" if "pair" in shape else "")
+def gates_table(gates):
+    rows = [
+        [f"`{g['name']}`", f"`{g['template']}`", f"`{g['tier']}`", f"`{g['model']}`" if g["model"] else ""]
+        for g in gates
+    ]
+    return table(["Gate", "Template", "Tier", "Model"], rows)
+
+
+def gates_by_tier(manifests):
+    """The gates grouped by tier in `Tier` order, then the total over the manifests."""
+    gates = [g for m in manifests for g in m["gates"]]
+    tiers = {t: [] for t in TIERS}
+    for g in gates:
+        tiers.setdefault(g["tier"], []).append(g["name"])
+    rows = [[f"`{t}`", len(n), ", ".join(f"`{x}`" for x in n)] for t, n in tiers.items() if n]
+    return table(["Tier", "Gates", "Names"], rows) + f"\n\n{len(gates)} gates across {len(manifests)} manifests."
 
 
 def render(name, arg, source, facts, manifests):
-    """The text of one block, without its surrounding newlines; ValueError if unknown."""
-    catalog, gates, workloads = manifests
+    """The text of one block, without its surrounding newlines; ValueError if unknown.
+
+    `manifests` is (catalog, verify manifests, workloads) as `load` returns them."""
+    catalog, verify, workloads = manifests
     if name == "cli-commands":
         return table(["Command", "What it does"], [[f"`{c['command']}`", c["summary"]] for c in facts["commands"]])
     if name == "cli-synopsis":
@@ -308,27 +514,17 @@ def render(name, arg, source, facts, manifests):
     if name == "models-by-kind":
         return models_by_kind(catalog)
     if name == "gates-by-tier":
-        tiers = {}
-        for g in gates["gates"]:
-            tiers.setdefault(g["tier"], []).append(g["name"])
-        rows = [[f"`{t}`", len(n), ", ".join(f"`{x}`" for x in n)] for t, n in tiers.items()]
-        return table(["Tier", "Gates", "Names"], rows) + f"\n\n{len(gates['gates'])} gates."
-    if name == "gates-for":
-        rows = [
-            [f"`{g['name']}`", f"`{g['tier']}`", g.get("model") or "", link(source, g["evidence"])]
-            for g in gates["gates"]
-            if g["family"] == arg
-        ]
-        if not rows:
-            raise ValueError(f"no gates for family {arg}")
-        return table(["Gate", "Tier", "Model", "Evidence"], rows)
+        return gates_by_tier(verify)
+    if name in ("gates", "gates-for"):
+        gates = [g for m in verify for g in m["gates"] if not arg or g["family"] == arg]
+        if not gates:
+            raise ValueError(f"no gates for family {arg}" if arg else "no gates")
+        return gates_table(gates)
     if name == "workloads":
-        rows = [
-            [f"`{row}/{shape}`", m["model"], shape_kind(workloads["shapes"][shape])]
-            for row, m in workloads["models"].items()
-            for shape in m["shapes"]
-        ]
-        return table(["Workload", "Model", "Kind"], rows)
+        if not workloads:
+            raise ValueError("no workloads")
+        rows = [[f"`{w['name']}`", w["kind"], f"`{w['model']}`" if w["model"] else "", w["summary"]] for w in workloads]
+        return table(["Workload", "Kind", "Model", "Summary"], rows)
     if name == "encodings":
         rows = [[e["id"], f"`{e['name']}`", e["elements_per_block"], e["bytes_per_block"]] for e in facts["encodings"]]
         return table(["ID", "Encoding", "Values per block", "Bytes per block"], rows)
@@ -366,24 +562,13 @@ def markdown_files():
     return [p for p in out.stdout.split() if (ROOT / p).exists()]
 
 
-# The retired gate and workload registries: until their blocks render from
-# verify.zon and bench/workloads.zon, an absent file renders as none.
-NO_GATES = {"models": {}, "gates": []}
-NO_WORKLOADS = {"shapes": {}, "models": {}}
-
-
-def load_or(name, default):
-    """The JSON file `name` at the root, or `default` when it is absent."""
-    path = ROOT / name
-    return json.loads(path.read_text()) if path.exists() else default
-
-
 def load():
+    """The facts and (catalog, verify manifests, workloads) the blocks render from."""
     facts = json.loads((ROOT / FACTS).read_text())
     manifests = (
         json.loads((ROOT / "app/catalog.json").read_text()),
-        load_or("gates.json", NO_GATES),
-        load_or("workloads.json", NO_WORKLOADS),
+        load_verify_gates(ROOT),
+        load_workloads(ROOT),
     )
     return facts, manifests
 
@@ -403,7 +588,7 @@ def blocks(write):
         if new != text:
             if write:
                 (ROOT / path).write_text(new)
-            stale.append(f"{path}: generated block out of date (make docs-gen)")
+            stale.append(f"{path}: generated block out of date (make gen)")
     return stale
 
 
@@ -473,11 +658,122 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(out.endswith("\n\nArchived, still pulled and run by name; not offered: `old`."))
         self.assertEqual(out.count("(default)"), len(kinds))
 
-    def test_link(self):
+    MANIFEST = """// A family's gates.
+.{
+    .family = "fam",
+    .models = .{
+        .{ .alias = "main", .catalog = "fam-7b" },
+        .{ .alias = "proj", .path = "~/.nuclis/models/o/r/mmproj-BF16.gguf" }, // a comment, "quoted"
+    },
+    .gates = .{
+        .{ .template = .trace, .cache = .f16, .representative = true, .model = "main", .max_abs = 0.05, .rel_rms = 4e-5 },
+        .{ .template = .generation, .executor = .cpu, .tier = .full, .model = "main" },
+        .{
+            .template = .media,
+            .variant = "asr",
+            .model = "proj",
+            .command = .{ "python3", "scripts/gate/wer.py", "--clips", "a,b}c", "--max-wer", "0.05" },
+        },
+        .{ .template = .exact, .executor = .none, .variant = "vocabulary", .command = .{ "{harness}", "x" } },
+    },
+}
+"""
+    WORKLOADS = """.{
+    .workloads = .{
+        // ---- speed ----
+        .{ .name = "fam/speed", .kind = .speed, .model = "fam-7b", .summary = "the speed record", .ctx = 32_768 },
+        .{ .name = "agent/eval", .kind = .agent, .summary = "the task list", .command = .{ "python3", "x.py" } },
+    },
+}
+"""
+
+    def test_zon(self):
         self.assertEqual(
-            link("docs/models/gemma4.md", "docs/engine/sampling.md#traces"),
-            "[sampling.md § traces](../engine/sampling.md#traces)",
+            zon('.{ .a = "x\\"y\\n", .b = .{ 1, 0x1F, 2.5, 1e-4, -3, }, .c = .enum_value, .d = .{}, .e = null }'),
+            {"a": 'x"y\n', "b": [1, 31, 2.5, 1e-4, -3], "c": "enum_value", "d": [], "e": None},
         )
+        self.assertEqual(zon("// lead\n.{ true, false } // tail"), [True, False])
+        for bad in (".{ .a = 1 ", ".{ .a = 1, .a = 2 }", ".{ .a = 1 } x", ".{ .a = ? }", ".{ 1 2 }"):
+            with self.assertRaises(ValueError, msg=bad):
+                zon(bad)
+
+    def test_gate_name(self):
+        # verify/manifest.zig's own derivedName cases.
+        self.assertEqual(
+            gate_name("gemma4", {"template": "trace", "cache": "f16", "variant": "medgemma"}),
+            "gemma4-trace-metal-f16-medgemma",
+        )
+        self.assertEqual(
+            gate_name("server", {"template": "exact", "executor": "none", "variant": "api"}), "server-exact-api"
+        )
+        self.assertEqual(
+            gate_name("qwen4", {"template": "generation", "executor": "cpu", "cache": "q8_0"}),
+            "qwen4-generation-cpu-q8_0",
+        )
+
+    def test_parse_verify_zon(self):
+        m = parse_verify_zon(self.MANIFEST, "x/verify.zon")
+        self.assertEqual(m["family"], "fam")
+        rows = [(g["name"], g["template"], g["tier"], g["model"], g["representative"]) for g in m["gates"]]
+        self.assertEqual(
+            rows,
+            [
+                ("fam-trace-metal-f16", "trace", "fast", "fam-7b", True),
+                ("fam-generation-cpu", "generation", "full", "fam-7b", False),
+                ("fam-media-metal-asr", "media", "fast", "mmproj-BF16.gguf", False),
+                ("fam-exact-vocabulary", "exact", "fast", "", False),
+            ],
+        )
+        with self.assertRaises(ValueError):
+            parse_verify_zon('.{ .family = "f", .gates = .{ .{ .template = .trace, .model = "nope" } } }')
+        with self.assertRaises(ValueError):
+            parse_verify_zon(".{ .gates = .{} }")
+
+    def test_parse_workloads_zon(self):
+        self.assertEqual(
+            parse_workloads_zon(self.WORKLOADS),
+            [
+                {"name": "fam/speed", "kind": "speed", "model": "fam-7b", "summary": "the speed record"},
+                {"name": "agent/eval", "kind": "agent", "model": "", "summary": "the task list"},
+            ],
+        )
+        with self.assertRaises(ValueError):
+            parse_workloads_zon('.{ .workloads = .{ .{ .name = "x" } } }')
+
+    def test_gate_and_workload_blocks(self):
+        verify = [
+            parse_verify_zon(self.MANIFEST),
+            parse_verify_zon('.{ .family = "s", .gates = .{ .{ .template = .exact } } }'),
+        ]
+        manifests = ({}, verify, parse_workloads_zon(self.WORKLOADS))
+
+        def block(name, arg=None):
+            return render(name, arg, "docs/a.md", {}, manifests)
+
+        out = rewrite("<!-- gen:gates:fam -->\n<!-- /gen -->\n", "docs/models/fam.md", {}, manifests)
+        self.assertIn("| Gate | Template | Tier | Model |\n| --- | --- | --- | --- |\n", out)
+        self.assertIn("| `fam-trace-metal-f16` | `trace` | `fast` | `fam-7b` |\n", out)
+        self.assertIn("| `fam-exact-vocabulary` | `exact` | `fast` |  |\n", out)
+        self.assertNotIn("`s-exact-metal`", out)
+        self.assertIn("`s-exact-metal`", block("gates"))
+        self.assertEqual(block("gates-for", "fam"), block("gates", "fam"))
+        with self.assertRaises(ValueError):
+            block("gates", "nope")
+        tiers = block("gates-by-tier")
+        fast = ["fam-trace-metal-f16", "fam-media-metal-asr", "fam-exact-vocabulary", "s-exact-metal"]
+        self.assertIn("| `fast` | 4 | " + ", ".join(f"`{n}`" for n in fast) + " |\n", tiers)
+        self.assertIn("| `full` | 1 | `fam-generation-cpu` |", tiers)
+        self.assertTrue(tiers.endswith("\n\n5 gates across 2 manifests."))
+        work = block("workloads")
+        self.assertIn("| Workload | Kind | Model | Summary |", work)
+        self.assertIn("| `fam/speed` | speed | `fam-7b` | the speed record |", work)
+        self.assertIn("| `agent/eval` | agent |  | the task list |", work)
+
+    def test_the_tree_manifests_parse(self):
+        # Every committed manifest parses and derives distinct names, as nuclis-verify --validate requires.
+        names = [g["name"] for m in load_verify_gates(ROOT) for g in m["gates"]]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(all(w["name"] and w["kind"] for w in load_workloads(ROOT)))
 
 
 def main():
@@ -493,7 +789,7 @@ def main():
     if args.check_facts:
         fresh = json.dumps(collect(args.check_facts), indent=2, ensure_ascii=False) + "\n"
         if fresh != (ROOT / FACTS).read_text():
-            print(f"docs-gen: {FACTS} is out of date with the code (make docs-gen)", file=sys.stderr)
+            print(f"docs-gen: {FACTS} is out of date with the code (make gen)", file=sys.stderr)
             return 1
         print(f"docs-gen: {FACTS} ok")
         return 0
@@ -508,7 +804,7 @@ def main():
         print("docs-gen: every generated block is current")
         return 0
     for p in problems:
-        print(f"docs-gen: {p.replace('out of date (make docs-gen)', 'rewritten')}")
+        print(f"docs-gen: {p.replace('out of date (make gen)', 'rewritten')}")
     return 0
 
 

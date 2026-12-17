@@ -173,7 +173,7 @@ The decoders are pinned by `test` blocks in `quant/decode.zig`, run by
   cross-encoding NEW VALIDATED` decodes the same model's matrices from two
   files and compares sampled rows by cosine and relative RMS against a
   negative control, the method of
-  [models § 4](../models/README.md#4-validate-against-nuclis-itself).
+  [verification.md](../guide/verification.md).
 - **Metal**: `make check-gpu` (`zig build test-metal`) tiles these same
   fixture rows into matrices and holds every GPU decode path (matvec,
   batched matmul, gathered experts) to the CPU decoder, exactly

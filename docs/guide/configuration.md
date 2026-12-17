@@ -1,49 +1,211 @@
 <!-- kind: guide -->
 # Configuring nuclis
 
-Every setting lives in one file, `~/.nuclis/nuclis.json`, and a
-command-line flag overrides it for one run. Where the file and the rest of
-`~/.nuclis` live: [getting-started.md § User directories](getting-started.md#user-directories).
-The schema and its defaults are `src/config.zig`.
+nuclis runs with no settings file. Every setting has a built-in default,
+each catalogue model carries the defaults measured for it, and
+`~/.nuclis/nuclis.json` holds only the keys you change. This guide shows
+how a value is chosen, how to read and change one, and how to give one
+model its own settings.
 
-## Configuration file
+## The file
 
-```sh
-nuclis config init               # write the file: defaults, every installed model registered
-nuclis config sync               # register what was installed since, take the index's newest defaults (--prune drops what is gone)
-nuclis config show               # every setting in effect, and where it came from
-nuclis config set <key> <value>  # change one setting by its dotted name
+The file is `~/.nuclis/nuclis.json` (`$NUCLIS_HOME/nuclis.json` when
+`NUCLIS_HOME`, an absolute path, is set). It is sparse: a missing file
+and `{}` mean the same thing, built-in values everywhere. A file that
+sets two keys is complete:
+
+```json
+{
+  "engine": { "model": "qwen4-35b-a3b" },
+  "agent": { "think": "medium" }
+}
 ```
 
-`init` refuses a file that already exists (`sync` updates it), and ends by
-saying what to run next, or which model to pull when none is installed. The file has one section per scope, not per command:
+Rules the loader holds:
 
-| Section | Holds | Read by |
+- An unknown key, a value of the wrong type, or an out-of-range value is
+  an error that names the key; nothing runs on a file it refuses.
+- `schema_version`, when present, is `1`; another version is refused.
+- The file is at most 64 KiB.
+
+Write the file with `nuclis config set` rather than by hand: it validates
+before writing and keeps the file in schema order with only the keys you
+set.
+
+## Where a value comes from
+
+Six layers, each overriding the one before:
+
+| Layer | Where it lives | Example |
 | --- | --- | --- |
-| `engine` | the model and its session: backend, context, cache precision | every model command |
-| `generation` | how tokens are produced: output budget, reasoning effort, speculative decoding, sampling | `generate`, `agent` |
-| `agent` | the chat surface's own settings | `agent` |
-| `decide` | the decision model | `decide`, `serve` |
-| `embed` | the embedding model | `embed`, `serve` |
-| `speech` | the speech model and its voice | `speak`, `serve` |
-| `transcribe` | the transcription model | `transcribe`, `serve` |
-| `serve` | where the API listens, its logs, memory, and pinned models | `serve` |
-| `web` | the search service behind the web tools | `agent`, `serve` |
-| `cache` | the agent's saved model states | `agent` |
-| `models` | your named models (the registry) | anything that takes `--model` |
+| default | built into nuclis | `engine.ctx_size` 65536 |
+| profile | the model's prompt profile | sampling temperature for its family |
+| catalogue | the catalogue entry's measured defaults | `inkling-2-mini` drafts with DSpark |
+| file | the top-level sections of `nuclis.json` | `generation.max_tokens` |
+| model | `models.<name>` in `nuclis.json` | one model's context size |
+| flag | the command line | `--ctx-size 16384` |
 
-`bench` reads only `engine`; its output budget, repetitions, and greedy
-sampling stay on its command line so runs remain comparable.
+The model layer applies only to the model the command runs; the
+catalogue layer only to a catalogue entry.
 
-A file as `init` writes it with no model installed; with one, `models`
-holds its entry ([the registry](#naming-your-models-the-registry)):
+## Read the settings
+
+```sh
+nuclis config show
+nuclis config show --json
+```
+
+`nuclis config show` prints the file's path and the model in effect,
+whether it is a catalogue name, a registry entry, or a path, and its
+profile. Every key follows with its effective value and the layer it came
+from (`default`, `profile`, `catalogue`, `file`, `model`, or `flag`). The
+file need not exist; the header says so.
+
+`--json` gives one object: `path`, `found`, `config` (the file as
+loaded), `effective` (every value, with `model_kind` and `profile`), and
+`sources` (each key's layer), for a script.
+
+## Change a setting
+
+```sh
+nuclis config set engine.model gemma-4-e4b-qat
+nuclis config set generation.sampling.temperature 0.7
+nuclis config set agent.think medium
+nuclis config set serve.pin '["laya", "embeddinggemma-2"]'
+nuclis config set generation.sampling.temperature null
+```
+
+The key is a dotted name. The value is read as JSON when it parses as
+JSON and as a string otherwise, so `0.7`, `true`, and `["a"]` are typed and
+`gemma-4-e4b-qat` needs no quotes. `null` clears a key: the next layer
+down takes over, and a section left empty is removed. A refused value
+leaves the file as it was. `schema_version` and the `models` section
+itself are not set directly; set a key inside a model entry instead.
+
+## One model's settings
+
+`models.<name>` overrides settings for one model, above the file's
+top-level values and below flags. An entry holds `ctx_size`, `profile`,
+`generation.*`, and `agent.*`:
+
+```sh
+nuclis config set models.inkling-2-mini.ctx_size 16384
+nuclis config set models.inkling-2-mini.generation.draft dspark
+nuclis config set models.qwen4-35b-a3b.agent.think high
+```
+
+For a catalogue name, the first key set creates the entry. Clearing its
+last key removes it. `generation.draft` picks among a catalogue model's
+draft variants (for `inkling-2-mini`, `dspark`).
+
+### Models outside the catalogue
+
+An entry with any other name is a registry entry: a model nuclis finds by
+that name. It needs `path` (absolute, or under `~/.nuclis/models/`), or
+`repo` and `file` (with optional `revision`, `mmproj`, and `draft`), but
+not both. `nuclis model pull --register` writes one after a verified
+download:
+
+```sh
+nuclis model pull unsloth/medgemma-2-E4B-it-GGUF \
+    --file medgemma-2-E4B-it-UD-Q4_K_XL.gguf --register medic
+nuclis config set models.medic.ctx_size 32768
+nuclis agent --model medic
+```
+
+`nuclis config set` on a name with no entry, outside the catalogue, is an
+error that points to `--register`. A name is non-empty, has no `/`, and
+does not end in `.gguf`. `--profile` with `--register` forces the prompt
+profile when the file's metadata does not settle it.
+
+## Per-kind defaults
+
+Each command reads the model of its kind: `engine.model` for `agent`,
+`generate`, and the server's chat route; `decide.model`, `embed.model`,
+`speech.model`, and `transcribe.model` for the others. `speech.voice` is
+the default speaker. `--model` on a command overrides its kind's model
+for that run.
+
+## The agent
+
+`agent.think` sets the reasoning effort (`off`, `low`, `medium`,
+`high`, `xhigh`), `agent.thinking_budget` caps the reasoning tokens of a turn
+(0 to 16384), and `agent.max_steps` bounds the tool calls of a turn.
+`agent.instructions` is `auto` (read `AGENTS.md`, then `CLAUDE.md`, from
+the working directory), `off`, or a path. `agent.fold_thinking` folds the
+reasoning after each answer. [The agent](../app/agent.md) covers the
+loop.
+
+## Web tools
+
+The agent and the server can search the web and read pages
+(`web_search`, `web_fetch`, `web_context`) through a search service you
+run or trust. They are off until a service is named:
+
+```sh
+nuclis config set web.url https://search.example.net
+nuclis config set agent.web true
+nuclis config set serve.web true
+```
+
+`web.url` is `https`; plain `http` is accepted only on a loopback
+address. Turning `agent.web` or `serve.web` on without `web.url` is an
+error. For one server run, `nuclis serve --web-url` names the service and
+`nuclis serve --no-web` turns the tools off.
+
+## The server and the cache
+
+`serve.host` and `serve.port` set where `nuclis serve` listens
+(127.0.0.1:9000). `serve.memory_bytes` caps the memory its open models
+take (null: physical memory less a third, keeping at most 16 GiB back),
+and `serve.pin` names models kept open. `serve.request_log` writes one
+JSON line per request under `~/.nuclis/logs/`. [The API guide](api.md)
+covers each.
+
+`cache.memory_bytes` and `cache.disk_bytes` bound the agent's saved
+model states in memory and on disk (`nuclis cache`); a disk budget of 0
+turns the saved states off.
+
+## Every setting
+
+The keys, from the binary's own help:
+
+<!-- gen:config-keys -->
+```text
+engine.*         model, backend, ctx_size, kv_precision
+generation.*     max_tokens, think, speculative, draft_length,
+                 draft_max_depth, image_max_tokens, sampling.{temperature,
+                 top_k, top_p, min_p, presence_penalty, repetition_penalty}
+agent.*          think, fold_thinking, theme, instructions, thinking_budget,
+                 max_steps, web
+decide.*         model
+embed.*          model
+speech.*         model, voice
+transcribe.*     model
+serve.*          host, port, log, request_log, timeout, memory_bytes, web,
+                 pin, transcription_bytes
+web.*            url
+cache.*          memory_bytes, disk_bytes
+models.<name>.*  Overrides for one model: ctx_size, profile, generation.*,
+                 agent.*; generation.draft picks a catalogue model's draft
+                 variant (inkling-2-mini: dspark). A name outside the
+                 catalogue also needs path, or repo + file (+ revision,
+                 mmproj, draft), which model pull --register writes.
+A null sampling key takes the profile's value. agent.instructions is auto
+(AGENTS.md then CLAUDE.md), off, or a path.
+```
+<!-- /gen -->
+
+Every built-in default, as a complete file would state it. A null
+sampling key takes the profile's value; `null` for `serve.memory_bytes`
+is the computed budget.
 
 <!-- gen:config-init-example -->
 ```json
 {
   "schema_version": 1,
   "engine": {
-    "model": "qwen4-35b-a3b",
+    "model": "inkling-2-mini",
     "backend": "metal",
     "ctx_size": 65536,
     "kv_precision": "f16"
@@ -109,268 +271,9 @@ holds its entry ([the registry](#naming-your-models-the-registry)):
 ```
 <!-- /gen -->
 
-## What overrides what
-
-From weakest to strongest:
-
-1. the built-in defaults;
-2. the model's sampling profile (the official settings for its reasoning mode);
-3. the file's sections;
-4. the registry entry of the model in use;
-5. command-line flags.
-
-There are no per-key environment variables and no per-project files;
-`NUCLIS_HOME` only moves the root.
-
-## The settings
-
-Every key, as `nuclis config --help` lists them:
-
-<!-- gen:config-keys -->
-```text
-engine.*         model, backend, ctx_size, kv_precision
-generation.*     max_tokens, think, speculative, draft_length,
-                 draft_max_depth, image_max_tokens, sampling.{temperature,
-                 top_k, top_p, min_p, presence_penalty, repetition_penalty}
-agent.*          think, fold_thinking, theme, instructions, thinking_budget,
-                 max_steps, web
-decide.*         model
-embed.*          model
-speech.*         model, voice
-transcribe.*     model
-serve.*          host, port, log, request_log, timeout, memory_bytes, web,
-                 pin, transcription_bytes
-web.*            url
-cache.*          memory_bytes, disk_bytes
-models.<name>.*  Path, or repo + file + revision; mmproj, draft (a file; mtp
-                 is its old name), profile, ctx_size, generation.*, agent.*
-                 for that model only, and generation.draft: an index model's
-                 draft variant (qwen3.8-27b: mtp, dflash2). Entries are
-                 created by init, sync, and model pull --register, never by
-                 set.
-A null sampling key takes the profile's value. agent.instructions is auto
-(AGENTS.md then CLAUDE.md), off, or a path.
-```
-<!-- /gen -->
-
-Each section's defaults and meanings. Every per-kind model key
-(`engine.model`, `decide.model`, `embed.model`, `speech.model`,
-`transcribe.model`) defaults to the catalogue's `default` entry of that
-kind ([models/catalogue.md § The catalogue](../models/catalogue.md#the-catalogue)):
-
-### `engine`
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `model` | `qwen4-35b-a3b`, the chat default (`config init` writes the first installed chat model when that one is absent) | a registry entry, an index name, or a path (under `~/.nuclis/models` unless absolute), tried in that order; flag `--model` |
-| `backend` | `metal` (`cpu` in a build without Metal) | where the model runs |
-| `ctx_size` | `65536` | the context window in tokens, from 1 to the build's ceiling (131,072 in a release build; `nuclis --help` prints it). 65,536 is the supported ceiling; 131,072 is accepted, unmeasured by the gates, and needs a more powerful machine. A length past the model file's own context length is refused |
-| `kv_precision` | `f16` | the attention cache on the GPU: `f16` halves its memory and the bytes read per token; `q8_0` (blocks of 32 eight-bit codes and an F16 scale) about halves them again, for long contexts; `f32` otherwise. The CPU always keeps F32. Flag `--kv` |
-
-### `generation`
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `max_tokens` | `8192` | the most tokens one completion (one agent step) produces, 1..16,384 |
-| `think` | `off` | reasoning effort: `off`, `low`, `medium`, `high`, `xhigh` |
-| `speculative` | `false` | speculative decoding with the model's drafter; flag `--speculative` |
-| `draft_length` | `4` | drafted tokens per step |
-| `draft_max_depth` | `null` | the context depth drafting stops at: a run whose prompt reaches it decodes plainly. `null` takes the draft file's measured verdict (32,768 for both Gemma 4 drafters, none for the others), `0` never stops, a number stops there; per model under `models.<name>.generation`; flag `--draft-max-depth` |
-| `image_max_tokens` | `auto` | the most tokens one image becomes, or a positive integer |
-| `sampling.*` | `null` | overrides of the profile: `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `repetition_penalty` |
-
-`null` sampling keys take the official profile for the reasoning mode
-([engine/sampling.md](../engine/sampling.md#sampling-profiles-and-the-selection-chain)),
-so the file never freezes a model's recommended settings.
-
-Speculation is decided per model: each index entry `init` writes carries
-its default draft's measured verdict in its own `generation.speculative`
-and `draft_length` (on where it pays, off where it does not;
-[benchmarks/record/benchmarks.md](../benchmarks/record/benchmarks.md#speculation-pairs-2026-10-05)). The
-global `generation.speculative` applies to models without an entry. A
-model with several draft variants (`qwen3.8-27b`: `mtp`, `dflash2`) runs
-its default unless `--draft <variant>` or the entry's `generation.draft`
-names another; `--draft` brings that variant's verdict over the entry's,
-and `--speculative` or `--draft-length` still beat both. The depth cap is
-never copied into an entry: the draft file in use brings its verdict's
-unless a flag, the entry, or the global key sets one. Verdicts are measured
-on the M4 Pro; on another machine `make spec-matrix` measures them again.
-
-### `agent`
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `think` | `low` | the agent's reasoning effort |
-| `fold_thinking` | `true` | start with reasoning folded (Tab unfolds) |
-| `theme` | `gruvbox-dark` | the terminal palette |
-| `instructions` | `auto` | the project file the agent reads: `auto` (`AGENTS.md`, then `CLAUDE.md`), `off`, or a path in the workspace |
-| `thinking_budget` | `2048` | the most reasoning tokens a step spends at `low` before the engine closes the reasoning; `0` for no cap |
-| `web` | `false` | offer `web_search` and `web_fetch`, and `web_context` when the service has it, served by `web.url` ([below](#web)); needs `web.url` |
-
-### `decide`, `embed`, `speech`, `transcribe`, and `serve`
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `decide.model` | `laya`, the decision default | the decision model `nuclis decide` opens, and `nuclis serve` for a decision request that names none: a registry entry of kind `decision`, a decision catalogue name, or a directory. A text model is refused |
-| `embed.model` | `embeddinggemma-2`, the embedding default | the embedding model `nuclis embed` opens: a registry entry of kind `embedding`, an embedding catalogue name, or a GGUF path. Another kind's name is refused |
-| `speech.model` | `qwen3-tts-1.7b-customvoice`, the speech default | the speech model `nuclis speak` opens, and `POST /v1/audio/speech` for a request that names none: a registry entry of kind `speech`, a speech catalogue name (`qwen3-tts-1.7b-customvoice`, `qwen3-tts-0.6b-customvoice`), or (for `speak`) a checkpoint directory. Another kind's name is refused |
-| `speech.voice` | `sohee` | the voice a `speak` or speech request that names none gets: on CustomVoice one of the model's speakers (Qwen's checkpoints have nine; a fine-tune may have its own), on a Base a saved voice (`nuclis voice list`); VoiceDesign ignores it |
-| `transcribe.model` | `nemotron-asr-0.6b`, the transcription default | the transcription model `nuclis transcribe` opens, and the server's default: a registry entry of kind `transcription`, the catalogue name, or (for `transcribe`) a GGUF of either transcription model |
-| `serve.host` | `127.0.0.1` | an IP literal or `localhost`; beyond loopback the API is reachable from the network with no authentication. Flag `--host` |
-| `serve.port` | `9000` | flag `--port` |
-| `serve.log` | `true` | a line per request on stdout; `--quiet` turns it off |
-| `serve.request_log` | `true` | the request log, two JSON lines a request under `~/.nuclis/logs/` ([api.md § The request log](api.md#the-request-log)); `--quiet` leaves it on |
-| `serve.timeout` | `300` | seconds a request may wait for the GPU before `529 timeout` (a clef-flash request can hold it for minutes); flag `--timeout` |
-| `serve.memory_bytes` | `null` | what every model `nuclis serve` keeps open may hold together, whatever their kind; null is physical memory less a third, at most 16 GiB. Flag `--memory <GiB>` ([api.md § Memory](api.md#memory)) |
-| `serve.pin` | `[]` | models `nuclis serve` opens at start and its memory budget never closes, by name, any kind: a JSON list (`["gemma-4-e4b-qat", "qwen3-tts-1.7b-customvoice"]`) or one comma-separated string (what `nuclis config set serve.pin a,b` writes); at most 8. Flag `--pin`, repeated, replaces it ([api.md § Memory](api.md#memory)) |
-| `serve.transcription_bytes` | `268435456` (256 MiB) | the largest upload `POST /v1/audio/transcriptions` takes, held in memory while it is transcribed: two hours of 16 kHz 16-bit mono WAV fit; past it `413 payload_too_large`. 1 byte to 4 GiB ([api-transcription.md § Transcription (files)](api-transcription.md#transcription-files)) |
-| `serve.web` | `false` | run the hosted `web_search`, `web_fetch`, and `web_context` tool types a chat request asks for, through `web.url` ([api-chat.md § Hosted web tools](api-chat.md#hosted-web-tools)); off refuses them. Needs `web.url` |
-
-### `web`
-
-The search service behind the web tools: a separate program the user runs
-on another host, speaking the contract in
-[app/agent.md § 11](../app/agent.md#11-the-web-tools-a-hosts-search-service-opt-in). The tools
-are off until a surface opts in, `agent.web` for the agent and `serve.web`
-for the API; either one on without a URL is a load error. `nuclis serve
---web-url <url>` turns the API's on against a URL without the file (the
-same rule as `web.url`), and `--no-web` turns them off whatever `serve.web`
-says ([api-chat.md § Hosted web tools](api-chat.md#hosted-web-tools)).
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `web.url` | `null` | the service's base URL: `https`, or `http` on a loopback host for a local stand-in (`scripts/app/search-gateway-stub.py`); no credentials, query, or fragment |
-
-`web_context` needs a service that offers `/v1/context`: the agent offers
-it only when the service's health lists it at startup. Every limit, the
-context's budget and the six billed calls a turn may make (uncached
-searches, contexts, and fetches with a question), is a host constant, not
-a key.
-
-Turning a surface on sends what the model searches for and the URLs it
-fetches to that service, which passes them to its search providers and the sites
-([app/agent.md § 11](../app/agent.md#11-the-web-tools-a-hosts-search-service-opt-in)).
-
-### `cache`
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `memory_bytes` | 4 GiB | the agent's saved model states kept in memory; `0` keeps none |
-| `disk_bytes` | 8 GiB | the same under `~/.nuclis/cache/prefix/`; `0` disables it |
-
-## Naming your models: the registry
-
-`models` maps a name to a model, so `--model <name>` and `engine.model`
-can use it. Entries are optional for index models (an index name works
-without one) and are written by `config init`, `config sync`, and `model
-pull --register`, never by `config set`.
-
-| Field | Meaning |
-| --- | --- |
-| `repo` + `file` (+ `revision`) | a downloaded model in the layout `model pull` writes, `~/.nuclis/models/<repo>/<file>` |
-| `path` | instead, a file anywhere (under `~/.nuclis/models` unless absolute) |
-| `mmproj`, `draft` | companion files: the vision projector and the drafter (`mtp` is the old spelling of `draft`; `model ls`, `config show`, and `config sync` print a notice), relative to the model file's folder or absolute. A Qwen3.8 file without its own prediction block (Saluki) can name Qwen's `MTP/mtp-Qwen3.8-27B-Q4_0.gguf` from another repository's folder |
-| `profile` | force a prompt profile (`qwen38`, `gemma4`, …) whatever the file's template |
-| `ctx_size`, `generation`, `agent` | overrides that apply only while this model is in use; `null` means the global value. `generation.draft` names an index draft variant (`mtp`, `dflash2`) instead of the default |
-| `kind` | `"decision"` for a decision model (`nuclis decide` opens it), `"embedding"` for an embedding model (`nuclis embed` opens it), `"speech"` for a speech model (`nuclis speak` opens it), `"transcription"` for a transcription model; text commands refuse all four |
-
-- **Names** are 1..64 printable characters, no `/`, not ending in `.gguf`.
-- **A registry name wins over a catalogue name** for `--model` and
-  `engine.model`; `model pull` tries the catalogue first.
-- **Entries pin no digest.** Pulling by entry name takes the Hub's.
-- **A forced `profile`** runs a finetune converted with another revision of
-  its family's template, which nuclis would otherwise refuse
-  (`UnsupportedPromptTemplate`). The agent says so at startup, and the
-  prompt is rendered the pinned way, not necessarily the file's own
-  ([engine/prompt-profile.md](../engine/prompt-profile.md#evidence-and-reproduction)).
-  `--prompt-profile` does the same for one run.
-
-## Registering what is installed
-
-`nuclis config init [--dry-run] [--json]` writes the file from what
-`nuclis model ls` lists; `nuclis config sync [--prune] [--dry-run]
-[--json]` brings an existing file up to date the same way:
-
-- **Index models:** every installed verified chat model, default or
-  extra, gets its index entry (repository, file, commit, companions, the
-  index's speculation verdict). Preview and archived models and the other
-  kinds need no entry: their names resolve through the index.
-- **Skipped:** files an entry already locates, and companions (the files
-  `model ls` lists under a model: by sidecar role, or a name carrying
-  `mmproj`, `mtp`, or `dflash`). Every other skipped file is reported with
-  its reason.
-- **Judged**, for a file outside the index, as `nuclis model inspect` judges: an adapter for the
-  architecture, every tensor in the executable set, the binding.
-- **Named** after the repository's last path segment, lower-cased, `-gguf`
-  dropped; a taken name gains the quantization, then a counter. Never a
-  catalogue name.
-- **Filled:** `repo`, `file`, and `revision` from the sidecar (or `path`
-  without one); companions listed with the file as `mmproj` and `draft`; the
-  family's `profile` when the template matches none (a finetune); the
-  speculation verdict of the catalogue entry with the same architecture
-  and, where the catalogue records one, the same layer count (a Gemma 4
-  26B-A4B finetune takes the 26B-A4B's verdict, not the 12B's).
-- **Refreshed**, by `sync`: an index entry's measured defaults
-  (`generation.speculative` and `generation.draft_length` from the
-  verdict of the draft it runs, `agent.think`, `agent.thinking_budget`)
-  and its companions (`mmproj`, `draft`, when the index's file is on disk)
-  are set to what the index says now, each change printed as `key old ->
-  new`. A key the entry leaves `null` already follows the index and is not
-  written. A per-model value set by hand in an index entry is overwritten
-  the same way; `--dry-run` shows it first. An entry whose `revision` is
-  not the index's is reported and left, since the files on disk are its
-  revision.
-- **Added**, by `sync`: keys of the schema the file lacks (a setting a
-  newer nuclis introduced), at their defaults, outside `models`. A key the
-  file has keeps its value.
-- **Pruned**, with `sync --prune`: entries whose files are gone (the ones
-  `model ls` lists without a file).
-- `engine.model`: `init` keeps the default when it is installed and
-  otherwise names the first installed chat model; `sync` never changes it
-  and says so when it names a model that is not installed.
-- `--dry-run` reports without writing. `config init --discover` is the
-  old spelling of `config init` and prints a notice.
-
-## Changing one setting
-
-```sh
-nuclis config set engine.model gemma-4-e4b-qat
-nuclis config set generation.sampling.temperature 0.7
-nuclis config set models.gemma-4-e4b-qat.ctx_size 32768
-nuclis config set generation.sampling.top_k null     # clear an override
-```
-
-- The file's own text is edited, so your keys and their order survive.
-- The result is validated before it is written; a refused value leaves the
-  file as it was and names the key.
-- `engine.model` must resolve to a file that exists.
-- `models.<name>.<key>` needs an existing entry (create one with `model
-  pull --register`).
-
-## Seeing what is in effect
-
-`nuclis config show [--json]` prints every key's effective value and its
-source: `default`, `profile`, `file`, `model` (the registry entry), or
-`flag`, one section per part of the file (`engine`, `generation`, …). Its
-header names the model, how it resolved (registry entry, catalogue name,
-or path), and its profile; after the sections come each registry entry's
-own keys, as `models.<name>`.
-
-The profile named there is the catalogue's, chosen without opening the
-file. A run samples with the profile of the file it opens (chosen by its
-template digest), so a Gemma file reached by path still gets Gemma's
-defaults. Each command's own report (`generate --json`, `bench`) shows the
-flags it ran with.
-
-## Validation
-
-- Unknown keys are rejected with their dotted path
-  (`models.<name>.imatrix` included).
-- Wrong types and values name the key and the accepted form; ranges are the
-  flags' (context 1..131,072, tokens 1..16,384, sampling options as the
-  sampler checks them).
-- An entry must locate its model one way: `path`, or `repo` + `file`.
-- The file is limited to 64 KiB.
-- A `schema_version` other than 1 is an error that states the migration:
-  move the file aside, run `config init`, copy your settings back. A new
-  key with a default does not change the version.
+Bounds the loader holds: `generation.max_tokens` 1 to 16384;
+`generation.image_max_tokens` 1 to 4096 or `auto`;
+`agent.thinking_budget` 0 to 16384; `serve.port` 0 to 65535;
+`agent.theme` `gruvbox-dark`. The host's own limits (output sizes, step
+budgets, request sizes) are constants, not settings:
+[the spec](../spec.md#8-host-limits).

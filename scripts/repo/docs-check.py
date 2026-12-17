@@ -1,33 +1,30 @@
 #!/usr/bin/env python3
-"""Every documentation link resolves, and documents move without breaking one.
+"""The documents hold: their links resolve, they keep their kind's rules, and they move cleanly.
 
-Check (the default): each relative Markdown link and its `#anchor` in the
-tracked `*.md` files; each `docs/….md[#anchor]` path named in `*.json`,
-`*.py`, `*.zig`, `Makefile`, and `.github/`; each `blob/main/…` link in
-`site/`. Anchors follow GitHub's rule (lowercase, punctuation but `-` and
-`_` dropped, spaces to hyphens, `-1`, `-2` for repeats) plus explicit
-`<a id>`/`<a name>`.
+Links: each relative Markdown link and its `#anchor` in the tracked `*.md`
+files (test fixtures and `site/` aside), and each link into a tagged
+revision of this repository. Anchors follow GitHub's rule (lowercase,
+punctuation but `-` and `_` dropped, spaces to hyphens, `-1`, `-2` for
+repeats) plus explicit `<a id>`/`<a name>`. No work-unit identifier
+(`AREA-NN`) appears in a tracked Markdown file.
 
-Move (`--move old=new[,old=new…]`): `git mv` the files, then rewrite every
-reference above, re-relativizing Markdown links from each file's own
-directory (a moved file's outgoing links too). `old.md#a=new.md#b` moves a
-section's anchor. Standard library only; reads tracked files, no network.
+Documents (`README.md` and `docs/**/*.md`, docs/README.md § Two kinds of
+document): the first line is `<!-- kind: reference -->` or `<!-- kind:
+guide -->`; every document under `docs/` is listed in `docs/README.md`; each
+owner in its § Who owns which fact carries its generated block; prose uses
+no plan words; code spans name only `make` targets, `scripts/` paths,
+`nuclis` commands and flags, gates, and workloads that exist; each keeps to
+its line budget (generated blocks not counted).
 
-Also: no work-unit identifier (`AREA-NN`, retired with the worklog at
-v0.6.0) in a tracked Markdown file or the gate and workload manifests;
-work is named by what it does.
-
-The documents' rules (docs/README.md § Three kinds of document): each file
-under `docs/`, and `README.md`, opens with its kind (`<!-- kind: reference
--->`, `card`, `guide`, or `record`); a reference, card, or guide uses no
-plan words about the project and names only `make` targets, `scripts/`
-paths, `nuclis` commands and flags, gates, and workloads that exist; every
-section of a record is dated; each kind keeps to its line budget
-(generated blocks not counted); every document is listed in
-`docs/README.md`.
+Move (`--move old=new[,old=new…]`): `git mv` the files, then re-point every
+Markdown link and root-relative `docs/….md` path; `old.md#a=new.md#b` moves
+a section's anchor. Standard library only; reads tracked files, no network.
 """
 
 import argparse
+import fnmatch
+import importlib.util
+import json
 import os
 import posixpath
 import re
@@ -35,11 +32,10 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "tildaslashalef/nuclis"
-# Files whose `docs/…` strings are this script's own test data.
-NO_REWRITE = {"scripts/repo/docs-check.py", "scripts/repo/docs-gen.py"}
 LINK = re.compile(r"(!?\[(?:[^\]\[]|\[[^\]]*\])*\]\()([^)\s]+)((?:\s+\"[^\"]*\")?\))")
 REF_DEF = re.compile(r"^( {0,3}\[[^\]]+\]:\s+)(\S+)", re.MULTILINE)
 # A code span: a run of backticks, then text without that run or a blank line
@@ -50,17 +46,12 @@ HTML_ID = re.compile(r"<a\s+(?:id|name)=\"([^\"]+)\"")
 ROOT_PATH = re.compile(r"(?<![\w./-])(docs/[\w./-]+\.md)(#[\w-]+)?")
 # A link into a tagged revision of this repository, checked against that tag.
 TAG_LINK = re.compile(rf"^https://github\.com/{REPO}/blob/(v[\w.-]+)/([\w./-]+?)(?:#([\w-]+))?$")
-SITE_LINK = re.compile(rf"https://github\.com/{REPO}/(?:blob|tree)/main/([\w./-]+?)(#[\w-]+)?(?=[\"'\s)<]|$)")
-TEXT_SUFFIXES = (".json", ".py", ".zig", ".metal", ".cpp", ".m", ".h", ".sh")
-# Paths that tests and examples in code name as data, not as documents.
 # A retired work-unit identifier, and the strings of that shape that are not one.
 UNIT_ID = re.compile(r"\b[A-Z]{3,5}-[0-9]{2}\b")
 NOT_UNIT_IDS = {"UTF-16", "UTF-32"}
-UNIT_ID_FILES = {"gates.json", "workloads.json"}
-CODE_DATA_PATHS = {"docs/x.md", "docs/a.md", "docs/faq.md", "docs/design.md", "docs/history.md", "docs/fix_a_queue.md"}
 
 
-# ---- pure functions (covered by --self-test) --------------------------------
+# ---- links (covered by --self-test) -------------------------------------------
 
 
 def slug(heading):
@@ -93,8 +84,8 @@ def anchors(markdown):
     return out
 
 
-def mask_code(markdown):
-    """`markdown` with fenced blocks and code spans blanked, offsets kept."""
+def mask_fences(markdown):
+    """`markdown` with fenced blocks blanked (code spans kept), offsets kept."""
     out, fence = [], None
     for line in markdown.splitlines(keepends=True):
         stripped = line.lstrip()
@@ -102,11 +93,14 @@ def mask_code(markdown):
             marker = stripped[:3]
             fence = None if fence == marker else (fence or marker)
             out.append(re.sub(r"[^\n]", " ", line))
-        elif fence:
-            out.append(re.sub(r"[^\n]", " ", line))
         else:
-            out.append(line)
-    return CODE_SPAN.sub(lambda m: re.sub(r"[^\n]", "x", m[0]), "".join(out))
+            out.append(re.sub(r"[^\n]", " ", line) if fence else line)
+    return "".join(out)
+
+
+def mask_code(markdown):
+    """`markdown` with fenced blocks and code spans blanked, offsets kept."""
+    return CODE_SPAN.sub(lambda m: re.sub(r"[^\n]", "x", m[0]), mask_fences(markdown))
 
 
 def links(markdown):
@@ -141,7 +135,7 @@ def split_target(target):
 
 
 def resolve(source, target):
-    """The repository path a relative link in `source` points at ('' for the file itself)."""
+    """The repository path a relative link in `source` points at (`source` itself for `#x`)."""
     path, _ = split_target(target)
     if not path:
         return source
@@ -152,8 +146,7 @@ def resolve(source, target):
 
 def relative(source, target_path):
     """The link from `source` to `target_path`, both repository paths."""
-    rel = posixpath.relpath(target_path, posixpath.dirname(source) or ".")
-    return rel
+    return posixpath.relpath(target_path, posixpath.dirname(source) or ".")
 
 
 def display(path):
@@ -215,18 +208,17 @@ def rewrite_markdown(text, old_source, new_source, moves, anchor_moves):
 
 
 def rewrite_paths(text, moves, anchor_moves):
-    """Root-relative `docs/….md[#a]` paths and site blob links re-pointed."""
+    """Root-relative `docs/….md[#a]` paths re-pointed."""
 
-    def swap(path, anchor):
-        anchor = (anchor or "").lstrip("#")
+    def swap(m):
+        path, anchor = m[1], (m[2] or "").lstrip("#")
         if anchor and (path, anchor) in anchor_moves:
             path, anchor = anchor_moves[(path, anchor)]
         else:
             path = moves.get(path, path)
         return path + (f"#{anchor}" if anchor else "")
 
-    text = ROOT_PATH.sub(lambda m: swap(m[1], m[2]), text)
-    return SITE_LINK.sub(lambda m: m[0].replace(m[1] + (m[2] or ""), swap(m[1], m[2]), 1), text)
+    return ROOT_PATH.sub(swap, text)
 
 
 def parse_moves(spec):
@@ -260,21 +252,9 @@ def tracked():
     return [p for p in out.splitlines() if (ROOT / p).is_file()]
 
 
-# The one document among the test fixtures; the rest are data.
-FIXTURE_DOCS = {"tests/fixtures/provenance.md"}
-
-
 def is_markdown(path):
-    return path.endswith(".md") and ("/fixtures/" not in path or path in FIXTURE_DOCS)
-
-
-def is_other_text(path):
-    return (
-        path.endswith(TEXT_SUFFIXES)
-        or path == "Makefile"
-        or path.startswith((".github/", "site/"))
-        and not path.endswith((".png", ".woff2", ".gif"))
-    ) and "/fixtures/" not in path
+    """A Markdown document: not the website, not a test fixture."""
+    return path.endswith(".md") and not path.startswith(("site/", "fixtures/")) and "/fixtures/" not in path
 
 
 def at_tag(tag, path):
@@ -284,6 +264,7 @@ def at_tag(tag, path):
 
 
 def check(files):
+    """Every broken link and unit identifier in the Markdown `files`."""
     problems = []
     cache = {}
     tagged = {}
@@ -294,63 +275,42 @@ def check(files):
             tagged[(tag, path)] = None if text is None else anchors(text)
         found = tagged[(tag, path)]
         if found is None:
-            if (
-                at_tag(tag, ".") is None
-                and subprocess.run(
-                    ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], cwd=ROOT, capture_output=True
-                ).returncode
-            ):
+            known = subprocess.run(
+                ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], cwd=ROOT, capture_output=True
+            )
+            if known.returncode:
                 return f"{where}: tag {tag} is not in this clone (git fetch --tags)"
             return f"{where}: {path} does not exist at {tag}"
         if anchor and anchor not in found:
             return f"{where}: {path} at {tag} has no #{anchor}"
         return None
 
-    def anchors_of(path):
-        if path not in cache:
-            cache[path] = anchors((ROOT / path).read_text())
-        return cache[path]
-
     def judge(where, path, anchor):
         target = ROOT / path
         if not target.exists():
             return f"{where}: {path} does not exist"
-        if anchor and path.endswith(".md") and target.is_file() and anchor not in anchors_of(path):
-            return f"{where}: {path} has no #{anchor}"
+        if anchor and path.endswith(".md") and target.is_file():
+            if path not in cache:
+                cache[path] = anchors(target.read_text())
+            if anchor not in cache[path]:
+                return f"{where}: {path} has no #{anchor}"
         return None
 
-    for path in files:
-        if path in NO_REWRITE:
-            continue
-        if is_markdown(path) or path in UNIT_ID_FILES:
-            text = (ROOT / path).read_text()
-            for line, found in unit_ids(text):
-                problems.append(f"{path}:{line}: {found} is a unit identifier; name the work by what it does")
-        if is_markdown(path):
-            text = (ROOT / path).read_text()
-            for start, _, target, _ in links(text):
-                line = text.count("\n", 0, start) + 1
-                tagged_link = TAG_LINK.match(target)
-                if tagged_link:
-                    problem = judge_tagged(f"{path}:{line}", *tagged_link.groups())
-                    if problem:
-                        problems.append(problem)
-                    continue
-                if is_external(target):
-                    continue
-                problem = judge(f"{path}:{line}", resolve(path, target), split_target(target)[1])
-                if problem:
-                    problems.append(problem)
-        elif is_other_text(path):
-            text = (ROOT / path).read_text(errors="replace")
-            for pattern in (ROOT_PATH, SITE_LINK) if path.startswith("site/") else (ROOT_PATH,):
-                for m in pattern.finditer(text):
-                    if m[1] in CODE_DATA_PATHS:
-                        continue
-                    line = text.count("\n", 0, m.start()) + 1
-                    problem = judge(f"{path}:{line}", m[1].rstrip("/"), (m[2] or "").lstrip("#"))
-                    if problem:
-                        problems.append(problem)
+    for path in filter(is_markdown, files):
+        text = (ROOT / path).read_text()
+        for line, found in unit_ids(text):
+            problems.append(f"{path}:{line}: {found} is a unit identifier; name the work by what it does")
+        for start, _, target, _ in links(text):
+            where = f"{path}:{text.count(chr(10), 0, start) + 1}"
+            tagged_link = TAG_LINK.match(target)
+            if tagged_link:
+                problem = judge_tagged(where, *tagged_link.groups())
+            elif is_external(target):
+                continue
+            else:
+                problem = judge(where, resolve(path, target), split_target(target)[1])
+            if problem:
+                problems.append(problem)
     return problems
 
 
@@ -367,25 +327,12 @@ def move(spec):
             raise SystemExit(f"docs-check: {old} is not a tracked file")
     # A resumed move: a file moved by an earlier run is already rewritten from
     # its new place, so only this run's moves are read from their old one.
-    files = [moved_now.get(p, p) for p in tracked()]
     changed = 0
-    for old_path in files:
-        if old_path in NO_REWRITE:
-            continue
-        new_path = moves.get(old_path, old_path) if old_path in moved_now.values() else old_path
+    for new_path in filter(is_markdown, tracked()):
+        old_path = moved_now.get(new_path, new_path)
         file = ROOT / new_path
-        if is_markdown(old_path):
-            text = file.read_text()
-            out = rewrite_markdown(text, old_path, new_path, moves, anchor_moves)
-            out = rewrite_paths(out, moves, anchor_moves)
-        elif is_other_text(old_path):
-            try:
-                text = file.read_text()
-            except UnicodeDecodeError:
-                continue
-            out = rewrite_paths(text, moves, anchor_moves)
-        else:
-            continue
+        text = file.read_text()
+        out = rewrite_paths(rewrite_markdown(text, old_path, new_path, moves, anchor_moves), moves, anchor_moves)
         if out != text:
             file.write_text(out)
             changed += 1
@@ -394,45 +341,37 @@ def move(spec):
 
 # ---- the documents' rules ------------------------------------------------------
 
-KINDS = {"reference": 400, "card": 200, "guide": 500, "record": None}
-KIND_LINE = re.compile(r"^<!-- kind: (\w+) -->\n")
-# The teaching companion keeps its own shape (docs/README.md § Three kinds).
-EXEMPT = {"docs/llm-guide.md"}
+KINDS = {"reference": 300, "guide": 450}
 README_BUDGET = 180
+KIND_LINE = re.compile(r"^<!-- kind: (\w+) -->\n")
 PLAN_WORDS = re.compile(r"\b(will|not yet|planned|future|TODO|for now|phase \d+|step \d+)\b", re.IGNORECASE)
 OK_MARK = re.compile(r"<!-- ok: [^>]+ -->")
 GEN_BLOCK = re.compile(r"(?<!`)<!-- gen:[\w:.-]+ -->.*?<!-- /gen -->", re.DOTALL)
 QUOTE = re.compile(r"\"[^\"\n]*\"|“[^”\n]*”")
-DATE = re.compile(r"\b20\d\d-\d\d-\d\d\b")
 SPAN = re.compile(r"(`+)(.+?)\1", re.DOTALL)
 GLOBAL_FLAGS = {"--help", "-h", "--version", "--json"}
-# Rules that fail the check; any other is reported as a warning.
-FAILING = {"kind", "listed", "plan-word", "record-date", "name", "budget", "owner", "section"}
-
-
-def kind_of(path, text):
-    m = KIND_LINE.match(text)
-    return m[1] if m else None
+# verify/manifest.zig `Template`: the second word of every gate name.
+TEMPLATES = {"trace", "generation", "speculative", "media", "perplexity", "depth", "stages", "exact"}
 
 
 def governed(path):
     return path == "README.md" or (path.startswith("docs/") and path.endswith(".md"))
 
 
-def strip_generated(text):
-    """`text` with every generated block's body removed (the markers stay)."""
-    return GEN_BLOCK.sub(lambda m: m[0].split("-->", 1)[0] + "--><!-- /gen -->", text)
+def blank_generated(text):
+    """`text` with every generated block blanked, offsets kept."""
+    return GEN_BLOCK.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
 
 
 def budget_lines(text):
-    return strip_generated(text).count("\n")
+    """Lines that count against a budget: a generated block's body does not."""
+    return GEN_BLOCK.sub(lambda m: m[0].split("-->", 1)[0] + "--><!-- /gen -->", text).count("\n")
 
 
 def plan_words(text):
-    """(line, word) for each plan word in prose: code, quotes, generated blocks, and `ok:` lines excluded."""
-    masked = mask_code(GEN_BLOCK.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text))
+    """(line, word) for each plan word in prose: code, quotes, generated blocks, blockquotes, and `ok:` lines excluded."""
     found = []
-    for n, line in enumerate(masked.splitlines(), 1):
+    for n, line in enumerate(mask_code(blank_generated(text)).splitlines(), 1):
         if OK_MARK.search(line) or line.lstrip().startswith(">"):
             continue
         line = re.sub(r"<!--.*?-->", "", QUOTE.sub("", line))
@@ -440,18 +379,8 @@ def plan_words(text):
     return found
 
 
-def undated_headings(text):
-    """(line, heading) for each section heading of a record without a date."""
-    out = []
-    for n, line in enumerate(mask_code(text).splitlines(), 1):
-        m = HEADING.match(line)
-        if m and len(m[1]) >= 2 and not DATE.search(m[2]):
-            out.append((n, m[2]))
-    return out
-
-
 def make_targets(makefile):
-    return {m[1] for m in re.finditer(r"^([\w.-]+):(?!=)", makefile, re.MULTILINE)}
+    return {m[1] for m in re.finditer(r"^([a-zA-Z0-9_.-]+):(?!=)", makefile, re.MULTILINE)}
 
 
 def expand(pattern):
@@ -463,35 +392,35 @@ def expand(pattern):
 
 
 def matches_any(pattern, names):
-    import fnmatch
-
     return all(any(fnmatch.fnmatchcase(n, alt) for n in names) for alt in expand(pattern))
 
 
 class Names:
-    """What a document may name: from the Makefile, the tree, the facts, and the manifests."""
+    """What a document may name: from the Makefile, the tree, the facts, the index, and the manifests.
 
-    def __init__(self, makefile, files, facts, gates, workloads, catalog):
+    `verify` is the parsed `verify.zon` manifests and `workloads` the parsed
+    `bench/workloads.zon` (docs-gen.py's `load_verify_gates` and `load_workloads`)."""
+
+    def __init__(self, makefile, files, facts, verify, workloads, catalog):
         self.targets = make_targets(makefile)
         self.files = set(files)
-        self.dirs = {posixpath.dirname(f) for f in files} | {
-            "/".join(f.split("/")[:i]) for f in files for i in range(1, f.count("/") + 1)
-        }
+        self.dirs = {"/".join(f.split("/")[:i]) for f in files for i in range(1, f.count("/") + 1)}
         self.cli = facts.get("cli", {})
-        self.gates = [g["name"] for g in gates.get("gates", [])]
-        self.families = set(gates.get("families", {})) | {g.get("family") for g in gates.get("gates", [])}
-        self.models = set(gates.get("models", {}))
-        self.workloads = [f"{r}/{s}" for r, m in workloads.get("models", {}).items() for s in m["shapes"]]
-        self.workload_rows = set(workloads.get("models", {}))
+        self.gates = [g["name"] for m in verify for g in m["gates"]]
+        self.families = {m["family"] for m in verify}
+        self.workloads = [w["name"] for w in workloads]
         self.artifacts = {a["name"] for a in catalog.get("artifacts", [])}
 
     def path_exists(self, path):
-        import fnmatch
-
         path = path.rstrip("/").rstrip(".,;:")
         if any(c in path for c in "*?{<"):
             return any(fnmatch.fnmatchcase(f, alt) for f in self.files for alt in expand(path.split("<")[0] + "*"))
         return path in self.files or path in self.dirs
+
+    def is_gate_shaped(self, word):
+        """`<family>-<template>-…`: a word only a gate name has."""
+        parts = word.split("-")
+        return len(parts) > 1 and parts[0] in self.families and parts[1] in TEMPLATES
 
     def problems(self, span):
         """What in one code span names something that does not exist."""
@@ -501,14 +430,15 @@ class Names:
             return out
         if words[0] == "make" and len(words) > 1 and re.fullmatch(r"[\w.-]+", words[1]):
             target = words[1]
-            if target not in self.targets and not target.endswith("-"):
+            if target not in self.targets:
                 out.append(f"make target `{target}`")
-            for w in words[2:]:
-                m = re.fullmatch(r"NAME=['\"]?([^'\"]+)['\"]?", w)
-                if m and target == "gate" and not matches_any(m[1], self.gates):
-                    out.append(f"gate `{m[1]}`")
-                if m and target == "workload" and "<" not in m[1] and not matches_any(m[1], self.workloads):
-                    out.append(f"workload `{m[1]}`")
+            rest = " ".join(words[2:])
+            m = re.search(r"\bNAME=['\"]?([^'\"\s]+)", rest)
+            if m and target == "verify" and "<" not in m[1] and not matches_any(m[1], self.gates):
+                out.append(f"gate `{m[1]}`")
+            m = re.search(r"\bARGS=['\"]?run\s+([^'\"\s]+)", rest)
+            if m and target == "bench" and "<" not in m[1] and not matches_any(m[1], self.workloads):
+                out.append(f"workload `{m[1]}`")
         for w in words:
             if w.startswith("scripts/") and not self.path_exists(w):
                 out.append(f"path `{w}`")
@@ -526,11 +456,9 @@ class Names:
                             out.append(f"flag `{flag}` of `nuclis {cmd}`")
         if (
             len(words) == 1
-            and re.fullmatch(r"[a-z0-9_]+(-[a-z0-9_*{},]+)+", span)
-            and span.split("-")[0] in self.families
+            and re.fullmatch(r"[a-z0-9_]+(-[a-z0-9_.*{},]+)+", span)
+            and self.is_gate_shaped(span)
             and span not in self.artifacts
-            and span not in self.models
-            and span not in self.workload_rows
             and not matches_any(span, self.gates)
         ):
             out.append(f"gate `{span}`")
@@ -539,161 +467,98 @@ class Names:
 
 def named_problems(text, names):
     """(line, what) for each code span in prose that names something missing."""
-    body = GEN_BLOCK.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
-    fenced = mask_code_fences(body)
+    body = mask_fences(blank_generated(text))
     out = []
-    for m in SPAN.finditer(fenced):
-        if OK_MARK.search(fenced[m.end() : fenced.find("\n", m.end())]):
+    for m in SPAN.finditer(body):
+        end = body.find("\n", m.end())
+        if OK_MARK.search(body[m.end() : end if end >= 0 else len(body)]):
             continue
-        line = fenced.count("\n", 0, m.start()) + 1
+        line = body.count("\n", 0, m.start()) + 1
         out += [(line, what) for what in names.problems(m[2].replace("\n", " "))]
     return out
 
 
-def mask_code_fences(markdown):
-    """`markdown` with fenced blocks blanked (code spans kept), offsets kept."""
-    out, fence = [], None
-    for line in markdown.splitlines(keepends=True):
-        stripped = line.lstrip()
-        if stripped.startswith(("```", "~~~")):
-            marker = stripped[:3]
-            fence = None if fence == marker else (fence or marker)
-            out.append(re.sub(r"[^\n]", " ", line))
-        else:
-            out.append(re.sub(r"[^\n]", " ", line) if fence else line)
-    return "".join(out)
-
-
-def load_json(path, default):
-    try:
-        import json
-
-        return json.loads((ROOT / path).read_text())
-    except (OSError, ValueError):
-        return default
-
-
 def owner_problems(index, read):
     """Each row of docs/README.md § Who owns which fact names a block its owner must carry."""
+    head = "## Who owns which fact"
+    section = index.split(head, 1)[1].split("\n## ", 1)[0] if head in index else ""
     out = []
-    section = (
-        index.split("## Who owns which fact", 1)[1].split("\n## ", 1)[0] if "## Who owns which fact" in index else ""
-    )
     for m in re.finditer(r"^\| ([^|]+) \| \[[^\]]*\]\(([^)#]+)[^)]*\) \(`([\w:-]+)`\) \|$", section, re.MULTILINE):
         fact, target, block = m[1].strip(), resolve("docs/README.md", m[2]), m[3]
         text = read(target)
-        if text is not None and f"<!-- gen:{block} -->" not in text:
+        if text is None:
+            out.append(f"docs/README.md: {target}, the owner of {fact.lower()}, does not exist")
+        elif f"<!-- gen:{block} -->" not in text:
             out.append(f"docs/README.md: {target} owns {fact.lower()} but carries no `{block}` block")
     return out
 
 
-SECTION_REF = re.compile(r"([\w./-]+\.md) § ([^)`\"\n,;:]+)")
-SECTION_SOURCES = (".zig", ".py", ".metal", ".m", ".h", ".json", ".sh")
-
-
-def section_title(heading):
-    """A heading's text as code cites it: markup and a leading section number dropped."""
-    return re.sub(r"^\d+(\.\d+)*\.?\s+", "", re.sub(r"[`*]", "", heading)).lower().strip()
-
-
-def cites(title, headings):
-    """Whether `file.md § title` in code names one of `headings` (either may be cut short)."""
-    t = section_title(title)
-    if re.fullmatch(r"\d+(\.\d+)*", title):
-        return any(re.match(rf"^{re.escape(title)}\b", h) for h in headings)
-    return any(h and (t.startswith(section_title(h)) or section_title(h).startswith(t)) for h in headings)
-
-
-def section_problems(files, read):
-    """(where, what) for each `docs/x.md § Title` in code whose document has no such heading."""
-    docs = {
-        p: [m[2] for m in map(HEADING.match, mask_code_fences(read(p)).splitlines()) if m]
-        for p in files
-        if is_markdown(p)
-    }
+def document_problems(path, text, names, listed):
+    """Every rule of docs/README.md § Two kinds of document that one document breaks."""
     out = []
-    for path in files:
-        if (
-            path in NO_REWRITE
-            or "/fixtures/" in path
-            or not (path.endswith(SECTION_SOURCES) or path in ("Makefile", "build.zig"))
-        ):
-            continue
-        text = read(path)
-        for m in SECTION_REF.finditer(text):
-            name, title = m[1], m[2].strip().rstrip(".")
-            found = [p for p in docs if p == name or p.endswith("/" + name.lstrip("./"))]
-            line = text.count("\n", 0, m.start()) + 1
-            if not found:
-                out.append(f"{path}:{line}: names {name}, which does not exist")
-            elif not any(cites(title, docs[p]) for p in found):
-                out.append(f"{path}:{line}: {name} has no section § {title}")
+    if path.startswith("docs/") and path != "docs/README.md" and path not in listed:
+        out.append(f"{path}: not listed in docs/README.md")
+    m = KIND_LINE.match(text)
+    if m is None or m[1] not in KINDS:
+        out.append(f"{path}:1: the first line is not `<!-- kind: reference -->` or `<!-- kind: guide -->`")
+        return out
+    kind = m[1]
+    out += [
+        f"{path}:{n}: plan word `{w}` (state what is true, or mark `<!-- ok: why -->`)" for n, w in plan_words(text)
+    ]
+    out += [f"{path}:{n}: no such {what}" for n, what in named_problems(text, names)]
+    limit = README_BUDGET if path == "README.md" else KINDS[kind]
+    used = budget_lines(text)
+    if used > limit:
+        label = "README" if path == "README.md" else kind
+        out.append(f"{path}: {used} lines, over the {label} budget of {limit} (two subjects?)")
     return out
 
 
+def docs_gen() -> ModuleType:
+    """scripts/repo/docs-gen.py, whose ZON reader loads the manifests."""
+    spec = importlib.util.spec_from_file_location("docs_gen", Path(__file__).with_name("docs-gen.py"))
+    if spec is None or spec.loader is None:
+        raise SystemExit("docs-check: cannot load scripts/repo/docs-gen.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_json(path):
+    try:
+        return json.loads((ROOT / path).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def rules(files):
-    """(rule, problem) for every document rule a file breaks."""
-    out = []
+    """Every document rule the governed files break."""
+    gen = docs_gen()
     names = Names(
         (ROOT / "Makefile").read_text(),
         files,
-        load_json("docs/facts.json", {}),
-        load_json("gates.json", {"models": {}, "gates": []}),
-        load_json("workloads.json", {"shapes": {}, "models": {}}),
-        load_json("app/catalog.json", {}),
+        load_json("docs/facts.json"),
+        gen.load_verify_gates(ROOT),
+        gen.load_workloads(ROOT),
+        load_json("app/catalog.json"),
     )
-    index = (ROOT / "docs/README.md").read_text() if (ROOT / "docs/README.md").exists() else ""
+    index_path = ROOT / "docs/README.md"
+    index = index_path.read_text() if index_path.is_file() else ""
     listed = {resolve("docs/README.md", t) for _, _, t, _ in links(index)}
 
     def read(path):
         return (ROOT / path).read_text() if (ROOT / path).is_file() else None
 
-    out += [("owner", p) for p in owner_problems(index, read)]
-
-    def text_of(path):
-        try:
-            return (ROOT / path).read_text()
-        except (OSError, UnicodeDecodeError):
-            return ""
-
-    out += [("section", p) for p in section_problems(files, text_of)]
-    for path in files:
-        if not governed(path) or path in EXEMPT:
-            continue
-        text = (ROOT / path).read_text()
-        kind = kind_of(path, text)
-        if path.startswith("docs/") and path != "docs/README.md" and path not in listed:
-            out.append(("listed", f"{path}: not listed in docs/README.md"))
-        if kind not in KINDS:
-            out.append(("kind", f"{path}:1: no `<!-- kind: reference|card|guide|record -->` first line"))
-            continue
-        if kind == "record":
-            out += [
-                ("record-date", f"{path}:{n}: record heading without a date: {h}") for n, h in undated_headings(text)
-            ]
-            continue
-        out += [
-            ("plan-word", f"{path}:{n}: plan word `{w}` (state what is true, or mark `<!-- ok: why -->`)")
-            for n, w in plan_words(text)
-        ]
-        out += [("name", f"{path}:{n}: no such {what}") for n, what in named_problems(text, names)]
-        limit = README_BUDGET if path == "README.md" else KINDS[kind]
-        used = budget_lines(text)
-        if used > limit:
-            out.append(("budget", f"{path}: {used} lines, over the {kind} budget of {limit} (two subjects?)"))
+    out = owner_problems(index, read)
+    for path in filter(governed, files):
+        out += document_problems(path, (ROOT / path).read_text(), names, listed)
     return out
 
 
 def run():
     files = tracked()
-    problems = check(files)
-    warnings = []
-    for rule, problem in rules(files):
-        (problems if rule in FAILING else warnings).append(problem)
-    for w in warnings:
-        print(f"docs-check: warning: {w}", file=sys.stderr)
-    if warnings:
-        print(f"docs-check: {len(warnings)} warning(s)", file=sys.stderr)
+    problems = check(files) + rules(files)
     for p in problems:
         print(f"docs-check: {p}", file=sys.stderr)
     if problems:
@@ -708,10 +573,8 @@ def run():
 
 class SelfTest(unittest.TestCase):
     def test_slug(self):
-        self.assertEqual(
-            slug("The benchmarks on macOS 27 (ENGN-21, 2026-10-04)"), "the-benchmarks-on-macos-27-engn-21-2026-10-04"
-        )
-        self.assertEqual(slug("ENGN-21 — The benchmarks"), "engn-21--the-benchmarks")
+        self.assertEqual(slug("The benchmarks on macOS 27 (2026-10-04)"), "the-benchmarks-on-macos-27-2026-10-04")
+        self.assertEqual(slug("Gates — The tiers"), "gates--the-tiers")
         self.assertEqual(slug("The `--replay` option"), "the---replay-option")
         self.assertEqual(slug("See [bench](bench.md) here"), "see-bench-here")
 
@@ -727,15 +590,23 @@ class SelfTest(unittest.TestCase):
         doc = "[a](x.md) `[b](y.md)` [`c`](z.md#q)\n```\n[d](w.md)\n```\n[r]: ref.md\n"
         self.assertEqual([t for _, _, t, _ in links(doc)], ["x.md", "z.md#q", "ref.md"])
 
+    def test_is_markdown(self):
+        self.assertTrue(is_markdown("docs/guide/verification.md"))
+        self.assertTrue(is_markdown("THIRD_PARTY_NOTICES.md"))
+        self.assertFalse(is_markdown("site/index.md"))
+        self.assertFalse(is_markdown("fixtures/gemma4/README.md"))
+        self.assertFalse(is_markdown("inference/src/models/fixtures/x/README.md"))
+        self.assertFalse(is_markdown("docs/facts.json"))
+
     def test_resolve_and_relative(self):
-        self.assertEqual(resolve("docs/reference/a.md", "../spec.md#x"), "docs/spec.md")
+        self.assertEqual(resolve("docs/guide/a.md", "../spec.md#x"), "docs/spec.md")
         self.assertEqual(resolve("docs/a.md", "#x"), "docs/a.md")
         self.assertEqual(relative("docs/models/gemma4.md", "docs/engine/gguf.md"), "../engine/gguf.md")
 
     def test_rewrite_target_moved(self):
-        moves = {"docs/reference/bench.md": "docs/benchmarks/README.md"}
-        out = rewrite_markdown("see [b](reference/bench.md#acceptance-runs)", "docs/spec.md", "docs/spec.md", moves, {})
-        self.assertEqual(out, "see [b](benchmarks/README.md#acceptance-runs)")
+        moves = {"docs/guide/gates.md": "docs/guide/verification.md"}
+        out = rewrite_markdown("see [g](guide/gates.md#tiers)", "docs/spec.md", "docs/spec.md", moves, {})
+        self.assertEqual(out, "see [g](guide/verification.md#tiers)")
 
     def test_rewrite_source_moved(self):
         moves = {"docs/reference/gemma4.md": "docs/models/gemma4.md"}
@@ -761,16 +632,15 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(out, "[c](guide/configuration.md#config) [d](development.md#gates)")
 
     def test_rewrite_paths(self):
-        moves = {"docs/engineering-log.md": "docs/worklog.md"}
-        text = '"evidence": "docs/engineering-log.md#repo-07" and https://github.com/tildaslashalef/nuclis/blob/main/docs/engineering-log.md"'
-        out = rewrite_paths(text, moves, {})
-        self.assertIn('"docs/worklog.md#repo-07"', out)
-        self.assertIn('blob/main/docs/worklog.md"', out)
+        moves = {"docs/development.md": "docs/guide/development.md"}
+        am = {("docs/spec.md", "old"): ("docs/architecture.md", "new")}
+        out = rewrite_paths("see `docs/development.md#gates` and docs/spec.md#old", moves, am)
+        self.assertEqual(out, "see `docs/guide/development.md#gates` and docs/architecture.md#new")
 
     def test_tag_link(self):
-        m = TAG_LINK.match("https://github.com/tildaslashalef/nuclis/blob/v0.6.0/docs/worklog.md#kern-21--x")
+        m = TAG_LINK.match("https://github.com/tildaslashalef/nuclis/blob/v0.6.0/docs/worklog.md#kern--x")
         assert m is not None
-        self.assertEqual(m.groups(), ("v0.6.0", "docs/worklog.md", "kern-21--x"))
+        self.assertEqual(m.groups(), ("v0.6.0", "docs/worklog.md", "kern--x"))
         self.assertIsNone(TAG_LINK.match("https://github.com/tildaslashalef/nuclis/blob/main/docs/x.md"))
 
     def test_unit_ids(self):
@@ -782,35 +652,57 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(plan_words(text), [(1, "will"), (6, "step 3")])
         self.assertEqual(plan_words("<!-- gen:x -->\nwill\n<!-- /gen -->\n"), [])
 
-    def test_record_headings(self):
-        self.assertEqual(undated_headings("# Title\n## A (2026-09-10)\n## B\n"), [(3, "B")])
-
     def test_budget_skips_generated(self):
         self.assertEqual(budget_lines("a\n<!-- gen:x -->\n1\n2\n3\n<!-- /gen -->\nb\n"), 3)
 
+    NAMES = (
+        "check:\n\tx\nverify:\n\ty\nbench:\nOPT := 1\nBASE ?= HEAD\n",
+        ["scripts/repo/docs-check.py"],
+        {"cli": {"generate": {"usage": [], "flags": ["--prompt"]}}},
+        [
+            {"family": "qwen4", "gates": [{"name": "qwen4-trace-metal-f32"}, {"name": "qwen4-exact-vocabulary"}]},
+            {"family": "server", "gates": [{"name": "server-exact-metal-api-check"}]},
+        ],
+        [{"name": "qwen4/speed"}, {"name": "agent/eval"}],
+        {"artifacts": [{"name": "qwen4-35b-a3b"}]},
+    )
+
     def test_names(self):
-        names = Names(
-            "check:\n\tx\ngate:\n\ty\nworkload:\nOPT := 1\n",
-            ["scripts/repo/docs-check.py"],
-            {"cli": {"generate": {"usage": [], "flags": ["--prompt"]}}},
-            {"gates": [{"name": "qwen38-trace-f32", "family": "qwen38"}], "families": {"qwen38": {}}},
-            {"models": {"qwen38": {"model": "qwen38", "shapes": ["code"]}}},
-            {"artifacts": [{"name": "qwen38-x"}]},
-        )
+        names = Names(*self.NAMES)
         self.assertEqual(names.problems("make check"), [])
         self.assertEqual(names.problems("make nope"), ["make target `nope`"])
         self.assertEqual(names.problems("make OPT"), ["make target `OPT`"])
-        self.assertEqual(names.problems("make gate NAME='qwen38-*'"), [])
-        self.assertEqual(names.problems("make gate NAME=muse-x"), ["gate `muse-x`"])
-        self.assertEqual(names.problems("make workload NAME=qwen38/code"), [])
+        self.assertEqual(names.problems("make BASE"), ["make target `BASE`"])
+        self.assertEqual(names.problems("make verify NAME='qwen4-*'"), [])
+        self.assertEqual(names.problems("make verify NAME=qwen4-trace-metal-f32"), [])
+        self.assertEqual(names.problems("make verify NAME=qwen4-trace-f32"), ["gate `qwen4-trace-f32`"])
+        self.assertEqual(names.problems("make verify NAME=<family>-trace-*"), [])
+        self.assertEqual(names.problems("make bench ARGS='run agent/eval'"), [])
+        self.assertEqual(names.problems("make bench ARGS='run qwen4/nope'"), ["workload `qwen4/nope`"])
+        self.assertEqual(names.problems("make bench ARGS='list'"), [])
         self.assertEqual(names.problems("scripts/repo/gone.py --x"), ["path `scripts/repo/gone.py`"])
         self.assertEqual(names.problems("scripts/repo/"), [])
         self.assertEqual(names.problems("nuclis generate --prompt x --json"), [])
         self.assertEqual(names.problems("nuclis generate --nope"), ["flag `--nope` of `nuclis generate`"])
         self.assertEqual(names.problems("nuclis chat"), ["command `nuclis chat`"])
-        self.assertEqual(names.problems("qwen38-trace-{f32,f16}"), ["gate `qwen38-trace-{f32,f16}`"])
-        self.assertEqual(names.problems("qwen38-trace-*"), [])
-        self.assertEqual(names.problems("qwen38-x"), [])
+
+    def test_gate_shaped_spans(self):
+        names = Names(*self.NAMES)
+        self.assertEqual(names.problems("qwen4-trace-metal-f32"), [])
+        self.assertEqual(names.problems("qwen4-trace-*"), [])
+        self.assertEqual(names.problems("qwen4-trace-f32"), ["gate `qwen4-trace-f32`"])
+        self.assertEqual(names.problems("qwen4-trace-{f32,f16}"), ["gate `qwen4-trace-{f32,f16}`"])
+        self.assertEqual(names.problems("server-exact-api"), ["gate `server-exact-api`"])
+        # Model, file, and family names that share a family's prefix are not gates.
+        for word in ("qwen4-35b-a3b", "qwen4-nope", "qwen3-tts", "gemma4-e4b", "qwen4-mtp.gguf"):
+            self.assertEqual(names.problems(word), [], word)
+
+    def test_named_problems_skip_fences_blocks_and_ok(self):
+        names = Names(*self.NAMES)
+        text = (
+            "`make nope`\n```\nmake nope\n```\n<!-- gen:x -->\n`make nope`\n<!-- /gen -->\n`make nope` <!-- ok: x -->\n"
+        )
+        self.assertEqual(named_problems(text, names), [(1, "make target `nope`")])
 
     def test_owner(self):
         index = "## Who owns which fact\n\n| Fact | Owner |\n| --- | --- |\n| Encodings | [q](engine/q.md) (`encodings`) |\n"
@@ -818,17 +710,30 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(len(owner_problems(index, texts.get)), 1)
         texts["docs/engine/q.md"] = "<!-- gen:encodings -->\n<!-- /gen -->"
         self.assertEqual(owner_problems(index, texts.get), [])
+        self.assertIn("does not exist", owner_problems(index, {}.get)[0])
 
-    def test_section_refs(self):
-        texts = {"docs/a.md": "# A\n## 7.4 Sessions and storage\n## The split pass (2026-09-10)\n", "x.zig": ""}
-        texts["x.zig"] = (
-            "// docs/a.md § Sessions and storage; a.md § 7.4; a.md § The split pass; a.md § Gone; docs/b.md § X"
-        )
-        found = section_problems(list(texts), texts.get)
+    def test_document_rules(self):
+        names = Names(*self.NAMES)
+        listed = {"docs/guide/a.md"}
+        ok = "<!-- kind: guide -->\n# A\n\nRun `make check`.\n"
+        self.assertEqual(document_problems("docs/guide/a.md", ok, names, listed), [])
         self.assertEqual(
-            [f.split(": ", 1)[1] for f in found],
-            ["a.md has no section § Gone", "names docs/b.md, which does not exist"],
+            document_problems("docs/guide/b.md", ok, names, listed), ["docs/guide/b.md: not listed in docs/README.md"]
         )
+        for kind in ("card", "record", ""):
+            found = document_problems("docs/guide/a.md", f"<!-- kind: {kind} -->\n# A\n", names, listed)
+            self.assertEqual(len(found), 1, kind)
+            self.assertIn(":1: the first line", found[0])
+        found = document_problems("docs/guide/a.md", ok + "It will run `make nope`.\n", names, listed)
+        self.assertEqual(len(found), 2)
+        self.assertIn("docs/guide/a.md:5: plan word `will`", found[0])
+        self.assertEqual(found[1], "docs/guide/a.md:5: no such make target `nope`")
+        long = "<!-- kind: reference -->\n" + "x\n" * 300
+        listed = {"docs/a.md"}
+        self.assertIn("over the reference budget of 300", document_problems("docs/a.md", long, names, listed)[0])
+        self.assertEqual(document_problems("docs/a.md", long[:-2], names, listed), [])
+        readme = "<!-- kind: guide -->\n" + "x\n" * 180
+        self.assertIn("over the README budget of 180", document_problems("README.md", readme, names, set())[0])
 
     def test_parse_moves(self):
         moves, am = parse_moves("a.md=b.md, c.md#x=d.md")
@@ -846,7 +751,6 @@ def main():
         unittest.main(module=__name__, verbosity=1)
     if args.move:
         move(args.move)
-        return run()
     return run()
 
 

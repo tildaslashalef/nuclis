@@ -177,12 +177,12 @@ are packed `.nutr` fixtures under `fixtures/<family>/`: `verify-harness
 trace` steps the pinned tokens and `verify/compare.zig` checks each layer
 and the logits against bounds pinned per gate in the family's `verify.zon`
 (Qwen4: 0.002 maximum absolute and 1e-4 relative RMS with an F32 cache,
-0.004 and 2.5e-4 with F16; `make verify NAME=qwen4-trace-f32`). Traces may
+0.004 and 2.5e-4 with F16; `make verify NAME=qwen4-trace-metal-f32`). Traces may
 contain prompt text; keep them under `.zig-cache/`.
 
 ## How it is verified
 
-- **Unit tests** (`make test`): the chain's order, ties, `min_p` as a
+- **Unit tests** (`zig build test`): the chain's order, ties, `min_p` as a
   prefix, validation, override merging, `History` revisions, and
   `selectFrom` against `select` on the same logits and seed for every
   eligibility branch, including the deferrals that must leave the RNG

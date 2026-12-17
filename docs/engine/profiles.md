@@ -177,7 +177,7 @@ family's `fixtures/`:
 | `gemma4_e` | `gemma4_e-text.json` (14 cases, `<bos>` prepended) |
 | `inkling2` | `inkling2-text.json`, `inkling2-tools.json`, `inkling2-media.json` |
 
-- **Unit tests** (`make test`) embed each fixture, assert its
+- **Unit tests** (`zig build test`) embed each fixture, assert its
   `template_sha256` equals the profile's, and render every case byte for
   byte; they cover `validate`'s refusals, `prefix` as a byte prefix of
   `render`, `promptEnd`, tool rendering and `parseTool` round trips,
@@ -186,7 +186,8 @@ family's `fixtures/`:
   hostile conversations and token streams (`make fuzz`).
 - **Token ids**: `verify-harness vocabulary MODEL` encodes every fixture
   prompt with the artifact's vocabulary and compares the captured ids
-  (`qwen4-vocabulary`, `gemma4-e4b-vocabulary`, `inkling2-vocabulary`).
+  (`qwen4-exact-vocabulary`, `gemma4-exact-vocabulary`,
+  `inkling2-exact-vocabulary`).
 - **End to end**: `nuclis tokenize --prompt 'Hi' --think off` shows the
   rendered prompt's ids for the file's profile.
 

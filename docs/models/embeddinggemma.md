@@ -8,7 +8,7 @@ L2-normalized vector. It decodes nothing. Its catalogue entry is
 `embeddinggemma-2`, the default of its kind, so `embed.model` names it
 unless the configuration overrides it ([catalogue.md](catalogue.md));
 `nuclis embed` and `POST /v1/embeddings`
-([api-embeddings.md](../guide/api-embeddings.md)) run it. A GGUF whose
+([api-text.md](../guide/api-text.md)) run it. A GGUF whose
 header says `gemma-embedding2` registers as `"kind": "embedding"` through
 `nuclis model pull <owner/repo> --register <name>`.
 
@@ -130,17 +130,17 @@ vector does not depend on what it is packed with, bit for bit.
 ## Verification
 
 <!-- gen:gates:embeddinggemma -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `embeddinggemma-exact-cpu-traces` | `full` | `embeddinggemma-2` | |
-| `embeddinggemma-exact-cpu-vectors` | `full` | `embeddinggemma-2` | |
-| `embeddinggemma-exact-cpu-google` | `full` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
-| `embeddinggemma-exact-cpu-images` | `full` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
-| `embeddinggemma-exact-cpu-audio` | `full` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
-| `embeddinggemma-exact-metal-vectors` | `fast` | `embeddinggemma-2` | |
-| `embeddinggemma-exact-metal-google` | `fast` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
-| `embeddinggemma-exact-metal-images` | `fast` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
-| `embeddinggemma-exact-metal-audio` | `fast` | `~/.nuclis/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf` | |
+| `embeddinggemma-exact-cpu-traces` | `exact` | `full` | `embeddinggemma-2` |
+| `embeddinggemma-exact-cpu-vectors` | `exact` | `full` | `embeddinggemma-2` |
+| `embeddinggemma-exact-cpu-google` | `exact` | `full` | `embeddinggemma-2-BF16.gguf` |
+| `embeddinggemma-exact-cpu-images` | `exact` | `full` | `embeddinggemma-2-BF16.gguf` |
+| `embeddinggemma-exact-cpu-audio` | `exact` | `full` | `embeddinggemma-2-BF16.gguf` |
+| `embeddinggemma-exact-metal-vectors` | `exact` | `fast` | `embeddinggemma-2` |
+| `embeddinggemma-exact-metal-google` | `exact` | `fast` | `embeddinggemma-2-BF16.gguf` |
+| `embeddinggemma-exact-metal-images` | `exact` | `fast` | `embeddinggemma-2-BF16.gguf` |
+| `embeddinggemma-exact-metal-audio` | `exact` | `fast` | `embeddinggemma-2-BF16.gguf` |
 <!-- /gen -->
 
 The image and audio gates also take the pinned mmproj. Every gate runs
@@ -149,7 +149,7 @@ The image and audio gates also take the pinned mmproj. Every gate runs
 provenance is `fixtures/provenance.zon`). `embeddinggemma-exact-metal-vectors`
 is the family's representative gate. Run them with
 `make verify NAME=embeddinggemma-*`; the `full` (CPU) tier runs under
-`make verify-all` ([gates.md](../guide/gates.md)).
+`make verify-all` ([verification.md](../guide/verification.md)).
 
 | Variant | Holds |
 | --- | --- |

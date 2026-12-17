@@ -153,7 +153,7 @@ nuclis's own fields under a `nuclis` object. The checkpoint is `--model` or
 `decide.model`: a registry entry of kind `decision`, the catalogue entry, or
 a directory. `nuclis serve` answers the same request as
 `POST /v1/decisions` and Jev's `POST /v1/systemone`
-([api-decisions.md](../guide/api-decisions.md)).
+([api-text.md](../guide/api-text.md)).
 
 ## Code map
 
@@ -176,17 +176,17 @@ backends, so no download is needed to test the code.
 ## Verification
 
 <!-- gen:gates:laya -->
-| Gate | Tier | Model | Fixture |
+| Gate | Template | Tier | Model |
 | --- | --- | --- | --- |
-| `laya-exact-vocabulary` | `fast` | `~/.nuclis/models/convaiinnovations/laya` | |
-| `laya-exact-cpu` | `fast` | `~/.nuclis/models/convaiinnovations/laya` | |
-| `laya-exact-metal` | `fast` | `~/.nuclis/models/convaiinnovations/laya` | |
+| `laya-exact-vocabulary` | `exact` | `fast` | `laya` |
+| `laya-exact-cpu` | `exact` | `fast` | `laya` |
+| `laya-exact-metal` | `exact` | `fast` | `laya` |
 <!-- /gen -->
 
 The model is the checkpoint directory, not one file. `laya-exact-metal` is
 the family's representative gate. Run them with `make verify NAME=laya-*`;
 `make verify-all` runs every family strict
-([gates.md](../guide/gates.md)).
+([verification.md](../guide/verification.md)).
 
 The fixtures are the oracle's requests and per-stage activations, embedded
 in the `verify-harness` check. Bounds are relative, because the pre-norm

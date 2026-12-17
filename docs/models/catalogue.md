@@ -216,15 +216,15 @@ by hand and writes the sidecar a pull would have.
 
 `app/catalog.json` is the table rendered as JSON (`schema_version` 2), for
 the gate runner and the benchmark driver, which import none of nuclis.
-`make index` rewrites it after an edit to `app/catalog.zig`, and the unit
-test `app/catalog.json is the table` fails until it does. `make gen` runs
-`make index` and rewrites this page's generated blocks with the rest.
+`make gen` rewrites it after an edit to `app/catalog.zig`, with this page's
+generated blocks and the rest, and the unit test `app/catalog.json is the
+table` fails until it does.
 
 ## Adding or changing an entry
 
 A new family, a new release of one, or a new drafter starts at the guide
 for adding a model, `docs/guide/adding-a-model.md`. A re-pin edits the row's
 `revision`, sizes, and digests from `nuclis model inspect <owner/repo>
---file <name>`, then `make index`, then the family's gates
+--file <name>`, then `make gen`, then the family's gates
 (`make verify`). Nothing is requantized: a file whose tensors fall outside
 its adapter's encodings is refused ([engine/quantization.md](../engine/quantization.md)).

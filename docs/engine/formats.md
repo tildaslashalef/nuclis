@@ -167,8 +167,8 @@ refuses other dtypes. Every `Ref` borrows a mapping and dies with
   disagree with their shards.
 - **Fuzz tests**: `fuzz gguf` and `fuzz safetensors` run their seed corpus
   under `zig build test`, and under the fuzzer with `make fuzz`
-  ([code.md § Hostile input](../guide/code.md#hostile-input)).
-- **Input safety**: `make input-safety` (part of `make check`) runs
+  ([development.md](../guide/development.md)).
+- **Input safety**: `make check` runs
   `scripts/repo/input-safety-check.py` over `inference/src/core/formats/`
   (the writer excluded): every `@intCast`, `unreachable`, `assert`, and
   `.?` outside a test carries a `// checked:` comment naming its guard.
