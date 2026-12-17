@@ -7,11 +7,10 @@
 //! independent and verified against pinned fixtures. The IQ4_NL value table and
 //! the IQ3_S codebook are format constants; see THIRD_PARTY_NOTICES.md. Q4_0
 //! shares IQ4_NL's 18-byte block and nibble order with a linear code
-//! (`q - 8`) in place of the table; Q5_0 and Q5_1 add a fifth bit per value
-//! from a 32-bit plane (`d * (q - 16)`, `d * q + m`). IQ3_XXS indexes its
-//! codebook in `iq-codebooks.zig`. NVFP4 (id 40) is four UE4M3 scales over
-//! 16-value sub-blocks of E2M1 codes (docs/engine/quantization.md). Q2_K has
-//! a layout but no decoder: no graph reads it.
+//! (`q - 8`) in place of the table. IQ3_XXS indexes its codebook in
+//! `iq-codebooks.zig`. NVFP4 (id 40) is four UE4M3 scales over 16-value
+//! sub-blocks of E2M1 codes (docs/engine/quantization.md). Q2_K has a layout
+//! but no decoder: no graph reads it.
 const std = @import("std");
 const encoding = @import("../tensor/encoding.zig");
 const iq3_grid = @import("iq3-grid.zig").values;
@@ -50,14 +49,11 @@ pub fn row(id: u32, bytes: []const u8, output: []f32) Error!void {
                     output[out + j + 16] = scale * @as(f32, @floatFromInt(@as(i32, encoded >> 4) - 8));
                 }
             },
-            6 => fiveBlock(false, block, output[out..][0..32]),
-            7 => fiveBlock(true, block, output[out..][0..32]),
             8 => {
                 const scale = half(block[0..2]);
                 const codes: @Vector(32, i8) = @bitCast(block[2..34].*);
                 output[out..][0..32].* = @as(@Vector(32, f32), @splat(scale)) * @as(@Vector(32, f32), @floatFromInt(codes));
             },
-            11 => q3Block(block, output[out..][0..256]),
             12 => kBlock(false, block, output[out..][0..256]),
             13 => kBlock(true, block, output[out..][0..256]),
             14 => q6Block(block, output[out..][0..256]),
@@ -86,7 +82,7 @@ pub fn row(id: u32, bytes: []const u8, output: []f32) Error!void {
 /// block-size rules remain centralized in the quantization module.
 pub fn validateRow(id: u32, byte_count: usize, element_count: usize) Error!void {
     switch (id) {
-        0, 1, 2, 6, 7, 8, 11, 12, 13, 14, 18, 20, 21, 23, 30, 40 => {},
+        0, 1, 2, 8, 12, 13, 14, 18, 20, 21, 23, 30, 40 => {},
         else => return error.UnsupportedTensorEncoding,
     }
     const layout = encoding.layout(id).?;
@@ -96,28 +92,6 @@ pub fn validateRow(id: u32, byte_count: usize, element_count: usize) Error!void 
     // Compare quotients rather than multiplying a caller-controlled length.
     if (byte_count % block_bytes != 0 or byte_count / block_bytes != element_count / elements)
         return error.InvalidByteLength;
-}
-
-/// Q5_0 (`offset` false: `d * (q - 16)`) and Q5_1 (`d * q + m`): Q4_0's
-/// nibble order, each code completed by its bit of the 32-bit plane `qh`
-/// (bit j for value j, so the high nibbles take bits 16..31).
-fn fiveBlock(comptime offset: bool, block: []const u8, output: *[32]f32) void {
-    const d = half(block[0..2]);
-    const m: f32 = if (offset) half(block[2..4]) else 0;
-    const plane_at: usize = if (offset) 4 else 2;
-    const qh = std.mem.readInt(u32, block[plane_at..][0..4], .little);
-    for (block[plane_at + 4 ..][0..16], 0..) |encoded, j| {
-        const shift: u5 = @intCast(j);
-        const low: i32 = (encoded & 15) | @as(i32, @intCast((qh >> shift) & 1)) << 4;
-        const high: i32 = (encoded >> 4) | @as(i32, @intCast((qh >> (shift + 16)) & 1)) << 4;
-        if (offset) {
-            output[j] = d * @as(f32, @floatFromInt(low)) + m;
-            output[j + 16] = d * @as(f32, @floatFromInt(high)) + m;
-        } else {
-            output[j] = d * @as(f32, @floatFromInt(low - 16));
-            output[j + 16] = d * @as(f32, @floatFromInt(high - 16));
-        }
-    }
 }
 
 /// Q4_K and Q5_K share eight affine groups of 32 values. `fifth_bit` is
@@ -144,30 +118,6 @@ fn kBlock(comptime fifth_bit: bool, block: []const u8, output: []f32) void {
                 value |= ((block[16 + column] >> shift) & 1) << 4;
             }
             output[group * 32 + column] = multiplier * @as(f32, @floatFromInt(value)) - offset;
-        }
-    }
-}
-
-/// Q3_K stores biased six-bit scales and an inverted sign bit for each code.
-/// Index individual bytes rather than aliasing packed data as host-endian words.
-fn q3Block(block: []const u8, output: []f32) void {
-    const d = half(block[108..110]);
-    const scales = block[96..108];
-    for (0..16) |group| {
-        const nibble = if (group < 8) scales[group] & 15 else scales[group - 8] >> 4;
-        const scale_shift: u3 = @intCast(2 * (group / 4));
-        const upper = (scales[8 + group % 4] >> scale_shift) & 3;
-        const scale = @as(i16, nibble | (upper << 4)) - 32;
-        const multiplier = d * @as(f32, @floatFromInt(scale));
-        for (0..16) |column| {
-            const i = group * 16 + column;
-            const low_shift: u3 = @intCast(2 * ((i % 128) / 32));
-            const low = (block[32 + (i / 128) * 32 + i % 32] >> low_shift) & 3;
-            const sign_shift: u3 = @intCast(i / 32);
-            const nonnegative = (block[i % 32] >> sign_shift) & 1;
-            // A clear high-mask bit means subtract four, not add a high bit.
-            const value = @as(i16, low) - @as(i16, if (nonnegative == 0) 4 else 0);
-            output[i] = multiplier * @as(f32, @floatFromInt(value));
         }
     }
 }
@@ -443,68 +393,10 @@ test "Q4_0 all codes, half-row ordering, and successive scales" {
     }
 }
 
-/// The fifth bit of value `i` of a Q5_0/Q5_1 block whose plane is `qh`.
-fn planeBit(qh: u32, i: usize) i32 {
-    return @intCast((qh >> @intCast(i)) & 1);
-}
-
-test "Q5_0 fifth bits from both halves of the plane, every code, and the bias of 16" {
-    // Q4_0's nibble bytes (code j in the low nibble of byte j, 15-j in its
-    // high nibble). Plane 0x5555aaaa sets the odd values' bits in the first
-    // half-row and the even ones' in the second; the second block inverts
-    // it, so the two blocks hold every code 0..31 on each half-row.
-    const nibbles = [_]u8{ 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f };
-    const planes = [_]u32{ 0x5555aaaa, 0xaaaa5555 };
-    const scales = [_]f32{ 0.5, -1 };
-    var bytes: [44]u8 = undefined;
-    for (0..2) |b| {
-        std.mem.writeInt(u16, bytes[22 * b ..][0..2], @bitCast(@as(f16, @floatCast(scales[b]))), .little);
-        std.mem.writeInt(u32, bytes[22 * b + 2 ..][0..4], planes[b], .little);
-        @memcpy(bytes[22 * b + 6 ..][0..16], &nibbles);
-    }
-    var output: [64]f32 = undefined;
-    try row(6, &bytes, &output);
-    var seen: [2][32]bool = @splat(@splat(false));
-    for (0..2) |b| for (0..16) |j| {
-        const low: i32 = @as(i32, @intCast(j)) | planeBit(planes[b], j) << 4;
-        const high: i32 = @as(i32, @intCast(15 - j)) | planeBit(planes[b], j + 16) << 4;
-        try std.testing.expectEqual(scales[b] * @as(f32, @floatFromInt(low - 16)), output[32 * b + j]);
-        try std.testing.expectEqual(scales[b] * @as(f32, @floatFromInt(high - 16)), output[32 * b + j + 16]);
-        seen[0][@intCast(low)] = true;
-        seen[1][@intCast(high)] = true;
-    };
-    for (seen) |half_row| for (half_row) |code| try std.testing.expect(code);
-    // The extremes: code 0 is -16·d (value 0), code 31 is +15·d (value 15).
-    try std.testing.expectEqual(@as(f32, -8), output[0]);
-    try std.testing.expectEqual(@as(f32, 7.5), output[15]);
-    try std.testing.expectEqual(@as(f32, 7.5), output[16]);
-}
-
-test "Q5_1 offset, scale order, and the same plane layout as Q5_0" {
-    // d = 0.25, m = -2, then Q5_0's first block; codes are unsigned.
-    const nibbles = [_]u8{ 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f };
-    const qh: u32 = 0x5555aaaa;
-    var bytes: [24]u8 = undefined;
-    std.mem.writeInt(u16, bytes[0..2], 0x3400, .little);
-    std.mem.writeInt(u16, bytes[2..4], 0xc000, .little);
-    std.mem.writeInt(u32, bytes[4..8], qh, .little);
-    @memcpy(bytes[8..24], &nibbles);
-    var output: [32]f32 = undefined;
-    try row(7, &bytes, &output);
-    for (0..16) |j| {
-        const low: i32 = @as(i32, @intCast(j)) | planeBit(qh, j) << 4;
-        const high: i32 = @as(i32, @intCast(15 - j)) | planeBit(qh, j + 16) << 4;
-        try std.testing.expectEqual(0.25 * @as(f32, @floatFromInt(low)) - 2, output[j]);
-        try std.testing.expectEqual(0.25 * @as(f32, @floatFromInt(high)) - 2, output[j + 16]);
-    }
-    try std.testing.expectEqual(@as(f32, -2), output[0]);
-    try std.testing.expectEqual(@as(f32, 5.75), output[15]);
-}
-
 test "invalid encodings and row sizes leave caller output untouched" {
     var output: [512]f32 = @splat(123);
     const bytes: [420]u8 = @splat(0);
-    for ([_]u32{ 0, 1, 2, 6, 7, 8, 11, 12, 13, 14, 18, 20, 21, 23, 30, 40 }) |id| {
+    for ([_]u32{ 0, 1, 2, 8, 12, 13, 14, 18, 20, 21, 23, 30, 40 }) |id| {
         const layout = encoding.layout(id).?;
         const n = layout.elements_per_block;
         const size = layout.bytes_per_block;
@@ -535,10 +427,6 @@ test "codebook rows keep the values the cross-encoding-validated decoders gave" 
     try checkFixture(@embedFile("fixtures/codebook.json"), "nuclis CPU decoders; blocks from ConwayResearch/Underdog-Saluki-27B-1.0 4f60eba0");
 }
 
-test "Q5_0 and Q5_1 rows match the values their formats' equations give" {
-    try checkFixture(@embedFile("fixtures/five-bit.json"), "nuclis: the formats' equations (scripts/fixtures/five-bit-fixtures.py)");
-}
-
 test "an NVFP4 row decodes to the format's equations" {
     try checkFixture(@embedFile("fixtures/nvfp4.json"), "nuclis: the format's equations (scripts/fixtures/nvfp4-fixture.py)");
 }
@@ -556,31 +444,6 @@ test "BF16 widens the high half of a single without rounding" {
 }
 
 const mainline_revision = "7620399f58aebfd2196b74021f9581bcf7218cb9";
-
-test "Q3_K biased scales retain all packed bits" {
-    var bytes: [110]u8 = @splat(0xff);
-    @memset(bytes[32..96], 0x55); // code +1 everywhere
-    @memcpy(bytes[96..108], &[_]u8{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0, 0x55, 0xaa, 0xff });
-    @memcpy(bytes[108..110], &[_]u8{ 0, 0x3c }); // d=1
-    const expected = [_]f32{ -32, -14, 4, 22, -24, -6, 12, 30, -31, -13, 5, 23, -23, -5, 13, 31 };
-    var output: [256]f32 = undefined;
-    try row(11, &bytes, &output);
-    for (output, 0..) |value, i| try std.testing.expectEqual(expected[i / 16], value);
-}
-
-test "Q3_K inverted sign mask and two-bit planes span both halves" {
-    var bytes: [110]u8 = @splat(0);
-    for (bytes[0..32], 0..) |*byte, i| byte.* = if (i % 2 == 0) 0x55 else 0xaa;
-    @memset(bytes[32..96], 0xe4); // successive planes encode 0,1,2,3
-    bytes[109] = 0x38; // d=0.5; zero packed scales decode as -32
-    var output: [256]f32 = undefined;
-    try row(11, &bytes, &output);
-    for (output, 0..) |value, i| {
-        const low: i16 = @intCast((i / 32) % 4);
-        const code = low - @as(i16, if ((i / 32) % 2 == i % 2) 0 else 4);
-        try std.testing.expectEqual(@as(f32, -16) * @as(f32, @floatFromInt(code)), value);
-    }
-}
 
 test "Q6_K signed scale extremes and low/high quarter order" {
     var bytes: [210]u8 = @splat(0xf0);

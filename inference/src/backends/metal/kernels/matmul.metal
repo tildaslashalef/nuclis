@@ -72,21 +72,6 @@ inline void nu_tile_q6_k(device const uchar * b, uint first, thread float4 * q) 
     }
     for (uint i = 0; i < 4; ++i) q[i] = scale * (q[i] - 32.0f);
 }
-// Q3_K segment: two-bit codes of sixteen consecutive bytes plus the inverted
-// sign bit `first/32` of the mask bytes at the same columns; value = code + 4·mask − 4.
-inline void nu_tile_q3_k(device const uchar * b, uint first, thread float4 * q) {
-    uint g = first / 32, column = first % 32, shift = 2 * ((first % 128) / 32);
-    device const uchar * codes = b + 32 + (first / 128) * 32 + column;
-    device const uchar * mask = b + column;
-    packed_ushort4 c0 = *(device const packed_ushort4 *)codes, c1 = *(device const packed_ushort4 *)(codes + 8);
-    packed_ushort4 m0 = *(device const packed_ushort4 *)mask, m1 = *(device const packed_ushort4 *)(mask + 8);
-    float multiplier = nu_half(b + 108) * nu_q3_scale(b + 96, first / 16);
-    q[0] = nu_bytes(((nu_word(c0, 0) >> shift) & 0x03030303u) | (((nu_word(m0, 0) >> g) & 0x01010101u) << 2));
-    q[1] = nu_bytes(((nu_word(c0, 1) >> shift) & 0x03030303u) | (((nu_word(m0, 1) >> g) & 0x01010101u) << 2));
-    q[2] = nu_bytes(((nu_word(c1, 0) >> shift) & 0x03030303u) | (((nu_word(m1, 0) >> g) & 0x01010101u) << 2));
-    q[3] = nu_bytes(((nu_word(c1, 1) >> shift) & 0x03030303u) | (((nu_word(m1, 1) >> g) & 0x01010101u) << 2));
-    for (uint i = 0; i < 4; ++i) q[i] = multiplier * (q[i] - 4.0f);
-}
 // IQ3_S segment: four grid entries (four magnitudes each) of group `first/32`
 // and sixteen sign bits.
 inline void nu_tile_iq3_s(device const uchar * b, uint first, thread float4 * q) {
@@ -124,22 +109,6 @@ inline void nu_tile_q4_0(device const uchar * b, uint first, thread float4 * q) 
     if (first) { q[0] = nu_high_nibbles(w0); q[1] = nu_high_nibbles(w1); q[2] = nu_high_nibbles(w2); q[3] = nu_high_nibbles(w3); }
     else { q[0] = nu_low_nibbles(w0); q[1] = nu_low_nibbles(w1); q[2] = nu_low_nibbles(w2); q[3] = nu_low_nibbles(w3); }
     for (uint i = 0; i < 4; ++i) q[i] = d * (q[i] - 8.0f);
-}
-// Q5_0 / Q5_1 (OFFSET) segment: Q4_0's nibbles completed by their plane
-// bits, `d * (q - 16)` or `d * q + m` in the generic decoder's operation
-// order; 2-byte aligned blocks.
-template <bool OFFSET>
-inline void nu_tile_five(device const uchar * b, uint first, thread float4 * q) {
-    const uint plane_at = OFFSET ? 4 : 2;
-    device const ushort * h = (device const ushort *)b;
-    float d = float(as_type<half>(h[0])), m = OFFSET ? float(as_type<half>(h[1])) : 0.0f;
-    uint qh = uint(h[plane_at / 2]) | (uint(h[plane_at / 2 + 1]) << 16);
-    packed_ushort4 l0 = *(device const packed_ushort4 *)(b + plane_at + 4), l1 = *(device const packed_ushort4 *)(b + plane_at + 12);
-    uint w[4] = { nu_word(l0, 0), nu_word(l0, 1), nu_word(l1, 0), nu_word(l1, 1) };
-    for (uint i = 0; i < 4; ++i) {
-        float4 code = nu_bytes(((first ? w[i] >> 4 : w[i]) & 0x0f0f0f0fu) | nu_plane_bits(qh, first + 4 * i));
-        q[i] = OFFSET ? d * code + m : d * (code - 16.0f);
-    }
 }
 // Q8_0 segment: sixteen of the block's 32 signed bytes, `d * q`; 34-byte
 // blocks, 2-byte aligned, so the bytes are read as ushort pairs.
@@ -210,11 +179,8 @@ inline void nu_tile_segment(device const uchar * row, uint encoding, uint segmen
     uint first = (segment % segments_per_block) * 16;
     switch (ENC) {
         case 2: nu_tile_q4_0(b, first, q); break;
-        case 6: nu_tile_five<false>(b, first, q); break;
-        case 7: nu_tile_five<true>(b, first, q); break;
         case 8: nu_tile_q8_0(b, first, q); break;
         case 20: nu_tile_iq4_nl(b, first, q); break;
-        case 11: nu_tile_q3_k(b, first, q); break;
         case 12: nu_tile_k<false>(b, first, q); break;
         case 13: nu_tile_k<true>(b, first, q); break;
         case 14: nu_tile_q6_k(b, first, q); break;
@@ -706,15 +672,12 @@ kernel void nu_matmul_experts_t(device const uchar * weights [[buffer(0)]],
 // only 80 threadgroups and the GPU mostly idle.
 #define NU_MATMUL_ARGS device const uchar *, device const float *, device float *, constant MatmulParams &, uint, uint, uint
 template [[host_name("nu_matmul")]] kernel void nu_matmul_t<NU_TILE_GENERIC, 32, 32, float, float, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q3_k")]] kernel void nu_matmul_t<11, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_k")]] kernel void nu_matmul_t<12, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_k")]] kernel void nu_matmul_t<13, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q6_k")]] kernel void nu_matmul_t<14, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_s")]] kernel void nu_matmul_t<21, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq4_xs")]] kernel void nu_matmul_t<23, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_0")]] kernel void nu_matmul_t<2, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_0")]] kernel void nu_matmul_t<6, 64, 64, half, half, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_1")]] kernel void nu_matmul_t<7, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q8_0")]] kernel void nu_matmul_t<8, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 // The 64×64 tile's bits in four times the threadgroups, for a matrix whose
 // 64-row tiles are too few to fill the GPU (`matmulKernel`).
@@ -722,29 +685,23 @@ template [[host_name("nu_matmul_q8_0_32")]] kernel void nu_matmul_t<8, 32, 32, h
 // The generic tile's F32 arithmetic with Q8_0's vector decode, for a caller
 // that cannot take half operands (`matmulKernel`).
 template [[host_name("nu_matmul_q8_0_f32")]] kernel void nu_matmul_t<8, 32, 32, float, float, true>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q3_k_32")]] kernel void nu_matmul_t<11, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_k_32")]] kernel void nu_matmul_t<12, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_k_32")]] kernel void nu_matmul_t<13, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q6_k_32")]] kernel void nu_matmul_t<14, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_s_32")]] kernel void nu_matmul_t<21, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq4_xs_32")]] kernel void nu_matmul_t<23, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_0_32")]] kernel void nu_matmul_t<2, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_0_32")]] kernel void nu_matmul_t<6, 32, 32, half, float, false>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_1_32")]] kernel void nu_matmul_t<7, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs")]] kernel void nu_matmul_t<18, 64, 64, half, half, true>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs_32")]] kernel void nu_matmul_t<18, 32, 32, half, float, false>(NU_MATMUL_ARGS);
 // The `_8` set (16 rows × 8 tokens) serves chunks of at most
 // `small_chunk_tokens` tokens, where even the 32-row tile leaves too few
 // threadgroups.
-template [[host_name("nu_matmul_q3_k_8")]] kernel void nu_matmul_split_t<11, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_k_8")]] kernel void nu_matmul_split_t<12, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q5_k_8")]] kernel void nu_matmul_split_t<13, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q6_k_8")]] kernel void nu_matmul_split_t<14, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_s_8")]] kernel void nu_matmul_split_t<21, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq4_xs_8")]] kernel void nu_matmul_split_t<23, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_0_8")]] kernel void nu_matmul_split_t<2, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_0_8")]] kernel void nu_matmul_split_t<6, half>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_1_8")]] kernel void nu_matmul_split_t<7, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q8_0_8")]] kernel void nu_matmul_split_t<8, half>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs_8")]] kernel void nu_matmul_split_t<18, half>(NU_MATMUL_ARGS);
 // Register-fragment tiles (`_f2`: 16 rows × 8 tokens; half weights, F32
@@ -753,33 +710,24 @@ template [[host_name("nu_matmul_q4_k_f2")]] kernel void nu_matmul_frag_t<12, 2, 
 template [[host_name("nu_matmul_q5_k_f2")]] kernel void nu_matmul_frag_t<13, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q6_k_f2")]] kernel void nu_matmul_frag_t<14, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq4_xs_f2")]] kernel void nu_matmul_frag_t<23, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q3_k_f2")]] kernel void nu_matmul_frag_t<11, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_s_f2")]] kernel void nu_matmul_frag_t<21, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_q4_0_f2")]] kernel void nu_matmul_frag_t<2, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_0_f2")]] kernel void nu_matmul_frag_t<6, 2, half, float>(NU_MATMUL_ARGS);
-template [[host_name("nu_matmul_q5_1_f2")]] kernel void nu_matmul_frag_t<7, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq4_nl_f2")]] kernel void nu_matmul_frag_t<20, 2, half, float>(NU_MATMUL_ARGS);
 template [[host_name("nu_matmul_iq3_xxs_f2")]] kernel void nu_matmul_frag_t<18, 2, half, float>(NU_MATMUL_ARGS);
 // Q8_0's tile is called by name (the DFlash2 drafter), never routed by `matmul`.
 template [[host_name("nu_matmul_q8_0_f2")]] kernel void nu_matmul_frag_t<8, 2, half, float>(NU_MATMUL_ARGS);
-// Gathered expert tiles: 64×64, 64×32, and 64×16 half tiles for Q4_0, Q5_0,
-// Q5_1, Q8_0, NVFP4, Q4_K, Q5_K, and Q6_K, plus the generic F32 32×32 tile
-// for every other encoding or alignment.
+// Gathered expert tiles: 64×64, 64×32, and 64×16 half tiles for Q4_0, Q8_0,
+// NVFP4, Q4_K, Q5_K, and Q6_K, plus the generic F32 32×32 tile for every
+// other encoding or alignment.
 #define NU_MATMUL_EXPERTS_ARGS device const uchar *, device const uchar *, device float *, device const uint *, constant MatmulExpertsParams &, uint, uint, uint
 template [[host_name("nu_matmul_experts")]] kernel void nu_matmul_experts_t<NU_TILE_GENERIC, 32, 32, 64, float, float>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q4_0")]] kernel void nu_matmul_experts_t<2, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_0")]] kernel void nu_matmul_experts_t<6, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_1")]] kernel void nu_matmul_experts_t<7, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_nvfp4")]] kernel void nu_matmul_experts_t<40, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q8_0")]] kernel void nu_matmul_experts_t<8, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q4_0_64")]] kernel void nu_matmul_experts_t<2, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_0_64")]] kernel void nu_matmul_experts_t<6, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_1_64")]] kernel void nu_matmul_experts_t<7, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_nvfp4_64")]] kernel void nu_matmul_experts_t<40, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q8_0_64")]] kernel void nu_matmul_experts_t<8, 64, 64, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q4_0_16")]] kernel void nu_matmul_experts_t<2, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_0_16")]] kernel void nu_matmul_experts_t<6, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
-template [[host_name("nu_matmul_experts_q5_1_16")]] kernel void nu_matmul_experts_t<7, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_nvfp4_16")]] kernel void nu_matmul_experts_t<40, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q8_0_16")]] kernel void nu_matmul_experts_t<8, 64, 16, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);
 template [[host_name("nu_matmul_experts_q4_k")]] kernel void nu_matmul_experts_t<12, 64, 32, 32, half, half>(NU_MATMUL_EXPERTS_ARGS);

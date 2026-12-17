@@ -4326,19 +4326,19 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expect(std.mem.indexOf(u8, view, "\ninkling-2-mini              chat           default  UD-Q4_K_XL  17.63 GB  ✓ installed\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nlaya                        decision       default  F16         842.6 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, view, "gemma-4-12b-qat") == null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "laya-multilingual") == null);
     const order = [_][]const u8{ "\ninkling-2-mini ", "\ngemma-4-e4b-qat ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
-    try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 7 archived entries hidden: nuclis model ls --available --all\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "\n→ 5 archived entries hidden: nuclis model ls --available --all\n") != null);
     // With --all the archived rows join their kind after its default, marked.
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true, .all = true }, false, &out.writer, .plain);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "SUPPORT\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\ngemma-4-12b-qat             chat           extra    Q4_0 (QAT)   6.72 GB  – not pulled  archived\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya-multilingual           decision       extra    F16         643.8 MB  – not pulled  archived\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya ").? < std.mem.indexOf(u8, out.written(), "\nlaya-multilingual ").?);
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true, .all = true, .long = true }, false, &out.writer, .plain);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "gemma-4-12b-qat") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "laya-multilingual") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  default\n  the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "  – not pulled  extra · archived\n") != null);
@@ -4631,12 +4631,12 @@ test "inspect judges the pinned directory supported, runnable, or not, from the 
 
 test "registry entries translate into repository pulls with their companions" {
     var diag: config.Diagnostic = .{};
-    const gemma: config.ModelEntry = .{ .repo = "unsloth/gemma-4-12b-it-GGUF", .file = "g.gguf", .revision = "fc034cfff751157913579611efad8462ac1be606", .mmproj = "mmproj-F16.gguf" };
+    const gemma: config.ModelEntry = .{ .repo = "unsloth/gemma-4-E4B-it-GGUF", .file = "g.gguf", .revision = "fc034cfff751157913579611efad8462ac1be606", .mmproj = "mmproj-F16.gguf" };
     var with: std.EnumSet(Role) = .empty;
     with.insert(.mmproj);
     const pull_options = try fromRegistry(.{ .repo = "gemma", .with = with, .force = true }, &gemma, &diag);
     try std.testing.expectEqualStrings("gemma", pull_options.name.?);
-    try std.testing.expectEqualStrings("unsloth/gemma-4-12b-it-GGUF", pull_options.repo);
+    try std.testing.expectEqualStrings("unsloth/gemma-4-E4B-it-GGUF", pull_options.repo);
     try std.testing.expectEqualStrings("g.gguf", pull_options.file.?);
     try std.testing.expectEqualStrings("fc034cfff751157913579611efad8462ac1be606", pull_options.revision.?);
     try std.testing.expectEqualStrings("mmproj-F16.gguf", pull_options.mmproj.?);

@@ -1,34 +1,29 @@
-//! CPU execution of the pinned Gemma 4 text schedules (the dense 12B, the
-//! 26B-A4B mixture of experts, and the E4B): the numerical reference
-//! `gemma4_metal.zig` is compared against, written from the forward pass
-//! recorded in docs/models/gemma4.md. Immutable weight views and the
-//! binding borrow the loaded model; this runtime owns the session (one
-//! attention cache per cache-owning layer, F32) and its workspace. A failed step poisons
-//! the session. With a `gemma4-assistant` companion
-//! bound the runtime also runs the draft head (`Head`), which reads the
-//! target's caches and owns no attention state of its own.
+//! CPU execution of the pinned Gemma 4 text schedule (the E4B's): the
+//! numerical reference `gemma4_metal.zig` is compared against, written from
+//! the forward pass recorded in docs/models/gemma4.md. Immutable weight
+//! views and the binding borrow the loaded model; this runtime owns the
+//! session (one attention cache per cache-owning layer, F32) and its
+//! workspace. A failed step poisons the session. With a `gemma4-assistant`
+//! companion bound the runtime also runs the draft head (`Head`), which
+//! reads the target's caches and owns no attention state of its own.
 //!
 //! What differs from the Qwen runtime, operation by operation:
 //! - the embedding row is scaled by sqrt(width) after decoding;
 //! - every layer has four residual-stream norms (pre/post attention,
 //!   pre/post FFN) whose weights are stored raw (`rms(x) * w`);
 //! - queries and keys are RMS-normed per head with a weight, values RMS-normed
-//!   per head *without* one; on global layers without their own value
-//!   projection it is the key projection before its norm;
+//!   per head *without* one;
 //! - RoPE is split-half over the whole head, base 1e4 on sliding layers and
 //!   1e6 with the checkpoint's frequency factors on global layers;
 //! - attention scores are unscaled (`scale = 1`), and sliding layers see only
 //!   the last `window` positions, which the reference reads by slicing the
 //!   cache rows rather than masking;
-//! - on the E4B, layers past `kv_layers` project no keys or values and
-//!   attend over an earlier layer's cache (`Config.kvSource`), and a
-//!   per-layer embedding (`perLayerInputs`) adds a gated term to the
-//!   residual before the output scale (`finishLayer`);
+//! - layers past `kv_layers` project no keys or values and attend over an
+//!   earlier layer's cache (`Config.kvSource`), and a per-layer embedding
+//!   (`perLayerInputs`) adds a gated term to the residual before the output
+//!   scale (`finishLayer`);
 //! - the FFN gate is tanh-GELU, and each layer's new residual is multiplied
 //!   by its scalar output scale;
-//! - on an expert layer the dense FFN is a shared branch: its output and the
-//!   routed experts' sum each get their own post norm before they are added
-//!   and the ordinary post-FFN norm applies to the sum (`feedForward`);
 //! - logits come from the embedding matrix and are soft-capped at 30;
 //! - the draft head's four blocks read the caches of the target's last
 //!   sliding and last global layer, write none, and chain only its `h_next`;
@@ -46,15 +41,6 @@ const Tensor = @import("../formats/gguf.zig").Tensor;
 
 pub const Observer = @import("../runtime/observer.zig").Observer;
 
-/// Small F32 weights of the expert block decoded once per layer at init.
-const ExpertConstants = struct {
-    router_scale: []f32,
-    down_scale: []f32,
-    post_ffn_norm_1: []f32,
-    pre_ffn_norm_2: []f32,
-    post_ffn_norm_2: []f32,
-};
-
 /// Small F32 weights decoded once per layer at init.
 const LayerConstants = struct {
     attention_norm: []f32,
@@ -64,8 +50,7 @@ const LayerConstants = struct {
     query_norm: []f32,
     key_norm: ?[]f32,
     output_scale: f32,
-    experts: ?ExpertConstants,
-    /// The per-layer embedding block's output norm (E4B).
+    /// The per-layer embedding block's output norm.
     per_layer_norm: ?[]f32,
 };
 
@@ -167,15 +152,8 @@ pub const Runtime = struct {
     v: []f32,
     mixed_out: []f32,
     attention_scratch: []f64,
-    // The expert block's workspace; empty on the dense configuration.
-    router_logits: []f32,
-    indices: []u32,
-    route_weights: []f32,
-    expert_out: []f32,
-    expert_scratch: []f32,
-    accumulator: []f64,
-    // The per-layer embedding workspace (E4B), empty otherwise: the current
-    // row's `[layers][w]` inputs, a second row of that size, the gate.
+    // The per-layer embedding workspace: the current row's `[layers][w]`
+    // inputs, a second row of that size, the gate.
     per_layer_inputs: []f32,
     per_layer_scratch: []f32,
     per_layer_gate: []f32,
@@ -199,7 +177,7 @@ pub const Runtime = struct {
         // Finish allocations before transferring the arena, whose internal
         // linked-list head can change on each allocation.
         var result: Runtime = undefined;
-        inline for (.{ "x", "normalized", "projected", "expert_out" }) |field| @field(result, field) = try a.alloc(f32, config.embedding);
+        inline for (.{ "x", "normalized", "projected" }) |field| @field(result, field) = try a.alloc(f32, config.embedding);
         inline for (.{ "gate", "up" }) |field| @field(result, field) = try a.alloc(f32, config.feed_forward);
         // Sized for the wider (global) geometry; sliding layers use a prefix.
         result.q = try a.alloc(f32, model.Kind.global.queryWidth());
@@ -207,16 +185,11 @@ pub const Runtime = struct {
         result.k = try a.alloc(f32, model.max_kv_width);
         result.v = try a.alloc(f32, model.max_kv_width);
         result.attention_scratch = try a.alloc(f64, capacity);
-        const experts = config.experts orelse model.Experts{ .count = 0, .used = 0, .feed_forward = 0 };
-        result.router_logits = try a.alloc(f32, experts.count);
-        result.indices = try a.alloc(u32, experts.used);
-        result.route_weights = try a.alloc(f32, experts.used);
         // The matvec decode row must hold the widest row any projection
-        // decodes: the global attention output's 16 × 512 columns, the FFN
-        // down projection's, or the embedding width (the expert router).
+        // decodes: the global attention output's 8 × 512 columns, the FFN
+        // down projection's, or the embedding width. The E4B's FFN width also
+        // covers the draft head's pre-projection (2 × 2560 columns).
         result.row = try a.alloc(f32, cpu.matvecScratch(@max(@max(config.feed_forward, config.embedding), model.Kind.global.queryWidth())));
-        result.expert_scratch = try a.alloc(f32, 2 * experts.feed_forward + experts.feed_forward + config.embedding + cpu.matvecScratch(@max(config.embedding, experts.feed_forward)));
-        result.accumulator = try a.alloc(f64, config.embedding);
         const w = config.per_layer_input;
         result.per_layer_inputs = try a.alloc(f32, w * config.layer_count);
         result.per_layer_scratch = try a.alloc(f32, w * config.layer_count);
@@ -235,13 +208,6 @@ pub const Runtime = struct {
                 .key_norm = if (layer.key_norm) |t| try view.vector(a, t) else null,
                 .output_scale = try view.scalar(layer.output_scale, 0),
                 .per_layer_norm = if (layer.per_layer) |p| try view.vector(a, p.post_norm) else null,
-                .experts = if (layer.experts) |e| .{
-                    .router_scale = try view.vector(a, e.router_scale),
-                    .down_scale = try view.vector(a, e.down_scale),
-                    .post_ffn_norm_1 = try view.vector(a, e.post_ffn_norm_1),
-                    .pre_ffn_norm_2 = try view.vector(a, e.pre_ffn_norm_2),
-                    .post_ffn_norm_2 = try view.vector(a, e.post_ffn_norm_2),
-                } else null,
             };
         }
         result.has_draft = draft and binding.draft != null;
@@ -338,7 +304,7 @@ pub const Runtime = struct {
         for (out, self.per_layer_scratch) |*v, e| v.* = (v.* + e * selected_scale) * input_scale;
     }
 
-    /// Adds the FFN output in `projected` to `x`, then (E4B) the per-layer
+    /// Adds the FFN output in `projected` to `x`, then the per-layer
     /// embedding term `norm(proj · (gelu(gate · x) ⊙ inputs[il]))`, then
     /// applies the layer's output scale. `inputs` is the row's
     /// `perLayerInputs`.
@@ -363,37 +329,13 @@ pub const Runtime = struct {
     }
 
     /// The feed-forward block over the residual `x` (the attention output
-    /// already added) into `projected`, post-normed and ready to add. On
-    /// an expert layer the dense FFN is the shared branch: `post_ffn_norm_1`
-    /// on its output, the router over `rms(x) / sqrt(width) ⊙ router_scale`
-    /// (the pre-norm residual, not a normed copy), the gathered experts over
-    /// `pre_ffn_norm_2(x)`, `post_ffn_norm_2` on their weighted sum, then
-    /// the two branches add and the ordinary post norm applies to the sum.
+    /// already added) into `projected`, post-normed and ready to add.
     fn feedForward(self: *Runtime, layer: model.Layer, constants: LayerConstants) !void {
         try norm(self.x, self.normalized, constants.ffn_norm);
         try self.mm(layer.ffn_gate, self.normalized, self.gate);
         try self.mm(layer.ffn_up, self.normalized, self.up);
         for (self.gate, self.up) |*g, u| g.* = cpu.gelu(g.*) * u;
         try self.mm(layer.ffn_down, self.gate, self.projected);
-        if (layer.experts) |experts| {
-            const ec = constants.experts orelse return error.InvalidShape;
-            try norm(self.projected, self.projected, ec.post_ffn_norm_1);
-            try cpu.rmsNorm(self.x, self.normalized, model.rms_epsilon);
-            // The reference scales by 1/sqrt(width) first, then by the vector.
-            const inverse_root: f32 = 1.0 / self.binding.config.embeddingScale();
-            for (self.normalized, ec.router_scale) |*t, s| t.* = (t.* * inverse_root) * s;
-            try self.mm(experts.router, self.normalized, self.router_logits);
-            try cpu.experts.route(self.router_logits, self.indices, self.route_weights);
-            try norm(self.x, self.normalized, ec.pre_ffn_norm_2);
-            const spec: cpu.experts.Ffn = .{
-                .gate_up = try self.view.expertMatrix(experts.gate_up),
-                .down = try self.view.expertMatrix(experts.down),
-                .down_scale = ec.down_scale,
-            };
-            try cpu.experts.ffn(self.io, spec, self.normalized, self.indices, self.route_weights, self.expert_out, self.expert_scratch, self.accumulator);
-            try norm(self.expert_out, self.expert_out, ec.post_ffn_norm_2);
-            for (self.projected, self.expert_out) |*p, e| p.* += e;
-        }
         try norm(self.projected, self.projected, constants.post_ffn_norm);
     }
 
@@ -428,10 +370,9 @@ pub const Runtime = struct {
         // A shared layer reads an earlier layer's rows and writes none.
         const key_tensor = layer.key orelse return;
         const key_norm = constants.key_norm orelse return error.InvalidShape;
+        const value_tensor = layer.value orelse return error.InvalidShape;
         try self.mm(key_tensor, input, k);
-        // Without a value projection V is the raw key projection, taken
-        // before the key norm and RoPE.
-        if (layer.value) |value| try self.mm(value, input, v) else @memcpy(v, k);
+        try self.mm(value_tensor, input, v);
         for (0..kv_heads) |h| {
             const key = k[h * hd ..][0..hd];
             try norm(key, key, key_norm);
@@ -497,11 +438,9 @@ pub const Runtime = struct {
 
     /// One image span of `rows.len / embedding` rows at the current
     /// position, layer by layer: every row projects and writes its cache
-    /// row, then each row attends over `[first, span end)` on a sliding
-    /// layer (the span is bidirectional there, the reference's
-    /// `LLAMA_NON_CAUSAL_TYPE_SWA_ONLY`, unless `bidirectional_images` is
-    /// off) and over `[0, row]` on a global one.
-    /// Cache row, rotary position, and visible bound are the row's position.
+    /// row, then each row attends causally, over its window on a sliding
+    /// layer and over `[0, row]` on a global one. Cache row, rotary
+    /// position, and visible bound are the row's position.
     fn prefillSpan(self: *Runtime, rows: []const f32, logits: ?[]f32, observer: ?Observer) !void {
         const width = self.binding.config.embedding;
         const count = rows.len / width;
@@ -529,8 +468,7 @@ pub const Runtime = struct {
             }
             for (0..count) |r| {
                 const position = start + r;
-                const last = if (layer.kind == .sliding and self.binding.config.bidirectional_images) start + count else position + 1;
-                try self.attend(layer, il, qs[r * q_stride ..][0..qw], self.binding.config.firstVisible(layer.kind, position), last);
+                try self.attend(layer, il, qs[r * q_stride ..][0..qw], self.binding.config.firstVisible(layer.kind, position), position + 1);
                 const x = xs[r * width ..][0..width];
                 @memcpy(self.x, x);
                 try norm(self.projected, self.projected, constants.post_attention_norm);
@@ -803,58 +741,49 @@ fn emptyBinding(config: *const model.Config, tensor: *const Tensor, scalar: *con
     for (binding.layers[0..config.layer_count], 0..) |*layer, i| {
         const kind = model.kindOf(i);
         const owns = i < config.kv_layers;
-        layer.* = .{ .kind = kind, .heads = config.heads, .kv_heads = model.kvHeadsOf(config, kind), .attention_norm = tensor, .post_attention_norm = tensor, .ffn_norm = tensor, .post_ffn_norm = tensor, .query = tensor, .key = if (owns) tensor else null, .value = if (owns and kind == .sliding) tensor else null, .output = tensor, .query_norm = tensor, .key_norm = if (owns) tensor else null, .ffn_gate = tensor, .ffn_up = tensor, .ffn_down = tensor, .output_scale = scalar, .experts = if (config.experts != null) .{ .router = tensor, .router_scale = tensor, .gate_up = tensor, .down = tensor, .down_scale = tensor, .post_ffn_norm_1 = tensor, .pre_ffn_norm_2 = tensor, .post_ffn_norm_2 = tensor } else null, .per_layer = null };
+        layer.* = .{ .kind = kind, .heads = config.heads, .kv_heads = model.kvHeadsOf(config, kind), .attention_norm = tensor, .post_attention_norm = tensor, .ffn_norm = tensor, .post_ffn_norm = tensor, .query = tensor, .key = if (owns) tensor else null, .value = if (owns) tensor else null, .output = tensor, .query_norm = tensor, .key_norm = if (owns) tensor else null, .ffn_gate = tensor, .ffn_up = tensor, .ffn_down = tensor, .output_scale = scalar, .per_layer = null };
     }
     binding.summary = .{ .profile = config.profile, .decoder_layers = @intCast(config.layer_count), .layer_kinds = &.{}, .text_tensors = 0, .auxiliary_tensors = 0, .text_tensor_bytes = 0, .auxiliary_tensor_bytes = 0 };
     return binding;
 }
 
 test "runtime workspace cleanup and invalid steps preserve session admission" {
-    inline for (.{ &model.config_12b, &model.config_26b_a4b, &model.config_e4b }) |config| {
-        try alloc_check.checkAll(std.testing.allocator, struct {
-            fn check(alloc: std.mem.Allocator, cfg: *const model.Config) !void {
-                const tensor: Tensor = .{ .name = "empty", .dimensions = &.{0}, .encoding_id = 0, .offset = 0, .elements = 0, .bytes = 0 };
-                const scalar: Tensor = .{ .name = "scale", .dimensions = &.{1}, .encoding_id = 0, .offset = 0, .elements = 1, .bytes = 4 };
-                const file = [_]u8{ 0, 0, 0, 0 };
-                var runtime = try Runtime.init(alloc, std.testing.io, .{ .file = &file, .data_offset = 0 }, emptyBinding(cfg, &tensor, &scalar), 1, false, false);
-                defer runtime.deinit();
-                try std.testing.expectError(error.InvalidTokenId, runtime.step(model.vocabulary, null, null));
-                try std.testing.expectEqual(.ready, runtime.state.status);
-                try std.testing.expectError(error.InvalidShape, runtime.step(0, &.{}, null));
-                try std.testing.expectEqual(.ready, runtime.state.status);
-                try std.testing.expectError(error.InvalidShape, runtime.prefill(&.{}, null, null, null));
-                const overrun = [_]model.VisionSpan{.{ .start = 0, .count = 2, .width_tokens = 2, .height_tokens = 1 }};
-                try std.testing.expectError(error.InvalidShape, runtime.prefillVision(&.{0}, &overrun, &.{}, null, null));
-                try std.testing.expectEqual(.ready, runtime.state.status);
-                try std.testing.expect(runtime.step(0, null, null) != error.InvalidTokenId);
-                try std.testing.expectEqual(.failed, runtime.state.status);
-                runtime.reset();
-                try std.testing.expectEqual(.ready, runtime.state.status);
-            }
-        }.check, .{config});
-    }
+    try alloc_check.checkAll(std.testing.allocator, struct {
+        fn check(alloc: std.mem.Allocator, config: *const model.Config) !void {
+            const tensor: Tensor = .{ .name = "empty", .dimensions = &.{0}, .encoding_id = 0, .offset = 0, .elements = 0, .bytes = 0 };
+            const scalar: Tensor = .{ .name = "scale", .dimensions = &.{1}, .encoding_id = 0, .offset = 0, .elements = 1, .bytes = 4 };
+            const file = [_]u8{ 0, 0, 0, 0 };
+            var runtime = try Runtime.init(alloc, std.testing.io, .{ .file = &file, .data_offset = 0 }, emptyBinding(config, &tensor, &scalar), 1, false, false);
+            defer runtime.deinit();
+            try std.testing.expectError(error.InvalidTokenId, runtime.step(model.vocabulary, null, null));
+            try std.testing.expectEqual(.ready, runtime.state.status);
+            try std.testing.expectError(error.InvalidShape, runtime.step(0, &.{}, null));
+            try std.testing.expectEqual(.ready, runtime.state.status);
+            try std.testing.expectError(error.InvalidShape, runtime.prefill(&.{}, null, null, null));
+            const overrun = [_]model.VisionSpan{.{ .start = 0, .count = 2, .width_tokens = 2, .height_tokens = 1 }};
+            try std.testing.expectError(error.InvalidShape, runtime.prefillVision(&.{0}, &overrun, &.{}, null, null));
+            try std.testing.expectEqual(.ready, runtime.state.status);
+            try std.testing.expect(runtime.step(0, null, null) != error.InvalidTokenId);
+            try std.testing.expectEqual(.failed, runtime.state.status);
+            runtime.reset();
+            try std.testing.expectEqual(.ready, runtime.state.status);
+        }
+    }.check, .{&model.config_e4b});
 }
 
 test "session layouts follow the layer kinds and the configuration's KV heads" {
     // Not runnable without weights; the layout is checked through the
-    // session's byte size. 12B: 40 sliding layers of 2 × 2048 F32 rows and
-    // 8 global layers of 2 × 512 per position; 26B-A4B: 25 × 2 × 2048 and
-    // 5 global layers of 2 × 1024 (two KV heads of 512); E4B: only its 24
-    // cache-owning layers, 20 × 2 × 512 and 4 × 2 × 1024.
-    const cases = [_]struct { config: *const model.Config, per_position: usize }{
-        .{ .config = &model.config_12b, .per_position = 40 * 2 * 2048 * 4 + 8 * 2 * 512 * 4 },
-        .{ .config = &model.config_26b_a4b, .per_position = 25 * 2 * 2048 * 4 + 5 * 2 * 1024 * 4 },
-        .{ .config = &model.config_e4b, .per_position = 20 * 2 * 512 * 4 + 4 * 2 * 1024 * 4 },
-    };
-    for (cases) |case| {
-        var layouts: [model.max_layers]session.Layout = undefined;
-        for (layouts[0..case.config.kv_layers], 0..) |*layout, i| {
-            const width = model.kvHeadsOf(case.config, model.kindOf(i)) * model.kindOf(i).headSize();
-            layout.* = .{ .attention = .{ .key_row = width, .value_row = width } };
-        }
-        var state = try session.Session.init(std.testing.allocator, layouts[0..case.config.kv_layers], 4, false);
-        defer state.deinit();
-        try std.testing.expect(state.bytes() >= case.per_position * 4);
-        try std.testing.expect(state.bytes() < case.per_position * 4 + case.config.kv_layers * 2 * 16);
+    // session's byte size: only the 24 cache-owning layers, 20 sliding ones
+    // of 2 × 512 F32 values per position and 4 global ones of 2 × 1024.
+    const config = &model.config_e4b;
+    const per_position: usize = 20 * 2 * 512 * 4 + 4 * 2 * 1024 * 4;
+    var layouts: [model.max_layers]session.Layout = undefined;
+    for (layouts[0..config.kv_layers], 0..) |*layout, i| {
+        const width = model.kvHeadsOf(config, model.kindOf(i)) * model.kindOf(i).headSize();
+        layout.* = .{ .attention = .{ .key_row = width, .value_row = width } };
     }
+    var state = try session.Session.init(std.testing.allocator, layouts[0..config.kv_layers], 4, false);
+    defer state.deinit();
+    try std.testing.expect(state.bytes() >= per_position * 4);
+    try std.testing.expect(state.bytes() < per_position * 4 + config.kv_layers * 2 * 16);
 }

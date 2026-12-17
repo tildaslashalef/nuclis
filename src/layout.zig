@@ -319,17 +319,15 @@ test "layouts of files nuclis runs, from their fixtures" {
         named = true;
     };
     try testing.expect(named);
-
-    const gemma = try layout(a, try Fixture.load(a, inference.models.gemma4.inventoryDocument));
-    try testing.expect(gemma.templates.len >= 2);
-    try testing.expect(std.mem.indexOf(u8, gemma.schedule, "×") != null);
-
-    const moe = try layout(a, try Fixture.load(a, inference.models.gemma4.inventoryDocument26bA4b));
     var expert = false;
-    for (moe.templates[0].entries) |e| if (std.mem.indexOf(u8, e.name, "exps") != null) {
+    for (qwen.templates[0].entries) |e| if (std.mem.indexOf(u8, e.name, "exps") != null) {
         expert = true;
     };
     try testing.expect(expert);
+
+    const gemma = try layout(a, try Fixture.load(a, inference.models.gemma4.inventoryDocumentE4b));
+    try testing.expect(gemma.templates.len >= 2);
+    try testing.expect(std.mem.indexOf(u8, gemma.schedule, "×") != null);
 
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();

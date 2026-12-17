@@ -1077,12 +1077,12 @@ fn model(p: *Page) !void {
     try heading(p, "Examples:");
     try example(p, "nuclis model pull inkling-2-mini --all", "the default model, its projector and drafter");
     try example(p, "nuclis model pull --catalogue", "the defaults, then nuclis config init");
-    try code(p, "nuclis model pull unsloth/gemma-4-12b-it-GGUF \\");
-    try example(p, "    --file gemma-4-12b-it-UD-Q4_K_XL.gguf --register gemma-fast", "any file of a repository, under a name");
+    try code(p, "nuclis model pull unsloth/medgemma-2-E4B-it-GGUF \\");
+    try example(p, "    --file medgemma-2-E4B-it-UD-Q4_K_XL.gguf --register medic", "any file of a repository, under a name");
     try code(p, "nuclis model pull convaiinnovations/laya --file model.safetensors");
     try more(p, "a safetensors set with its config and tokenizer");
-    try code(p, "nuclis model inspect unsloth/gemma-4-12b-it-GGUF \\");
-    try example(p, "    --file gemma-4-12b-it-UD-Q4_K_XL.gguf", "will it run, before the download");
+    try code(p, "nuclis model inspect unsloth/medgemma-2-E4B-it-GGUF \\");
+    try example(p, "    --file medgemma-2-E4B-it-UD-Q4_K_XL.gguf", "will it run, before the download");
     try example(p, "nuclis model inspect gemma-4-e4b-qat --pull", "judge, then pull at the commit read");
     try example(p, "nuclis model adopt unsloth/Inkling-2-Mini-GGUF/mmproj-F16.gguf", "a copy placed by hand");
     try example(p, "nuclis model rm qwen4-35b-a3b --all", "the model and its projector");

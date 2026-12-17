@@ -6,8 +6,8 @@
 // see THIRD_PARTY_NOTICES.md for the provenance of the lookup tables.
 //
 // Block sizes in bytes / elements per block:
-//   F32 4/1  F16 2/1  BF16 2/1  Q8_0 34/32  IQ4_NL 18/32  Q4_0 18/32  Q5_0 22/32  Q5_1 24/32
-//   Q3_K 110/256  Q4_K 144/256  Q5_K 176/256  Q6_K 210/256  IQ3_S 110/256  IQ4_XS 136/256
+//   F32 4/1  F16 2/1  BF16 2/1  Q8_0 34/32  IQ4_NL 18/32  Q4_0 18/32
+//   Q4_K 144/256  Q5_K 176/256  Q6_K 210/256  IQ3_S 110/256  IQ4_XS 136/256
 //   IQ3_XXS 98/256 (codebook: quant/iq-codebooks.zig)
 //   NVFP4 36/64 (four UE4M3 scales, then E2M1 codes; docs/engine/quantization.md)
 
@@ -90,20 +90,6 @@ inline void nu_dequant_q4_0(device const uchar * b, uint first, thread float * o
     }
 }
 
-// Q5_0 / Q5_1 (OFFSET): Q4_0's nibble order, each code completed by its bit
-// of the 32-bit plane (bit j for value j); d * (q - 16), or d * q + m.
-template <bool OFFSET>
-inline void nu_dequant_five(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b), m = OFFSET ? nu_half(b + 2) : 0.0f;
-    device const uchar * plane = b + (OFFSET ? 4 : 2);
-    uint qh = uint(plane[0]) | (uint(plane[1]) << 8) | (uint(plane[2]) << 16) | (uint(plane[3]) << 24);
-    for (uint j = 0; j < 16; ++j) {
-        uchar byte = plane[4 + j];
-        int q = int(first == 0 ? (byte & 15) : (byte >> 4)) | int(((qh >> (first + j)) & 1u) << 4);
-        out[j] = OFFSET ? d * float(q) + m : d * float(q - 16);
-    }
-}
-
 // Q4_K / Q5_K: d, dmin, twelve packed six-bit scale/min pairs for eight groups
 // of 32, then nibbles (Q5_K adds a 32-byte fifth-bit plane before the nibbles).
 inline void nu_k_scale_min(device const uchar * scales, uint group, thread uint & scale, thread uint & minimum) {
@@ -133,25 +119,6 @@ inline void nu_dequant_k(device const uchar * b, uint first, bool fifth_bit, thr
 }
 inline void nu_dequant_q4_k(device const uchar * b, uint first, thread float * out) { nu_dequant_k(b, first, false, out); }
 inline void nu_dequant_q5_k(device const uchar * b, uint first, thread float * out) { nu_dequant_k(b, first, true, out); }
-
-// Q3_K: 32-byte inverted sign mask, 64 bytes of two-bit codes, twelve bytes of
-// packed six-bit biased scales for sixteen groups of 16, then d.
-inline void nu_dequant_q3_k(device const uchar * b, uint first, thread float * out) {
-    float d = nu_half(b + 108);
-    device const uchar * scales = b + 96;
-    uint group = first / 16;
-    uint nibble = (group < 8) ? (scales[group] & 15) : (scales[group - 8] >> 4);
-    uint upper = (scales[8 + group % 4] >> (2 * (group / 4))) & 3;
-    int scale = int(nibble | (upper << 4)) - 32;
-    float multiplier = d * float(scale);
-    for (uint j = 0; j < 16; ++j) {
-        uint i = first + j;
-        uint low = (b[32 + (i / 128) * 32 + i % 32] >> (2 * ((i % 128) / 32))) & 3;
-        uint nonnegative = (b[i % 32] >> (i / 32)) & 1;
-        int value = int(low) - (nonnegative == 0 ? 4 : 0);
-        out[j] = multiplier * float(value);
-    }
-}
 
 // Q6_K: 128 bytes of low nibbles, 64 bytes of high two-bit pairs, sixteen
 // signed byte scales for groups of 16, then d. Codes are biased by 32.
@@ -275,10 +242,7 @@ inline void nu_segment(device const uchar * row, uint encoding, uint segment, th
     uint first = element % g.y;
     switch (encoding) {
         case 2: nu_dequant_q4_0(block, first, out); break;
-        case 6: nu_dequant_five<false>(block, first, out); break;
-        case 7: nu_dequant_five<true>(block, first, out); break;
         case 8: nu_dequant_q8_0(block, first, out); break;
-        case 11: nu_dequant_q3_k(block, first, out); break;
         case 12: nu_dequant_q4_k(block, first, out); break;
         case 13: nu_dequant_q5_k(block, first, out); break;
         case 14: nu_dequant_q6_k(block, first, out); break;

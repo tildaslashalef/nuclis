@@ -833,29 +833,19 @@ fn tiledMatrixRows(alloc: std.mem.Allocator, sample_bytes: []const u8, encoding:
 /// half operands of the matmul tiles. The CPU reference reads the same
 /// bytes, so the comparison stays exact. Positions are format facts
 /// (dequant.metal header): Q4_K/Q5_K d and dmin at 0/2, Q6_K d at 208,
-/// Q3_K d at 108, IQ3_S, IQ4_XS, Q4_0, Q5_0, and Q8_0 d at 0, Q5_1 d and m
-/// at 0/2.
+/// IQ3_S, IQ4_XS, Q4_0, IQ4_NL, and Q8_0 d at 0.
 fn tameScales(region: []u8, encoding: u32) void {
     const layout = inference.encoding.layout(encoding) orelse return;
     const positions: []const usize = switch (encoding) {
-        7, 12, 13 => &.{ 0, 2 },
+        12, 13 => &.{ 0, 2 },
         14 => &.{208},
-        11 => &.{108},
-        2, 6, 8, 20, 21, 23 => &.{0},
+        2, 8, 20, 21, 23 => &.{0},
         else => return,
     };
     var offset: usize = 0;
     while (offset + layout.bytes_per_block <= region.len) : (offset += layout.bytes_per_block) {
         for (positions) |at| std.mem.writeInt(u16, region[offset + at ..][0..2], 0x2400, .little);
     }
-}
-
-/// The fixture row of `encoding` for an expert down projection: the Q4_0
-/// sample, or the five-bit fixture's Q5_0/Q5_1 row.
-fn downSample(q4_0: []const u8, five: QuantFixture, encoding: u32) ![]const u8 {
-    if (encoding == 2) return q4_0;
-    for (five.rows) |row| if (row.encoding == encoding) return row.bytes;
-    return error.FixtureMissing;
 }
 
 /// Whether `randomCodebookBlocks` serves the encoding: the grid encodings
@@ -915,15 +905,12 @@ fn matvecBench(alloc: std.mem.Allocator, only: ?[]const u8, only_shape: ?[]const
         .{ .rows = 201024, .columns = 2304, .name = "201024x2304 (inkling head)" },
     };
     const encodings = [_]struct { id: u32, fixture: []const u8, name: []const u8 }{
-        .{ .id = 11, .fixture = "k-signed", .name = "Q3_K" },
         .{ .id = 21, .fixture = "iq", .name = "IQ3_S" },
         .{ .id = 12, .fixture = "k-affine", .name = "Q4_K" },
         .{ .id = 13, .fixture = "k-affine", .name = "Q5_K" },
         .{ .id = 14, .fixture = "k-signed", .name = "Q6_K" },
         .{ .id = 23, .fixture = "iq", .name = "IQ4_XS" },
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
-        .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
-        .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
         .{ .id = 18, .fixture = "codebook", .name = "IQ3_XXS" },
         .{ .id = 40, .fixture = "nvfp4", .name = "NVFP4" },
         .{ .id = 8, .fixture = "simple", .name = "Q8_0" },
@@ -941,7 +928,7 @@ fn matvecBench(alloc: std.mem.Allocator, only: ?[]const u8, only_shape: ?[]const
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(248320 * 4);
     std.debug.print("{s:<8} {s:<26} {s:>9} {s:>8} {s:>9} {s:>9}  rounds (GB/s)\n", .{ "encoding", "shape", "MB", "path", "best", "mean" });
-    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "five-bit", "nvfp4" }) |fixture_name| {
+    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "nvfp4" }) |fixture_name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
@@ -1206,15 +1193,12 @@ fn matmulBench(alloc: std.mem.Allocator, tokens: usize) !void {
         .{ .rows = 1024, .columns = 2304, .name = "1024x2304 (inkling attn_k)" },
     };
     const encodings = [_]struct { id: u32, fixture: []const u8, name: []const u8 }{
-        .{ .id = 11, .fixture = "k-signed", .name = "Q3_K" },
         .{ .id = 21, .fixture = "iq", .name = "IQ3_S" },
         .{ .id = 12, .fixture = "k-affine", .name = "Q4_K" },
         .{ .id = 13, .fixture = "k-affine", .name = "Q5_K" },
         .{ .id = 14, .fixture = "k-signed", .name = "Q6_K" },
         .{ .id = 23, .fixture = "iq", .name = "IQ4_XS" },
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
-        .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
-        .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
         .{ .id = 18, .fixture = "codebook", .name = "IQ3_XXS" },
         .{ .id = 8, .fixture = "simple", .name = "Q8_0" },
     };
@@ -1233,7 +1217,7 @@ fn matmulBench(alloc: std.mem.Allocator, tokens: usize) !void {
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(Backend.matmulPadded(tokens) * 17408 * 4);
     std.debug.print("{s:<8} {s:<24} {s:<11} {s:>8} {s:>9} {s:>10} {s:>8} {s:>8}  rounds (ms), {d} tokens, {d}/round\n", .{ "encoding", "shape", "tile", "MB", "best ms", "GFLOP/s", "tok/s*", "GB/s", tokens, repeats });
-    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "five-bit" }) |fixture_name| {
+    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook" }) |fixture_name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
@@ -1346,15 +1330,12 @@ fn matvecRowsBench(alloc: std.mem.Allocator, max_rows: usize, with_head: bool) !
     };
     const head_shape: Shape = .{ .rows = 248320, .columns = 5120, .name = "248320x5120" };
     const encodings = [_]struct { id: u32, fixture: []const u8, name: []const u8 }{
-        .{ .id = 11, .fixture = "k-signed", .name = "Q3_K" },
         .{ .id = 21, .fixture = "iq", .name = "IQ3_S" },
         .{ .id = 12, .fixture = "k-affine", .name = "Q4_K" },
         .{ .id = 13, .fixture = "k-affine", .name = "Q5_K" },
         .{ .id = 14, .fixture = "k-signed", .name = "Q6_K" },
         .{ .id = 23, .fixture = "iq", .name = "IQ4_XS" },
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
-        .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
-        .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
     };
     const rounds = 3;
     const repeats: usize = 16;
@@ -1376,7 +1357,7 @@ fn matvecRowsBench(alloc: std.mem.Allocator, max_rows: usize, with_head: bool) !
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(Backend.matmulPadded(max_rows) * (if (with_head) head_shape.rows else 17408) * 4);
     std.debug.print("{s:<8} {s:<13} {s:>5} {s:>10} {s:>8} {s:>10} {s:>8} {s:>10} {s:>8}  ms/dispatch, GB/s ({d} rounds, {d}/round)\n", .{ "encoding", "shape", "rows", "16x8 ms", "16x8 GB/s", "frag ms", "frag GB/s", "rows ms", "rows GB/s", rounds, repeats });
-    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook", "five-bit" }) |fixture_name| {
+    inline for (.{ "k-affine", "k-signed", "iq", "simple", "codebook" }) |fixture_name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ fixture_name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         for (encodings) |enc| {
@@ -1652,11 +1633,8 @@ fn fragBench(alloc: std.mem.Allocator, max_rows: usize) !void {
         .{ .id = 13, .fixture = "k-affine", .name = "Q5_K" },
         .{ .id = 14, .fixture = "k-signed", .name = "Q6_K" },
         .{ .id = 23, .fixture = "iq", .name = "IQ4_XS" },
-        .{ .id = 11, .fixture = "k-signed", .name = "Q3_K" },
         .{ .id = 21, .fixture = "iq", .name = "IQ3_S" },
         .{ .id = 2, .fixture = "simple", .name = "Q4_0" },
-        .{ .id = 6, .fixture = "five-bit", .name = "Q5_0" },
-        .{ .id = 7, .fixture = "five-bit", .name = "Q5_1" },
         .{ .id = 20, .fixture = "simple", .name = "IQ4_NL" },
     };
     const weights = try b.create(17408 * 5120);
@@ -1664,7 +1642,7 @@ fn fragBench(alloc: std.mem.Allocator, max_rows: usize) !void {
     for (input.floats(), 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 13 - 0.5;
     const output = try b.create(Backend.matmulPadded(max_rows) * 17408 * 4);
     for (cases) |case| {
-        const json = if (std.mem.eql(u8, case.fixture, "k-affine")) @embedFile("src/quant/fixtures/k-affine.json") else if (std.mem.eql(u8, case.fixture, "k-signed")) @embedFile("src/quant/fixtures/k-signed.json") else if (std.mem.eql(u8, case.fixture, "iq")) @embedFile("src/quant/fixtures/iq.json") else if (std.mem.eql(u8, case.fixture, "simple")) @embedFile("src/quant/fixtures/simple.json") else @embedFile("src/quant/fixtures/five-bit.json");
+        const json = if (std.mem.eql(u8, case.fixture, "k-affine")) @embedFile("src/quant/fixtures/k-affine.json") else if (std.mem.eql(u8, case.fixture, "k-signed")) @embedFile("src/quant/fixtures/k-signed.json") else if (std.mem.eql(u8, case.fixture, "iq")) @embedFile("src/quant/fixtures/iq.json") else @embedFile("src/quant/fixtures/simple.json");
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, json, .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         const frag = Backend.specializedMatmulFrag(case.id, 0, 0, 1) orelse return error.UnknownEncoding;
@@ -2447,10 +2425,6 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
         break;
     };
     const sample_bytes = q4_0 orelse return error.FixtureMissing;
-    // The chains below run their down projection (rows of 704, where K-quant
-    // files fall back to 32-value blocks) in Q4_0, Q5_0, and Q5_1.
-    const five = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/five-bit.json"), .{ .ignore_unknown_fields = true });
-    defer five.deinit();
     {
         const experts: usize = 6;
         const rows: usize = 40;
@@ -2552,8 +2526,7 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
     // per-expert down scale) against `cpu.experts.ffn` per token. Six
     // experts of width 256 and the model's ff of 704 (the down projection's
     // 22-block rows on the specialized 32-value kernels), k 3.
-    for ([_]u32{ 2, 6, 7 }) |down_encoding| {
-        const down_bytes = try downSample(sample_bytes, five.value, down_encoding);
+    {
         const experts: usize = 6;
         const k: usize = 3;
         const tokens: usize = 3;
@@ -2561,12 +2534,12 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
         const ff: usize = 704;
         const gu_region = try tiledMatrix(alloc, sample_bytes, 2, experts * 2 * ff, width);
         defer alloc.free(gu_region);
-        const down_region = try tiledMatrix(alloc, down_bytes, down_encoding, experts * width, ff);
+        const down_region = try tiledMatrix(alloc, sample_bytes, 2, experts * width, ff);
         defer alloc.free(down_region);
         tameScales(gu_region, 2);
-        tameScales(down_region, down_encoding);
+        tameScales(down_region, 2);
         const gate_up: inference.cpu.ExpertMatrix = .{ .encoding = 2, .experts = experts, .rows = 2 * ff, .columns = width, .bytes = gu_region };
-        const down: inference.cpu.ExpertMatrix = .{ .encoding = down_encoding, .experts = experts, .rows = width, .columns = ff, .bytes = down_region };
+        const down: inference.cpu.ExpertMatrix = .{ .encoding = 2, .experts = experts, .rows = width, .columns = ff, .bytes = down_region };
         const gu_weights = try uploadBytes(b, gu_region);
         const down_weights = try uploadBytes(b, down_region);
         const scales = try b.create(experts * 4);
@@ -2618,7 +2591,7 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
                 }
             }
         }
-        std.debug.print("Expert decode chain (route, gathered gate-up, gelu rows, gathered down {s}, combine) vs CPU F64 over 3 tokens: worst |difference| / (1 + max|y|) {e:.3} (bound 2e-5)\n", .{ inference.encoding.layout(down_encoding).?.name, worst.shown() });
+        std.debug.print("Expert decode chain (route, gathered gate-up, gelu rows, gathered down, combine) vs CPU F64 over 3 tokens: worst |difference| / (1 + max|y|) {e:.3} (bound 2e-5)\n", .{worst.shown()});
         // Contract: the pair output must not alias its inputs; combine needs every slot's weight.
         if (b.geluMulRows(gu_out, gu_out.slice(ff * 4, gu_out.len - ff * 4), gu_out, ff, tokens * k, 2 * ff, 2 * ff, ff)) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
         if (b.combineExperts(y, weights.slice(0, 8), indices, null, out, .{ .columns = width, .slots = k, .rows = tokens, .experts = experts, .in_stride = width, .out_stride = width })) |_| return error.ExpectedInvalidShape else |err| if (err != error.InvalidShape) return err;
@@ -2630,8 +2603,7 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
     // every token (two tiles, one partial) and expert 5 none; both tile
     // kernels against `cpu.experts.ffn` per token and against the decode
     // path row by row; then a chunk of one token; then the contracts.
-    for ([_]u32{ 2, 6, 7 }) |down_encoding| {
-        const down_bytes = try downSample(sample_bytes, five.value, down_encoding);
+    {
         const experts: usize = 6;
         const k: usize = 3;
         const width: usize = 256;
@@ -2640,12 +2612,12 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
         const n = chunk * k;
         const gu_region = try tiledMatrix(alloc, sample_bytes, 2, experts * 2 * ff, width);
         defer alloc.free(gu_region);
-        const down_region = try tiledMatrix(alloc, down_bytes, down_encoding, experts * width, ff);
+        const down_region = try tiledMatrix(alloc, sample_bytes, 2, experts * width, ff);
         defer alloc.free(down_region);
         tameScales(gu_region, 2);
-        tameScales(down_region, down_encoding);
+        tameScales(down_region, 2);
         const gate_up: inference.cpu.ExpertMatrix = .{ .encoding = 2, .experts = experts, .rows = 2 * ff, .columns = width, .bytes = gu_region };
-        const down: inference.cpu.ExpertMatrix = .{ .encoding = down_encoding, .experts = experts, .rows = width, .columns = ff, .bytes = down_region };
+        const down: inference.cpu.ExpertMatrix = .{ .encoding = 2, .experts = experts, .rows = width, .columns = ff, .bytes = down_region };
         const gu_weights = try uploadBytes(b, gu_region);
         const down_weights = try uploadBytes(b, down_region);
         const scales = try b.create(experts * 4);
@@ -2744,7 +2716,7 @@ fn checkExperts(alloc: std.mem.Allocator, io: std.Io, b: *Backend) !void {
                 };
             }
         }
-        std.debug.print("Expert prefill chain (lists, gathered gate-up and {s} down tiles) over 45 tokens vs CPU F64: worst |difference| / max|y| F32 tile {e:.3} (bound 2e-5), half tile {e:.3} (bound 2e-3); vs the decode path {e:.3} and {e:.3}\n", .{ inference.encoding.layout(down_encoding).?.name, worst_cpu[1].shown(), worst_cpu[0].shown(), worst_decode[1].shown(), worst_decode[0].shown() });
+        std.debug.print("Expert prefill chain (lists, gathered gate-up and down tiles) over 45 tokens vs CPU F64: worst |difference| / max|y| F32 tile {e:.3} (bound 2e-5), half tile {e:.3} (bound 2e-3); vs the decode path {e:.3} and {e:.3}\n", .{ worst_cpu[1].shown(), worst_cpu[0].shown(), worst_decode[1].shown(), worst_decode[0].shown() });
         // A chunk of one token: three slot rows, every tile partial; the
         // same token as row 0 of the chunk above.
         {
@@ -3317,7 +3289,7 @@ fn checkSegments(alloc: std.mem.Allocator) !void {
     const packed_output = try b.create(24 * rows * 4); // one slice per fixture encoding
     var list: std.ArrayList(Backend.Segment) = .empty;
     defer list.deinit(alloc);
-    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
+    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
         defer fixtures.deinit();
         var seen: [256]bool = @splat(false);
@@ -4875,7 +4847,7 @@ fn checkWideRows(alloc: std.mem.Allocator, io: std.Io, b: *Backend, random: std.
         for (input) |*x| x.* = random.float(f32) * 2 - 1;
         const decoded = try alloc.alloc(f32, columns);
         defer alloc.free(decoded);
-        inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
+        inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
             const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
             defer fixtures.deinit();
             var seen: [256]bool = @splat(false);
@@ -5133,7 +5105,7 @@ pub fn main(init: std.process.Init) !void {
 
     // 1. Every quantized fixture column through the GPU matvec, exact. The
     // backend is recreated per fixture file to exercise object cleanup.
-    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
+    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
         var backend = try openBackend(alloc);
         defer backend.deinit();
         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
@@ -5153,7 +5125,7 @@ pub fn main(init: std.process.Init) !void {
                 try backend.matvec(region, matrix, in, out);
                 try backend.commit();
                 output[0] = out.floats()[0];
-                if ((sample.encoding == 11 or sample.encoding == 12 or sample.encoding == 21 or sample.encoding == 40) and output[0] != sample.values[column]) return error.MetalDecodeMismatch;
+                if ((sample.encoding == 12 or sample.encoding == 21 or sample.encoding == 40) and output[0] != sample.values[column]) return error.MetalDecodeMismatch;
                 try expectClose("fixture column", output[0], sample.values[column], 0.00001 * @max(1, @abs(sample.values[column])));
                 in.floats()[column] = 0;
             }
@@ -5311,7 +5283,7 @@ pub fn main(init: std.process.Init) !void {
                 const generic_out = try b.create(padded * mm_rows * 4);
                 const decoded = try alloc.alloc(f32, columns);
                 defer alloc.free(decoded);
-                inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
+                inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
                     const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
                     defer fixtures.deinit();
                     var seen: [256]bool = @splat(false);
@@ -5413,7 +5385,7 @@ pub fn main(init: std.process.Init) !void {
         }
         // The specialized encodings must actually take the specialized path
         // when aligned, and fall back when the weight range or input is not.
-        for ([_]u32{ 2, 11, 12, 13, 14, 21, 23 }) |encoding| {
+        for ([_]u32{ 2, 12, 13, 14, 21, 23 }) |encoding| {
             if (Backend.specializedMatvec(encoding, 0, 2880, 0) == null) return error.SpecializedPathNotSelected;
             if (Backend.specializedMatvec(encoding, 1, 2880, 0) != null) return error.MisalignedWeightsAccepted;
             if (Backend.specializedMatmul(encoding, 0, 2880, 64) == null) return error.SpecializedPathNotSelected;
@@ -5425,10 +5397,8 @@ pub fn main(init: std.process.Init) !void {
             if (Backend.matmulGeometry(Backend.specializedMatmul(encoding, 0, 2880, 33).?).tokens != 64) return error.LargeTileNotSelected;
             if (Backend.specializedMatvec(encoding, 0, 2880, 4) != null) return error.MisalignedInputAccepted;
         }
-        for ([_]u32{ 11, 21 }) |encoding| {
-            if (Backend.specializedMatvec(encoding, 2, 110, 0) == null) return error.AlignmentRuleMismatch;
-            if (Backend.specializedMatvec(encoding, 0, 111, 0) != null) return error.MisalignedWeightsAccepted;
-        }
+        if (Backend.specializedMatvec(21, 2, 110, 0) == null) return error.AlignmentRuleMismatch;
+        if (Backend.specializedMatvec(21, 0, 111, 0) != null) return error.MisalignedWeightsAccepted;
         if (Backend.specializedMatvec(12, 8, 2880, 0) != null or Backend.specializedMatvec(23, 8, 2880, 0) == null or Backend.specializedMatvec(14, 2, 2880, 0) == null) return error.AlignmentRuleMismatch;
         // Q4_0: both kernels take any whole-block row (a 42-block row here), at 2-byte alignment.
         if (Backend.specializedMatvec(2, 0, 756, 0) == null or Backend.specializedMatmul(2, 0, 756, 64) == null or Backend.specializedMatvec(2, 2, 2880, 0) == null) return error.AlignmentRuleMismatch;
@@ -5484,7 +5454,7 @@ pub fn main(init: std.process.Init) !void {
                     for (activations.floats()) |*x| x.* = random.float(f32) * 2 - 1;
                     const decoded = try alloc.alloc(f32, columns);
                     defer alloc.free(decoded);
-                    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "five-bit", "nvfp4" }) |name| {
+                    inline for (.{ "simple", "k-affine", "k-signed", "iq", "codebook", "nvfp4" }) |name| {
                         const fixtures = try std.json.parseFromSlice(QuantFixture, alloc, @embedFile("src/quant/fixtures/" ++ name ++ ".json"), .{ .ignore_unknown_fields = true });
                         defer fixtures.deinit();
                         var seen: [256]bool = @splat(false);

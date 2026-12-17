@@ -449,17 +449,13 @@ pub fn defaultModel(candidates: []const Candidate, installed_default: bool) []co
 const testing = std.testing;
 
 test "a file takes the verdict of the index artifact its layer count matches" {
-    // Gemma 4's three checkpoints share an architecture and differ in verdict.
+    // MedGemma 2 shares the E4B's layer count; the first entry stands for both.
     const e4b = familyOf("gemma4", 42).?;
     try testing.expectEqualStrings("gemma-4-e4b-qat", e4b.name);
     try testing.expect(e4b.verdict().speculative and e4b.verdict().draft_length == 6);
-    const moe = familyOf("gemma4", 30).?;
-    try testing.expectEqualStrings("gemma-4-26b-a4b", moe.name);
-    try testing.expect(moe.verdict().speculative and moe.verdict().draft_length == 4);
-    try testing.expectEqualStrings("gemma-4-12b-qat", familyOf("gemma4", 48).?.name);
     // An unknown layer count, or none, falls back to the architecture's first artifact.
-    try testing.expectEqualStrings("gemma-4-12b-qat", familyOf("gemma4", 7).?.name);
-    try testing.expectEqualStrings("gemma-4-12b-qat", familyOf("gemma4", null).?.name);
+    try testing.expectEqualStrings("gemma-4-e4b-qat", familyOf("gemma4", 7).?.name);
+    try testing.expectEqualStrings("gemma-4-e4b-qat", familyOf("gemma4", null).?.name);
     try testing.expectEqualStrings("qwen4-35b-a3b", familyOf("qwen4exp", 41).?.name);
     try testing.expectEqualStrings("qwen4-35b-a3b", familyOf("qwen4exp", null).?.name);
     try testing.expect(familyOf("llama", 32) == null);
@@ -476,7 +472,7 @@ test "names come from the repository, never collide, and never take an index nam
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("gemma4-12b-qat-uncensored-hauhaucs-balanced", try uniqueName(arena, "HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf", &.{}));
+    try testing.expectEqualStrings("gemma4-e4b-qat-uncensored-hauhaucs-balanced", try uniqueName(arena, "HauhauCS/Gemma4-E4B-QAT-Uncensored-HauhauCS-Balanced/Gemma4-E4B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf", &.{}));
     try testing.expectEqualStrings("ternary-bonsai-2-27b", try uniqueName(arena, "prism-ml/Ternary-Bonsai-2-27B-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf", &.{}));
     try testing.expectEqualStrings("ternary-bonsai-2-27b-pq2_0", try uniqueName(arena, "prism-ml/Ternary-Bonsai-2-27B-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf", &.{"ternary-bonsai-2-27b"}));
     try testing.expectEqualStrings("ternary-bonsai-2-27b-pq2_0-2", try uniqueName(arena, "prism-ml/Ternary-Bonsai-2-27B-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf", &.{ "ternary-bonsai-2-27b", "ternary-bonsai-2-27b-pq2_0" }));
@@ -541,8 +537,8 @@ test "a plan registers installed chat artifacts and judges the rest" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // An index chat model, a legacy one, a decision model, and a file outside the index that does not parse.
-    for ([_][]const u8{ "gemma-4-e4b-qat", "gemma-4-12b-qat", "laya" }) |name| {
+    // An index chat model, a decision model, and a file outside the index that does not parse.
+    for ([_][]const u8{ "gemma-4-e4b-qat", "laya" }) |name| {
         const a = catalog.find(name).?;
         const local = try std.fs.path.join(arena, &.{ "models", a.repo, a.main().path });
         try tmp.dir.createDirPath(io, std.fs.path.dirname(local).?);
@@ -553,7 +549,7 @@ test "a plan registers installed chat artifacts and judges the rest" {
     try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/Thing-GGUF/Thing-Q4_K_M.gguf", .data = "not a gguf" });
     const registry: config.Models = .{ .entries = &.{.{ .name = "old", .entry = .{ .path = "acme/Gone-GGUF/gone.gguf" } }} };
     const report = try plan(arena, testing.allocator, io, root, registry, "old");
-    // Only the current chat artifact needs an entry; it carries the index's pins and verdict.
+    // Only the chat artifact needs an entry; it carries the index's pins and verdict.
     try testing.expectEqual(@as(usize, 1), report.registered.len);
     const gemma = report.registered[0];
     try testing.expectEqualStrings("gemma-4-e4b-qat", gemma.name);

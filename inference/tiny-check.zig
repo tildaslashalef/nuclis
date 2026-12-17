@@ -603,7 +603,7 @@ const Tokenizer = struct {
 
 test "each tokenizer path decodes what it encoded" {
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "gemma4-dense", "inkling2", "qwen4" }) |name| {
+    for ([_][]const u8{ "gemma4-e4b", "inkling2", "qwen4" }) |name| {
         const variant = tiny.find(name).?;
         const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
         defer gpa.free(bytes);
@@ -702,14 +702,6 @@ const gemma_bounds: Bounds = .{
     .half = .{ .max_abs = 3e-2, .rel_rms = 6e-3 },
     .q8 = .{ .max_abs = 1.5e-1, .rel_rms = 5e-2 },
 };
-/// The router's top-k is discontinuous: rounding that swaps an expert moves
-/// the logits by far more than the rounding, so these bound one swap.
-const gemma_experts_bounds: Bounds = .{
-    .step = .{ .max_abs = 4e-4, .rel_rms = 1.2e-4 },
-    .chunk = .{ .max_abs = 2e0, .rel_rms = 5e-1 },
-    .half = .{ .max_abs = 2e0, .rel_rms = 5e-1 },
-    .q8 = .{ .max_abs = 2e0, .rel_rms = 5e-1 },
-};
 
 /// The stepped plan is the schedule's rounding, and so is the chunked one
 /// on the generic tiles; the caches are held to a reference rounded the
@@ -738,7 +730,6 @@ const qwen4_bounds: Bounds = .{
 fn boundsOf(variant: *const tiny.Variant) *const Bounds {
     if (std.mem.eql(u8, variant.name, "qwen4")) return &qwen4_bounds;
     if (std.mem.eql(u8, variant.name, "inkling2")) return &inkling_bounds;
-    if (std.mem.eql(u8, variant.name, "gemma4-experts")) return &gemma_experts_bounds;
     return &gemma_bounds;
 }
 

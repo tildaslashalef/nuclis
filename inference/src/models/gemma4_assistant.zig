@@ -1,12 +1,11 @@
 //! Gemma 4 assistant head adapter: the metrics of the companion GGUF
-//! (`general.architecture = gemma4-assistant`) that Gemma 4 targets load as
-//! their draft source. Four trained heads, one per proposed position, that
+//! (`general.architecture = gemma4-assistant`) that the E4B loads as its
+//! draft source. Four trained heads, one per proposed position, that
 //! read the target's sliding (layer `n_layer − 2`) and global (layer
 //! `n_layer − 1`) key/value caches and write neither; the facts and their
 //! provenance are in docs/engine/speculative-decoding.md § Gemma 4's
-//! assistant heads. Three pinned heads, keyed by their target's width (the
-//! 12B's 3840, the 26B-A4B's 2816, the E4B's 2560); the E4B's is also
-//! narrower inside (`Config`). The binder is deliberately narrow: a file
+//! assistant heads. One pinned head, keyed by its target's width (the
+//! E4B's 2560). The binder is deliberately narrow: a file
 //! whose keys differ from the pinned configuration is rejected with
 //! `UnsupportedConfiguration` rather than run with guessed semantics.
 const std = @import("std");
@@ -18,8 +17,8 @@ const Tensor = gguf.Tensor;
 
 pub const architecture = "gemma4-assistant";
 pub const block_count = 4;
-/// The most query heads of any pinned configuration; workspaces size by it.
-pub const max_heads = 16;
+/// Query heads of every block; workspaces size by it.
+pub const max_heads = 4;
 /// The target's vocabulary: the head's classifier rows are its tokens.
 pub const vocabulary = if (tiny_models) 1024 else 262144;
 pub const rms_epsilon: f32 = 1e-6;
@@ -31,20 +30,18 @@ pub const Config = struct {
     /// The target's hidden width (`embedding_length_out`).
     embedding_out: usize,
     /// The head's own residual width and FFN width.
-    embedding: usize = 1024,
-    feed_forward: usize = 8192,
-    heads: usize = 16,
+    embedding: usize,
+    feed_forward: usize,
+    heads: usize,
     /// Positions a sliding block's mask admits (the target's window).
-    window: usize = 1024,
+    window: usize,
     /// The target's KV heads per layer kind, mirrored by the head's blocks.
-    sliding_kv_heads: usize = 8,
+    sliding_kv_heads: usize,
     global_kv_heads: usize,
     context_length: usize,
 };
-pub const config_12b: Config = .{ .profile = "gemma4_assistant_12b", .embedding_out = 3840, .global_kv_heads = 1, .context_length = 262144 };
-pub const config_26b_a4b: Config = .{ .profile = "gemma4_assistant_26b_a4b", .embedding_out = 2816, .global_kv_heads = 2, .context_length = 131072 };
 pub const config_e4b: Config = .{ .profile = "gemma4_assistant_e4b", .embedding_out = 2560, .embedding = 256, .feed_forward = 2048, .heads = 4, .window = 512, .sliding_kv_heads = 2, .global_kv_heads = 2, .context_length = 131072 };
-pub const configs = [_]*const Config{ &config_12b, &config_26b_a4b, &config_e4b };
+pub const configs = [_]*const Config{&config_e4b};
 
 /// Layers 0–2 are sliding, layer 3 global, the pattern `[1,1,1,0]`.
 pub const Kind = enum {
@@ -342,24 +339,7 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document, view: weights.V
 
 const test_view: weights.View = .{ .file = &.{}, .data_offset = 0 };
 
-test "the pinned 12B head binds: 49 tensors, three sliding blocks then the global one" {
-    var doc = try @import("inventory.zig").document(std.testing.allocator, @embedFile("fixtures/gemma4-head-12b.json"));
-    defer doc.deinit();
-    const binding = try bind(std.testing.allocator, &doc, test_view);
-    try std.testing.expectEqual(&config_12b, binding.config);
-    try std.testing.expectEqual(@as(u32, 49), binding.summary.text_tensors);
-    try std.testing.expectEqual(@as(u64, 237_922_320), binding.summary.text_tensor_bytes);
-    for (&binding.layers, 0..) |layer, i| {
-        try std.testing.expectEqual(kindOf(i), layer.kind);
-        try std.testing.expectEqual(kvHeadsOf(&config_12b, layer.kind), layer.kv_heads);
-    }
-    try std.testing.expectEqual(@as(usize, 4096), binding.layers[0].queryWidth());
-    try std.testing.expectEqual(@as(usize, 8192), binding.layers[3].queryWidth());
-    try std.testing.expectEqual(@as(u64, 262144), binding.classifier.dimensions[1]);
-    try std.testing.expectEqual(@as(u64, 3840), binding.post_projection.dimensions[1]);
-}
-
-test "the pinned E4B head binds: 256 wide, four query heads, two KV heads on every block" {
+test "the pinned E4B head binds: 49 tensors, three sliding blocks then the global one, 256 wide, four query heads, two KV heads on every block" {
     var doc = try @import("inventory.zig").document(std.testing.allocator, @embedFile("fixtures/gemma4-head-e4b.json"));
     defer doc.deinit();
     const binding = try bind(std.testing.allocator, &doc, test_view);
@@ -372,6 +352,8 @@ test "the pinned E4B head binds: 256 wide, four query heads, two KV heads on eve
     try std.testing.expectEqual(@as(usize, 1024), binding.layers[0].queryWidth());
     try std.testing.expectEqual(@as(usize, 2048), binding.layers[3].queryWidth());
     try std.testing.expectEqualSlices(u64, &.{ 5120, 256 }, binding.pre_projection.dimensions);
+    try std.testing.expectEqualSlices(u64, &.{ 256, 2560 }, binding.post_projection.dimensions);
+    try std.testing.expectEqual(@as(u64, 262144), binding.classifier.dimensions[1]);
 }
 
 test "deviations from the pinned head are typed rejections" {
@@ -386,14 +368,14 @@ test "deviations from the pinned head are typed rejections" {
         .{ .mutation = .{ .drop_tensor = "blk.2.attn_q_norm.weight" }, .expected = error.MissingTensor },
         .{ .mutation = .{ .drop_tensor = "nextn.pre_projection.weight" }, .expected = error.MissingTensor },
         .{ .mutation = .{ .add_tensor = "blk.4.attn_q.weight" }, .expected = error.UnexpectedTensor },
-        .{ .mutation = .{ .set_out = 5120 }, .expected = error.UnsupportedConfiguration },
+        .{ .mutation = .{ .set_out = 3840 }, .expected = error.UnsupportedConfiguration },
         .{ .mutation = .{ .set_kv = 8 }, .expected = error.UnsupportedConfiguration },
         .{ .mutation = .{ .drop_key = "gemma4-assistant.attention.shared_kv_layers" }, .expected = error.MissingMetadata },
         .{ .mutation = .{ .drop_key = "gemma4-assistant.nextn_predict_layers" }, .expected = error.MissingMetadata },
         .{ .mutation = .{ .drop_key = "general.quantization_version" }, .expected = error.MissingMetadata },
     };
     for (cases) |case| {
-        var doc = try @import("inventory.zig").document(std.testing.allocator, @embedFile("fixtures/gemma4-head-12b.json"));
+        var doc = try @import("inventory.zig").document(std.testing.allocator, @embedFile("fixtures/gemma4-head-e4b.json"));
         defer doc.deinit();
         const alloc = doc.storage.allocator();
         const tensors = try alloc.dupe(Tensor, doc.tensors);
@@ -417,9 +399,7 @@ test "deviations from the pinned head are typed rejections" {
                 m.value = .{ .unsigned = value };
             },
             .set_kv => |value| for (metadata) |*m| if (std.mem.eql(u8, m.key, "gemma4-assistant.attention.head_count_kv")) {
-                const values = try alloc.dupe(gguf.Value, m.value.array.values.?);
-                values[3] = .{ .signed = @intCast(value) };
-                m.value.array.values = values;
+                m.value = .{ .unsigned = value };
             },
             .drop_key => |key| {
                 var kept: std.ArrayList(gguf.Metadata) = .empty;

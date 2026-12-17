@@ -1,14 +1,10 @@
-//! Gemma 4's two projectors. The 12B's `gemma4uv` embeds 48-pixel patches
-//! with norms and learned x/y tables and no attention (the language model
-//! does the vision work); `gemma4v` is a SigLIP encoder with 2-D NEOX RoPE
-//! and a 3×3 average pool, 27 blocks on the 26B-A4B (with a
-//! standardization) and 16 narrower blocks on the E4B (whose matrices clamp
-//! their inputs and outputs, `Clamp`) and on EmbeddingGemma 2 (no clamps).
-//! Both place one token per 48×48 pixels, raster order. `bind` validates the
-//! companion file; `Runtime` is the CPU reference (F64 accumulation), and
-//! the host-side tables are shared with the Metal plan
-//! (`gemma4_metal.zig`). Facts and traces: docs/engine/vision.md
-//! § Gemma 4's projectors.
+//! Gemma 4's projector, `gemma4v`: a 16-block SigLIP encoder with 2-D NEOX
+//! RoPE and a 3×3 average pool, one token per 48×48 pixels in raster order.
+//! The E4B's and MedGemma 2's matrices clamp their inputs and outputs
+//! (`Clamp`); EmbeddingGemma 2's do not. `bind` validates the companion
+//! file; `Runtime` is the CPU reference (F64 accumulation), and the
+//! host-side tables are shared with the Metal plan (`gemma4_metal.zig`).
+//! Facts and traces: docs/engine/vision.md § Gemma 4's projectors.
 const std = @import("std");
 const gguf = @import("../formats/gguf.zig");
 const weights = @import("../runtime/weights.zig");
@@ -19,36 +15,23 @@ const inventory = @import("../models/inventory.zig");
 
 const Tensor = gguf.Tensor;
 const Binder = qwen3vl.Binder;
-pub const Norm = qwen3vl.Norm;
 pub const Error = qwen3vl.Error;
 /// The Metal plan, the same schedules on the device.
 pub const Plan = @import("gemma4_metal.zig").Plan;
 
 pub const Kind = enum {
-    /// `gemma4uv`: the unified embedder of the dense 12B.
-    unified,
-    /// `gemma4v`: the SigLIP encoder of the 26B-A4B, the E4B, and
-    /// EmbeddingGemma 2 (`siglip.large` or `siglip.small`).
+    /// `gemma4v`: the SigLIP encoder of the E4B, MedGemma 2, and
+    /// EmbeddingGemma 2.
     siglip,
 };
 
-/// Pixels per token side: the unified patch, or 16-pixel patches pooled 3×3.
+/// Pixels per token side: 16-pixel patches pooled 3×3.
 pub const token_side = 48;
 pub const token_pixels = token_side * token_side;
 /// The reference's token bounds (`set_limit_image_tokens(70, 1120)`).
 pub const min_tokens = 70;
 pub const max_tokens = 1120;
 pub const rms_epsilon: f32 = 1e-6;
-
-pub const unified = struct {
-    pub const patch = token_side;
-    pub const values = patch * patch * 3;
-    pub const hidden = 3840;
-    /// Entries per axis of the x and y position tables.
-    pub const table = 1120;
-    /// The PyTorch LayerNorm default the embedder uses (not the file's 1e-6).
-    pub const layer_norm_epsilon: f32 = 1e-5;
-};
 
 pub const siglip = struct {
     pub const patch = 16;
@@ -57,9 +40,9 @@ pub const siglip = struct {
     pub const table = 10240;
     pub const rope_base: f64 = 100;
     pub const max_patches = max_tokens * pool * pool;
-    /// The widest encoder of the pinned files; workspaces size by these.
-    pub const max_blocks = 27;
-    pub const max_hidden = 1152;
+    /// The pinned encoder's blocks and width; workspaces size by these.
+    pub const max_blocks = 16;
+    pub const max_hidden = 768;
 
     /// One pinned encoder's dimensions, selected by `clip.vision.block_count`.
     pub const Geometry = struct {
@@ -77,15 +60,12 @@ pub const siglip = struct {
             return self.headDim() / 4;
         }
     };
-    /// The 26B-A4B's encoder: head 72, 18 pairs per half.
-    pub const large: Geometry = .{ .hidden = 1152, .ffn = 4304, .heads = 16, .blocks = 27 };
     /// The E4B's encoder: head 64, 16 pairs per half.
-    pub const small: Geometry = .{ .hidden = 768, .ffn = 3072, .heads = 12, .blocks = 16 };
-    pub const geometries = [_]*const Geometry{ &large, &small };
+    pub const small: Geometry = .{ .hidden = max_hidden, .ffn = 3072, .heads = 12, .blocks = max_blocks };
+    pub const geometries = [_]*const Geometry{&small};
 };
 
-/// The image in tokens (a 48-pixel grid) and, for the SigLIP encoder, in
-/// 16-pixel patches.
+/// The image in tokens (a 48-pixel grid) and in 16-pixel patches.
 pub const Grid = struct {
     width_tokens: u32,
     height_tokens: u32,
@@ -141,27 +121,14 @@ pub fn googleGrid(size: preprocess.Size, budget: u32) !Grid {
     return .{ .width_tokens = @intCast(w_tokens), .height_tokens = @intCast(h_tokens) };
 }
 
-/// The patch rows each projector reads from an image already resized to
-/// `grid.pixels()`: F32 48-pixel patches for the unified embedder, F16
-/// 16-pixel patches of `2x − 1` for SigLIP (its convolution's im2col).
+/// The patch rows the projector reads from an image already resized to
+/// `grid.pixels()`: F16 16-pixel patches of `2x − 1` (its convolution's
+/// im2col).
 pub fn patchOptions(kind: Kind, mean: [3]f32, std_dev: [3]f32) preprocess.PatchOptions {
     return switch (kind) {
-        .unified => .{ .patch = unified.patch, .merge = 1, .mean = mean, .std = std_dev, .half = false },
         .siglip => .{ .patch = siglip.patch, .merge = 1, .mean = mean, .std = std_dev, .scale = 2, .bias = -1 },
     };
 }
-
-pub const UnifiedBinding = struct {
-    patch_norm_1: Norm,
-    /// F32 `[hidden × values]`.
-    patch_embedding: *const Tensor,
-    patch_bias: *const Tensor,
-    patch_norm_2: Norm,
-    /// F32 `[2 · table][hidden]`: the x table, then the y table.
-    position: *const Tensor,
-    patch_norm_3: Norm,
-    projection: *const Tensor,
-};
 
 /// The matrices of a block that may clamp (`Clamp`), in `Block.clamps` order.
 pub const Linear = enum { query, key, value, output, gate, up, down };
@@ -235,9 +202,6 @@ pub const SiglipBinding = struct {
     /// The file records its gate (`clip.use_gelu`, MedGemma 2's); older
     /// conversions leave it to the converter's default.
     gate_recorded: bool,
-    /// The pooled rows' standardization, absent on the E4B's file.
-    std_bias: ?*const Tensor,
-    std_scale: ?*const Tensor,
     projection: *const Tensor,
 
     pub fn active(self: *const SiglipBinding) []const Block {
@@ -253,7 +217,7 @@ pub const Activation = enum { gelu_quick, gelu_tanh };
 
 pub const Binding = struct {
     kind: Kind,
-    net: union(Kind) { unified: UnifiedBinding, siglip: SiglipBinding },
+    net: union(Kind) { siglip: SiglipBinding },
     activation: Activation = .gelu_tanh,
     /// The language model width the projection writes.
     output_width: usize,
@@ -270,7 +234,6 @@ pub fn kindOf(doc: *const gguf.Document) ?Kind {
         .string => |s| s,
         else => return null,
     };
-    if (std.mem.eql(u8, name, "gemma4uv")) return .unified;
     if (std.mem.eql(u8, name, "gemma4v")) return .siglip;
     return null;
 }
@@ -279,8 +242,8 @@ fn expectUnsigned(doc: *const gguf.Document, key: []const u8, value: u64) Error!
     if (try qwen3vl.unsignedValue(doc, key) != value) return error.UnsupportedConfiguration;
 }
 
-/// Whether a tensor belongs to the audio embedder that shares the file
-/// (the 12B's `mm.a.*` projection, the E4B's whole `a.*` encoder).
+/// Whether a tensor belongs to the audio encoder that shares the file
+/// (`a.*`) or to its projection (`mm.a.*`).
 fn isAudio(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "mm.a.") or std.mem.startsWith(u8, name, "a.");
 }
@@ -297,7 +260,7 @@ fn takeClamp(binder: *Binder, block: usize, name: []const u8) Error!Clamp {
 }
 
 /// doc must come from successful GGUF parsing; the returned tensor
-/// references borrow it. The audio embedder's tensors (`isAudio`) are left
+/// references borrow it. The audio encoder's tensors (`isAudio`) are left
 /// unbound. Allocations are lookup storage freed before return.
 pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
     if (!std.mem.eql(u8, try qwen3vl.stringValue(doc, "general.architecture"), "clip")) return error.UnsupportedArchitecture;
@@ -324,23 +287,6 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
     if (width == 0 or width > 16384) return error.UnsupportedConfiguration;
     result.output_width = @intCast(width);
     switch (kind) {
-        .unified => {
-            const h = unified.hidden;
-            try expectUnsigned(doc, "clip.vision.embedding_length", h);
-            try expectUnsigned(doc, "clip.vision.block_count", 0);
-            result.net = .{ .unified = .{
-                .patch_norm_1 = try binder.norm("v.patch_norm.1", .{}, unified.values),
-                .patch_embedding = try binder.take("v.patch_embd.weight", &.{ unified.values, h }, true),
-                .patch_bias = try binder.take("v.patch_embd.bias", &.{h}, true),
-                .patch_norm_2 = try binder.norm("v.patch_norm.2", .{}, h),
-                .position = try binder.take("v.position_embd.weight", &.{ h, unified.table, 2 }, true),
-                .patch_norm_3 = try binder.norm("v.patch_norm.3", .{}, h),
-                .projection = try binder.take("mm.input_projection.weight", &.{ h, width }, false),
-            } };
-            // The audio embedder shares the file; its tensors are not ours.
-            var it = binder.remaining.keyIterator();
-            while (it.next()) |name| if (!isAudio(name.*)) return error.UnexpectedTensor;
-        },
         .siglip => {
             const blocks = try qwen3vl.unsignedValue(doc, "clip.vision.block_count");
             const geometry = for (siglip.geometries) |g| {
@@ -388,11 +334,8 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
                     try takeClamp(&binder, i, "ffn_down"),
                 },
             };
-            // The standardization comes as a pair or not at all.
-            const has_std = binder.remaining.contains("v.std_bias");
-            net.std_bias = if (has_std) try binder.take("v.std_bias", &.{h}, true) else null;
-            net.std_scale = if (has_std) try binder.take("v.std_scale", &.{h}, true) else null;
             net.projection = try binder.take("mm.input_projection.weight", &.{ h, width }, false);
+            // The audio encoder shares the file; its tensors are not ours.
             var it = binder.remaining.keyIterator();
             while (it.next()) |name| if (!isAudio(name.*)) return error.UnexpectedTensor;
             result.net = .{ .siglip = net };
@@ -469,8 +412,8 @@ fn rotateHalf(half: []f32, table: []const f32) void {
     }
 }
 
-/// The CPU reference for either projector: every product through
-/// `cpu.matvec` (F64 accumulation), norms and attention in F64.
+/// The projector's CPU reference: every product through `cpu.matvec` (F64
+/// accumulation), norms and attention in F64.
 pub const Runtime = struct {
     alloc: std.mem.Allocator,
     /// Runs `cpu.matvec`'s row tasks.
@@ -505,47 +448,7 @@ pub const Runtime = struct {
         if (grid.tokens() == 0 or grid.tokens() > max_tokens or out.len < grid.tokens() * self.binding.output_width) return error.InvalidShape;
         defer self.releaseVectors();
         switch (self.binding.net) {
-            .unified => |*net| try self.encodeUnified(net, patches, grid, out),
             .siglip => |*net| try self.encodeSiglip(net, patches, grid, out),
-        }
-    }
-
-    fn encodeUnified(self: *Runtime, net: *const UnifiedBinding, patches: preprocess.Patches, grid: Grid, out: []f32) !void {
-        const n = grid.tokens();
-        const h = unified.hidden;
-        const width = self.binding.output_width;
-        if (patches.row != unified.values or patches.count() != n or patches.width_patches != grid.width_tokens) return error.InvalidShape;
-        const a = self.alloc;
-        const eps = unified.layer_norm_epsilon;
-        const n1w = try self.vector(net.patch_norm_1.weight);
-        const n1b = try self.vector(net.patch_norm_1.bias);
-        const bias = try self.vector(net.patch_bias);
-        const n2w = try self.vector(net.patch_norm_2.weight);
-        const n2b = try self.vector(net.patch_norm_2.bias);
-        const n3w = try self.vector(net.patch_norm_3.weight);
-        const n3b = try self.vector(net.patch_norm_3.bias);
-        const normed = try a.alloc(f32, unified.values);
-        defer a.free(normed);
-        const x = try a.alloc(f32, h);
-        defer a.free(x);
-        const y = try a.alloc(f32, h);
-        defer a.free(y);
-        const positions = try a.alloc(f32, n * h);
-        defer a.free(positions);
-        const scratch = try a.alloc(f32, cpu.matvecScratch(unified.values + h));
-        defer a.free(scratch);
-        try positionRows(self.view, net.position, h, unified.table, grid.width_tokens, n, positions, scratch);
-        const kernel = try self.view.matrix(net.patch_embedding);
-        const projection = try self.view.matrix(net.projection);
-        for (0..n) |t| {
-            qwen3vl.layerNormEpsilon(patches.values[t * unified.values ..][0..unified.values], normed, n1w, n1b, eps);
-            try cpu.matvec(self.io, kernel, normed, x, scratch);
-            for (x, bias) |*v, b| v.* += b;
-            qwen3vl.layerNormEpsilon(x, y, n2w, n2b, eps);
-            for (y, positions[t * h ..][0..h]) |*v, p| v.* += p;
-            qwen3vl.layerNormEpsilon(y, x, n3w, n3b, eps);
-            try rmsNorm(x, y, null);
-            try cpu.matvec(self.io, projection, y, out[t * width ..][0..width], scratch);
         }
     }
 
@@ -671,14 +574,10 @@ pub const Runtime = struct {
                 for (xt, row) |*o, r| o.* += r;
             }
         }
-        const std_bias = if (net.std_bias) |t| try self.vector(t) else null;
-        const std_scale = if (net.std_scale) |t| try self.vector(t) else null;
         const projection = try self.view.matrix(net.projection);
         try poolRows(x, grid, h, normed);
         for (0..grid.tokens()) |t| {
-            const pooled = normed[t * h ..][0..h];
-            if (std_bias) |bias| standardize(pooled, bias, std_scale.?);
-            try rmsNorm(pooled, row, null);
+            try rmsNorm(normed[t * h ..][0..h], row, null);
             try cpu.matvec(self.io, projection, row, out[t * width ..][0..width], scratch);
         }
     }
@@ -702,11 +601,6 @@ pub fn poolRows(x: []const f32, grid: Grid, h: usize, out: []f32) !void {
             o.* = mean * root;
         }
     };
-}
-
-/// `(x − bias) ⊙ scale`, the pooled rows' standardization.
-pub fn standardize(row: []f32, bias: []const f32, scale: []const f32) void {
-    for (row, bias, scale) |*r, b, s| r.* = (r.* - b) * s;
 }
 
 /// Bidirectional attention of `n` rows of the geometry's heads, scale 1.
@@ -742,54 +636,52 @@ pub fn inventoryDocumentE4b(gpa: std.mem.Allocator) !gguf.Document {
     return inventory.document(gpa, @embedFile("fixtures/gemma4-e4b-mmproj.json"));
 }
 
-pub fn inventoryDocument(gpa: std.mem.Allocator, kind: Kind) !gguf.Document {
-    return inventory.document(gpa, switch (kind) {
-        .unified => @embedFile("fixtures/gemma4-12b-mmproj.json"),
-        .siglip => @embedFile("fixtures/gemma4-26b-a4b-mmproj.json"),
-    });
-}
-
-test "bind accepts both pinned projector inventories" {
+test "bind accepts the pinned E4B projector inventory" {
     const alloc = std.testing.allocator;
-    var uv = try inventoryDocument(alloc, .unified);
-    defer uv.storage.deinit();
-    const a = try bind(alloc, &uv);
-    try std.testing.expectEqual(Kind.unified, a.kind);
-    try std.testing.expectEqual(@as(usize, 3840), a.output_width);
-    // Ten vision tensors; the audio projection stays unbound.
-    try std.testing.expectEqual(@as(u32, 10), a.tensors);
-    var v = try inventoryDocument(alloc, .siglip);
-    defer v.storage.deinit();
-    const b = try bind(alloc, &v);
+    var doc = try inventoryDocumentE4b(alloc);
+    defer doc.storage.deinit();
+    const b = try bind(alloc, &doc);
     try std.testing.expectEqual(Kind.siglip, b.kind);
-    try std.testing.expectEqual(@as(usize, 2816), b.output_width);
-    try std.testing.expectEqual(@as(u32, 356), b.tensors);
-    try std.testing.expectEqual([3]f32{ 0, 0, 0 }, b.mean);
-    try std.testing.expect(b.net.siglip.std_bias != null);
-    var e = try inventoryDocumentE4b(alloc);
-    defer e.storage.deinit();
-    const c = try bind(alloc, &e);
-    try std.testing.expectEqual(Kind.siglip, c.kind);
-    try std.testing.expectEqual(@as(usize, 2560), c.output_width);
-    try std.testing.expectEqual(&siglip.small, c.net.siglip.geometry);
-    try std.testing.expect(c.net.siglip.std_bias == null);
+    try std.testing.expectEqual(@as(usize, 2560), b.output_width);
+    try std.testing.expectEqual(&siglip.small, b.net.siglip.geometry);
     // 16 blocks of 13 tensors and 28 clamp scalars, the patch kernel, the
     // position table, and the projection; the 745 audio tensors stay unbound.
-    try std.testing.expectEqual(@as(u32, 16 * (13 + 28) + 3), c.tensors);
-    const q = c.net.siglip.layers[0].clamps[@backingInt(Linear.query)];
+    try std.testing.expectEqual(@as(u32, 16 * (13 + 28) + 3), b.tensors);
+    const q = b.net.siglip.layers[0].clamps[@backingInt(Linear.query)];
     try std.testing.expect(q.input_min != null and q.output_max != null);
 }
 
-test "bind refuses the Qwen projector and a missing tensor" {
+test "bind refuses the Qwen projector and a missing vision tensor" {
     const alloc = std.testing.allocator;
     var qwen = try qwen3vl.inventoryDocument(alloc);
     defer qwen.storage.deinit();
     try std.testing.expectError(error.UnsupportedProjector, bind(alloc, &qwen));
-    var v = try inventoryDocument(alloc, .siglip);
-    defer v.storage.deinit();
-    var fewer = v;
-    fewer.tensors = v.tensors[1..];
-    try std.testing.expectError(error.MissingTensor, bind(alloc, &fewer));
+    var doc = try inventoryDocumentE4b(alloc);
+    defer doc.storage.deinit();
+    // Audio tensors share the file and are not the binder's to miss.
+    const tensors = try doc.storage.allocator().dupe(Tensor, doc.tensors);
+    for (tensors) |*tensor| if (std.mem.eql(u8, tensor.name, "v.blk.0.ln1.weight")) {
+        tensor.name = "v.blk.0.other.weight";
+    };
+    doc.tensors = tensors;
+    try std.testing.expectError(error.MissingTensor, bind(alloc, &doc));
+}
+
+test "bind refuses another encoder depth and a projector type it does not run" {
+    const alloc = std.testing.allocator;
+    const json = @embedFile("fixtures/gemma4-e4b-mmproj.json");
+    const cases = [_]struct { from: []const u8, to: []const u8, expected: anyerror }{
+        .{ .from = "\"clip.vision.block_count\": 16", .to = "\"clip.vision.block_count\": 27", .expected = error.UnsupportedConfiguration },
+        .{ .from = "\"clip.vision.projector_type\": \"gemma4v\"", .to = "\"clip.vision.projector_type\": \"gemma4uv\"", .expected = error.UnsupportedProjector },
+    };
+    for (cases) |case| {
+        const changed = try std.mem.replaceOwned(u8, alloc, json, case.from, case.to);
+        defer alloc.free(changed);
+        try std.testing.expect(!std.mem.eql(u8, changed, json));
+        var doc = try inventory.document(alloc, changed);
+        defer doc.storage.deinit();
+        try std.testing.expectError(case.expected, bind(alloc, &doc));
+    }
 }
 
 test "the grid follows the reference's bounds on the 48-pixel grid" {
@@ -813,7 +705,6 @@ test "the EmbeddingGemma 2 projector binds as the small encoder without clamps" 
     try std.testing.expectEqual(&siglip.small, b.net.siglip.geometry);
     try std.testing.expectEqual(@as(usize, 512), b.output_width);
     try std.testing.expectEqual(Activation.gelu_tanh, b.activation);
-    try std.testing.expect(b.net.siglip.std_bias == null);
     for (b.net.siglip.active()) |layer| for (layer.clamps) |c| try std.testing.expect(c.input_min == null and c.output_max == null);
     // 16 blocks of 13 tensors, the patch kernel, the position table, the projection.
     try std.testing.expectEqual(@as(u32, 16 * 13 + 3), b.tensors);
@@ -851,25 +742,24 @@ test "Google's grid follows the aspect ratio inside the budget" {
 }
 
 test "the rope tables turn the first half with x and the second with y" {
-    const pairs = siglip.large.ropePairs();
-    var xt: [6 * 18 * 2]f32 = undefined;
-    var yt: [6 * 18 * 2]f32 = undefined;
+    const pairs = siglip.small.ropePairs();
+    try std.testing.expectEqual(@as(usize, 16), pairs);
+    var xt: [6 * 16 * 2]f32 = undefined;
+    var yt: [6 * 16 * 2]f32 = undefined;
     try ropeTables(&xt, &yt, pairs, 3, 6);
     // Patch 4 is (x 1, y 1); patch 2 is (x 2, y 0).
     try std.testing.expectApproxEqAbs(@as(f32, @cos(1.0)), xt[(4 * pairs) * 2], 1e-7);
     try std.testing.expectApproxEqAbs(@as(f32, @cos(2.0)), xt[(2 * pairs) * 2], 1e-7);
     try std.testing.expectEqual(@as(f32, 1), yt[(2 * pairs) * 2]);
-    // Pair 1's frequency is 100^(−2/36).
-    const f = std.math.pow(f64, 100, -2.0 / 36.0);
+    // Pair 1's frequency is 100^(−2/32).
+    const f = std.math.pow(f64, 100, -2.0 / 32.0);
     try std.testing.expectApproxEqAbs(@as(f32, @floatCast(@sin(f))), yt[(4 * pairs + 1) * 2 + 1], 1e-7);
-    // The E4B's 64-wide heads: pair 1 at 100^(−2/32).
-    try std.testing.expectEqual(@as(usize, 16), siglip.small.ropePairs());
 }
 
 test "the pool averages 3×3 patch blocks in raster order and scales by √hidden" {
     const alloc = std.testing.allocator;
     const grid: Grid = .{ .width_tokens = 2, .height_tokens = 1 };
-    const h = siglip.large.hidden;
+    const h = siglip.small.hidden;
     const x = try alloc.alloc(f32, 18 * h);
     defer alloc.free(x);
     for (0..18) |p| @memset(x[p * h ..][0..h], @floatFromInt(p % 6));
@@ -877,6 +767,6 @@ test "the pool averages 3×3 patch blocks in raster order and scales by √hidde
     defer alloc.free(out);
     try poolRows(x, grid, h, out);
     // Token 0 covers patch columns 0..2 of rows 0..2: mean 1; token 1 columns 3..5: mean 4.
-    try std.testing.expectApproxEqAbs(@as(f32, @sqrt(1152.0)), out[0], 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, 4 * @sqrt(1152.0)), out[h], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, @sqrt(768.0)), out[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 4 * @sqrt(768.0)), out[h], 1e-3);
 }

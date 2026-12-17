@@ -453,19 +453,26 @@ test "the inspected file against a model nuclis runs: configuration, family, sam
     const models = inference.models;
     const qwen = try fixture(a, models.qwen4.inventoryDocument);
     const e4b = try fixture(a, models.gemma4.inventoryDocumentE4b);
-    const moe = try fixture(a, models.gemma4.inventoryDocument26bA4b);
+    // The E4B without per-layer embeddings, with a wider window and experts.
+    const keys = try a.dupe(Key, e4b.keys);
+    for (keys) |*k| if (std.mem.eql(u8, k.name, "gemma4.attention.sliding_window")) {
+        k.value = "1024";
+    };
+    var tensors: std.ArrayList(Tensor) = .empty;
+    for (e4b.tensors) |t| if (!std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) try tensors.append(a, t);
+    try tensors.append(a, .{ .name = "blk.0.ffn_down_exps.weight", .shape = &.{ 8, 8, 2 }, .encoding = "F32" });
+    const other: Inventory = .{ .architecture = e4b.architecture, .keys = keys, .tensors = tensors.items };
 
     const same = try diff(a, qwen, qwen);
     try testing.expectEqual(Kind.same_model, same.kind);
     try testing.expectEqual(@as(usize, 0), same.values.len + same.shapes.len + same.encodings.len);
 
-    // The E4B against the 26B-A4B: per-layer embeddings on one side, the
-    // expert tensors on the other.
-    const gemma = try diff(a, e4b, moe);
+    const gemma = try diff(a, e4b, other);
     try testing.expectEqual(Kind.configuration, gemma.kind);
     try testing.expect(contains(gemma.tensors_here, "per_layer_token_embd.weight"));
     try testing.expect(contains(gemma.tensors_there, "blk.N.ffn_down_exps.weight"));
-    try testing.expect(gemma.values.len > 0);
+    try testing.expectEqual(@as(usize, 1), gemma.values.len);
+    try testing.expectEqualStrings("1024", gemma.values[0].there);
 
     const family = try diff(a, qwen, e4b);
     try testing.expectEqual(Kind.new_family, family.kind);
@@ -474,7 +481,7 @@ test "the inspected file against a model nuclis runs: configuration, family, sam
 
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
-    try render(gemma, a, &buffer.writer, .plain, "gemma-4-26b-a4b");
+    try render(gemma, a, &buffer.writer, .plain, "gemma-4-e4b-qat");
     try testing.expect(std.mem.indexOf(u8, buffer.written(), "TENSOR ONLY THERE") != null);
 }
 

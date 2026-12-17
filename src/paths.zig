@@ -235,7 +235,7 @@ test "configured model names resolve under <root>/models unless absolute" {
 test "registry entries resolve before the catalogue and before paths" {
     const alloc = std.testing.allocator;
     const entries = [_]config.NamedModel{
-        .{ .name = "gemma", .entry = .{ .repo = "unsloth/gemma-4-12b-it-GGUF", .file = "g.gguf" } },
+        .{ .name = "gemma", .entry = .{ .repo = "unsloth/gemma-4-E4B-it-GGUF", .file = "g.gguf" } },
         .{ .name = "rel", .entry = .{ .path = "custom/m.gguf" } },
         .{ .name = "abs", .entry = .{ .path = "/scratch/m.gguf" } },
         // Shadows the catalogue name on purpose: the file wins.
@@ -244,7 +244,7 @@ test "registry entries resolve before the catalogue and before paths" {
     const registry: config.Models = .{ .entries = &entries };
     const by_repo = try modelPath(alloc, null, "gemma", "/tmp/nuclis", registry);
     defer alloc.free(by_repo);
-    try std.testing.expectEqualStrings("/tmp/nuclis/models/unsloth/gemma-4-12b-it-GGUF/g.gguf", by_repo);
+    try std.testing.expectEqualStrings("/tmp/nuclis/models/unsloth/gemma-4-E4B-it-GGUF/g.gguf", by_repo);
     const relative = try modelPath(alloc, "rel", "x", "/tmp/nuclis", registry);
     defer alloc.free(relative);
     try std.testing.expectEqualStrings("/tmp/nuclis/models/custom/m.gguf", relative);

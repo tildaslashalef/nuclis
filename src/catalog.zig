@@ -46,8 +46,7 @@ pub const Support = enum {
     /// Gated, but resting on something still moving; it names why and what
     /// promotes it, a run prints the reason, and it is never a default.
     preview,
-    /// Pulls, verifies, and runs by name; no gate is required (a gate may
-    /// still name its files by path, as the Gemma 4 26B-A4B's do).
+    /// Pulls, verifies, and runs by name; no gate is required.
     archived,
 };
 
@@ -115,8 +114,8 @@ pub const Defaults = struct {
 
 /// The per-kind facts that are real.
 pub const Traits = struct {
-    /// `<architecture>.block_count` where one architecture spans checkpoints
-    /// with different verdicts (Gemma 4): `discover` matches on it.
+    /// `<architecture>.block_count`, where the entry states it: `discover`
+    /// prefers the architecture's entry whose count is the file's.
     block_count: ?u64 = null,
     /// Its projector carries an audio encoder: the model hears clips.
     hears: bool = false,
@@ -262,54 +261,9 @@ fn qwen3TtsCodec() File {
 }
 
 pub const artifacts = [_]Artifact{
-    // Google's quantization-aware-trained 12B: every matrix Q4_0, the
-    // encoding it was trained for.
-    .{
-        .name = "gemma-4-12b-qat",
-        .title = "Gemma 4 12B QAT",
-        .kind = .generation,
-        .support = .archived,
-        .summary = "Google's dense 12B, quantization-aware trained to Q4_0",
-        .repo = "unsloth/gemma-4-12B-it-qat-GGUF",
-        .revision = "980b060c40a8539ac159e0501a3e0f66a6365af3",
-        .architecture = "gemma4",
-        // The Hub name says UD-Q4_K_XL; the header says every matrix is Q4_0.
-        .quantization = "Q4_0 (QAT)",
-        .traits = .{ .block_count = inference.models.gemma4.config_12b.layer_count },
-        .defaults = .{ .profile = .gemma4, .think = .low, .thinking_budget = 2048 },
-        .files = &.{
-            .{ .role = .main, .path = "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf", .size = 6_716_356_800, .sha256 = "90fd44e29e0d7cffeb0fd00dc73cfdab9ed0b0e95306ecf7821ea634c940c370" },
-            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 175_115_840, .sha256 = "dcb8103adad042b1bf99df767aaf34eb37c5a73a4a2f0417e4d7ba557e91664f", .used_for = "image input" },
-            // Prose 1.34x geometric mean, 0.98x at 32K at draft 5
-            // (docs/benchmarks/history.md § The re-priced speculative verdicts (2026-10-01)).
-            .{ .role = .draft, .path = "mtp-gemma-4-12B-it.gguf", .size = 253_708_800, .sha256 = "fcb35dea42c71333db904cee11baac525c9ef872818ee3753f6cb156f3c6f4f6", .used_for = "speculative decoding", .verdict = .{ .speculative = true, .draft_length = 5 } },
-        },
-    },
-    // The mixture-of-experts sibling, QAT file only: the K-quant release
-    // stores expert down-projections as Q5_1, which no kernel executes.
-    .{
-        .name = "gemma-4-26b-a4b",
-        .title = "Gemma 4 26B-A4B",
-        .kind = .generation,
-        .support = .archived,
-        .summary = "Google's mixture of experts, 4B of 26B active; its gates check the expert path",
-        .repo = "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-        .revision = "7b92b5b28818151e8669af2e45e88d6086f490dd",
-        .architecture = "gemma4",
-        .quantization = "Q4_0 (QAT)",
-        .traits = .{ .block_count = inference.models.gemma4.config_26b_a4b.layer_count },
-        .defaults = .{ .profile = .gemma4, .think = .low, .thinking_budget = 2048 },
-        .files = &.{
-            .{ .role = .main, .path = "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", .size = 14_249_047_104, .sha256 = "a7c5bc715f5ff8e99a3e8901ce7d2b42b402c669bf24f7c5250747633d0f5891" },
-            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 1_194_828_256, .sha256 = "7b06953ccdbe8cf363f47841a7afaacd2b1c2ff9a8d6b426fdec7521a6878744", .used_for = "image input" },
-            // On at draft 4 once a verify batch's experts ran through the decode
-            // path; past 32,768 below 1x (0.94x greedy, 0.79x sampled at 65,407:
-            // docs/benchmarks/record/gemma4.md § Supporting 65,536 (2026-11-19)).
-            .{ .role = .draft, .path = "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf", .size = 251_939_328, .sha256 = "7272d97595f0d4c74bd7b623492b7dbdaafd8b7c72f329a8270ba4eca68f768a", .used_for = "speculative decoding", .verdict = .{ .speculative = true, .draft_length = 4, .max_depth = 32768 } },
-        },
-    },
-    // The on-device E4B, QAT file only: per-layer embeddings, shared KV
-    // layers, its own template revision, and an audio encoder.
+    // Google's on-device E4B, quantization-aware trained to Q4_0: per-layer
+    // embeddings, shared KV layers, its own template revision, and an audio
+    // encoder. The Hub name says UD-Q4_K_XL; the header says Q4_0.
     .{
         .name = "gemma-4-e4b-qat",
         .title = "Gemma 4 E4B QAT",
@@ -924,7 +878,7 @@ test "the picks: one default per kind, the extras, and the archived entries" {
         const a = find(name).?;
         try std.testing.expect(a.role == .extra and a.support == .verified);
     }
-    const archived = [_][]const u8{ "gemma-4-12b-qat", "gemma-4-26b-a4b", "laya-multilingual", "qwen3-tts-0.6b-customvoice", "qwen3-tts-0.6b-base", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign" };
+    const archived = [_][]const u8{ "laya-multilingual", "qwen3-tts-0.6b-customvoice", "qwen3-tts-0.6b-base", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-voicedesign" };
     for (archived) |name| try std.testing.expect(find(name).?.role == .extra and find(name).?.support == .archived);
     var verified: usize = 0;
     for (&artifacts) |*a| verified += @intFromBool(a.support == .verified);
@@ -1028,13 +982,11 @@ test "the index: kinds, the files, and the per-kind facts the old tables held" {
     const trial: Artifact = .{ .name = "trial", .title = "Trial", .kind = .generation, .support = .preview, .summary = "a trial", .reason = "its format is not merged upstream", .promote_when = "the format merges", .repo = "o/r", .revision = "", .files = &.{}, .architecture = "x", .quantization = "Q8_0" };
     try std.testing.expectEqualStrings("trial is a preview: its format is not merged upstream", notice(&line, &trial).?);
     // Files outside the index run through discovery, not by name.
-    try std.testing.expect(find("gemma-4-12b") == null and find("qwen") == null and find("inkling/Inkling-2-Mini-UD-Q4_K_XL.gguf") == null);
+    try std.testing.expect(find("gemma-4-e4b") == null and find("qwen") == null and find("inkling/Inkling-2-Mini-UD-Q4_K_XL.gguf") == null);
     // The measured verdicts: every drafter pays.
     try std.testing.expect(qwen.verdict().speculative and qwen.verdict().draft_length == 2);
     try std.testing.expectEqual(@as(usize, 3), find("inkling-2-mini").?.verdict().draft_length);
-    try std.testing.expectEqual(@as(usize, 5), find("gemma-4-12b-qat").?.verdict().draft_length);
     try std.testing.expectEqual(@as(usize, 6), find("gemma-4-e4b-qat").?.verdict().draft_length);
-    try std.testing.expectEqual(@as(usize, 4), find("gemma-4-26b-a4b").?.verdict().draft_length);
     for (&artifacts) |*a| for (a.files) |f| if (f.verdict) |v| if (v.speculative) try std.testing.expect(v.draft_length >= 1 and v.draft_length <= inference.engine.max_draft_length);
     try std.testing.expectEqualStrings("gemma-4-e4b-qat", hearing().?.name);
     for (&artifacts) |*a| if (a.traits.hears) try std.testing.expect(a.companion(.mmproj) != null);

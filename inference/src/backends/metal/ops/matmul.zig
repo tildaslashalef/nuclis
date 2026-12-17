@@ -39,9 +39,9 @@ pub const MatmulGeometry = struct { rows: usize, tokens: usize, half: bool };
 pub fn matmulGeometry(kernel: Kernel) MatmulGeometry {
     return switch (kernel) {
         .matmul, .matmul_q8_0_f32, .tts_matmul_bf16 => .{ .rows = 32, .tokens = 32, .half = false },
-        .matmul_q3_k, .matmul_q4_k, .matmul_q5_k, .matmul_q6_k, .matmul_iq3_s, .matmul_iq4_xs, .matmul_q4_0, .matmul_q5_0, .matmul_q5_1, .matmul_q8_0, .matmul_iq3_xxs => .{ .rows = 64, .tokens = 64, .half = true },
-        .matmul_q3_k_8, .matmul_q4_k_8, .matmul_q5_k_8, .matmul_q6_k_8, .matmul_iq3_s_8, .matmul_iq4_xs_8, .matmul_q4_0_8, .matmul_q5_0_8, .matmul_q5_1_8, .matmul_q8_0_8, .matmul_iq3_xxs_8 => .{ .rows = 16, .tokens = 8, .half = true },
-        .matmul_q4_k_f2, .matmul_q5_k_f2, .matmul_q6_k_f2, .matmul_iq4_xs_f2, .matmul_q3_k_f2, .matmul_iq3_s_f2, .matmul_q4_0_f2, .matmul_q5_0_f2, .matmul_q5_1_f2, .matmul_q8_0_f2, .matmul_iq3_xxs_f2, .matmul_iq4_nl_f2 => .{ .rows = 16, .tokens = 8, .half = true },
+        .matmul_q4_k, .matmul_q5_k, .matmul_q6_k, .matmul_iq3_s, .matmul_iq4_xs, .matmul_q4_0, .matmul_q8_0, .matmul_iq3_xxs => .{ .rows = 64, .tokens = 64, .half = true },
+        .matmul_q4_k_8, .matmul_q5_k_8, .matmul_q6_k_8, .matmul_iq3_s_8, .matmul_iq4_xs_8, .matmul_q4_0_8, .matmul_q8_0_8, .matmul_iq3_xxs_8 => .{ .rows = 16, .tokens = 8, .half = true },
+        .matmul_q4_k_f2, .matmul_q5_k_f2, .matmul_q6_k_f2, .matmul_iq4_xs_f2, .matmul_iq3_s_f2, .matmul_q4_0_f2, .matmul_q8_0_f2, .matmul_iq3_xxs_f2, .matmul_iq4_nl_f2 => .{ .rows = 16, .tokens = 8, .half = true },
         else => .{ .rows = 32, .tokens = 32, .half = true },
     };
 }
@@ -113,7 +113,7 @@ pub fn blockAligned(encoding: u32, weight_offset: usize, stride: usize) bool {
         0, 12, 13 => 16,
         23, 30 => 8,
         40 => 4,
-        2, 6, 7, 8, 11, 14, 18, 21 => 2,
+        2, 8, 14, 18, 21 => 2,
         else => return false,
     };
     return weight_offset % alignment == 0 and stride % alignment == 0;
@@ -137,11 +137,8 @@ pub fn specializedMatmulFrag(encoding: u32, weight_offset: usize, stride: usize,
         13 => .matmul_q5_k_f2,
         14 => .matmul_q6_k_f2,
         23 => .matmul_iq4_xs_f2,
-        11 => .matmul_q3_k_f2,
         21 => .matmul_iq3_s_f2,
         2 => .matmul_q4_0_f2,
-        6 => .matmul_q5_0_f2,
-        7 => .matmul_q5_1_f2,
         8 => .matmul_q8_0_f2,
         18 => .matmul_iq3_xxs_f2,
         else => null,
@@ -155,10 +152,7 @@ pub fn specializedMatmul(encoding: u32, weight_offset: usize, stride: usize, tok
     if (!blockAligned(encoding, weight_offset, stride)) return null;
     if (tokens <= small_chunk_tokens) return switch (encoding) {
         2 => .matmul_q4_0_8,
-        6 => .matmul_q5_0_8,
-        7 => .matmul_q5_1_8,
         8 => .matmul_q8_0_8,
-        11 => .matmul_q3_k_8,
         21 => .matmul_iq3_s_8,
         12 => .matmul_q4_k_8,
         13 => .matmul_q5_k_8,
@@ -171,9 +165,6 @@ pub fn specializedMatmul(encoding: u32, weight_offset: usize, stride: usize, tok
     // (docs/benchmarks/record/metal-backend.md).
     if (tokens <= 32) return switch (encoding) {
         2 => .matmul_q4_0_32,
-        6 => .matmul_q5_0_32,
-        7 => .matmul_q5_1_32,
-        11 => .matmul_q3_k_32,
         21 => .matmul_iq3_s_32,
         12 => .matmul_q4_k_32,
         13 => .matmul_q5_k_32,
@@ -184,10 +175,7 @@ pub fn specializedMatmul(encoding: u32, weight_offset: usize, stride: usize, tok
     };
     return switch (encoding) {
         2 => .matmul_q4_0,
-        6 => .matmul_q5_0,
-        7 => .matmul_q5_1,
         8 => .matmul_q8_0,
-        11 => .matmul_q3_k,
         21 => .matmul_iq3_s,
         12 => .matmul_q4_k,
         13 => .matmul_q5_k,

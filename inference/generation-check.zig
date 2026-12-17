@@ -27,10 +27,6 @@ const Bounds = struct {
     /// Whether the plan offers a Q8_0 cache at all; one that does not must
     /// refuse it at `init` (`UnsupportedConfiguration`).
     q8_offered: bool = true,
-    /// Whether the half-tile comparisons must keep the greedy token; false
-    /// where routing makes it chance (an expert configuration), so the
-    /// F32-tile comparison alone holds it.
-    greedy: bool = true,
 };
 /// The prediction block's pinned trace: the tokens of `Hello,` and the
 /// reference's greedy draft per position, against the embedded hidden rows.
@@ -55,13 +51,10 @@ const Spec = struct {
     vocabulary: usize,
     tokens: [2]u32,
     bounds: Bounds,
-    /// The bounds of a mixture-of-experts configuration of the family, when
-    /// it has one: discrete routing amplifies the tiles' rounding.
-    expert_bounds: ?Bounds = null,
     /// The prediction block's trace to check, when the family has one.
     draft: ?Draft = null,
-    /// Every configuration routes experts (no `binding.config.experts`):
-    /// `bounds` are the expert ones, and the generic-tile pass runs.
+    /// The family routes experts: discrete routing amplifies the tiles'
+    /// rounding, so the generic-tile pass runs too.
     routed: bool = false,
     /// The plan verifies without a bound drafter (a verify head sized by
     /// `Plan.init`'s `draft`): its rows are checked against steps.
@@ -73,23 +66,13 @@ const Spec = struct {
 // Gemma's F16 tolerance is the model's own sensitivity to rounding keys
 // (unscaled attention scores; gemma4.md), not the kernels': the same
 // kernels are within 2e-4 of the CPU over the rounded operands (test-metal).
-// The chunk tolerance covers the pinned dense files' half-operand tile
-// rounding: the 12B K-quant file at 8.6e-2 / 2.5e-3, the 12B QAT file at
-// 4.4e-1 / 1.4e-2, the E4B at 3.1e-1 / 1.9e-2 (its F32 tiles 2.4e-3 /
-// 1.4e-4). On the 26B-A4B the same rounding moves router logits
-// past near-ties and swaps whole experts for a token, so its chunked
-// logits sit at 1.1e1 / 3.5e-1
-// (docs/benchmarks/record/metal-backend.md § Gathered expert kernels), and
-// their greedy token is chance: logits move by about 1 between chunk sizes
-// against a top-two gap of 2.8 (record/gemma4.md § Sliding layers on the
-// materialized body). The F32-tile comparison below, at its own unchanged
-// bound and greedy token, is what proves the schedule.
+// The chunk tolerance covers the half-operand tiles' rounding: the E4B sits
+// at 3.1e-1 / 1.9e-2 (its F32 tiles 2.4e-3 / 1.4e-4).
 const gemma4_spec: Spec = .{
     .Family = inference.models.gemma4.family,
     .vocabulary = inference.models.gemma4.vocabulary,
     .tokens = .{ 9259, 236764 },
     .bounds = .{ .chunk_max_abs = 6e-1, .chunk_rel_rms = 2e-2, .half_max_abs = 2.0, .half_rel_rms = 6e-2, .q8 = .{ .max_abs = 1.2e1, .rel_rms = 3.5e-1 } },
-    .expert_bounds = .{ .chunk_max_abs = 2e1, .chunk_rel_rms = 5e-1, .half_max_abs = 2e1, .half_rel_rms = 5e-1, .q8 = null, .greedy = false },
 };
 // Inkling 2 routes 8 of 128 experts at each of 48 applications. Its chunk
 // and F16 bounds are the half-operand tiles' and the cache's rounding,
@@ -127,14 +110,6 @@ const qwen4_spec: Spec = .{
         .p1_hprev = @embedFile("src/models/fixtures/qwen4-mtp/p1-residual.f32"),
     },
 };
-/// The bounds of the bound configuration: the expert ones when the family
-/// declares them and the file is an expert configuration.
-fn boundsOf(comptime spec: Spec, binding: spec.Family.Binding) Bounds {
-    if (spec.expert_bounds) |expert| {
-        if (binding.config.experts != null) return expert;
-    }
-    return spec.bounds;
-}
 
 /// Trace-style cancellation: after layer 3's values are available (the GPU
 /// plan has committed that layer).
@@ -579,13 +554,12 @@ fn run(comptime spec: Spec, alloc: std.mem.Allocator, io: std.Io, mapped: *infer
         try draftRecoveryCheck(spec, alloc, io, if (backend) |*b| b else null, mapped.view(), binding, spec.draft.?);
         if (backend) |*b| try draftBatchCommitCheck(spec, alloc, b, mapped.view(), binding);
     } else std.debug.print("Draft block checks skipped: the file carries no embedded block.\n", .{});
-    const routed = spec.routed or if (comptime spec.expert_bounds != null) binding.config.experts != null else false;
-    try recoveryCheck(spec, Model, alloc, io, &first, &second, &other, 4, use_metal, boundsOf(spec, binding), !routed);
-    if (use_metal) try recoveryCheck(spec, Model, alloc, io, &first, &second, &other, 8, true, boundsOf(spec, binding), !routed);
-    if (routed) if (backend) |*b| {
+    try recoveryCheck(spec, Model, alloc, io, &first, &second, &other, 4, use_metal, spec.bounds, !spec.routed);
+    if (use_metal) try recoveryCheck(spec, Model, alloc, io, &first, &second, &other, 8, true, spec.bounds, !spec.routed);
+    if (spec.routed) if (backend) |*b| {
         b.generic_only = true;
         defer b.generic_only = false;
-        var exact = boundsOf(spec, binding);
+        var exact = spec.bounds;
         exact.chunk_max_abs = 5e-3;
         exact.chunk_rel_rms = 2e-4;
         std.debug.print("Recovery through the generic F32 tiles and matvecs:\n", .{});
@@ -623,7 +597,7 @@ fn checkVerifyRows(comptime spec: Spec, alloc: std.mem.Allocator, b: *inference.
     for (prefix) |t| try verified.step(t, null, null, null, null, null);
     try verified.verify(batch, actual, null, null, null);
     if (verified.state.position != tokens.len) return error.PositionMismatch;
-    try compareLogitRows("Verify (8 rows)", v, expected, actual, boundsOf(spec, binding).chunk_max_abs, boundsOf(spec, binding).chunk_rel_rms);
+    try compareLogitRows("Verify (8 rows)", v, expected, actual, spec.bounds.chunk_max_abs, spec.bounds.chunk_rel_rms);
     var greedy = try Plan.init(alloc, b, view, binding, 32, 16, .f32, false, true);
     defer greedy.deinit();
     for (prefix) |t| try greedy.step(t, null, null, null, null, null);
@@ -682,13 +656,13 @@ fn checkSnapshot(comptime spec: Spec, comptime Model: type, alloc: std.mem.Alloc
 /// rewind), and step the next token; the logits must match a second executor that consumed the same
 /// tokens one by one from scratch. Replay is the same sequential arithmetic on
 /// the CPU (bit-identical); on Metal the batch is chunked, so the family's
-/// configuration's chunk-versus-step tolerance (`boundsOf`) applies and the difference is printed. Then the
-/// refusals: rewind without a checkpoint, truncate on a recurrent layout, a
-/// cancelled batch poisoning the session, and an over-capacity batch refused
-/// before any write. `same_argmax` also holds the greedy token; an expert
-/// configuration drops it on the specialized kernels, where a router
-/// near-tie in the reference swaps an expert, and holds it in a second pass
-/// through the generic F32 kernels at a tight bound.
+/// chunk-versus-step tolerance (`bounds`) applies and the difference is
+/// printed. Then the refusals: rewind without a checkpoint, truncate on a
+/// recurrent layout, a cancelled batch poisoning the session, and an
+/// over-capacity batch refused before any write. `same_argmax` also holds
+/// the greedy token; a routed family drops it on the specialized kernels,
+/// where a router near-tie in the reference swaps an expert, and holds it in
+/// a second pass through the generic F32 kernels at a tight bound.
 fn recoveryCheck(comptime spec: Spec, comptime Model: type, alloc: std.mem.Allocator, io: std.Io, first: *Model, second: *Model, other: *Model, rows: usize, use_metal: bool, bounds: Bounds, same_argmax: bool) !void {
     const count = rows + 1;
     const capacity = first.state().capacity;
@@ -1187,15 +1161,8 @@ const DepthBounds = struct { max_abs: f64, rel_rms: f64, same_argmax: bool };
 const DepthPass = struct { label: []const u8, generic: bool, bounds: DepthBounds, routed: bool = false };
 // Twice the worst over 512, 4,096, 16,384, and 32,639 tokens
 // (docs/benchmarks/record/metal-backend.md § Verify rows at depth on
-// Gemma 4). On the 26B-A4B a verify row's experts go through the same
-// gathered matvec as a step, so the chunked prefill's router near-ties do
-// not arise; the generic F32 pass bounds the schedule without the
-// half-operand tiles.
-const gemma4_dense_depth = [_]DepthPass{.{ .label = "specialized", .generic = false, .bounds = .{ .max_abs = 1.5e-1, .rel_rms = 1.6e-2, .same_argmax = true } }};
-const gemma4_expert_depth = [_]DepthPass{
-    .{ .label = "specialized", .generic = false, .bounds = .{ .max_abs = 3e-2, .rel_rms = 1.5e-3, .same_argmax = true } },
-    .{ .label = "generic F32", .generic = true, .bounds = .{ .max_abs = 1.5e-2, .rel_rms = 8e-4, .same_argmax = true } },
-};
+// Gemma 4).
+const gemma4_depth = [_]DepthPass{.{ .label = "specialized", .generic = false, .bounds = .{ .max_abs = 1.5e-1, .rel_rms = 1.6e-2, .same_argmax = true } }};
 
 // Twice the worst over 512 to 65,407 tokens (docs/benchmarks/record/qwen4.md
 // § The prediction block). The specialized tiles' rounding swaps a nearly
@@ -1232,14 +1199,13 @@ const DepthRouting = struct {
     }
 };
 
-/// The depth check's passes for the file: the family from its architecture,
-/// and on Gemma whether it is an expert configuration.
+/// The depth check's passes for the file's family.
 fn depthPasses(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ![]const DepthPass {
     var mapped = try inference.weights.Mapped.open(alloc, io, model_path);
     defer mapped.deinit(io);
     const architecture = mapped.document.string("general.architecture") orelse return error.MissingMetadata;
     return switch (try inference.models.select(architecture)) {
-        .gemma4 => if (mapped.document.get("gemma4.expert_count") != null) &gemma4_expert_depth else &gemma4_dense_depth,
+        .gemma4 => &gemma4_depth,
         .qwen4exp => &qwen4_depth,
         else => error.VerifyDepthUnsupported,
     };
@@ -2184,7 +2150,7 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
         seed = seed *% 1664525 +% 1013904223;
         t.* = seed % 150000;
     }
-    const bounds = boundsOf(spec, binding);
+    const bounds = spec.bounds;
     var stepped = try Plan.init(alloc, b, view, binding, 128, 32, .f32, false, false);
     defer stepped.deinit();
     for (tokens, 0..) |t, i| try stepped.step(t, if (i + 1 == tokens.len) expected else null, null, null, null, null);
@@ -2192,13 +2158,13 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
         var big = try Plan.init(alloc, b, view, binding, 128, chunk, .f32, false, false);
         defer big.deinit();
         try big.prefill(&tokens, actual, null, null, null, null, null);
-        try compareChunked("chunk", chunk, tokens.len, expected, actual, bounds.chunk_max_abs, bounds.chunk_rel_rms, bounds.greedy);
+        try compareChunked("chunk", chunk, tokens.len, expected, actual, bounds.chunk_max_abs, bounds.chunk_rel_rms);
     }
     var chunked = try Plan.init(alloc, b, view, binding, 128, 32, .f32, false, false);
     defer chunked.deinit();
     try chunked.prefill(&tokens, actual, null, null, null, null, null);
     if (chunked.state.position != tokens.len or stepped.state.position != tokens.len) return error.PositionMismatch;
-    try compareChunked("chunk", 32, tokens.len, expected, actual, bounds.chunk_max_abs, bounds.chunk_rel_rms, bounds.greedy);
+    try compareChunked("chunk", 32, tokens.len, expected, actual, bounds.chunk_max_abs, bounds.chunk_rel_rms);
     {
         // The same comparison through the generic F32 tiles and matvecs
         // (`generic_only`): what remains is summation order alone, so this
@@ -2220,7 +2186,7 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
         var generic_chunked = try Plan.init(alloc, b, view, binding, 128, 32, .f32, false, false);
         defer generic_chunked.deinit();
         try generic_chunked.prefill(prefix, actual, null, null, null, null, null);
-        try compareChunked("F32 tiles, chunk", 32, prefix.len, generic_expected, actual, 5e-3, 2e-4, true);
+        try compareChunked("F32 tiles, chunk", 32, prefix.len, generic_expected, actual, 5e-3, 2e-4);
         // The evaluation path keeps every row: each must be the stepped
         // logits at its position, so the head (scale and soft-cap included)
         // runs on every row as `step` runs it on one.
@@ -2240,11 +2206,11 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
     defer half_stepped.deinit();
     if (half_stepped.state.bytes() >= stepped.state.bytes()) return error.HalfCacheNotSmaller;
     for (tokens, 0..) |t, i| try half_stepped.step(t, if (i + 1 == tokens.len) actual else null, null, null, null, null);
-    try compareChunked("F16 KV stepped", 1, tokens.len, expected, actual, bounds.half_max_abs, bounds.half_rel_rms, bounds.greedy);
+    try compareChunked("F16 KV stepped", 1, tokens.len, expected, actual, bounds.half_max_abs, bounds.half_rel_rms);
     var half_chunked = try Plan.init(alloc, b, view, binding, 128, 32, .f16, false, false);
     defer half_chunked.deinit();
     try half_chunked.prefill(&tokens, actual, null, null, null, null, null);
-    try compareChunked("F16 KV chunk", 32, tokens.len, expected, actual, bounds.half_max_abs, bounds.half_rel_rms, bounds.greedy);
+    try compareChunked("F16 KV chunk", 32, tokens.len, expected, actual, bounds.half_max_abs, bounds.half_rel_rms);
     if (!bounds.q8_offered) {
         if (Plan.init(alloc, b, view, binding, 128, 32, .q8_0, false, false)) |refused| {
             var plan = refused;
@@ -2274,7 +2240,7 @@ fn checkChunkedPrefill(comptime spec: Spec, alloc: std.mem.Allocator, b: *infere
 /// tolerance (record/qwen4.md § Long context on Metal (2026-12-15)).
 fn checkSparseChunks(comptime spec: Spec, alloc: std.mem.Allocator, b: *inference.metal.Backend, view: inference.weights.View, binding: spec.Family.Binding, budget_rows: usize, expected: []f32, actual: []f32) !void {
     const Plan = spec.Family.Plan;
-    const bounds = boundsOf(spec, binding);
+    const bounds = spec.bounds;
     const prefix_len = budget_rows - 18;
     const tail_len = 64;
     const tokens = try alloc.alloc(u32, prefix_len + tail_len);
@@ -2310,7 +2276,7 @@ fn checkSparseChunks(comptime spec: Spec, alloc: std.mem.Allocator, b: *inferenc
             const end = at + chunk;
             @memcpy(expected, stepped_rows[(end - 1) * v ..][0..v]);
             const label = if (chunk > 16) "sparse rows, F32 tiles, masked chunk" else "sparse rows, F32 tiles, indexed chunk";
-            try compareChunked(label, chunk, prefix_len + end, expected, actual, bounds.chunk_max_abs, bounds.chunk_rel_rms, true);
+            try compareChunked(label, chunk, prefix_len + end, expected, actual, bounds.chunk_max_abs, bounds.chunk_rel_rms);
             if (chunk == 32) {
                 @memcpy(masked_rows[(end / 32 - 1) * v ..][0..v], actual);
             } else if (end % 32 == 0) {
@@ -2327,7 +2293,7 @@ fn checkSparseChunks(comptime spec: Spec, alloc: std.mem.Allocator, b: *inferenc
 /// them (the session holds about half the F16 bytes).
 fn checkQ8Cache(comptime spec: Spec, alloc: std.mem.Allocator, b: *inference.metal.Backend, view: inference.weights.View, binding: spec.Family.Binding, tokens: []const u32, expected: []f32, actual: []f32, half_bytes: usize) !void {
     const Plan = spec.Family.Plan;
-    const bounds = boundsOf(spec, binding);
+    const bounds = spec.bounds;
     var q8_stepped = try Plan.init(alloc, b, view, binding, 128, 32, .q8_0, false, false);
     defer q8_stepped.deinit();
     if (q8_stepped.state.bytes() >= half_bytes) return error.Q8CacheNotSmaller;
@@ -2375,20 +2341,19 @@ const Difference = struct {
 /// A Q8_0 run against the stepped F32 logits at the family's bound, or,
 /// where it has none, printed and checked finite only.
 fn compareQ8(label: []const u8, chunk: usize, tokens: usize, expected: []const f32, actual: []const f32, bounds: Bounds) !void {
-    if (bounds.q8) |q8| return compareChunked(label, chunk, tokens, expected, actual, q8.max_abs, q8.rel_rms, true);
+    if (bounds.q8) |q8| return compareChunked(label, chunk, tokens, expected, actual, q8.max_abs, q8.rel_rms);
     for (actual) |v| if (!std.math.isFinite(v)) return error.NonFiniteLogits;
     const d = Difference.of(expected, actual);
     std.debug.print("Prefill ({d} tokens, {s} {d}) vs per-token F32 steps: max abs {e:.3}, relative RMS {e:.3}, argmax {d}/{d} (not bounded: perplexity measures it)\n", .{ tokens, label, chunk, d.max_abs, d.rel_rms, d.arg_expected, d.arg_actual });
 }
 
-/// Final logits of a chunked prefill against the stepped ones: max abs,
-/// relative RMS, and, when `greedy`, the greedy choice, within the family's
-/// recorded bound.
-fn compareChunked(label: []const u8, chunk: usize, tokens: usize, expected: []const f32, actual: []const f32, max_abs_bound: f64, rel_rms_bound: f64, greedy: bool) !void {
+/// Final logits of a chunked prefill against the stepped ones: max abs and
+/// relative RMS within the family's recorded bound, and the same greedy
+/// choice.
+fn compareChunked(label: []const u8, chunk: usize, tokens: usize, expected: []const f32, actual: []const f32, max_abs_bound: f64, rel_rms_bound: f64) !void {
     const d = Difference.of(expected, actual);
-    std.debug.print("Prefill ({d} tokens, {s} {d}) vs per-token F32 steps: max abs {e:.3}, relative RMS {e:.3}, argmax {d}/{d} (bounds {e:.0} / {e:.0}{s})\n", .{ tokens, label, chunk, d.max_abs, d.rel_rms, d.arg_expected, d.arg_actual, max_abs_bound, rel_rms_bound, if (greedy) "" else ", greedy not bounded" });
-    const kept = d.max_abs <= max_abs_bound and d.rel_rms <= rel_rms_bound;
-    if (!kept or (greedy and d.arg_expected != d.arg_actual)) return error.ChunkedPrefillMismatch;
+    std.debug.print("Prefill ({d} tokens, {s} {d}) vs per-token F32 steps: max abs {e:.3}, relative RMS {e:.3}, argmax {d}/{d} (bounds {e:.0} / {e:.0})\n", .{ tokens, label, chunk, d.max_abs, d.rel_rms, d.arg_expected, d.arg_actual, max_abs_bound, rel_rms_bound });
+    if (!d.within(max_abs_bound, rel_rms_bound)) return error.ChunkedPrefillMismatch;
 }
 
 /// Every row of a multi-row readback against the stepped logits at the same
@@ -2432,8 +2397,7 @@ const VisionFixture = struct {
     top_logits: ?[]const u8 = null,
     /// A token minimum below the reference's, pinned by the oracle run.
     min_tokens: ?u32 = null,
-    /// Bound on the best logits' difference; a span that is not
-    /// bidirectional misses it (1.80 on the 12B, 0.41 on the 26B-A4B).
+    /// Bound on the best logits' difference.
     logits_max_abs: f64 = 0,
     /// Bound on steps after the image against one prefill: the family's
     /// chunk-against-step spread.
@@ -2448,19 +2412,13 @@ fn visionFixture(projector: *const inference.vision.Projector) VisionFixture {
         // after the image against one prefill is Qwen4's chunk-against-step
         // spread (`qwen4_spec.bounds`).
         .qwen3vl => .{ .features = @embedFile("src/vision/fixtures/qwen4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/qwen4v-synthetic/greedy.txt"), .decode_max_abs = qwen4_spec.bounds.chunk_max_abs, .max_abs = 1e-5, .rel_rms = 1e-5 },
-        // `--image-min-tokens 4`: 3×2 tokens. The reference's own spread is
-        // 0.058 / 1.2e-3 (12B) and 0.092 / 1.3e-2 (26B-A4B).
-        .gemma4 => |b| switch (b.kind) {
-            .unified => .{ .features = @embedFile("src/vision/fixtures/gemma4uv-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4uv-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4uv-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4uv-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.4, .max_abs = 0.1, .rel_rms = 3e-3 },
-            // nuclis's own CPU rows and greedy tokens at the file's tanh gate
-            // (`--vision-pin`): the oracle's fixtures are another checkpoint's.
-            .siglip => if (b.net.siglip.gate_recorded)
-                .{ .features = @embedFile("src/vision/fixtures/medgemma2v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/medgemma2v-synthetic/greedy.txt"), .min_tokens = 4, .max_abs = medgemma_rows_max_abs, .rel_rms = medgemma_rows_rel_rms }
-            else if (b.net.siglip.geometry == &inference.vision.gemma4.siglip.small)
-                .{ .features = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.1, .max_abs = 0.2, .rel_rms = 2.5e-2 }
-            else
-                .{ .features = @embedFile("src/vision/fixtures/gemma4v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4v-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4v-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4v-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.1, .max_abs = 0.2, .rel_rms = 2.5e-2 },
-        },
+        // `--image-min-tokens 4`: 3×2 tokens. A file that records its gate is
+        // MedGemma 2's: nuclis's own CPU rows and greedy tokens at that tanh
+        // gate (`--vision-pin`), as the oracle's are the E4B's.
+        .gemma4 => |b| if (b.net.siglip.gate_recorded)
+            .{ .features = @embedFile("src/vision/fixtures/medgemma2v-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/medgemma2v-synthetic/greedy.txt"), .min_tokens = 4, .max_abs = medgemma_rows_max_abs, .rel_rms = medgemma_rows_rel_rms }
+        else
+            .{ .features = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/features.f32"), .greedy = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/greedy.txt"), .prompt_tokens = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/prompt-tokens.json"), .top_logits = @embedFile("src/vision/fixtures/gemma4v-e4b-synthetic/top-logits.txt"), .min_tokens = 4, .logits_max_abs = 0.1, .max_abs = 0.2, .rel_rms = 2.5e-2 },
         // nuclis's own CPU rows and greedy tokens; the Metal plan differs
         // by 2.5e-6 relative RMS. Its prefill tiles and step matvecs differ
         // as on text (`inkling2_spec.bounds.chunk_max_abs`).
@@ -2571,7 +2529,6 @@ fn visionCheck(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, pro
             .siglip => |s| if (!s.gate_recorded) {
                 b.activation = .gelu_quick;
             },
-            .unified => {},
         },
         else => {},
     }

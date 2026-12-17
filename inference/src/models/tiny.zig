@@ -122,15 +122,11 @@ pub const Forward = enum { none, cpu, both };
 
 /// The shapes that mirror a released file, at the pinned tiny constants.
 pub const variants = [_]Variant{
-    // Gemma 4 dense (archived): representative encodings plus the mixed file;
-    // `gemma4-experts` sweeps the full Gemma encoding matrix.
-    .{ .name = "gemma4-dense", .emit = emitGemmaDense, .encodings = &.{ 12, 0 }, .active = false },
-    .{ .name = "gemma4-experts", .emit = emitGemmaExperts, .encodings = &.{ 2, 0, 6, 7, 8, 11, 12, 13, 14, 20, 21, 23 } },
-    .{ .name = "gemma4-e4b", .emit = emitGemmaE4b, .encodings = &.{ 2, 12, 0 } },
+    // The encodings Gemma 4 binds, but IQ3_XXS.
+    .{ .name = "gemma4-e4b", .emit = emitGemmaE4b, .encodings = &.{ 2, 12, 0, 8, 13, 14, 20, 21, 23 } },
     // NVFP4 experts with scales but on the last four blocks, which take the
     // file's matrix encoding; BF16 sink and conv projections.
     .{ .name = "inkling2", .emit = emitInkling2, .encodings = &.{ 8, 0 } },
-    .{ .name = "gemma4-mix", .emit = emitGemmaDense, .encodings = &.{12}, .cycle = &.{ 12, 13, 2, 8 }, .active = false },
     // Two shards, the engram table alone in the second; BF16 indexer and
     // engram projections, an F16 engram conv, IQ4_NL token embeddings and
     // engram table.
@@ -684,11 +680,6 @@ fn emitGemma(b: *Builder, config: *const gemma4.Config) Allocator.Error!void {
     }
     try b.set("gemma4.attention.head_count_kv", .{ .int32s = kv_heads });
     try b.set("gemma4.attention.sliding_window_pattern", .{ .booleans = sliding });
-    if (config.experts) |experts| {
-        try b.set("gemma4.expert_count", .{ .uint32 = @intCast(experts.count) });
-        try b.set("gemma4.expert_used_count", .{ .uint32 = @intCast(experts.used) });
-        try b.set("gemma4.expert_feed_forward_length", .{ .uint32 = @intCast(experts.feed_forward) });
-    }
     try spmTokenizer(b, gemma4.vocabulary);
 
     const d: u64 = config.embedding;
@@ -718,8 +709,7 @@ fn emitGemma(b: *Builder, config: *const gemma4.Config) Allocator.Error!void {
         if (owns_kv) {
             try b.matrix(try b.label("blk.{d}.attn_k.weight", .{i}), &.{ d, kv });
             try b.gain(try b.label("blk.{d}.attn_k_norm.weight", .{i}), &.{hd});
-            if (kind == .sliding or config.global_value)
-                try b.matrix(try b.label("blk.{d}.attn_v.weight", .{i}), &.{ d, kv });
+            try b.matrix(try b.label("blk.{d}.attn_v.weight", .{i}), &.{ d, kv });
         }
         try b.matrix(try b.label("blk.{d}.attn_output.weight", .{i}), &.{ q, d });
         // Scores are unscaled: at unit gain the softmax is one-hot and rounding
@@ -730,21 +720,6 @@ fn emitGemma(b: *Builder, config: *const gemma4.Config) Allocator.Error!void {
         try b.matrix(try b.label("blk.{d}.ffn_up.weight", .{i}), &.{ d, ff });
         try b.matrix(try b.label("blk.{d}.ffn_down.weight", .{i}), &.{ ff, d });
         try b.gain(try b.label("blk.{d}.layer_output_scale.weight", .{i}), &.{1});
-        if (config.experts) |experts| {
-            const n: u64 = experts.count;
-            const eff: u64 = experts.feed_forward;
-            // Spreads the router's logits: rounding across a close top-k swaps an expert.
-            try b.noise(try b.label("blk.{d}.ffn_gate_inp.weight", .{i}), &.{ d, n }, 1);
-            try b.gain(try b.label("blk.{d}.ffn_gate_inp.scale", .{i}), &.{d});
-            try b.matrix(try b.label("blk.{d}.ffn_gate_up_exps.weight", .{i}), &.{ d, 2 * eff, n });
-            // A row too short for a 256-value block: a K-quant file stores it in 32s.
-            const whole = eff % layouts.layout(b.encoding).?.elements_per_block == 0;
-            try b.encoded(try b.label("blk.{d}.ffn_down_exps.weight", .{i}), &.{ eff, d, n }, if (whole) b.encoding else 6);
-            try b.gain(try b.label("blk.{d}.ffn_down_exps.scale", .{i}), &.{n});
-            try b.gain(try b.label("blk.{d}.post_ffw_norm_1.weight", .{i}), &.{d});
-            try b.gain(try b.label("blk.{d}.pre_ffw_norm_2.weight", .{i}), &.{d});
-            try b.gain(try b.label("blk.{d}.post_ffw_norm_2.weight", .{i}), &.{d});
-        }
         if (w != 0) {
             try b.matrix(try b.label("blk.{d}.inp_gate.weight", .{i}), &.{ d, w });
             try b.matrix(try b.label("blk.{d}.proj.weight", .{i}), &.{ w, d });
@@ -753,12 +728,6 @@ fn emitGemma(b: *Builder, config: *const gemma4.Config) Allocator.Error!void {
     }
 }
 
-fn emitGemmaDense(b: *Builder, _: u64) Allocator.Error!void {
-    return emitGemma(b, &gemma4.config_tiny_dense);
-}
-fn emitGemmaExperts(b: *Builder, _: u64) Allocator.Error!void {
-    return emitGemma(b, &gemma4.config_tiny_experts);
-}
 fn emitGemmaE4b(b: *Builder, _: u64) Allocator.Error!void {
     return emitGemma(b, &gemma4.config_tiny_e4b);
 }
@@ -805,7 +774,7 @@ test "the qwen4 emitter at the production constants writes the pinned directory"
 }
 
 test "production refuses a shape only the tiny build pins" {
-    var doc = try directoryDocument(std.testing.allocator, find("gemma4-dense").?, 12);
+    var doc = try directoryDocument(std.testing.allocator, find("gemma4-e4b").?, 12);
     defer doc.deinit();
     try std.testing.expectError(error.UnsupportedConfiguration, gemma4.bind(std.testing.allocator, &doc));
 }

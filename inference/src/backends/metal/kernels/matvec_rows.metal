@@ -216,7 +216,7 @@ kernel void nu_matvec_rows_iq4_xs(device const uchar * weights [[buffer(0)]], de
 }
 
 // Generic fallback for encodings without a specialized multi-row body
-// (Q3_K, IQ3_S, IQ4_NL, Q8_0, F32, ...): one SIMD group per output row, the
+// (IQ3_S,IQ4_NL, Q8_0, F32, ...): one SIMD group per output row, the
 // same segment decode as `nu_matvec`, one accumulator per token row.
 kernel void nu_matvec_rows(device const uchar * weights [[buffer(0)]],
                            device const float * input [[buffer(1)]],

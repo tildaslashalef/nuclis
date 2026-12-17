@@ -292,19 +292,15 @@ fn matvecRowsBodies(comptime name: []const u8) [matvec_rows_max - 1]Kernel {
 /// (`blockAligned`) and the input vector is float4-aligned. Otherwise
 /// `null`: generic path. Every encoding `blockAligned` accepts has one (see
 /// the switch). The K-quant and codebook kernels walk 256-value strides;
-/// the Q4_0, Q5_0, and Q5_1 kernels walk 32-value blocks and NVFP4 its
-/// sub-blocks (lanes past the last unit idle), so any whole-block row
-/// serves those four.
+/// the Q4_0 kernel walks 32-value blocks and NVFP4 its sub-blocks (lanes
+/// past the last unit idle), so any whole-block row serves those two.
 pub fn specializedMatvec(encoding: u32, weight_offset: usize, stride: usize, input_offset: usize) ?Kernel {
     if (input_offset % 16 != 0 or !blockAligned(encoding, weight_offset, stride)) return null;
     return switch (encoding) {
         0 => .matvec_f32,
         2 => .matvec_q4_0,
-        6 => .matvec_q5_0,
-        7 => .matvec_q5_1,
         40 => .matvec_nvfp4,
         8 => .matvec_q8_0,
-        11 => .matvec_q3_k,
         21 => .matvec_iq3_s,
         12 => .matvec_q4_k,
         13 => .matvec_q5_k,

@@ -1,13 +1,12 @@
-//! Gemma 4's projectors on Metal: the CPU reference's schedules
+//! Gemma 4's projector on Metal: the CPU reference's schedule
 //! (`gemma4.Runtime`) over the batched matmul tiles and the norm, RoPE, and
-//! attention kernels. The SigLIP encoder's attention is the materialized-
-//! score attention over the whole patch set (`attention_metal`); its 3×3 pool
-//! and standardization run on the host between two command buffers. Weights
-//! are the mapped file's bytes wrapped in place, except the FFN down
-//! matrices, whose columns (4,304 on the 26B-A4B) are zero-padded to the
-//! tile's 64. A clipped linear's bounds (the E4B) are `clamp` dispatches
-//! around its matmul. Activations are sized for the largest image (1,120
-//! tokens).
+//! attention kernels. The encoder's attention is the materialized-score
+//! attention over the whole patch set (`attention_metal`); its 3×3 pool runs
+//! on the host between two command buffers. Weights are the mapped file's
+//! bytes wrapped in place, except the FFN down matrices, whose columns are
+//! zero-padded to the tile's multiple of 64. A clipped linear's bounds are
+//! `clamp` dispatches around its matmul. Activations are sized for the
+//! largest image (1,120 tokens).
 const std = @import("std");
 const metal = @import("../backends/metal/root.zig");
 const weights = @import("../runtime/weights.zig");
@@ -20,29 +19,12 @@ const Backend = metal.Backend;
 const Buffer = metal.Buffer;
 
 const siglip = model.siglip;
-const unified = model.unified;
 /// A SigLIP FFN width rounded up to the matmul tile's column multiple.
 pub fn ffnPadded(g: *const siglip.Geometry) usize {
     return @divCeil(g.ffn, 64) * 64;
 }
 
 const Weight = plan.Weight;
-
-const Unified = struct {
-    n1w: Buffer,
-    n1b: Buffer,
-    kernel: Weight,
-    bias: Buffer,
-    n2w: Buffer,
-    n2b: Buffer,
-    n3w: Buffer,
-    n3b: Buffer,
-    input: Buffer, // rows × values
-    normed: Buffer, // rows × values
-    x: Buffer, // rows × hidden
-    h: Buffer,
-    pos: Buffer,
-};
 
 const Layer = struct {
     ln1: Buffer,
@@ -65,9 +47,6 @@ const Layer = struct {
 const Siglip = struct {
     kernel: Weight,
     layers: [siglip.max_blocks]Layer,
-    /// Empty when the file has no standardization.
-    std_bias: []f32,
-    std_scale: []f32,
     input: Buffer, // patch rows × values
     x: Buffer, // patch rows × hidden
     h: Buffer,
@@ -89,12 +68,12 @@ pub const Plan = struct {
     backend: *Backend,
     view: weights.View,
     binding: *const model.Binding,
-    net: union(model.Kind) { unified: Unified, siglip: Siglip },
+    net: union(model.Kind) { siglip: Siglip },
     projection: Weight,
     /// A row of ones: the weightless RMS norms.
     ones: Buffer,
     out: Buffer, // token rows × output_width
-    /// Host rows: position tables, then the pooled SigLIP rows.
+    /// Host rows: position tables, then the pooled rows.
     scratch: []f32,
     /// Bytes of device memory the plan created (copies and activations);
     /// wrapped file bytes are not counted.
@@ -108,29 +87,10 @@ pub const Plan = struct {
         self.binding = binding;
         self.created_bytes = 0;
         const tokens = Backend.matmulPadded(model.max_tokens);
-        self.ones = try plan.created(&self, @max(unified.hidden, siglip.max_hidden) * 4);
+        self.ones = try plan.created(&self, siglip.max_hidden * 4);
         @memset(self.ones.floats(), 1);
         self.out = try plan.created(&self, tokens * binding.output_width * 4);
         switch (binding.net) {
-            .unified => |*net| {
-                self.projection = try plan.weight(&self, net.projection);
-                self.net = .{ .unified = .{
-                    .n1w = try plan.wrapped(&self, net.patch_norm_1.weight),
-                    .n1b = try plan.wrapped(&self, net.patch_norm_1.bias),
-                    .kernel = try plan.weight(&self, net.patch_embedding),
-                    .bias = try plan.wrapped(&self, net.patch_bias),
-                    .n2w = try plan.wrapped(&self, net.patch_norm_2.weight),
-                    .n2b = try plan.wrapped(&self, net.patch_norm_2.bias),
-                    .n3w = try plan.wrapped(&self, net.patch_norm_3.weight),
-                    .n3b = try plan.wrapped(&self, net.patch_norm_3.bias),
-                    .input = try plan.created(&self, tokens * unified.values * 4),
-                    .normed = try plan.created(&self, tokens * unified.values * 4),
-                    .x = try plan.created(&self, tokens * unified.hidden * 4),
-                    .h = try plan.created(&self, tokens * unified.hidden * 4),
-                    .pos = try plan.created(&self, tokens * unified.hidden * 4),
-                } };
-                self.scratch = try alloc.alloc(f32, model.max_tokens * unified.hidden + unified.hidden);
-            },
             .siglip => |*net| {
                 self.projection = try plan.weight(&self, net.projection);
                 const rows = Backend.matmulPadded(siglip.max_patches);
@@ -159,10 +119,6 @@ pub const Plan = struct {
                         .bounds = bounds,
                     };
                 }
-                s.std_bias = if (net.std_bias) |t| try view.vector(alloc, t) else &.{};
-                errdefer alloc.free(s.std_bias);
-                s.std_scale = if (net.std_scale) |t| try view.vector(alloc, t) else &.{};
-                errdefer alloc.free(s.std_scale);
                 s.input = try plan.created(&self, rows * siglip.values * 4);
                 // The attention reads queries and writes its output on the
                 // kernel's own row padding (a multiple of 8, within `rows`).
@@ -194,12 +150,7 @@ pub const Plan = struct {
         // Device buffers belong to the backend and go with it.
         self.alloc.free(self.scratch);
         switch (self.net) {
-            .unified => {},
-            .siglip => |*s| {
-                if (s.std_bias.len != 0) self.alloc.free(s.std_bias);
-                if (s.std_scale.len != 0) self.alloc.free(s.std_scale);
-                s.spans.deinit(self.alloc);
-            },
+            .siglip => |*s| s.spans.deinit(self.alloc),
         }
         self.* = undefined;
     }
@@ -211,33 +162,9 @@ pub const Plan = struct {
         const width = self.binding.output_width;
         if (tokens == 0 or tokens > model.max_tokens or out.len < tokens * width) return error.InvalidShape;
         switch (self.net) {
-            .unified => |*u| try self.encodeUnified(u, patches, grid),
             .siglip => |*s| try self.encodeSiglip(s, patches, grid),
         }
         @memcpy(out[0 .. tokens * width], self.out.floats()[0 .. tokens * width]);
-    }
-
-    fn encodeUnified(self: *Plan, u: *Unified, patches: preprocess.Patches, grid: model.Grid) !void {
-        const n = grid.tokens();
-        const h = unified.hidden;
-        const net = &self.binding.net.unified;
-        if (patches.row != unified.values or patches.count() != n or patches.width_patches != grid.width_tokens) return error.InvalidShape;
-        @memcpy(u.input.floats()[0 .. n * unified.values], patches.values);
-        try model.positionRows(self.view, net.position, h, unified.table, grid.width_tokens, n, u.pos.floats(), self.scratch[n * h ..]);
-        const b = self.backend;
-        const eps = unified.layer_norm_epsilon;
-        try b.begin();
-        errdefer b.discard();
-        try b.layerNorm(u.input, u.n1w, u.n1b, u.normed, .{ .rows = n, .width = unified.values, .in_stride = unified.values, .out_stride = unified.values, .eps = eps });
-        try b.matmul(u.kernel.buffer, u.kernel.matrix, u.normed, unified.values, u.x, h, n);
-        try b.addBiasRows(u.x, u.bias, h, n, h);
-        const norm: Backend.Norm = .{ .rows = n, .width = h, .in_stride = h, .out_stride = h, .eps = eps };
-        try b.layerNorm(u.x, u.n2w, u.n2b, u.h, norm);
-        try b.add(u.h, u.pos, n * h);
-        try b.layerNorm(u.h, u.n3w, u.n3b, u.x, norm);
-        try b.rmsNorm(u.x, self.ones, u.h, .{ .rows = n, .width = h, .in_stride = h, .out_stride = h, .eps = model.rms_epsilon });
-        try b.matmul(self.projection.buffer, self.projection.matrix, u.h, h, self.out, self.binding.output_width, n);
-        try b.commit();
     }
 
     /// Q, K, and V from the normed rows in `s.h`. Each projection clamps
@@ -335,7 +262,6 @@ pub const Plan = struct {
         try b.commit();
         const pooled = self.scratch[0 .. tokens * h];
         try model.poolRows(s.x.floats()[0 .. n * h], grid, h, pooled);
-        if (s.std_bias.len != 0) for (0..tokens) |t| model.standardize(pooled[t * h ..][0..h], s.std_bias, s.std_scale);
         @memcpy(s.pooled.floats()[0 .. tokens * h], pooled);
         try b.begin();
         try b.rmsNorm(s.pooled, self.ones, s.pooled, .{ .rows = tokens, .width = h, .in_stride = h, .out_stride = h, .eps = model.rms_epsilon });

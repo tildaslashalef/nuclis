@@ -418,8 +418,6 @@ const ExpertTiles = struct { k64: Kernel, k32: Kernel, k16: Kernel };
 fn expertHalfTiles(encoding: u32) ?ExpertTiles {
     return switch (encoding) {
         2 => .{ .k64 = .matmul_experts_q4_0_64, .k32 = .matmul_experts_q4_0, .k16 = .matmul_experts_q4_0_16 },
-        6 => .{ .k64 = .matmul_experts_q5_0_64, .k32 = .matmul_experts_q5_0, .k16 = .matmul_experts_q5_0_16 },
-        7 => .{ .k64 = .matmul_experts_q5_1_64, .k32 = .matmul_experts_q5_1, .k16 = .matmul_experts_q5_1_16 },
         8 => .{ .k64 = .matmul_experts_q8_0_64, .k32 = .matmul_experts_q8_0, .k16 = .matmul_experts_q8_0_16 },
         12 => .{ .k64 = .matmul_experts_q4_k_64, .k32 = .matmul_experts_q4_k, .k16 = .matmul_experts_q4_k_16 },
         13 => .{ .k64 = .matmul_experts_q5_k_64, .k32 = .matmul_experts_q5_k, .k16 = .matmul_experts_q5_k_16 },

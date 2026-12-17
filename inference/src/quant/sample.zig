@@ -13,14 +13,12 @@ const encoding = @import("../tensor/encoding.zig");
 pub const Error = decode.Error;
 
 /// Where a block keeps its f16 scale, and the second f16 that recentres an
-/// unsigned code range (a `dmin` or Q5_1's `m`), as a multiple of the scale.
+/// unsigned code range (a `dmin`), as a multiple of the scale.
 const Fields = struct { d: usize, offset: ?struct { at: usize, ratio: f32 } = null };
 
 fn fields(id: u32) ?Fields {
     return switch (id) {
-        2, 6, 8, 18, 20, 21, 23 => .{ .d = 0 },
-        7 => .{ .d = 0, .offset = .{ .at = 2, .ratio = -15.5 } },
-        11 => .{ .d = 108 },
+        2, 8, 18, 20, 21, 23 => .{ .d = 0 },
         12 => .{ .d = 0, .offset = .{ .at = 2, .ratio = 7.5 } },
         13 => .{ .d = 0, .offset = .{ .at = 2, .ratio = 15.5 } },
         14 => .{ .d = 208 },
@@ -105,7 +103,7 @@ pub fn row(id: u32, random: std.Random, rms: f32, bytes: []u8) Error!void {
 }
 
 /// Every layout `decode.row` decodes.
-const all_layouts = [_]u32{ 0, 1, 2, 6, 7, 8, 11, 12, 13, 14, 18, 20, 21, 23, 30, 40 };
+const all_layouts = [_]u32{ 0, 1, 2, 8, 12, 13, 14, 18, 20, 21, 23, 30, 40 };
 
 fn sampleRow(id: u32, seed: u64, rms: f32, bytes: []u8, output: []f32) !void {
     var prng: std.Random.DefaultPrng = .init(seed);

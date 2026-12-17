@@ -1,12 +1,11 @@
-//! GPU-resident execution of the pinned Gemma 4 text schedules, the dense
-//! 12B, the 26B-A4B mixture of experts, and the E4B. One command buffer per token
-//! (`step`) or per prompt chunk (`prefill`): the CPU supplies token ids and
-//! reads back logits, a greedy token, or a partial top-k; every activation,
-//! norm, gate, routing decision, and cache write stays on the GPU. The
-//! schedule is `gemma4_runtime.zig`'s, which remains the CPU reference these
-//! results are compared against (docs/models/gemma4.md). An image span
-//! is one prefill chunk whose sliding-layer attention is bidirectional
-//! (`prefillVision`; docs/engine/vision.md).
+//! GPU-resident execution of the pinned Gemma 4 text schedule, the E4B's.
+//! One command buffer per token (`step`) or per prompt chunk (`prefill`):
+//! the CPU supplies token ids and reads back logits, a greedy token, or a
+//! partial top-k; every activation, norm, gate, and cache write stays on the
+//! GPU. The schedule is `gemma4_runtime.zig`'s, which remains the CPU
+//! reference these results are compared against (docs/models/gemma4.md). An
+//! image span is one causal prefill chunk (`prefillVision`;
+//! docs/engine/vision.md).
 //!
 //! What this plan asks of the backend beyond the Qwen plan, all of it
 //! decided by the forward pass rather than by this file: the tanh-GELU gate
@@ -14,15 +13,11 @@
 //! scale as scalar epilogues (`scale`, `addScale`), the final logit soft-cap
 //! (`softcap`), RoPE tables with the checkpoint's frequency factors, the
 //! sliding window (a cache-row slice on decode, a `window` mask on prefill
-//! chunks), the wide attention geometry of the global layers (up to 16 query
-//! heads of 512 channels over one or two KV heads: the decode kernel's wide
-//! instantiation, the chunk kernel's value-column splits), on the E4B the
-//! per-layer embedding (existing matvec, norm, and GELU-pair kernels) and
-//! shared layers reading an earlier layer's cache, and on the expert
-//! configuration the gathered kernels (`route`, `matvecExperts`, and for
-//! chunks `expertLists` + `matmulExperts`; docs/engine/metal-backend.md
-//! § Gathered expert kernels). Every expert matrix is wrapped resident; a
-//! token's dispatches read only its selected experts' bytes.
+//! chunks), the wide attention geometry of the global layers (8 query heads
+//! of 512 channels over two KV heads: the decode kernel's wide
+//! instantiation, the chunk kernel's value-column splits), the per-layer
+//! embedding (existing matvec, norm, and GELU-pair kernels), and shared
+//! layers reading an earlier layer's cache.
 //!
 //! Ownership: the plan borrows the mapped weights and the `Backend`; it owns
 //! the session and the GPU buffers it creates. Session memory is wrapped once
@@ -36,7 +31,6 @@ const DraftStop = @import("../runtime/draft.zig").Stop;
 const models = @import("root.zig");
 const model = @import("gemma4.zig");
 const assistant = @import("gemma4_assistant.zig");
-const dflash = @import("gemma4_dflash.zig");
 const weights = @import("../runtime/weights.zig");
 const session = @import("../runtime/session.zig");
 const sampling = @import("../sampling/root.zig");
@@ -51,25 +45,10 @@ pub const Observer = @import("../runtime/observer.zig").Observer;
 pub const vocabulary = model.vocabulary;
 /// Rows a verify batch may hold: the adapter's proposal bound plus the seed.
 pub const max_verify_rows = model.max_draft_proposals + 1;
-/// Chunks of at most this many rows run their experts through the gathered
-/// matvec, one slot at a time, instead of the gathered tiles: a few rows
-/// touch nearly k distinct experts each (docs/models/gemma4.md § What the
-/// experts cost), so a tile would hold one or two rows.
-pub const matvec_expert_rows = max_verify_rows;
 /// The widest per-layer geometry; narrower layers use a prefix of each buffer.
-const q_width = model.Kind.global.queryWidth(); // 16 × 512
-const kv_width = model.max_kv_width; // 8 × 256
+const q_width = model.Kind.global.queryWidth(); // 8 × 512
+const kv_width = model.max_kv_width; // 2 × 512
 const head_max = model.Kind.global.headSize();
-
-/// The expert block's small F32 weights, one buffer each.
-const ExpertConstants = struct {
-    router_scale: Buffer,
-    /// One factor per expert on its down projection (`combineExperts`).
-    down_scale: Buffer,
-    post_ffn_norm_1: Buffer,
-    pre_ffn_norm_2: Buffer,
-    post_ffn_norm_2: Buffer,
-};
 
 const LayerConstants = struct {
     attention_norm: Buffer,
@@ -81,34 +60,9 @@ const LayerConstants = struct {
     key_norm: ?Buffer,
     /// The scalar multiplying the layer's whole new residual stream.
     output_scale: f32,
-    experts: ?ExpertConstants,
-    /// The per-layer embedding block's output norm (E4B).
+    /// The per-layer embedding block's output norm.
     per_layer_norm: ?Buffer,
 };
-
-/// GPU workspace of the expert block: one token's `k` slots for `step`, and
-/// the chunk's `padded · k` slot rows (token `t`, slot `s` at row `t · k + s`,
-/// the order `route` writes) for `prefill`.
-const ExpertBuffers = struct {
-    router_logits: Buffer, // experts
-    indices: Buffer, // k u32
-    route_weights: Buffer, // k
-    gate_up: Buffer, // k × 2·ff (gate half, then up half, per slot)
-    hidden: Buffer, // k × ff
-    down: Buffer, // k × hidden
-    out: Buffer, // hidden
-    router_logits_c: Buffer, // padded × experts
-    indices_c: Buffer, // padded·k u32
-    route_weights_c: Buffer, // padded·k
-    /// The slot rows grouped by expert (`expertListsLayout`), rebuilt per chunk.
-    lists: Buffer,
-    gate_up_c: Buffer, // padded·k × 2·ff
-    hidden_c: Buffer, // padded·k × ff
-    down_c: Buffer, // padded·k × hidden
-    out_c: Buffer, // padded × hidden
-};
-/// `ExpertBuffers`' fields in `expertBuffers`' creation order.
-const expert_fields = .{ "router_logits", "indices", "route_weights", "gate_up", "hidden", "down", "out", "router_logits_c", "indices_c", "route_weights_c", "lists", "gate_up_c", "hidden_c", "down_c", "out_c" };
 
 /// One draft block's device constants.
 const HeadConstants = struct {
@@ -121,25 +75,24 @@ const HeadConstants = struct {
 };
 
 /// The companion `gemma4-assistant` head's device workspace. It owns no
-/// attention layout: every block reads the target plan's layer-46 (sliding)
-/// and layer-47 (global) cache slices (the E4B's shared layers resolve to
-/// layers 22 and 23), and its only state is `pending_h`, the
-/// target hidden of the last committed token. The rope tables are the target
-/// plan's (same bases, widths, and frequency factors; `bindDraft` refuses a
-/// mismatch).
+/// attention layout: every block reads the cache slices the target's last
+/// sliding and last global layer read (layers 22 and 23), and its only state
+/// is `pending_h`, the target hidden of the last committed token. The rope
+/// tables are the target plan's (same bases, widths, and frequency factors;
+/// `bindDraft` refuses a mismatch).
 const Head = struct {
     binding: assistant.Binding,
     constants: [assistant.block_count]HeadConstants,
     output_norm: Buffer,
     row: Buffer, // embedding_out
-    x: Buffer, // 1024
-    normalized: Buffer, // 1024
+    x: Buffer, // embedding
+    normalized: Buffer, // embedding
     concat: Buffer, // 2 × embedding_out
-    projected: Buffer, // 1024
-    q: Buffer, // 8192
-    mixed: Buffer, // 8192
-    gate: Buffer, // 8192
-    up: Buffer, // 8192
+    projected: Buffer, // embedding
+    q: Buffer, // query width of a global block
+    mixed: Buffer, // query width of a global block
+    gate: Buffer, // feed_forward
+    up: Buffer, // feed_forward
     logits: Buffer, // vocabulary
     h_next: Buffer, // embedding_out
     chain: Buffer, // embedding_out
@@ -221,117 +174,8 @@ const Head = struct {
     }
 };
 
-/// The target layer whose input residual the DFlash drafter reads at slot
-/// `index`, or null for every other layer.
-fn flashSlot(index: usize) ?usize {
-    inline for (dflash.target_layers, 0..) |layer, slot| if (index == layer) return slot;
-    return null;
-}
-
-const FlashConstants = struct {
-    attention_norm: Buffer,
-    query_norm: Buffer,
-    key_norm: Buffer,
-    ffn_norm: Buffer,
-};
-
-/// The DFlash companion's device workspace (E4B targets). Its five caches
-/// are session layouts after the target's (`Plan.flash_base`), so the
-/// session's rewind covers them; its rope table is its own (base 1e6 over
-/// the 128-wide head). The target copies each target layer's input rows
-/// into `capture` while recording; `commit` uploads the assembled rows back
-/// through `stage` for the encoder.
-const Flash = struct {
-    binding: dflash.Binding,
-    constants: [dflash.block_count]FlashConstants,
-    encoder_norm: Buffer,
-    output_norm: Buffer,
-    rope: Buffer,
-    stage: Buffer, // padded(chunk) × hidden_width
-    encoded: Buffer, // padded(chunk) × embedding
-    inject_k: Buffer, // padded(chunk) × kv_width
-    inject_v: Buffer,
-    capture: Buffer, // block_count × chunk × embedding
-    capture_rows: usize,
-    x: Buffer, // padded(block) × embedding
-    normalized: Buffer,
-    q: Buffer, // padded(block) × query_width
-    k: Buffer, // padded(block) × kv_width
-    v: Buffer,
-    mixed: Buffer, // padded(block) × query_width
-    projected: Buffer, // padded(block) × embedding
-    gate: Buffer, // padded(block) × feed_forward
-    up: Buffer,
-    hidden: Buffer, // padded(block) × embedding
-    logits: Buffer, // padded(block) × vocabulary
-    partials: Buffer,
-    topk: [dflash.block_size]metal.Backend.TopKBuffers,
-
-    fn init(created: *metal.Created, binding: dflash.Binding, chunk: usize, capacity: usize) !Flash {
-        var result: Flash = undefined;
-        result.binding = binding;
-        result.encoder_norm = try Head.constant(created, binding.view, binding.encoder_norm);
-        result.output_norm = try Head.constant(created, binding.view, binding.output_norm);
-        for (&result.constants, binding.layers) |*c, layer| {
-            c.* = .{
-                .attention_norm = try Head.constant(created, binding.view, layer.attention_norm),
-                .query_norm = try Head.constant(created, binding.view, layer.query_norm),
-                .key_norm = try Head.constant(created, binding.view, layer.key_norm),
-                .ffn_norm = try Head.constant(created, binding.view, layer.ffn_norm),
-            };
-        }
-        result.rope = try created.create(capacity * (dflash.head_size / 2) * 8);
-        try metal.Backend.ropeTable(result.rope, capacity, dflash.head_size, dflash.rope_base, null);
-        const chunk_pad = metal.Backend.matmulPadded(chunk);
-        const block_pad = metal.Backend.matmulPadded(dflash.block_size);
-        result.stage = try created.create(chunk_pad * dflash.hidden_width * 4);
-        result.encoded = try created.create(chunk_pad * dflash.embedding * 4);
-        result.inject_k = try created.create(chunk_pad * dflash.kv_width * 4);
-        result.inject_v = try created.create(chunk_pad * dflash.kv_width * 4);
-        result.capture_rows = chunk;
-        result.capture = try created.create(dflash.block_count * chunk * dflash.embedding * 4);
-        result.x = try created.create(block_pad * dflash.embedding * 4);
-        result.normalized = try created.create(block_pad * dflash.embedding * 4);
-        result.q = try created.create(block_pad * dflash.query_width * 4);
-        result.k = try created.create(block_pad * dflash.kv_width * 4);
-        result.v = try created.create(block_pad * dflash.kv_width * 4);
-        result.mixed = try created.create(block_pad * dflash.query_width * 4);
-        result.projected = try created.create(block_pad * dflash.embedding * 4);
-        result.gate = try created.create(block_pad * dflash.feed_forward * 4);
-        result.up = try created.create(block_pad * dflash.feed_forward * 4);
-        result.hidden = try created.create(block_pad * dflash.embedding * 4);
-        result.logits = try created.create(block_pad * vocabulary * 4);
-        result.partials = try created.create(metal.Backend.attentionDecodePartials(dflash.heads, dflash.head_size) * 4);
-        for (&result.topk) |*scratch| scratch.* = try created.topk(1);
-        return result;
-    }
-
-    /// A batched projection whose weight lives in the companion's file.
-    fn mmRows(self: *Flash, backend: *metal.Backend, tensor: *const Tensor, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, rows: usize) !void {
-        const matrix = try self.binding.view.matrix(tensor);
-        try backend.matmul(try backend.wrap(matrix.bytes), matrix, input, in_stride, output, out_stride, rows);
-    }
-
-    /// The `slot`-th capture slab's first `rows` rows.
-    fn captureSlice(self: *Flash, slot: usize, rows: usize) Buffer {
-        return self.capture.slice(slot * self.capture_rows * dflash.embedding * 4, rows * dflash.embedding * 4);
-    }
-
-    fn bytes(self: *const Flash) usize {
-        var total: usize = self.encoder_norm.len + self.output_norm.len + self.rope.len +
-            self.stage.len + self.encoded.len + self.inject_k.len + self.inject_v.len + self.capture.len +
-            self.x.len + self.normalized.len + self.q.len + self.k.len + self.v.len + self.mixed.len +
-            self.projected.len + self.gate.len + self.up.len + self.hidden.len + self.logits.len + self.partials.len;
-        for (self.topk) |t| total += t.partial_values.len + t.partial_indices.len + t.values.len + t.indices.len + t.sums.len + t.flags.len;
-        for (self.constants) |c| total += c.attention_norm.len + c.query_norm.len + c.key_norm.len + c.ffn_norm.len;
-        return total;
-    }
-};
-
 /// A weight matrix ready for dispatch: its GPU range and CPU-side descriptor.
 const Weight = struct { buffer: Buffer, matrix: cpu.Matrix };
-/// A 3-D expert tensor ready for the gathered kernels.
-const ExpertWeight = struct { buffer: Buffer, tensor: cpu.ExpertMatrix };
 
 pub const Plan = struct {
     alloc: std.mem.Allocator,
@@ -361,7 +205,7 @@ pub const Plan = struct {
     k: Buffer, // kv_width
     v: Buffer, // kv_width
     mixed_out: Buffer, // q_width
-    /// Flash-decoding partials for the wide geometry: `[rows][16][splits][2 + 512]`
+    /// Flash-decoding partials for the wide geometry: `[rows][8][splits][2 + 512]`
     /// for up to `verify_max_rows` rows.
     partials: Buffer,
     /// The output head's logits (soft-capped), the selections over them, and
@@ -374,7 +218,7 @@ pub const Plan = struct {
     chunk: usize,
     padded: usize,
     /// The longest image span one chunk takes (`reserveRows`); a span is
-    /// always one chunk, since its rows attend to each other.
+    /// always one chunk.
     span_rows: usize,
     /// A span chunk's feature rows (`padded × hidden`), present once rows
     /// are reserved; `image_rows` marks the chunk being recorded as a span.
@@ -399,7 +243,7 @@ pub const Plan = struct {
     /// (`attentionChunkMaterialized`), sized by `attentionStripScratch`.
     strips: Buffer,
     mixed_out_c: Buffer, // padded × q_width
-    /// The per-layer embedding workspace (E4B; one float otherwise): each
+    /// The per-layer embedding workspace (one float without one): each
     /// row's `[layers][w]` inputs, the selected embedding rows, the gate
     /// and its GELU product. `pl`, `pl_sel`, `pl_gate` serve `step`.
     pl: Buffer,
@@ -410,8 +254,6 @@ pub const Plan = struct {
     pl_sel_c: Buffer,
     pl_gate_c: Buffer,
     pl_mixed_c: Buffer,
-    /// Present on the expert configuration only.
-    experts: ?ExpertBuffers,
     /// A verify batch's post-`output_norm` hidden rows, which the drafter's
     /// `commit` consumes.
     verify_hidden: Buffer,
@@ -423,41 +265,17 @@ pub const Plan = struct {
     prefill_hidden: Buffer,
     /// The companion head, present when one was bound and asked for.
     draft: ?Head,
-    /// The DFlash companion instead of the head (never both).
-    flash: ?Flash,
-    /// The session layer index of the drafter's first cache.
-    flash_base: usize,
-    /// While set, `recordLayers` copies the target layers' inputs into
-    /// `flash.capture`.
-    capturing: bool,
     has_draft: bool,
-    /// Every expert layer's routing for one batch (`layers × rows × k` u32),
-    /// created on the first call whose observer asks for `experts`; while
-    /// `tapping`, `route` writes here and the layer reads its ids back.
-    expert_tap: ?Buffer = null,
-    /// Rows per layer the tap holds; a grown chunk set re-creates it.
-    tap_rows: usize = 0,
-    tapping: bool = false,
-
-    /// The prompt chunk the engine should ask for: `default` on the dense
-    /// configuration; 512 on the expert one, where a chunk's slot rows fill
-    /// the gathered 32-row tiles better (measured 10–14 % faster prefill
-    /// than 256, and 1,024 buys 6 % more only on long prompts for twice the
-    /// workspace; docs/benchmarks/record/gemma4.md § Gemma 4 26B-A4B).
-    pub fn preferredChunk(binding: model.Binding, default: usize) usize {
-        return if (binding.config.experts != null) 512 else default;
-    }
 
     /// `chunk` bounds the tokens one `prefill` command buffer processes (and
-    /// sizes its activation buffers: about 0.3 MB per token, plus 0.16 MB per
-    /// token of expert slot rows on the 26B-A4B). `kv` is the attention
-    /// cache precision of every layer.
+    /// sizes its activation buffers: about 0.3 MB per token). `kv` is the
+    /// attention cache precision of every layer.
     pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
         if (chunk == 0 or chunk > 4096) return error.InvalidShape;
         const config = binding.config;
         const hidden = config.embedding;
         const ffn = config.feed_forward;
-        var layouts: [model.max_layers + dflash.block_count]session.Layout = undefined;
+        var layouts: [model.max_layers]session.Layout = undefined;
         // A sliding layer's region keeps its window and the rewind slack,
         // not the capacity (docs/engine/session.md § Layouts and views).
         const room = @max(chunk, max_verify_rows);
@@ -466,11 +284,7 @@ pub const Plan = struct {
             const window: ?usize = if (layer.kind == .sliding) config.window else null;
             layout.* = .{ .attention = .{ .key_row = width, .value_row = width, .precision = kv, .window = window, .room = room } };
         }
-        // The drafter's caches keep every row: its block writes ahead of the
-        // position, which a windowed region's compaction does not admit.
-        const flash_layers: usize = if (draft and binding.flash != null) dflash.block_count else 0;
-        for (layouts[config.kv_layers..][0..flash_layers]) |*layout| layout.* = .{ .attention = .{ .key_row = dflash.kv_width, .value_row = dflash.kv_width, .precision = kv } };
-        var state = try session.Session.init(alloc, layouts[0 .. config.kv_layers + flash_layers], capacity, checkpoint);
+        var state = try session.Session.init(alloc, layouts[0..config.kv_layers], capacity, checkpoint);
         errdefer state.deinit();
         const constants = try alloc.alloc(LayerConstants, config.layer_count);
         errdefer alloc.free(constants);
@@ -496,13 +310,6 @@ pub const Plan = struct {
                 .key_norm = if (layer.key_norm) |t| try self.constant(&created, t) else null,
                 .output_scale = try view.scalar(layer.output_scale, 0),
                 .per_layer_norm = if (layer.per_layer) |p| try self.constant(&created, p.post_norm) else null,
-                .experts = if (layer.experts) |e| .{
-                    .router_scale = try self.constant(&created, e.router_scale),
-                    .down_scale = try self.constant(&created, e.down_scale),
-                    .post_ffn_norm_1 = try self.constant(&created, e.post_ffn_norm_1),
-                    .pre_ffn_norm_2 = try self.constant(&created, e.pre_ffn_norm_2),
-                    .post_ffn_norm_2 = try self.constant(&created, e.post_ffn_norm_2),
-                } else null,
             };
             if (!std.math.isFinite(c.output_scale)) return error.InvalidShape;
         }
@@ -543,10 +350,7 @@ pub const Plan = struct {
         } else {
             self.pl_norm = try created.create(4);
         }
-        self.has_draft = draft and (binding.draft != null or binding.flash != null);
-        self.flash_base = config.kv_layers;
-        self.capturing = false;
-        self.flash = null;
+        self.has_draft = draft and binding.draft != null;
         // The verify scratch exists only with a drafter (the loop's only caller).
         self.readout = try .init(&created, self.has_draft);
         self.chunk = chunk;
@@ -557,24 +361,12 @@ pub const Plan = struct {
         try created.reserve(chunk_fields.len);
         try self.chunkBuffers(chunk);
         inline for (chunk_fields) |field| created.adopt(@field(self, field));
-        self.experts = null;
-        if (config.experts) |spec| {
-            try created.reserve(expert_fields.len);
-            const set = try self.expertBuffers(spec);
-            inline for (expert_fields) |field| created.adopt(@field(set, field));
-            self.experts = set;
-        }
         if (self.has_draft) {
             self.verify_hidden = try created.create(max_verify_rows * hidden * 4);
             self.prefill_hidden = try created.create(chunk * hidden * 4);
-            if (binding.flash) |f| {
-                self.draft = null;
-                self.flash = try Flash.init(&created, f, chunk, capacity);
-            } else {
-                // The head reads the target's sliding rows, which keep only the target's window.
-                if (binding.draft.?.config.window > config.window) return error.UnsupportedConfiguration;
-                self.draft = try Head.init(&created, binding.draft.?);
-            }
+            // The head reads the target's sliding rows, which keep only the target's window.
+            if (binding.draft.?.config.window > config.window) return error.UnsupportedConfiguration;
+            self.draft = try Head.init(&created, binding.draft.?);
         } else {
             self.verify_hidden = try created.create(4);
             self.prefill_hidden = try created.create(4);
@@ -582,8 +374,7 @@ pub const Plan = struct {
         }
         return self;
     }
-    /// The `_c` buffers for chunks of up to `rows` rows (the expert block's
-    /// chunk buffers are `expertBuffers`').
+    /// The `_c` buffers for chunks of up to `rows` rows.
     const ChunkBuffers = struct { padded: usize, x_c: Buffer, normalized_c: Buffer, projected_c: Buffer, gate_c: Buffer, up_c: Buffer, q_c: Buffer, k_c: Buffer, v_c: Buffer, q_c_h: Buffer, mixed_out_c: Buffer, pl_c: Buffer, pl_sel_c: Buffer, pl_gate_c: Buffer, pl_mixed_c: Buffer };
     const chunk_fields = .{ "x_c", "normalized_c", "projected_c", "gate_c", "up_c", "q_c", "k_c", "v_c", "q_c_h", "mixed_out_c", "pl_c", "pl_sel_c", "pl_gate_c", "pl_mixed_c" };
 
@@ -618,10 +409,9 @@ pub const Plan = struct {
     }
 
     /// Grows the chunk buffers so an image span of up to `rows` rows is one
-    /// chunk: a larger set (and the expert block's chunk set, and the span's
-    /// feature rows) is created in full before the old one is freed, so a
-    /// failure leaves the plan as it was. Text prompts keep chunking at
-    /// `chunk`. Valid between steps.
+    /// chunk: a larger set (and the span's feature rows) is created in full
+    /// before the old one is freed, so a failure leaves the plan as it was.
+    /// Text prompts keep chunking at `chunk`. Valid between steps.
     pub fn reserveRows(self: *Plan, rows: usize) !void {
         if (rows == 0 or rows > metal.Backend.max_chunk_rows or rows > self.state.capacity) return error.InvalidShape;
         if (rows <= self.span_rows) return;
@@ -630,60 +420,15 @@ pub const Plan = struct {
         const set = try self.createChunkBuffers(target);
         errdefer inline for (chunk_fields) |field| b.release(@field(set, field)) catch {};
         const scratch = try b.create(set.padded * self.binding.config.embedding * 4);
-        errdefer b.release(scratch) catch {};
-        var fresh: ?ExpertBuffers = null;
-        if (self.experts != null) {
-            // `expertBuffers` sizes its chunk set by `padded`.
-            const previous = self.padded;
-            self.padded = set.padded;
-            defer self.padded = previous;
-            fresh = try self.expertBuffers(self.binding.config.experts.?);
-        }
         // Everything is created; from here nothing may fail, and a release
         // that did would only leave the old buffer allocated.
         inline for (chunk_fields) |field| b.release(@field(self, field)) catch {};
         self.useChunkBuffers(set);
-        if (fresh) |f| {
-            const e = &self.experts.?;
-            for ([_]Buffer{ e.router_logits_c, e.indices_c, e.route_weights_c, e.lists, e.gate_up_c, e.hidden_c, e.down_c, e.out_c }) |buffer| b.release(buffer) catch {};
-            for ([_]Buffer{ f.router_logits, f.indices, f.route_weights, f.gate_up, f.hidden, f.down, f.out }) |buffer| b.release(buffer) catch {};
-            e.router_logits_c = f.router_logits_c;
-            e.indices_c = f.indices_c;
-            e.route_weights_c = f.route_weights_c;
-            e.lists = f.lists;
-            e.gate_up_c = f.gate_up_c;
-            e.hidden_c = f.hidden_c;
-            e.down_c = f.down_c;
-            e.out_c = f.out_c;
-        }
         if (self.image_scratch) |old| b.release(old) catch {};
         self.image_scratch = scratch;
         self.span_rows = target;
     }
 
-    /// Creates a full set, releasing what it made if any creation fails.
-    fn expertBuffers(self: *Plan, spec: model.Experts) !ExpertBuffers {
-        const b = self.backend;
-        const hidden = self.binding.config.embedding;
-        const k = spec.used;
-        const ff = spec.feed_forward;
-        const n = self.padded * k;
-        const sizes = [expert_fields.len]usize{
-            spec.count * 4,               k * 4, k * 4, k * 2 * ff * 4,                                           k * ff * 4,     k * hidden * 4, hidden * 4,
-            self.padded * spec.count * 4, n * 4, n * 4, metal.Backend.expertListsLayout(n, spec.count).words * 4, n * 2 * ff * 4, n * ff * 4,     n * hidden * 4,
-            self.padded * hidden * 4,
-        };
-        var made: [sizes.len]Buffer = undefined;
-        var count: usize = 0;
-        errdefer for (made[0..count]) |buffer| b.release(buffer) catch {};
-        for (sizes, &made) |size, *buffer| {
-            buffer.* = try b.create(size);
-            count += 1;
-        }
-        var set: ExpertBuffers = undefined;
-        inline for (expert_fields, 0..) |field, i| @field(set, field) = made[i];
-        return set;
-    }
     pub fn deinit(self: *Plan) void {
         // GPU buffers are released with the backend; the session and the
         // constants table are ours.
@@ -710,12 +455,6 @@ pub const Plan = struct {
     fn weight(self: *Plan, tensor: *const Tensor) !Weight {
         const matrix = try self.view.matrix(tensor);
         return .{ .buffer = try self.backend.wrap(matrix.bytes), .matrix = matrix };
-    }
-    /// The whole 3-D tensor is wrapped (no copy); the kernels read the
-    /// selected experts' ranges of it.
-    fn expertWeight(self: *Plan, tensor: *const Tensor) !ExpertWeight {
-        const matrix = try self.view.expertMatrix(tensor);
-        return .{ .buffer = try self.backend.wrap(matrix.bytes), .tensor = matrix };
     }
     /// The GPU range of one session region (a byte range of the wrapped block).
     fn stateSlice(self: *Plan, region: []const u8) Buffer {
@@ -771,7 +510,7 @@ pub const Plan = struct {
     /// GPU, no logit readback); `topk` receives the best `TopK.capacity`
     /// logits and the softmax denominator for `topk.temperature`. An
     /// observer's `check` runs between recorded layers at no GPU cost; its
-    /// `layer` callback forces a commit after every layer (48 command buffers
+    /// `layer` callback forces a commit after every layer (42 command buffers
     /// per token) and is for numerical traces only.
     pub fn step(self: *Plan, token: u32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
         if (token >= vocabulary) return error.InvalidTokenId;
@@ -780,8 +519,6 @@ pub const Plan = struct {
         if (penalties) |p| try self.readout.syncPenalties(p);
         try self.state.begin();
         errdefer self.state.fail();
-        try self.beginTap(observer);
-        defer self.tapping = false;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
@@ -795,7 +532,7 @@ pub const Plan = struct {
             try b.rmsNorm(self.x, c.attention_norm, self.normalized, norm);
             try self.attention(layer, c, il);
             try b.rmsNormAdd(self.x, self.projected, c.post_attention_norm, 1.0, norm);
-            try self.feedForward(layer, c, il);
+            try self.feedForward(layer, c);
             if (layer.per_layer) |block| {
                 const w = self.binding.config.per_layer_input;
                 try b.rmsNormAdd(self.x, self.projected, c.post_ffn_norm, 1.0, norm);
@@ -821,7 +558,6 @@ pub const Plan = struct {
             try self.recordOutputs(greedy, topk, penalties);
         }
         try b.commit();
-        try self.reportTap(observer, .decode, 1);
         try self.readout.readOutputs(logits, greedy, topk, penalties != null);
         try self.state.commit();
     }
@@ -849,46 +585,19 @@ pub const Plan = struct {
 
     /// The feed-forward block over the residual `x` (the attention output
     /// already added) into `projected`, ready for the caller's post norm and
-    /// scaled add: the CPU reference's `feedForward`. On an expert layer the
-    /// dense FFN is the shared branch, and the router input is `rms(x)`
-    /// weighted by `router_scale` then scaled by 1/sqrt(width); the
-    /// reference applies the two factors in the other order, one F32
-    /// rounding apart.
-    fn feedForward(self: *Plan, layer: model.Layer, c: LayerConstants, il: usize) !void {
+    /// scaled add: the CPU reference's `feedForward`.
+    fn feedForward(self: *Plan, layer: model.Layer, c: LayerConstants) !void {
         const b = self.backend;
         const hidden = self.binding.config.embedding;
         const norm: metal.Backend.Norm = .{ .rows = 1, .width = hidden, .in_stride = hidden, .out_stride = hidden };
         try b.rmsNorm(self.x, c.ffn_norm, self.normalized, norm);
         try self.projections(&.{ layer.ffn_gate, layer.ffn_up }, &.{ self.gate, self.up }, .gelu_mul_pair);
         try self.mm(layer.ffn_down, self.gate, self.projected);
-        if (layer.experts) |experts| {
-            const ec = c.experts orelse return error.InvalidShape;
-            const e = self.experts orelse return error.InvalidShape;
-            const spec = self.binding.config.experts orelse return error.InvalidShape;
-            const k = spec.used;
-            const ff = spec.feed_forward;
-            try b.rmsNorm(self.projected, ec.post_ffn_norm_1, self.projected, norm);
-            try b.rmsNorm(self.x, ec.router_scale, self.normalized, norm);
-            try b.scale(self.normalized, hidden, 1.0 / self.binding.config.embeddingScale());
-            try self.mm(experts.router, self.normalized, e.router_logits);
-            const indices = self.tapSlice(il, 1, k) orelse e.indices;
-            try b.route(e.router_logits, spec.count, k, 1, spec.count, indices, e.route_weights);
-            try b.rmsNorm(self.x, ec.pre_ffn_norm_2, self.normalized, norm);
-            const gate_up = try self.expertWeight(experts.gate_up);
-            const down = try self.expertWeight(experts.down);
-            try b.matvecExperts(gate_up.buffer, gate_up.tensor, indices, k, self.normalized, 0, e.gate_up, 2 * ff);
-            try b.geluMulRows(e.gate_up, e.gate_up.slice(ff * 4, e.gate_up.len - ff * 4), e.hidden, ff, k, 2 * ff, 2 * ff, ff);
-            try b.matvecExperts(down.buffer, down.tensor, indices, k, e.hidden, ff, e.down, hidden);
-            try b.combineExperts(e.down, e.route_weights, indices, ec.down_scale, e.out, .{ .columns = hidden, .slots = k, .rows = 1, .experts = spec.count, .in_stride = hidden, .out_stride = hidden });
-            try b.rmsNormAdd(self.projected, e.out, ec.post_ffn_norm_2, 1.0, norm);
-        }
     }
 
     /// `feedForward` over the chunk's `count` rows of `x_c` into
-    /// `projected_c`. The expert branch routes every row, groups the
-    /// `count · k` slot rows by expert, and runs the gathered tiles once per
-    /// group instead of the decode matvec once per slot.
-    fn feedForwardChunk(self: *Plan, layer: model.Layer, c: LayerConstants, count: usize, il: usize) !void {
+    /// `projected_c`, the post norm applied.
+    fn feedForwardChunk(self: *Plan, layer: model.Layer, c: LayerConstants, count: usize) !void {
         const b = self.backend;
         const hidden = self.binding.config.embedding;
         const ffn = self.binding.config.feed_forward;
@@ -898,41 +607,6 @@ pub const Plan = struct {
         try self.mmRows(layer.ffn_up, self.normalized_c, hidden, self.up_c, ffn, count);
         try b.geluMul(self.gate_c, self.up_c, count * ffn);
         try self.mmRows(layer.ffn_down, self.gate_c, ffn, self.projected_c, hidden, count);
-        if (layer.experts) |experts| {
-            const ec = c.experts orelse return error.InvalidShape;
-            const e = self.experts orelse return error.InvalidShape;
-            const spec = self.binding.config.experts orelse return error.InvalidShape;
-            const k = spec.used;
-            const ff = spec.feed_forward;
-            const n = count * k;
-            try b.rmsNorm(self.projected_c, ec.post_ffn_norm_1, self.projected_c, norm);
-            try b.rmsNorm(self.x_c, ec.router_scale, self.normalized_c, norm);
-            try b.scale(self.normalized_c, count * hidden, 1.0 / self.binding.config.embeddingScale());
-            try self.mmRows(experts.router, self.normalized_c, hidden, e.router_logits_c, spec.count, count);
-            const indices = self.tapSlice(il, count, k) orelse e.indices_c;
-            try b.route(e.router_logits_c, spec.count, k, count, spec.count, indices, e.route_weights_c);
-            try b.rmsNorm(self.x_c, ec.pre_ffn_norm_2, self.normalized_c, norm);
-            const gate_up = try self.expertWeight(experts.gate_up);
-            const down = try self.expertWeight(experts.down);
-            if (count <= matvec_expert_rows) {
-                // A few rows (a verify batch, a prompt's tail) spread over
-                // nearly 8 experts each: the gathered tiles would run a
-                // 1–2-row list per expert. Each slot takes the decode
-                // step's gathered matvec instead, its token's row shared
-                // by its k slots.
-                try b.matvecExpertsGrouped(gate_up.buffer, gate_up.tensor, indices, n, self.normalized_c, hidden, k, e.gate_up_c, 2 * ff);
-                try b.geluMulRows(e.gate_up_c, e.gate_up_c.slice(ff * 4, e.gate_up_c.len - ff * 4), e.hidden_c, ff, n, 2 * ff, 2 * ff, ff);
-                try b.matvecExperts(down.buffer, down.tensor, indices, n, e.hidden_c, ff, e.down_c, hidden);
-            } else {
-                try b.expertLists(indices, count, k, spec.count, e.lists);
-                try b.matmulExperts(gate_up.buffer, gate_up.tensor, e.lists, count, k, self.normalized_c, hidden, k, e.gate_up_c, 2 * ff);
-                try b.geluMulRows(e.gate_up_c, e.gate_up_c.slice(ff * 4, e.gate_up_c.len - ff * 4), e.hidden_c, ff, n, 2 * ff, 2 * ff, ff);
-                try b.matmulExperts(down.buffer, down.tensor, e.lists, count, k, e.hidden_c, ff, 1, e.down_c, hidden);
-            }
-            try b.combineExperts(e.down_c, e.route_weights_c, indices, ec.down_scale, e.out_c, .{ .columns = hidden, .slots = k, .rows = count, .experts = spec.count, .in_stride = hidden, .out_stride = hidden });
-            try b.rmsNorm(e.out_c, ec.post_ffn_norm_2, e.out_c, norm);
-            try b.add(self.projected_c, e.out_c, count * hidden);
-        }
         try b.rmsNorm(self.projected_c, c.post_ffn_norm, self.projected_c, norm);
     }
 
@@ -975,14 +649,7 @@ pub const Plan = struct {
             // them through F32 scratch rows and one pack dispatch.
             const k_row = if (precision == .f32) k_slot else self.k.slice(0, kvw * 4);
             const v_row = if (precision == .f32) v_slot else self.v.slice(0, kvw * 4);
-            if (layer.value) |value| {
-                try self.projections(&.{ layer.query, key, value }, &.{ q, k_row, v_row }, .plain);
-            } else {
-                // Without a value projection V is the raw key projection,
-                // taken before the key norm and RoPE.
-                try self.projections(&.{ layer.query, key }, &.{ q, k_row }, .plain);
-                try b.copy(v_row, k_row, kvw);
-            }
+            try self.projections(&.{ layer.query, key, layer.value orelse return error.InvalidShape }, &.{ q, k_row, v_row }, .plain);
             try b.rmsNormRope(k_row, c.key_norm orelse return error.InvalidShape, rope.table, k_row, .{ .rows = kv_heads, .width = hd, .in_stride = hd, .out_stride = hd }, rope.dims, position, .split_half);
             try b.rmsNorm(v_row, self.ones, v_row, .{ .rows = kv_heads, .width = hd, .in_stride = hd, .out_stride = hd });
             if (precision != .f32) try b.storeRows(&.{ .{ .dst = k_slot, .src = k_row, .count = kvw }, .{ .dst = v_slot, .src = v_row, .count = kvw } }, precision);
@@ -1001,7 +668,7 @@ pub const Plan = struct {
     /// Chunked prefill: consumes `tokens` in chunks of at most `chunk`,
     /// one command buffer per chunk, with the projections and feed-forward
     /// batched through the matmul kernel and attention as one causal tiled
-    /// dispatch per layer, with the window mask on sliding layers).
+    /// dispatch per layer, with the window mask on sliding layers.
     /// Readbacks refer to the last token, as in `step`. The
     /// observer's `check` runs between layers of every chunk; its `layer`
     /// callback is per token by contract and is not supported here
@@ -1035,8 +702,8 @@ pub const Plan = struct {
 
     /// Prefills a prompt with image spans: text runs chunk at `chunk`, and
     /// each span is one chunk of its projector rows (`features`,
-    /// `Σ span.count × hidden`, unscaled) whose sliding-layer attention is
-    /// bidirectional. Rows are reserved on first need (`reserveRows`).
+    /// `Σ span.count × hidden`, unscaled), attending causally as text does.
+    /// Rows are reserved on first need (`reserveRows`).
     /// `logits` and the selections, when given, refer to the last row.
     pub fn prefillVision(self: *Plan, tokens: []const u32, spans: []const model.VisionSpan, features: []const f32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
         const hidden = self.binding.config.embedding;
@@ -1085,17 +752,12 @@ pub const Plan = struct {
         if (penalties) |p| try self.readout.syncPenalties(p);
         try self.state.beginChunk(count);
         errdefer self.state.fail();
-        try self.beginTap(observer);
-        defer self.tapping = false;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
-        const flash_capture = hidden_rows != null and self.flash != null;
-        self.capturing = flash_capture;
-        defer self.capturing = false;
         try self.recordLayers(tokens, count, observer);
         const hidden = self.binding.config.embedding;
-        if (hidden_rows != null and !flash_capture) {
+        if (hidden_rows != null) {
             // Normalize every row, as `verify` does; the last row also serves
             // the output head when a readback was asked for.
             try b.rmsNorm(self.x_c, self.output_norm, self.normalized_c, .{ .rows = count, .width = hidden, .in_stride = hidden, .out_stride = hidden });
@@ -1110,58 +772,9 @@ pub const Plan = struct {
             try self.recordOutputs(greedy, topk, penalties);
         }
         try b.commit();
-        try self.reportTap(observer, .prefill, count);
         try self.readout.readOutputs(logits, greedy, topk, penalties != null);
         try self.state.commitChunk(count);
-        if (hidden_rows) |dest| {
-            if (flash_capture) self.readCapture(count, dest) else @memcpy(dest, self.prefill_hidden.floats()[0 .. count * hidden]);
-        }
-    }
-
-    /// Layer `il`'s slice of the expert tap for `rows` rows, or null when
-    /// not tapping.
-    fn tapSlice(self: *Plan, il: usize, rows: usize, k: usize) ?Buffer {
-        if (!self.tapping) return null;
-        const tap = self.expert_tap orelse return null;
-        std.debug.assert(rows <= self.tap_rows);
-        return tap.slice(il * self.tap_rows * k * 4, rows * k * 4);
-    }
-
-    /// Starts tapping the routing when `observer` asks for it, creating the
-    /// tap on first use.
-    fn beginTap(self: *Plan, observer: ?Observer) !void {
-        self.tapping = false;
-        const o = observer orelse return;
-        if (o.experts == null) return;
-        const spec = self.binding.config.experts orelse return;
-        const rows = @max(self.chunk, self.span_rows, max_verify_rows);
-        if (self.expert_tap != null and self.tap_rows < rows) {
-            try self.backend.release(self.expert_tap.?);
-            self.expert_tap = null;
-        }
-        if (self.expert_tap == null) {
-            self.expert_tap = try self.backend.create(self.binding.active().len * rows * spec.used * 4);
-            self.tap_rows = rows;
-        }
-        self.tapping = true;
-    }
-
-    /// After the batch's commit: hands every expert layer's routing to the
-    /// observer and stops tapping.
-    fn reportTap(self: *Plan, observer: ?Observer, batch: @import("../runtime/observer.zig").Batch, rows: usize) !void {
-        if (!self.tapping) return;
-        self.tapping = false;
-        const report = observer.?.experts.?;
-        const spec = self.binding.config.experts.?;
-        const tap = self.expert_tap.?;
-        const stride = self.tap_rows * spec.used;
-        const all = @as([*]const u32, @ptrCast(@alignCast(tap.host)))[0 .. self.binding.active().len * stride];
-        for (self.binding.active(), 0..) |layer, il| {
-            if (layer.experts == null) continue;
-            const ids = all[il * stride ..][0 .. rows * spec.used];
-            for (ids) |id| if (id >= spec.count) return error.NonFiniteResult;
-            try report(observer.?.context, .{ .batch = batch, .layer = il, .rows = rows, .k = spec.used, .experts = spec.count, .indices = ids });
-        }
+        if (hidden_rows) |dest| @memcpy(dest, self.prefill_hidden.floats()[0 .. count * hidden]);
     }
 
     /// Records the embedding gather and every decoder layer over one admitted
@@ -1186,12 +799,11 @@ pub const Plan = struct {
         if (self.binding.per_layer != null) try self.perLayerInputs(if (self.image_rows != null) &.{0} else tokens, self.x_c, self.pl_c, self.pl_sel_c, count);
         const norm: metal.Backend.Norm = .{ .rows = count, .width = hidden, .in_stride = hidden, .out_stride = hidden };
         for (self.binding.active(), self.constants, 0..) |layer, c, il| {
-            if (self.capturing) if (flashSlot(il)) |slot| try b.copy(self.flash.?.captureSlice(slot, count), self.x_c, count * hidden);
             try b.rmsNorm(self.x_c, c.attention_norm, self.normalized_c, norm);
             try self.attentionChunk(layer, c, il, count);
             try b.rmsNorm(self.projected_c, c.post_attention_norm, self.projected_c, norm);
             try b.add(self.x_c, self.projected_c, count * hidden);
-            try self.feedForwardChunk(layer, c, count, il);
+            try self.feedForwardChunk(layer, c, count);
             if (layer.per_layer) |block| {
                 try b.add(self.x_c, self.projected_c, count * hidden);
                 try self.mmRows(block.gate, self.x_c, hidden, self.pl_gate_c, w, count);
@@ -1262,16 +874,12 @@ pub const Plan = struct {
         const count = tokens.len;
         try self.state.beginChunk(count);
         errdefer self.state.fail();
-        try self.beginTap(observer);
-        defer self.tapping = false;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
-        self.capturing = h_rows != null and self.flash != null;
-        defer self.capturing = false;
         try self.recordLayers(tokens, count, observer);
         try b.rmsNorm(self.x_c, self.output_norm, self.normalized_c, .{ .rows = count, .width = hidden, .in_stride = hidden, .out_stride = hidden });
-        if (h_rows != null and self.flash == null) try b.copy(self.verify_hidden, self.normalized_c, count * hidden);
+        if (h_rows != null) try b.copy(self.verify_hidden, self.normalized_c, count * hidden);
         const head = try self.weight(self.binding.token_embedding);
         try b.matmul(head.buffer, head.matrix, self.normalized_c, hidden, self.readout.verify_logits, vocabulary, count);
         // The rows are the distributions sampled acceptance draws from, so
@@ -1280,10 +888,7 @@ pub const Plan = struct {
         try b.softcap(self.readout.verify_logits, count * vocabulary, model.final_softcap);
         if (tops) |out| try self.readout.selectVerifyTopK(b, out);
         try b.commit();
-        try self.reportTap(observer, .verify, count);
-        if (h_rows) |h| {
-            if (self.flash != null) self.readCapture(count, h) else @memcpy(h, self.verify_hidden.floats()[0 .. count * hidden]);
-        }
+        if (h_rows) |h| @memcpy(h, self.verify_hidden.floats()[0 .. count * hidden]);
         if (rows) |r| @memcpy(r, self.readout.verify_logits.floats()[0 .. count * vocabulary]);
         if (tops) |out| {
             for (out, 0..) |*top, i| try self.readout.readVerifyTopK(i, top);
@@ -1305,24 +910,17 @@ pub const Plan = struct {
         const count = tokens.len;
         try self.state.beginChunk(count);
         errdefer self.state.fail();
-        try self.beginTap(observer);
-        defer self.tapping = false;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
-        self.capturing = h_rows != null and self.flash != null;
-        defer self.capturing = false;
         try self.recordLayers(tokens, count, observer);
         try b.rmsNorm(self.x_c, self.output_norm, self.normalized_c, .{ .rows = count, .width = hidden, .in_stride = hidden, .out_stride = hidden });
-        if (h_rows != null and self.flash == null) try b.copy(self.verify_hidden, self.normalized_c, count * hidden);
+        if (h_rows != null) try b.copy(self.verify_hidden, self.normalized_c, count * hidden);
         const head = try self.weight(self.binding.token_embedding);
         try b.matmul(head.buffer, head.matrix, self.normalized_c, hidden, self.readout.verify_logits, vocabulary, count);
         for (0..count) |i| try b.argmax(self.readout.verify_logits.slice(i * vocabulary * 4, vocabulary * 4), vocabulary, self.readout.argmax_values, self.readout.argmax_indices, self.readout.verify_argmax.slice(i * 4, 4));
         try b.commit();
-        try self.reportTap(observer, .verify, count);
-        if (h_rows) |h| {
-            if (self.flash != null) self.readCapture(count, h) else @memcpy(h, self.verify_hidden.floats()[0 .. count * hidden]);
-        }
+        if (h_rows) |h| @memcpy(h, self.verify_hidden.floats()[0 .. count * hidden]);
         const ids = @as([*]const u32, @ptrCast(@alignCast(self.readout.verify_argmax.host)))[0..count];
         for (ids, out) |id, *token| {
             if (id >= vocabulary) return error.NonFiniteResult;
@@ -1356,7 +954,7 @@ pub const Plan = struct {
         // A shared layer reads the rows its source layer wrote for this chunk.
         if (layer.key) |key| {
             try self.mmRows(key, self.normalized_c, hidden, self.k_c, kvw, count);
-            if (layer.value) |value| try self.mmRows(value, self.normalized_c, hidden, self.v_c, kvw, count) else try b.copy(self.v_c, self.k_c, count * kvw);
+            try self.mmRows(layer.value orelse return error.InvalidShape, self.normalized_c, hidden, self.v_c, kvw, count);
             try b.rmsNorm(self.k_c, c.key_norm orelse return error.InvalidShape, self.k_c, .{ .rows = count * kv_heads, .width = hd, .in_stride = hd, .out_stride = hd });
             try b.ropeRows(self.k_c, rope.table, kv_heads, hd, rope.dims, position, count, kvw, .split_half);
             try b.rmsNorm(self.v_c, self.ones, self.v_c, .{ .rows = count * kv_heads, .width = hd, .in_stride = hd, .out_stride = hd });
@@ -1365,19 +963,13 @@ pub const Plan = struct {
             const v_rows = self.stateSlice(cache.values.range(position, count));
             try b.storeRows(&.{ .{ .dst = k_rows, .src = self.k_c, .count = count * kvw }, .{ .dst = v_rows, .src = self.v_c, .count = count * kvw } }, precision);
         }
-        // An image span chunk is bidirectional on sliding layers only (the
-        // reference's `LLAMA_NON_CAUSAL_TYPE_SWA_ONLY`), and not at all on a
-        // configuration that keeps images causal; rows, rotary positions,
-        // and cache rows are the same positions either way.
-        const bidirectional = self.image_rows != null and kind == .sliding and self.binding.config.bidirectional_images;
-        const span: metal.Backend.Span = if (bidirectional) .{ .begin = 0, .end = count } else .{};
-        // A verify batch (few causal rows) takes the split pass with F32
-        // queries; a prefill chunk or a span the tiled body.
-        const few = count <= metal.Backend.verify_max_rows and span.end == 0;
-        // A chunk without an image span takes the materialized body, a
-        // sliding layer's strips bounded by its window: F32 queries, score
-        // strips in `strips` (docs/engine/metal-attention.md § Prefill).
-        const materialized = span.end == 0 and count > metal.Backend.materialized_min_rows;
+        // A verify batch (few rows) takes the split pass with F32 queries; a
+        // prefill chunk or an image span the tiled body.
+        const few = count <= metal.Backend.verify_max_rows;
+        // A longer chunk takes the materialized body, a sliding layer's
+        // strips bounded by its window: F32 queries, score strips in
+        // `strips` (docs/engine/metal-attention.md § Prefill).
+        const materialized = count > metal.Backend.materialized_min_rows;
         // The cache is sliced at the earliest key the chunk's first row can
         // see; the window mask hides the rest per row on sliding layers.
         const first = self.firstVisible(kind, position);
@@ -1404,7 +996,7 @@ pub const Plan = struct {
                 queries = self.q_c_h;
             }
         }
-        const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hd, .value_width = hd, .position = position - first, .count = count, .q_stride = qw, .out_stride = qw, .scale = 1.0, .precision = operands, .window = if (kind == .sliding) self.binding.config.window else 0, .span = span };
+        const shape: metal.Backend.AttentionChunkShape = .{ .query_heads = heads, .kv_heads = kv_heads, .key_width = hd, .value_width = hd, .position = position - first, .count = count, .q_stride = qw, .out_stride = qw, .scale = 1.0, .precision = operands, .window = if (kind == .sliding) self.binding.config.window else 0 };
         if (few) {
             try b.attentionVerify(keys, values, queries, self.partials, self.mixed_out_c, shape);
         } else if (materialized) {
@@ -1530,7 +1122,6 @@ pub const Plan = struct {
     /// head's own `h_next`; `out.len` bounds the count.
     pub fn propose(self: *Plan, token: u32, out: []u32, stop: DraftStop) !usize {
         if (!self.has_draft) return error.NoDraftBlock;
-        if (self.flash != null) return self.flashPropose(token, out, stop);
         if (!stop.valid()) return error.InvalidShape;
         const head = &self.draft.?;
         const position = self.state.position;
@@ -1557,7 +1148,6 @@ pub const Plan = struct {
     /// target hidden of the last committed token, which the next `propose`
     /// pairs with the next seed.
     pub fn commit(self: *Plan, tokens: []const u32, h_rows: []const f32) !void {
-        if (self.flash != null) return self.flashCommit(tokens, h_rows);
         const head = &(self.draft orelse return error.NoDraftBlock);
         const width = head.binding.config.embedding_out;
         if (h_rows.len != tokens.len * width) return error.InvalidShape;
@@ -1565,149 +1155,9 @@ pub const Plan = struct {
         @memcpy(head.pending_h.floats()[0..width], h_rows[h_rows.len - width ..][0..width]);
     }
 
-    // --- the DFlash drafter ---------------------------------------------
-
-    /// What `commit` consumes per row: the head's hidden, or the drafter's
-    /// five concatenated residuals.
+    /// What `commit` consumes per row: the head's hidden.
     fn hiddenWidth(self: *const Plan) usize {
-        return if (self.flash != null) dflash.hidden_width else if (self.draft) |h| h.binding.config.embedding_out else self.binding.config.embedding;
-    }
-
-    /// Assembles the captured slabs into row-major `count × hidden_width`.
-    fn readCapture(self: *Plan, count: usize, out: []f32) void {
-        const f = &self.flash.?;
-        for (0..dflash.block_count) |slot| {
-            const slab = f.captureSlice(slot, count).floats();
-            for (0..count) |row| {
-                @memcpy(out[row * dflash.hidden_width + slot * dflash.embedding ..][0..dflash.embedding], slab[row * dflash.embedding ..][0..dflash.embedding]);
-            }
-        }
-    }
-
-    /// Encodes each committed row's residuals into one feature whose keys
-    /// and values enter the drafter's caches at the row's position.
-    fn flashCommit(self: *Plan, tokens: []const u32, h_rows: []const f32) !void {
-        const f = &self.flash.?;
-        if (h_rows.len != tokens.len * dflash.hidden_width) return error.InvalidShape;
-        if (tokens.len == 0) return;
-        if (self.state.position < tokens.len) return error.InvalidShape;
-        const start = self.state.position - tokens.len;
-        var offset: usize = 0;
-        while (offset < tokens.len) {
-            const count = @min(self.chunk, tokens.len - offset);
-            try self.flashCommitRows(f, count, h_rows[offset * dflash.hidden_width ..][0 .. count * dflash.hidden_width], start + offset);
-            offset += count;
-        }
-    }
-
-    fn flashCommitRows(self: *Plan, f: *Flash, count: usize, h_rows: []const f32, start: usize) !void {
-        const b = self.backend;
-        @memcpy(f.stage.floats()[0 .. count * dflash.hidden_width], h_rows);
-        try b.begin();
-        errdefer b.discard();
-        try f.mmRows(b, f.binding.fc, f.stage, dflash.hidden_width, f.encoded, dflash.embedding, count);
-        try b.rmsNorm(f.encoded, f.encoder_norm, f.encoded, flashNorm(count, dflash.embedding));
-        for (f.binding.layers, f.constants, 0..) |layer, c, il| {
-            try f.mmRows(b, layer.key, f.encoded, dflash.embedding, f.inject_k, dflash.kv_width, count);
-            try f.mmRows(b, layer.value, f.encoded, dflash.embedding, f.inject_v, dflash.kv_width, count);
-            try b.rmsNorm(f.inject_k, c.key_norm, f.inject_k, flashNorm(count * dflash.kv_heads, dflash.head_size));
-            try b.ropeRows(f.inject_k, f.rope, dflash.kv_heads, dflash.head_size, dflash.head_size, start, count, dflash.kv_width, .split_half);
-            const cache = self.state.layers[self.flash_base + il].attention;
-            try b.storeRows(&.{
-                .{ .dst = self.stateSlice(cache.keys.range(start, count)), .src = f.inject_k, .count = count * dflash.kv_width },
-                .{ .dst = self.stateSlice(cache.values.range(start, count)), .src = f.inject_v, .count = count * dflash.kv_width },
-            }, cache.keys.precision);
-        }
-        try b.commit();
-    }
-
-    /// One noise block from the session position: row 0 the anchor `token`,
-    /// the rest the mask token; every row's greedy draft through the
-    /// target's tied, soft-capped head. `stop` ends the chain on each
-    /// position's top probability.
-    fn flashPropose(self: *Plan, token: u32, out: []u32, stop: DraftStop) !usize {
-        const f = &self.flash.?;
-        if (token >= vocabulary) return error.InvalidTokenId;
-        if (!stop.valid()) return error.InvalidShape;
-        if (out.len == 0) return 0;
-        const count_max: usize = @min(out.len, dflash.block_size - 1);
-        const rows = count_max + 1;
-        const base = self.state.position;
-        if (base + rows > self.state.capacity) return error.ContextFull;
-        const last = base + rows - 1;
-        const b = self.backend;
-        try b.begin();
-        errdefer b.discard();
-        const embedding = try self.weight(self.binding.token_embedding);
-        for (0..rows) |r| {
-            const input = if (r == 0) token else dflash.mask_token;
-            try b.embed(embedding.buffer, embedding.matrix, input, f.x.slice(r * dflash.embedding * 4, dflash.embedding * 4));
-        }
-        try b.scale(f.x, rows * dflash.embedding, dflash.embedding_scale);
-        for (f.binding.layers, f.constants, 0..) |layer, c, il| {
-            try b.rmsNorm(f.x, c.attention_norm, f.normalized, flashNorm(rows, dflash.embedding));
-            try f.mmRows(b, layer.query, f.normalized, dflash.embedding, f.q, dflash.query_width, rows);
-            try f.mmRows(b, layer.key, f.normalized, dflash.embedding, f.k, dflash.kv_width, rows);
-            try f.mmRows(b, layer.value, f.normalized, dflash.embedding, f.v, dflash.kv_width, rows);
-            try b.rmsNorm(f.q, c.query_norm, f.q, flashNorm(rows * dflash.heads, dflash.head_size));
-            try b.ropeRows(f.q, f.rope, dflash.heads, dflash.head_size, dflash.head_size, base, rows, dflash.query_width, .split_half);
-            try b.rmsNorm(f.k, c.key_norm, f.k, flashNorm(rows * dflash.kv_heads, dflash.head_size));
-            try b.ropeRows(f.k, f.rope, dflash.kv_heads, dflash.head_size, dflash.head_size, base, rows, dflash.kv_width, .split_half);
-            const cache = self.state.layers[self.flash_base + il].attention;
-            try b.storeRows(&.{
-                .{ .dst = self.stateSlice(cache.keys.range(base, rows)), .src = f.k, .count = rows * dflash.kv_width },
-                .{ .dst = self.stateSlice(cache.values.range(base, rows)), .src = f.v, .count = rows * dflash.kv_width },
-            }, cache.keys.precision);
-            // Non-causal inside the block: each row sees its window back and
-            // the whole block, one decode over its own visible slice.
-            for (0..rows) |r| {
-                const position = base + r;
-                const first = if (position + 1 > dflash.window) position + 1 - dflash.window else 0;
-                const visible = last - first + 1;
-                try b.attentionDecode(
-                    self.stateSlice(cache.keys.range(first, visible)),
-                    self.stateSlice(cache.values.range(first, visible)),
-                    f.q.slice(r * dflash.query_width * 4, dflash.query_width * 4),
-                    f.partials,
-                    f.mixed.slice(r * dflash.query_width * 4, dflash.query_width * 4),
-                    .{ .query_heads = dflash.heads, .kv_heads = dflash.kv_heads, .key_width = dflash.head_size, .value_width = dflash.head_size, .visible = visible, .scale = dflash.attention_scale, .precision = cache.keys.precision },
-                );
-            }
-            try f.mmRows(b, layer.output, f.mixed, dflash.query_width, f.projected, dflash.embedding, rows);
-            try b.add(f.x, f.projected, rows * dflash.embedding);
-            try b.rmsNorm(f.x, c.ffn_norm, f.normalized, flashNorm(rows, dflash.embedding));
-            try f.mmRows(b, layer.ffn_gate, f.normalized, dflash.embedding, f.gate, dflash.feed_forward, rows);
-            try f.mmRows(b, layer.ffn_up, f.normalized, dflash.embedding, f.up, dflash.feed_forward, rows);
-            try b.siluMul(f.gate, f.up, rows * dflash.feed_forward);
-            try f.mmRows(b, layer.ffn_down, f.gate, dflash.feed_forward, f.projected, dflash.embedding, rows);
-            try b.add(f.x, f.projected, rows * dflash.embedding);
-        }
-        try b.rmsNorm(f.x, f.output_norm, f.hidden, flashNorm(rows, dflash.embedding));
-        try b.matmul(embedding.buffer, embedding.matrix, f.hidden, dflash.embedding, f.logits, vocabulary, rows);
-        try b.softcap(f.logits, rows * vocabulary, model.final_softcap);
-        for (1..rows) |r| try b.topk(f.logits.slice(r * vocabulary * 4, vocabulary * 4), vocabulary, 1, 1.0, f.topk[r]);
-        try b.commit();
-        var count: usize = 0;
-        var chain: f64 = 1;
-        while (count < count_max) : (count += 1) {
-            const scratch = f.topk[1 + count];
-            const id = @as(*const u32, @ptrCast(@alignCast(scratch.indices.host))).*;
-            if (id >= vocabulary) return error.NonFiniteResult;
-            out[count] = id;
-            if (stop.active()) {
-                var total: f64 = 0;
-                for (scratch.sums.floats()[0..metal.Backend.topk_partials]) |partial| total += partial;
-                var finite = true;
-                for (@as([*]const u32, @ptrCast(@alignCast(scratch.flags.host)))[0..metal.Backend.topk_partials]) |flag| if (flag != 0) {
-                    finite = false;
-                };
-                if (stop.cut(&chain, count, if (finite and total > 0) 1.0 / total else 1)) |n| {
-                    count = n;
-                    break;
-                }
-            }
-        }
-        return count;
+        return if (self.draft) |h| h.binding.config.embedding_out else self.binding.config.embedding;
     }
 
     /// The contract value the engine holds, or null when no head is loaded.
@@ -1735,22 +1185,15 @@ pub const Plan = struct {
     fn draftBytes(host: *anyopaque) usize {
         const self: *Plan = @ptrCast(@alignCast(host));
         if (self.draft) |*head| return head.bytes();
-        if (self.flash) |*f| return f.bytes();
         return 0;
     }
 };
 
 test "the visible window of a token is a suffix of the cache rows" {
-    const config = &model.config_12b;
+    const config = &model.config_e4b;
     try std.testing.expectEqual(@as(usize, 0), config.firstVisible(.sliding, 0));
     try std.testing.expectEqual(@as(usize, 0), config.firstVisible(.sliding, config.window - 1));
     try std.testing.expectEqual(@as(usize, 1), config.firstVisible(.sliding, config.window));
-    try std.testing.expectEqual(@as(usize, 5000 + 1 - config.window), config.firstVisible(.sliding, 5000));
+    try std.testing.expectEqual(@as(usize, 5000 + 1 - 512), config.firstVisible(.sliding, 5000));
     try std.testing.expectEqual(@as(usize, 0), config.firstVisible(.global, 5000));
-    try std.testing.expectEqual(@as(usize, 5000 + 1 - 512), model.config_e4b.firstVisible(.sliding, 5000));
-}
-
-/// A DFlash RMS norm over `rows` rows of `width` at the drafter's epsilon.
-fn flashNorm(rows: usize, width: usize) metal.Backend.Norm {
-    return .{ .rows = rows, .width = width, .in_stride = width, .out_stride = width, .eps = dflash.rms_epsilon };
 }

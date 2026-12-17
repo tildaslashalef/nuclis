@@ -61,21 +61,6 @@
     }
   },
   "models": {
-    "gemma4-26b-a4b": {
-      "model": "gemma4_26b_a4b",
-      "run": "run-2026-09-18-gemma4-26b-a4b",
-      "reference_records": "reference-2026-10-04-gemma4-26b-a4b.json",
-      "record_suffix": "gemma4-26b-a4b",
-      "shapes": [
-        "prose512",
-        "acceptance",
-        "acceptance64"
-      ],
-      "evidence": {
-        "prose512": "docs/benchmarks/history.md#gemma-4-26b-a4b-acceptance-record-2026-09-18",
-        "acceptance": "docs/benchmarks/history.md#gemma-4-26b-a4b-acceptance-record-2026-09-18"
-      }
-    },
     "gemma4-e4b": {
       "model": "gemma4_e4b",
       "run": "run-2026-10-04-gemma4-e4b",

@@ -498,18 +498,6 @@
       "bytes_per_block": 18
     },
     {
-      "id": 6,
-      "name": "Q5_0",
-      "elements_per_block": 32,
-      "bytes_per_block": 22
-    },
-    {
-      "id": 7,
-      "name": "Q5_1",
-      "elements_per_block": 32,
-      "bytes_per_block": 24
-    },
-    {
       "id": 8,
       "name": "Q8_0",
       "elements_per_block": 32,
@@ -520,12 +508,6 @@
       "name": "Q2_K",
       "elements_per_block": 256,
       "bytes_per_block": 84
-    },
-    {
-      "id": 11,
-      "name": "Q3_K",
-      "elements_per_block": 256,
-      "bytes_per_block": 110
     },
     {
       "id": 12,

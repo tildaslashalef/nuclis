@@ -1889,7 +1889,7 @@ test "registry entries parse by name with their overrides and companions" {
     var loaded = try fromText(alloc,
         \\{ "schema_version": 1,
         \\  "models": {
-        \\    "gemma": { "repo": "unsloth/gemma-4-12b-it-GGUF", "file": "gemma-4-12b-it-UD-Q4_K_XL.gguf",
+        \\    "gemma": { "repo": "unsloth/gemma-4-E4B-it-GGUF", "file": "gemma-4-E4B-it-UD-Q4_K_XL.gguf",
         \\               "revision": "fc034cfff751157913579611efad8462ac1be606", "mmproj": "mmproj-F16.gguf",
         \\               "ctx_size": 4096, "generation": { "think": "off", "sampling": { "top_k": 64 } },
         \\               "agent": { "fold_thinking": false } },
@@ -1898,8 +1898,8 @@ test "registry entries parse by name with their overrides and companions" {
     defer loaded.deinit();
     try std.testing.expectEqual(@as(usize, 2), loaded.config.models.entries.len);
     const gemma = loaded.config.models.find("gemma").?;
-    try std.testing.expectEqualStrings("unsloth/gemma-4-12b-it-GGUF", gemma.repo.?);
-    try std.testing.expectEqualStrings("gemma-4-12b-it-UD-Q4_K_XL.gguf", gemma.file.?);
+    try std.testing.expectEqualStrings("unsloth/gemma-4-E4B-it-GGUF", gemma.repo.?);
+    try std.testing.expectEqualStrings("gemma-4-E4B-it-UD-Q4_K_XL.gguf", gemma.file.?);
     try std.testing.expectEqualStrings("fc034cfff751157913579611efad8462ac1be606", gemma.revision.?);
     try std.testing.expectEqualStrings("mmproj-F16.gguf", gemma.mmproj.?);
     try std.testing.expect(gemma.draft == null and gemma.path == null);
@@ -2119,7 +2119,7 @@ test "a registry entry layers between the file's globals and the flags, for its 
         \\{ "schema_version": 1, "engine": { "model": "gemma", "ctx_size": 8192 },
         \\  "generation": { "max_tokens": 64, "sampling": { "temperature": 0.5, "top_k": 40 } },
         \\  "agent": { "think": "xhigh" },
-        \\  "models": { "gemma": { "repo": "unsloth/gemma-4-12b-it-GGUF", "file": "g.gguf", "ctx_size": 4096,
+        \\  "models": { "gemma": { "repo": "unsloth/gemma-4-E4B-it-GGUF", "file": "g.gguf", "ctx_size": 4096,
         \\                         "generation": { "max_tokens": 32, "think": "low", "sampling": { "top_k": 64, "min_p": 0.05 } },
         \\                         "agent": { "think": "off", "fold_thinking": false } } } }
     , "t.json", &diag);
@@ -2226,11 +2226,11 @@ test "set edits one key of the file's own text, validates it, and reports the pr
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
     // No file yet: the edit starts from what `init` writes.
-    var first = try set(alloc, null, "t.json", "engine.model", "gemma-4-12b", &diag);
+    var first = try set(alloc, null, "t.json", "engine.model", "gemma-4-e4b-qat", &diag);
     defer first.deinit(alloc);
     try std.testing.expect(first.previous != null);
     try std.testing.expectEqualStrings("\"inkling-2-mini\"", first.previous.?);
-    try std.testing.expect(std.mem.indexOf(u8, first.text, "\"model\": \"gemma-4-12b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.text, "\"model\": \"gemma-4-e4b-qat\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first.text, "\"models\": {}") != null);
     // A value is JSON when it parses as JSON, a string otherwise; a stated
     // key is replaced in place and an unstated section is created.
@@ -2410,7 +2410,7 @@ test "show prints the effective value of every key with its source in both forms
 test "the written initial file parses back exactly and shows the entry shape" {
     const alloc = std.testing.allocator;
     const entries = [_]NamedModel{
-        .{ .name = "gemma-4-26b-a4b", .entry = registryEntry(catalog.find("gemma-4-26b-a4b").?) },
+        .{ .name = "inkling-2-mini", .entry = registryEntry(catalog.find("inkling-2-mini").?) },
         .{ .name = "gemma-4-e4b-qat", .entry = registryEntry(catalog.find("gemma-4-e4b-qat").?) },
     };
     const written = initial(&entries, "gemma-4-e4b-qat");
@@ -2433,15 +2433,15 @@ test "the written initial file parses back exactly and shows the entry shape" {
     try std.testing.expectEqual(.gemma4_e, gen.profile);
     try std.testing.expectEqual(@as(usize, 65536), gen.ctx_size);
     // The entry carries the measured speculative verdict: the E4B's
-    // drafter pays at draft 6, the mixture-of-experts Gemma's at 4.
+    // drafter pays at draft 6, Inkling's at 3.
     try std.testing.expectEqual(true, gen.entry.?.generation.speculative.?);
     try std.testing.expectEqual(@as(usize, 6), gen.entry.?.generation.draft_length.?);
     try std.testing.expect(gen.speculative);
     try std.testing.expectEqualStrings("MTP/mtp-gemma-4-E4B-it-Q4_0.gguf", (try gen.draftFile()).?);
-    const moe = resolve(&loaded, "gemma-4-26b-a4b", .{}, .generate);
-    try std.testing.expectEqual(true, moe.entry.?.generation.speculative.?);
-    try std.testing.expectEqual(@as(usize, 4), moe.entry.?.generation.draft_length.?);
-    try std.testing.expect(moe.speculative);
+    const inkling = resolve(&loaded, "inkling-2-mini", .{}, .generate);
+    try std.testing.expectEqual(true, inkling.entry.?.generation.speculative.?);
+    try std.testing.expectEqual(@as(usize, 3), inkling.entry.?.generation.draft_length.?);
+    try std.testing.expect(inkling.speculative);
     // A flag still wins over the entry's verdict.
     try std.testing.expect(!resolve(&loaded, null, .{ .speculative = false }, .generate).speculative);
 }
@@ -2503,14 +2503,14 @@ test "the depth cap: the draft file's verdict, overridden off or to a value at e
     var diag: Diagnostic = .{};
     // The entry names its draft file by path, so no variant chooses it.
     var loaded = try fromText(alloc,
-        \\{ "schema_version": 1, "models": { "g": { "repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF", "file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "draft": "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf" },
-        \\  "off": { "repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF", "file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "draft": "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf", "generation": { "draft_max_depth": 0 } } } }
+        \\{ "schema_version": 1, "models": { "g": { "repo": "unsloth/gemma-4-E4B-it-qat-GGUF", "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf", "draft": "MTP/mtp-gemma-4-E4B-it-Q4_0.gguf" },
+        \\  "off": { "repo": "unsloth/gemma-4-E4B-it-qat-GGUF", "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf", "draft": "MTP/mtp-gemma-4-E4B-it-Q4_0.gguf", "generation": { "draft_max_depth": 0 } } } }
     , "t.json", &diag);
     defer loaded.deinit();
     const verdict = resolve(&loaded, "g", .{}, .generate);
     try std.testing.expectEqual(@as(?usize, 32768), verdict.draft_max_depth);
     try std.testing.expectEqual(Source.model, verdict.origin[comptime leafIndex(Config, "generation.draft_max_depth")]);
-    try std.testing.expectEqual(@as(?usize, 32768), resolve(&loaded, "gemma-4-26b-a4b", .{}, .generate).draft_max_depth);
+    try std.testing.expectEqual(@as(?usize, 32768), resolve(&loaded, "gemma-4-e4b-qat", .{}, .generate).draft_max_depth);
     try std.testing.expectEqual(@as(?usize, null), resolve(&loaded, "off", .{}, .generate).draft_max_depth);
     try std.testing.expectEqual(@as(?usize, 49152), resolve(&loaded, "off", .{ .draft_max_depth = 49152 }, .generate).draft_max_depth);
     const flag_off = resolve(&loaded, "g", .{ .draft_max_depth = 0 }, .generate);
@@ -2522,7 +2522,7 @@ test "the depth cap: the draft file's verdict, overridden off or to a value at e
         \\{ "schema_version": 1, "generation": { "draft_max_depth": 0 } }
     , "t.json", &diag);
     defer global.deinit();
-    try std.testing.expectEqual(@as(?usize, null), resolve(&global, "gemma-4-26b-a4b", .{}, .generate).draft_max_depth);
+    try std.testing.expectEqual(@as(?usize, null), resolve(&global, "gemma-4-e4b-qat", .{}, .generate).draft_max_depth);
     try std.testing.expectError(error.InvalidConfigValue, fromText(alloc,
         \\{ "schema_version": 1, "generation": { "draft_max_depth": 99999999 } }
     , "t.json", &diag));

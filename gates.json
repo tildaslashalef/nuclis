@@ -6,15 +6,6 @@
   "cache": ".zig-cache/global"
  },
  "models": {
-  "gemma4_26b_a4b": {
-   "path": "~/.nuclis/models/unsloth/gemma-4-26B-A4B-it-qat-GGUF/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
-   "mmproj": "~/.nuclis/models/unsloth/gemma-4-26B-A4B-it-qat-GGUF/mmproj-BF16.gguf",
-   "note": "gemma-4-26b-a4b is archived since 2026-11-20; its gates stay as the only real-model check of Gemma 4's mixture-of-experts path"
-  },
-  "gemma4_26b_a4b_mtp": {
-   "path": "~/.nuclis/models/unsloth/gemma-4-26B-A4B-it-qat-GGUF/MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
-   "note": "gemma-4-26b-a4b is archived since 2026-11-20; its gates stay as the only real-model check of Gemma 4's mixture-of-experts path"
-  },
   "gemma4_e4b": {
    "artifact": "gemma-4-e4b-qat"
   },
@@ -338,8 +329,10 @@
   "cohere-transcribe-trace-metal"
  ],
  "retired": [
+  "gemma4-26b-a4b",
   "gemma4-qat",
   "run-2026-09-12-gemma4",
+  "run-2026-09-18-gemma4-26b-a4b",
   "run-2026-09-18-bonsai",
   "run-2026-09-19-muse-glimmer"
  ],
@@ -350,54 +343,6 @@
   "canaries": 60
  },
  "gates": [
-  {
-   "name": "gemma4-26b-a4b-verify-depth-512",
-   "family": "gemma4",
-   "tier": "verify",
-   "model": "gemma4_26b_a4b",
-   "mtp": "gemma4_26b_a4b_mtp",
-   "command": [
-    "{zig-metal}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--metal",
-    "--draft-model",
-    "{mtp}",
-    "--verify-depth",
-    "tests/fixtures/run-2026-09-18-gemma4-26b-a4b/prompt-512.json",
-    "--prefix-cache",
-    ".zig-cache/speed/prefix"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/benchmarks/record/metal-backend.md#verify-rows-at-depth-on-gemma-4-2026-11-18"
-  },
-  {
-   "name": "gemma4-26b-a4b-verify-depth-4k",
-   "family": "gemma4",
-   "tier": "verify",
-   "model": "gemma4_26b_a4b",
-   "mtp": "gemma4_26b_a4b_mtp",
-   "command": [
-    "{zig-metal}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--metal",
-    "--draft-model",
-    "{mtp}",
-    "--verify-depth",
-    "tests/fixtures/run-2026-09-18-gemma4-26b-a4b/prompt-4096.json",
-    "--prefix-cache",
-    ".zig-cache/speed/prefix"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/benchmarks/record/metal-backend.md#verify-rows-at-depth-on-gemma-4-2026-11-18"
-  },
   {
    "name": "gemma4-e4b-verify-depth-512",
    "family": "gemma4",
@@ -677,207 +622,6 @@
    "evidence": "docs/models/embeddinggemma.md"
   },
   {
-   "name": "gemma4-26b-a4b-trace-cpu",
-   "family": "gemma4",
-   "tier": "verify-cpu",
-   "model": "gemma4_26b_a4b",
-   "command": [
-    "{nuclis-cpu}",
-    "generate",
-    "--backend",
-    "cpu",
-    "--model",
-    "{model}",
-    "--prompt-tokens",
-    "tests/fixtures/gemma4-26b-a4b-hello-comma/prompt-tokens.json",
-    "--max-tokens",
-    "1",
-    "--ctx-size",
-    "8",
-    "--temperature",
-    "0",
-    "--logits",
-    "{trace}/logits.f32",
-    "--trace-dir",
-    "{trace}"
-   ],
-   "comparator": {
-    "kind": "trace",
-    "reference": "tests/fixtures/gemma4-26b-a4b-hello-comma",
-    "positions": 3,
-    "embedding": 2816,
-    "layers": 30,
-    "vocab": 262144
-   },
-   "bounds": {
-    "max_absolute": 0.002,
-    "max_relative_rms": 0.0001
-   },
-   "evidence": "docs/models/gemma4.md"
-  },
-  {
-   "name": "gemma4-26b-a4b-trace-f32",
-   "family": "gemma4",
-   "tier": "verify-release",
-   "model": "gemma4_26b_a4b",
-   "command": [
-    "{nuclis}",
-    "generate",
-    "--backend",
-    "metal",
-    "--model",
-    "{model}",
-    "--kv",
-    "f32",
-    "--prompt-tokens",
-    "tests/fixtures/gemma4-26b-a4b-hello-comma/prompt-tokens.json",
-    "--max-tokens",
-    "1",
-    "--ctx-size",
-    "8",
-    "--temperature",
-    "0",
-    "--logits",
-    "{trace}/logits.f32",
-    "--trace-dir",
-    "{trace}"
-   ],
-   "comparator": {
-    "kind": "trace",
-    "reference": "tests/fixtures/gemma4-26b-a4b-hello-comma",
-    "positions": 3,
-    "embedding": 2816,
-    "layers": 30,
-    "vocab": 262144
-   },
-   "bounds": {
-    "max_absolute": 0.002,
-    "max_relative_rms": 0.0001
-   },
-   "evidence": "docs/models/gemma4.md"
-  },
-  {
-   "name": "gemma4-26b-a4b-trace-f16",
-   "family": "gemma4",
-   "tier": "verify",
-   "model": "gemma4_26b_a4b",
-   "command": [
-    "{nuclis}",
-    "generate",
-    "--backend",
-    "metal",
-    "--model",
-    "{model}",
-    "--kv",
-    "f16",
-    "--prompt-tokens",
-    "tests/fixtures/gemma4-26b-a4b-hello-comma/prompt-tokens.json",
-    "--max-tokens",
-    "1",
-    "--ctx-size",
-    "8",
-    "--temperature",
-    "0",
-    "--logits",
-    "{trace}/logits.f32",
-    "--trace-dir",
-    "{trace}"
-   ],
-   "comparator": {
-    "kind": "trace",
-    "reference": "tests/fixtures/gemma4-26b-a4b-hello-comma",
-    "positions": 3,
-    "embedding": 2816,
-    "layers": 30,
-    "vocab": 262144
-   },
-   "bounds": {
-    "max_absolute": 1.0,
-    "max_relative_rms": 0.05
-   },
-   "evidence": "docs/models/gemma4.md"
-  },
-  {
-   "name": "gemma4-26b-a4b-generation-metal",
-   "family": "gemma4",
-   "tier": "verify",
-   "model": "gemma4_26b_a4b",
-   "command": [
-    "{zig-metal}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--metal"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/models/gemma4.md"
-  },
-  {
-   "name": "gemma4-26b-a4b-vision-metal",
-   "family": "gemma4",
-   "tier": "verify",
-   "model": "gemma4_26b_a4b",
-   "command": [
-    "{zig-metal}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--metal",
-    "--vision-check",
-    "{mmproj}"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/engine/vision.md#gemma-4s-projectors"
-  },
-  {
-   "name": "gemma4-26b-a4b-vision-cpu",
-   "family": "gemma4",
-   "tier": "verify-cpu",
-   "model": "gemma4_26b_a4b",
-   "command": [
-    "{zig-cpu}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--vision-check",
-    "{mmproj}"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "note": "about 5 minutes",
-   "evidence": "docs/engine/vision.md#gemma-4s-projectors"
-  },
-  {
-   "name": "gemma4-26b-a4b-perplexity-full",
-   "family": "gemma4",
-   "tier": "verify",
-   "model": "gemma4_26b_a4b",
-   "data": [
-    "wikitext-2"
-   ],
-   "command": [
-    "{nuclis}",
-    "eval",
-    "--backend",
-    "metal",
-    "--model",
-    "{model}",
-    "--file",
-    ".reference/eval/wikitext-2-raw/wiki.test.raw",
-    "--reference",
-    "tests/fixtures/perplexity/gemma4-26b-a4b-wikitext2-c512x8.json"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/benchmarks/record/eval.md#the-reference-record-2026-09-24"
-  },
-  {
    "name": "gemma4-e4b-trace-cpu",
    "family": "gemma4",
    "tier": "verify-cpu",
@@ -997,7 +741,7 @@
     "max_relative_rms": 0.002
    },
    "evidence": "docs/models/gemma4.md",
-   "note": "measured 0.013 / 4.3e-4 at bring-up (2026-09-26); the 12B's 1.0 / 0.05 is its unscaled keys' rounding"
+   "note": "measured 0.013 / 4.3e-4 at bring-up (2026-09-26)"
   },
   {
    "name": "gemma4-e4b-generation-metal",
@@ -1265,80 +1009,6 @@
     "kind": "exit"
    },
    "evidence": "docs/benchmarks/record/eval.md#the-long-context-record-2026-09-24"
-  },
-  {
-   "name": "gemma4-26b-a4b-verify-depth-16k",
-   "family": "gemma4",
-   "tier": "verify-long",
-   "model": "gemma4_26b_a4b",
-   "mtp": "gemma4_26b_a4b_mtp",
-   "command": [
-    "{zig-metal}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--metal",
-    "--draft-model",
-    "{mtp}",
-    "--verify-depth",
-    "tests/fixtures/run-2026-09-18-gemma4-26b-a4b/prompt-16384.json",
-    "--prefix-cache",
-    ".zig-cache/speed/prefix"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/benchmarks/record/metal-backend.md#verify-rows-at-depth-on-gemma-4-2026-11-18"
-  },
-  {
-   "name": "gemma4-26b-a4b-verify-depth-32k",
-   "family": "gemma4",
-   "tier": "verify-long",
-   "model": "gemma4_26b_a4b",
-   "mtp": "gemma4_26b_a4b_mtp",
-   "command": [
-    "{zig-metal}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--metal",
-    "--draft-model",
-    "{mtp}",
-    "--verify-depth",
-    "tests/fixtures/run-2026-09-18-gemma4-26b-a4b/prompt-32639.json",
-    "--prefix-cache",
-    ".zig-cache/speed/prefix"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/benchmarks/record/metal-backend.md#verify-rows-at-depth-on-gemma-4-2026-11-18"
-  },
-  {
-   "name": "gemma4-26b-a4b-verify-depth-64k",
-   "family": "gemma4",
-   "tier": "verify-long",
-   "model": "gemma4_26b_a4b",
-   "mtp": "gemma4_26b_a4b_mtp",
-   "command": [
-    "{zig-metal}",
-    "test-generation",
-    "--",
-    "{model}",
-    "--metal",
-    "--draft-model",
-    "{mtp}",
-    "--verify-depth",
-    "tests/fixtures/run-2026-09-18-gemma4-26b-a4b/prompt-65407.json",
-    "--prefix-cache",
-    ".zig-cache/speed/prefix",
-    "--capacity",
-    "65536"
-   ],
-   "comparator": {
-    "kind": "exit"
-   },
-   "evidence": "docs/benchmarks/record/gemma4.md#supporting-65536-2026-11-19"
   },
   {
    "name": "gemma4-e4b-verify-depth-16k",

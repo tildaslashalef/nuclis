@@ -1,31 +1,28 @@
 //! Gemma 4 text adapter: metadata validation and named weight binding for
-//! three pinned checkpoints of one architecture, the dense 12B, the 26B-A4B
-//! mixture of experts, and the E4B. The facts this file encodes were read
-//! from the artifacts and the reference and are recorded, with their
-//! provenance, in docs/models/gemma4.md; nothing here is generic Gemma
-//! knowledge. Like the Qwen adapter it is deliberately narrow: a file whose
-//! `gemma4.*` keys differ from a pinned configuration is rejected with
-//! `UnsupportedConfiguration` rather than run with guessed semantics.
+//! the one pinned shape, the E4B (MedGemma 2 E4B has the same). The facts
+//! this file encodes were read from the artifacts and the reference and are
+//! recorded, with their provenance, in docs/models/gemma4.md; nothing here
+//! is generic Gemma knowledge. Like the Qwen adapter it is deliberately
+//! narrow: a file whose `gemma4.*` keys differ from the pinned configuration
+//! is rejected with `UnsupportedConfiguration` rather than run with guessed
+//! semantics.
 //!
-//! Shared by all: decoder layers in a period-6 pattern, five sliding-window
+//! The shape: decoder layers in a period-6 pattern, five sliding-window
 //! layers (head size 256) then one global layer (full causal attention, head
 //! size 512), four RMS norms per layer (pre/post attention, pre/post FFN),
 //! per-head query and key norms, a tanh-GELU gated FFN, a scalar output
-//! scale per layer, tied embeddings, and final logit soft-capping at 30.
-//! Per `Config`: widths, query and KV heads, the window, whether global
-//! layers have their own value projection, the expert block (26B-A4B), and
-//! the E4B's per-layer embeddings and shared KV layers (`kvSource`). The
-//! runtimes (`gemma4_runtime.zig`, `gemma4_metal.zig`) execute exactly this
-//! binding. `tiny_models` is the test-only build (docs/models/README.md
-//! § Tiny models): it replaces the pinned configurations with three small
-//! ones of the same shapes and shrinks the vocabulary.
+//! scale per layer, per-layer embeddings, shared KV layers (`kvSource`),
+//! tied embeddings, and final logit soft-capping at 30. The runtimes
+//! (`gemma4_runtime.zig`, `gemma4_metal.zig`) execute exactly this binding.
+//! `tiny_models` is the test-only build (docs/models/README.md § Tiny
+//! models): it replaces the pinned configuration with a small one of the
+//! same shape and shrinks the vocabulary.
 const std = @import("std");
 const alloc_check = @import("../alloc_check.zig");
 const gguf = @import("../formats/gguf.zig");
 const models = @import("root.zig");
 const weights = @import("../runtime/weights.zig");
 const gemma4_assistant = @import("gemma4_assistant.zig");
-const gemma4_dflash = @import("gemma4_dflash.zig");
 const tiny_models = @import("build_options").tiny_models;
 const Tensor = gguf.Tensor;
 
@@ -37,29 +34,19 @@ pub const architecture = "gemma4";
 /// draft length the same way.
 pub const max_draft_proposals = 7;
 
-/// The most query heads of any pinned configuration; buffers size by it.
-pub const max_heads = 16;
+/// Query heads of every layer; buffers size by it.
+pub const max_heads = 8;
 pub const vocabulary = if (tiny_models) 1024 else 262144;
 /// One image span in a prompt (the shared vision contract's `Span`), used by
 /// the CPU runtime and the Metal plan.
 pub const VisionSpan = @import("../vision/root.zig").Span;
 pub const rms_epsilon: f32 = 1e-6;
 pub const final_softcap: f32 = 30.0;
-/// The largest layer count of any pinned configuration; bindings carry
-/// this many layer slots and `Binding.active` narrows them.
-pub const max_layers = 48;
-/// The widest key/value row of any layer: the 12B's sliding geometry (8
-/// heads of 256); a global layer has one or two heads of 512.
-pub const max_kv_width = 8 * 256;
-
-/// The expert block of a configuration whose layers have one.
-pub const Experts = struct {
-    /// Experts per layer and how many each token uses.
-    count: usize,
-    used: usize,
-    /// Hidden width of one expert's FFN.
-    feed_forward: usize,
-};
+/// The largest layer count of any configuration; bindings carry this many
+/// layer slots and `Binding.active` narrows them.
+pub const max_layers = 42;
+/// The widest key/value row of any layer: a global layer's two heads of 512.
+pub const max_kv_width = 2 * 512;
 
 /// One pinned checkpoint's dimensions; everything a runtime sizes from.
 pub const Config = struct {
@@ -67,7 +54,7 @@ pub const Config = struct {
     profile: []const u8,
     layer_count: usize,
     embedding: usize,
-    /// The dense FFN's hidden width (the shared expert on the 26B-A4B).
+    /// The FFN's hidden width.
     feed_forward: usize,
     /// Query heads of every layer.
     heads: usize,
@@ -76,18 +63,11 @@ pub const Config = struct {
     context_length: usize,
     sliding_kv_heads: usize,
     global_kv_heads: usize,
-    /// Whether global layers have their own value projection; without one,
-    /// V is the key projection taken before the key norm and RoPE.
-    global_value: bool,
-    experts: ?Experts,
     /// Width of each layer's slice of the per-layer embedding; 0 when the
     /// checkpoint has none.
     per_layer_input: usize = 0,
     /// Layers `[0, kv_layers)` own a cache; the rest read one (`kvSource`).
     kv_layers: usize,
-    /// Whether an image span's rows see each other on sliding layers (the
-    /// reference's non-causal image decode); the E4B's span stays causal.
-    bidirectional_images: bool = true,
     layer_kinds: []const models.LayerKind,
 
     /// The embedding row is multiplied by sqrt(width) after decoding.
@@ -110,36 +90,6 @@ pub const Config = struct {
     }
 };
 
-pub const config_12b: Config = .{
-    .profile = "gemma4_12b",
-    .layer_count = 48,
-    .embedding = 3840,
-    .feed_forward = 15360,
-    .heads = 16,
-    .window = 1024,
-    .context_length = 262144,
-    .sliding_kv_heads = 8,
-    .global_kv_heads = 1,
-    .global_value = false,
-    .experts = null,
-    .kv_layers = 48,
-    .layer_kinds = &.{ .{ .kind = "sliding_attention", .count = 40 }, .{ .kind = "global_attention", .count = 8 } },
-};
-pub const config_26b_a4b: Config = .{
-    .profile = "gemma4_26b_a4b",
-    .layer_count = 30,
-    .embedding = 2816,
-    .feed_forward = 2112,
-    .heads = 16,
-    .window = 1024,
-    .context_length = 262144,
-    .sliding_kv_heads = 8,
-    .global_kv_heads = 2,
-    .global_value = false,
-    .experts = .{ .count = 128, .used = 8, .feed_forward = 704 },
-    .kv_layers = 30,
-    .layer_kinds = &.{ .{ .kind = "sliding_attention", .count = 25 }, .{ .kind = "global_attention", .count = 5 } },
-};
 /// The on-device E4B: 8 query heads, a 512-position window, a value
 /// projection on global layers, 256-wide per-layer embeddings, and the
 /// last 18 layers reading the caches of layers 22 (sliding) and 23 (global).
@@ -153,46 +103,11 @@ pub const config_e4b: Config = .{
     .context_length = 131072,
     .sliding_kv_heads = 2,
     .global_kv_heads = 2,
-    .global_value = true,
-    .experts = null,
     .per_layer_input = 256,
     .kv_layers = 24,
-    .bidirectional_images = false,
     .layer_kinds = &.{ .{ .kind = "sliding_attention", .count = 35 }, .{ .kind = "global_attention", .count = 7 } },
 };
-/// The dense 12B's kinds at the smallest whole period.
-pub const config_tiny_dense: Config = .{
-    .profile = "gemma4_tiny_dense",
-    .layer_count = 6,
-    .embedding = 256,
-    .feed_forward = 256,
-    .heads = 16,
-    .window = 8,
-    .context_length = 262144,
-    .sliding_kv_heads = 8,
-    .global_kv_heads = 1,
-    .global_value = false,
-    .experts = null,
-    .kv_layers = 6,
-    .layer_kinds = &.{ .{ .kind = "sliding_attention", .count = 5 }, .{ .kind = "global_attention", .count = 1 } },
-};
-/// The 26B-A4B's kinds; seven layers so `gemma4.block_count` tells it apart.
-pub const config_tiny_experts: Config = .{
-    .profile = "gemma4_tiny_experts",
-    .layer_count = 7,
-    .embedding = 256,
-    .feed_forward = 256,
-    .heads = 16,
-    .window = 8,
-    .context_length = 262144,
-    .sliding_kv_heads = 8,
-    .global_kv_heads = 2,
-    .global_value = false,
-    .experts = .{ .count = 16, .used = 8, .feed_forward = 64 },
-    .kv_layers = 7,
-    .layer_kinds = &.{ .{ .kind = "sliding_attention", .count = 6 }, .{ .kind = "global_attention", .count = 1 } },
-};
-/// The E4B's kinds: per-layer embeddings, and the second period reading the
+/// The E4B's kinds at two periods: per-layer embeddings, and the second period reading the
 /// caches of layers 4 (sliding) and 5 (global).
 pub const config_tiny_e4b: Config = .{
     .profile = "gemma4_tiny_e4b",
@@ -204,18 +119,12 @@ pub const config_tiny_e4b: Config = .{
     .context_length = 131072,
     .sliding_kv_heads = 2,
     .global_kv_heads = 2,
-    .global_value = true,
-    .experts = null,
     .per_layer_input = 256,
     .kv_layers = 6,
-    .bidirectional_images = false,
     .layer_kinds = &.{ .{ .kind = "sliding_attention", .count = 10 }, .{ .kind = "global_attention", .count = 2 } },
 };
 /// The pinned configurations, selected by `gemma4.block_count`.
-pub const configs = if (tiny_models)
-    [_]*const Config{ &config_tiny_dense, &config_tiny_experts, &config_tiny_e4b }
-else
-    [_]*const Config{ &config_12b, &config_26b_a4b, &config_e4b };
+pub const configs = [_]*const Config{if (tiny_models) &config_tiny_e4b else &config_e4b};
 
 /// The two layer kinds and the attention geometry they share across
 /// configurations; the KV head count is the layer's (`Layer.kv_heads`).
@@ -257,45 +166,26 @@ pub fn kvHeadsOf(config: *const Config, kind: Kind) usize {
 }
 
 /// Whether a weight matrix of this encoding can be bound: the storage
-/// layouts the shared CPU reference and Metal kernels execute: Q4_0 (id 2)
-/// for the QAT checkpoints, Q5_0 and Q5_1 (6, 7) for the `ffn_down` rows of
-/// 704 and 2,112 values a K-quant file stores in 32-value blocks, and
-/// IQ3_XXS (18) for the few matrices a dynamic K-quant file squeezes to it.
+/// layouts the shared CPU reference and Metal kernels execute, Q4_0 (id 2)
+/// for the QAT checkpoints and IQ3_XXS (18) for the few matrices a dynamic
+/// K-quant file squeezes to it among them.
 pub fn matrixEncoding(encoding_id: u32) bool {
     return switch (encoding_id) {
-        0, 2, 6, 7, 8, 11, 12, 13, 14, 18, 20, 21, 23 => true,
+        0, 2, 8, 12, 13, 14, 18, 20, 21, 23 => true,
         else => false,
     };
 }
 
 /// `matrixEncoding` plus BF16 (id 30), which only `per_layer_model_proj`
 /// may use: K-quant E-series files keep it unquantized, and its products
-/// run the generic decode, never a fused or expert kernel.
+/// run the generic decode, never a fused kernel.
 pub fn executableEncoding(encoding_id: u32) bool {
     return matrixEncoding(encoding_id) or encoding_id == 30;
 }
 
 pub const Summary = models.Summary;
 
-/// The expert block of one layer (26B-A4B). The 3-D tensors are
-/// `[experts][rows][columns]`, experts contiguous (`cpu.ExpertMatrix`).
-pub const ExpertLayer = struct {
-    /// Router logits: an F32 `[count][embedding]` matrix over the RMS-normed
-    /// attention output scaled by 1/sqrt(embedding) and `router_scale`.
-    router: *const Tensor,
-    router_scale: *const Tensor,
-    /// Fused gate rows then up rows per expert, `[count][2·ff][embedding]`.
-    gate_up: *const Tensor,
-    /// `[count][embedding][ff]`, with one F32 scale per expert on its output.
-    down: *const Tensor,
-    down_scale: *const Tensor,
-    /// The shared FFN's post norm and the expert branch's pre and post norms.
-    post_ffn_norm_1: *const Tensor,
-    pre_ffn_norm_2: *const Tensor,
-    post_ffn_norm_2: *const Tensor,
-};
-
-/// A layer's per-layer-embedding block (E4B): `inp_gate` `[embedding → w]`,
+/// A layer's per-layer-embedding block: `inp_gate` `[embedding → w]`,
 /// `proj` `[w → embedding]`, and the norm on its output.
 pub const PerLayerBlock = struct {
     gate: *const Tensor,
@@ -312,10 +202,9 @@ pub const Layer = struct {
     ffn_norm: *const Tensor,
     post_ffn_norm: *const Tensor,
     query: *const Tensor,
-    /// Absent on a layer that reads another layer's cache (`Config.kvSource`).
+    /// K, V, and the K norm are absent on a layer that reads another layer's
+    /// cache (`Config.kvSource`).
     key: ?*const Tensor,
-    /// Absent on shared layers and, without `Config.global_value`, on global
-    /// layers, whose values are then the key projection.
     value: ?*const Tensor,
     output: *const Tensor,
     query_norm: *const Tensor,
@@ -325,8 +214,6 @@ pub const Layer = struct {
     ffn_down: *const Tensor,
     /// One F32 scalar multiplying the layer's residual output.
     output_scale: *const Tensor,
-    /// Present on every layer of an expert configuration.
-    experts: ?ExpertLayer,
     /// Present on every layer of a configuration with per-layer embeddings.
     per_layer: ?PerLayerBlock,
 
@@ -348,8 +235,6 @@ pub const Binding = struct {
     config: *const Config,
     /// The draft head when a companion was loaded; null for the main file.
     draft: ?gemma4_assistant.Binding = null,
-    /// The DFlash drafter when that companion was loaded instead (E4B only).
-    flash: ?gemma4_dflash.Binding = null,
     /// Also the output projection (tied): logits = token_embedding · y.
     token_embedding: *const Tensor,
     output_norm: *const Tensor,
@@ -393,24 +278,13 @@ pub const family = struct {
     pub const attachDraft = @import("gemma4.zig").attachDraft;
 };
 
-/// Reads the companion and binds it by content: a `dflash` file becomes the
-/// E4B's DFlash drafter, anything else goes through `bindDraft`.
+/// Binds the companion to `target`: only a `gemma4-assistant` file is a
+/// draft source of this family.
 pub fn attachDraft(alloc: std.mem.Allocator, doc: *const gguf.Document, view: weights.View, target_view: weights.View, target: *Binding, force: bool) DraftError!bool {
     _ = force;
-    if (gemma4_dflash.matches(doc)) {
-        // The drafter reads residuals at the E4B's width and layer indices.
-        if (target.config.embedding != gemma4_dflash.embedding or target.config.layer_count <= gemma4_dflash.target_layers[gemma4_dflash.target_layers.len - 1]) return error.DraftSourceMismatch;
-        target.flash = gemma4_dflash.bind(alloc, doc, view) catch |err| switch (err) {
-            error.UnsupportedArchitecture, error.UnsupportedConfiguration, error.MissingMetadata, error.InvalidMetadata => return error.DraftSourceMismatch,
-            else => |e| return e,
-        };
-        target.draft = null;
-        return true;
-    }
     const arch = doc.string("general.architecture") orelse return error.DraftSourceMismatch;
     if (!std.mem.eql(u8, arch, gemma4_assistant.architecture)) return error.DraftSourceMismatch;
     target.draft = try bindDraft(alloc, doc, view, target_view, target);
-    target.flash = null;
     return true;
 }
 
@@ -445,7 +319,7 @@ pub fn bindDraft(alloc: std.mem.Allocator, doc: *const gguf.Document, view: weig
 }
 
 const IntegerSetting = struct { key: []const u8, value: u64 };
-/// Keys with one value across the pinned configurations.
+/// Keys with one value across the pinned and the tiny configuration.
 const shared_integer_settings = [_]IntegerSetting{
     .{ .key = "gemma4.attention.key_length", .value = 512 },
     .{ .key = "gemma4.attention.value_length", .value = 512 },
@@ -463,7 +337,6 @@ const per_config_keys = [_][]const u8{
     "gemma4.embedding_length_per_layer_input",
 };
 const config_integer_keys = [_][]const u8{ "gemma4.block_count", "gemma4.embedding_length", "gemma4.feed_forward_length" };
-const expert_integer_keys = [_][]const u8{ "gemma4.expert_count", "gemma4.expert_used_count", "gemma4.expert_feed_forward_length" };
 const FloatSetting = struct { key: []const u8, value: f64 };
 const float_settings = [_]FloatSetting{
     .{ .key = "gemma4.rope.freq_base", .value = 1_000_000 },
@@ -505,11 +378,6 @@ fn validateMetadata(doc: *const gguf.Document) Error!*const Config {
     try expectInteger(doc, per_config_keys[4], config.per_layer_input);
     try expectInteger(doc, config_integer_keys[1], config.embedding);
     try expectInteger(doc, config_integer_keys[2], config.feed_forward);
-    if (config.experts) |experts| {
-        try expectInteger(doc, expert_integer_keys[0], experts.count);
-        try expectInteger(doc, expert_integer_keys[1], experts.used);
-        try expectInteger(doc, expert_integer_keys[2], experts.feed_forward);
-    }
     for (float_settings) |setting| {
         switch (doc.get(setting.key) orelse return error.MissingMetadata) {
             .float => |value| if (value != setting.value) return error.UnsupportedConfiguration,
@@ -547,7 +415,7 @@ fn validateMetadata(doc: *const gguf.Document) Error!*const Config {
     // Any other gemma4.* key could change the equations while every checked
     // dimension still matches; refuse rather than guess.
     for (doc.metadata) |entry| {
-        if (std.mem.startsWith(u8, entry.key, "gemma4.") and !knownArchitectureKey(config, entry.key))
+        if (std.mem.startsWith(u8, entry.key, "gemma4.") and !knownArchitectureKey(entry.key))
             return error.UnsupportedConfiguration;
     }
     return config;
@@ -564,11 +432,10 @@ fn retained(doc: *const gguf.Document, key: []const u8, count: usize) Error![]co
     return values;
 }
 
-fn knownArchitectureKey(config: *const Config, key: []const u8) bool {
+fn knownArchitectureKey(key: []const u8) bool {
     for (shared_integer_settings) |setting| if (std.mem.eql(u8, key, setting.key)) return true;
     for (per_config_keys) |known| if (std.mem.eql(u8, key, known)) return true;
     for (config_integer_keys) |known| if (std.mem.eql(u8, key, known)) return true;
-    if (config.experts != null) for (expert_integer_keys) |known| if (std.mem.eql(u8, key, known)) return true;
     for (float_settings) |setting| if (std.mem.eql(u8, key, setting.key)) return true;
     for (array_settings) |known| if (std.mem.eql(u8, key, known)) return true;
     return false;
@@ -627,21 +494,6 @@ const Binder = struct {
         const entry = self.remaining.fetchRemove(key) orelse return;
         if (!std.mem.eql(u64, entry.value.dimensions, dimensions)) return error.InvalidTensorShape;
     }
-    fn expertLayer(self: *Binder, index: usize, experts: Experts) Error!ExpertLayer {
-        const d = self.config.embedding;
-        const ff = experts.feed_forward;
-        const n = experts.count;
-        return .{
-            .router = try self.weight(index, "ffn_gate_inp.weight", &.{ d, n }, .f32),
-            .router_scale = try self.weight(index, "ffn_gate_inp.scale", &.{d}, .f32),
-            .gate_up = try self.weight(index, "ffn_gate_up_exps.weight", &.{ d, 2 * ff, n }, .matrix),
-            .down = try self.weight(index, "ffn_down_exps.weight", &.{ ff, d, n }, .matrix),
-            .down_scale = try self.weight(index, "ffn_down_exps.scale", &.{n}, .f32),
-            .post_ffn_norm_1 = try self.weight(index, "post_ffw_norm_1.weight", &.{d}, .f32),
-            .pre_ffn_norm_2 = try self.weight(index, "pre_ffw_norm_2.weight", &.{d}, .f32),
-            .post_ffn_norm_2 = try self.weight(index, "post_ffw_norm_2.weight", &.{d}, .f32),
-        };
-    }
     fn layer(self: *Binder, index: usize) Error!Layer {
         const config = self.config;
         const kind = kindOf(index);
@@ -652,7 +504,6 @@ const Binder = struct {
         const d = config.embedding;
         const ff = config.feed_forward;
         const owns_kv = index < config.kv_layers;
-        const has_value = owns_kv and (kind == .sliding or config.global_value);
         const w = config.per_layer_input;
         if (!owns_kv) {
             const shapes = [shared_kv_unread.len][]const u64{ &.{ d, kv }, &.{ d, kv }, &.{hd} };
@@ -668,7 +519,7 @@ const Binder = struct {
             .post_ffn_norm = try self.weight(index, "post_ffw_norm.weight", &.{d}, .f32),
             .query = try self.weight(index, "attn_q.weight", &.{ d, q }, .matrix),
             .key = if (owns_kv) try self.weight(index, "attn_k.weight", &.{ d, kv }, .matrix) else null,
-            .value = if (has_value) try self.weight(index, "attn_v.weight", &.{ d, kv }, .matrix) else null,
+            .value = if (owns_kv) try self.weight(index, "attn_v.weight", &.{ d, kv }, .matrix) else null,
             .output = try self.weight(index, "attn_output.weight", &.{ q, d }, .matrix),
             .query_norm = try self.weight(index, "attn_q_norm.weight", &.{hd}, .f32),
             .key_norm = if (owns_kv) try self.weight(index, "attn_k_norm.weight", &.{hd}, .f32) else null,
@@ -676,7 +527,6 @@ const Binder = struct {
             .ffn_up = try self.weight(index, "ffn_up.weight", &.{ d, ff }, .matrix),
             .ffn_down = try self.weight(index, "ffn_down.weight", &.{ ff, d }, .matrix),
             .output_scale = try self.weight(index, "layer_output_scale.weight", &.{1}, .f32),
-            .experts = if (config.experts) |experts| try self.expertLayer(index, experts) else null,
             .per_layer = if (w != 0) .{
                 .gate = try self.weight(index, "inp_gate.weight", &.{ d, w }, .matrix),
                 .projection = try self.weight(index, "proj.weight", &.{ w, d }, .matrix),
@@ -702,7 +552,6 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
     var result: Binding = undefined;
     result.config = config;
     result.draft = null;
-    result.flash = null;
     result.token_embedding = try binder.take("token_embd.weight", &.{ config.embedding, vocabulary }, .matrix);
     result.output_norm = try binder.take("output_norm.weight", &.{config.embedding}, .f32);
     result.rope_factors = try binder.take("rope_freqs.weight", &.{256}, .f32);
@@ -727,17 +576,9 @@ pub fn bind(alloc: std.mem.Allocator, doc: *const gguf.Document) Error!Binding {
     return result;
 }
 
-/// The pinned 12B K-quant artifact's directory inventory
-/// (`fixtures/gemma4-12b.json`, docs/models/gemma4.md) hydrated to a
+/// The pinned E4B QAT artifact's directory inventory
+/// (`fixtures/gemma4-e4b.json`, docs/models/gemma4.md) hydrated to a
 /// Document with no weights.
-pub fn inventoryDocument(gpa: std.mem.Allocator) !gguf.Document {
-    return @import("inventory.zig").document(gpa, @embedFile("fixtures/gemma4-12b.json"));
-}
-/// The pinned 26B-A4B QAT artifact's inventory (`fixtures/gemma4-26b-a4b.json`).
-pub fn inventoryDocument26bA4b(gpa: std.mem.Allocator) !gguf.Document {
-    return @import("inventory.zig").document(gpa, @embedFile("fixtures/gemma4-26b-a4b.json"));
-}
-/// The pinned E4B QAT artifact's inventory (`fixtures/gemma4-e4b.json`).
 pub fn inventoryDocumentE4b(gpa: std.mem.Allocator) !gguf.Document {
     return @import("inventory.zig").document(gpa, @embedFile("fixtures/gemma4-e4b.json"));
 }
@@ -757,66 +598,6 @@ test "a shared-KV layer's own K, V, and K norm are unread; an owning layer's are
     try std.testing.expect(!unusedTensor(&doc, "token_embd.weight"));
 }
 
-test "the pinned 12B inventory binds: 667 tensors, the period-6 pattern, no value on global layers" {
-    var doc = try inventoryDocument(std.testing.allocator);
-    defer doc.deinit();
-    const binding = try bind(std.testing.allocator, &doc);
-    try std.testing.expectEqual(&config_12b, binding.config);
-    try std.testing.expectEqual(@as(u32, 667), binding.summary.text_tensors);
-    try std.testing.expectEqual(@as(u64, 7_350_597_824), binding.summary.text_tensor_bytes);
-    try std.testing.expectEqualStrings("gemma4_12b", binding.summary.profile);
-    try std.testing.expectEqual(@as(usize, 48), binding.active().len);
-    var globals: usize = 0;
-    for (binding.active(), 0..) |layer, i| {
-        try std.testing.expectEqual(kindOf(i), layer.kind);
-        try std.testing.expect(layer.experts == null);
-        if (layer.kind == .global) {
-            globals += 1;
-            try std.testing.expect(layer.value == null);
-            try std.testing.expectEqual(@as(usize, 1), layer.kv_heads);
-            try std.testing.expectEqual(@as(u64, 8192), layer.query.dimensions[1]);
-            try std.testing.expectEqual(@as(u64, 512), layer.key_norm.?.dimensions[0]);
-        } else {
-            try std.testing.expect(layer.value != null);
-            try std.testing.expectEqual(@as(u64, 2048), layer.value.?.dimensions[1]);
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 8), globals);
-    try std.testing.expectEqualStrings("token_embd.weight", binding.token_embedding.name);
-}
-
-test "the pinned 26B-A4B inventory binds: 658 tensors, two KV heads on global layers, an expert block per layer" {
-    var doc = try inventoryDocument26bA4b(std.testing.allocator);
-    defer doc.deinit();
-    const binding = try bind(std.testing.allocator, &doc);
-    try std.testing.expectEqual(&config_26b_a4b, binding.config);
-    try std.testing.expectEqual(@as(u32, 658), binding.summary.text_tensors);
-    try std.testing.expectEqual(@as(u64, 14_233_222_264), binding.summary.text_tensor_bytes);
-    try std.testing.expectEqualStrings("gemma4_26b_a4b", binding.summary.profile);
-    try std.testing.expectEqual(@as(u32, 30), binding.summary.decoder_layers);
-    try std.testing.expectEqual(@as(usize, 30), binding.active().len);
-    var globals: usize = 0;
-    for (binding.active(), 0..) |layer, i| {
-        try std.testing.expectEqual(kindOf(i), layer.kind);
-        const experts = layer.experts orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualSlices(u64, &.{ 2816, 1408, 128 }, experts.gate_up.dimensions);
-        try std.testing.expectEqualSlices(u64, &.{ 704, 2816, 128 }, experts.down.dimensions);
-        try std.testing.expectEqual(@as(u32, 2), experts.down.encoding_id);
-        try std.testing.expectEqual(@as(u32, 0), experts.router.encoding_id);
-        if (layer.kind == .global) {
-            globals += 1;
-            try std.testing.expect(layer.value == null);
-            try std.testing.expectEqual(@as(usize, 2), layer.kv_heads);
-            try std.testing.expectEqual(@as(usize, 1024), layer.kvWidth());
-            try std.testing.expectEqual(@as(u64, 1024), layer.key.?.dimensions[1]);
-        } else {
-            try std.testing.expectEqual(@as(usize, 2048), layer.kvWidth());
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 5), globals);
-    try std.testing.expectEqual(@as(u64, 262144), binding.token_embedding.dimensions[1]);
-}
-
 test "the pinned E4B inventory binds: 666 tensors, per-layer embeddings, 24 cache-owning layers" {
     var doc = try inventoryDocumentE4b(std.testing.allocator);
     defer doc.deinit();
@@ -827,6 +608,8 @@ test "the pinned E4B inventory binds: 666 tensors, per-layer embeddings, 24 cach
     const ple = binding.per_layer orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u64, &.{ 10752, 262144 }, ple.token_embedding.dimensions);
     try std.testing.expectEqualSlices(u64, &.{ 2560, 10752 }, ple.model_projection.dimensions);
+    try std.testing.expectEqualStrings("token_embd.weight", binding.token_embedding.name);
+    try std.testing.expectEqual(@as(usize, 42), binding.active().len);
     for (binding.active(), 0..) |layer, i| {
         try std.testing.expectEqual(kindOf(i), layer.kind);
         try std.testing.expectEqual(@as(usize, 2), layer.kv_heads);
@@ -835,7 +618,6 @@ test "the pinned E4B inventory binds: 666 tensors, per-layer embeddings, 24 cach
         const owns = i < 24;
         try std.testing.expectEqual(owns, layer.key != null);
         try std.testing.expectEqual(owns, layer.key_norm != null);
-        // Global layers have their own value projection on this checkpoint.
         try std.testing.expectEqual(owns, layer.value != null);
     }
     try std.testing.expectEqual(@as(usize, 22), config_e4b.kvSource(24));
@@ -843,9 +625,9 @@ test "the pinned E4B inventory binds: 666 tensors, per-layer embeddings, 24 cach
     try std.testing.expectEqual(@as(usize, 22), config_e4b.kvSource(40));
     try std.testing.expectEqual(@as(usize, 23), config_e4b.kvSource(41));
     try std.testing.expectEqual(@as(usize, 23), config_e4b.kvSource(23));
-    try std.testing.expectEqual(@as(usize, 47), config_12b.kvSource(47));
+    try std.testing.expectEqual(@as(usize, 0), config_e4b.firstVisible(.sliding, 511));
     try std.testing.expectEqual(@as(usize, 1), config_e4b.firstVisible(.sliding, 512));
-    try std.testing.expectEqual(@as(usize, 513), config_12b.firstVisible(.sliding, 1536));
+    try std.testing.expectEqual(@as(usize, 0), config_e4b.firstVisible(.global, 512));
 }
 
 test "every configuration's shared layers read a cache-owning layer of their own kind" {
@@ -870,8 +652,9 @@ const Mutation = union(enum) {
     add_key: []const u8,
 };
 
-fn mutated(base: *const Config, mutation: Mutation) !gguf.Document {
-    var doc = try if (base == &config_12b) inventoryDocument(std.testing.allocator) else if (base == &config_e4b) inventoryDocumentE4b(std.testing.allocator) else inventoryDocument26bA4b(std.testing.allocator);
+/// The E4B inventory with one deviation.
+fn mutated(mutation: Mutation) !gguf.Document {
+    var doc = try inventoryDocumentE4b(std.testing.allocator);
     errdefer doc.deinit();
     const alloc = doc.storage.allocator();
     // The Document's slices are const views; mutate owned copies in its arena.
@@ -894,7 +677,7 @@ fn mutated(base: *const Config, mutation: Mutation) !gguf.Document {
         },
         .add_tensor, .add_shaped => {
             const name, const dimensions = switch (mutation) {
-                .add_tensor => |name| .{ name, &[_]u64{base.embedding} },
+                .add_tensor => |name| .{ name, &[_]u64{config_e4b.embedding} },
                 .add_shaped => |a| .{ a.name, a.dimensions },
                 else => unreachable,
             };
@@ -929,19 +712,20 @@ fn mutated(base: *const Config, mutation: Mutation) !gguf.Document {
     return doc;
 }
 
-test "deviations from the pinned configurations are typed rejections" {
-    const cases = [_]struct { base: *const Config = &config_12b, mutation: Mutation, expected: anyerror }{
+test "deviations from the pinned configuration are typed rejections" {
+    const cases = [_]struct { mutation: Mutation, expected: anyerror }{
         .{ .mutation = .{ .drop_tensor = "blk.3.attn_v.weight" }, .expected = error.MissingTensor },
         .{ .mutation = .{ .drop_tensor = "rope_freqs.weight" }, .expected = error.MissingTensor },
         .{ .mutation = .{ .add_tensor = "output.weight" }, .expected = error.UnexpectedTensor },
-        .{ .mutation = .{ .add_tensor = "blk.5.attn_v.weight" }, .expected = error.UnexpectedTensor },
-        .{ .mutation = .{ .reshape = .{ .name = "blk.5.attn_q.weight", .dimensions = &.{ 3840, 4096 } } }, .expected = error.InvalidTensorShape },
+        .{ .mutation = .{ .add_tensor = "blk.0.ffn_down_exps.scale" }, .expected = error.UnexpectedTensor },
+        .{ .mutation = .{ .add_tensor = "blk.5.attn_v.weight" }, .expected = error.DuplicateTensor },
+        .{ .mutation = .{ .reshape = .{ .name = "blk.5.attn_q.weight", .dimensions = &.{ 2560, 2048 } } }, .expected = error.InvalidTensorShape },
         .{ .mutation = .{ .reshape = .{ .name = "blk.0.layer_output_scale.weight", .dimensions = &.{2} } }, .expected = error.InvalidTensorShape },
         .{ .mutation = .{ .encode = .{ .name = "blk.0.ffn_up.weight", .id = 30 } }, .expected = error.UnsupportedTensorEncoding }, // BF16: stored, never executed
         .{ .mutation = .{ .encode = .{ .name = "blk.0.attn_norm.weight", .id = 1 } }, .expected = error.UnsupportedTensorEncoding },
-        .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.attention.sliding_window", .value = 512 } }, .expected = error.UnsupportedConfiguration },
-        .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.block_count", .value = 31 } }, .expected = error.UnsupportedConfiguration },
-        // A 12B directory claiming the 26B-A4B's layer count fails its widths, not its arrays.
+        .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.attention.sliding_window", .value = 1024 } }, .expected = error.UnsupportedConfiguration },
+        // Other Gemma 4 sizes' layer counts match no configuration.
+        .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.block_count", .value = 48 } }, .expected = error.UnsupportedConfiguration },
         .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.block_count", .value = 30 } }, .expected = error.UnsupportedConfiguration },
         .{ .mutation = .{ .flip_pattern = 5 }, .expected = error.UnsupportedConfiguration },
         .{ .mutation = .{ .flip_pattern = 0 }, .expected = error.UnsupportedConfiguration },
@@ -950,62 +734,57 @@ test "deviations from the pinned configurations are typed rejections" {
         .{ .mutation = .{ .set_unsigned = .{ .key = "general.quantization_version", .value = 1 } }, .expected = error.UnsupportedConfiguration },
         .{ .mutation = .{ .drop_key = "gemma4.attention.head_count_kv" }, .expected = error.MissingMetadata },
         .{ .mutation = .{ .add_key = "gemma4.attention.logit_softcapping" }, .expected = error.UnsupportedConfiguration },
-        // Expert keys are known only to the expert configuration.
         .{ .mutation = .{ .add_key = "gemma4.expert_count" }, .expected = error.UnsupportedConfiguration },
-        .{ .base = &config_26b_a4b, .mutation = .{ .drop_tensor = "blk.0.ffn_down_exps.scale" }, .expected = error.MissingTensor },
-        .{ .base = &config_26b_a4b, .mutation = .{ .drop_tensor = "blk.7.pre_ffw_norm_2.weight" }, .expected = error.MissingTensor },
-        .{ .base = &config_26b_a4b, .mutation = .{ .reshape = .{ .name = "blk.0.ffn_gate_up_exps.weight", .dimensions = &.{ 2816, 1408, 127 } } }, .expected = error.InvalidTensorShape },
-        .{ .base = &config_26b_a4b, .mutation = .{ .reshape = .{ .name = "blk.5.attn_k.weight", .dimensions = &.{ 2816, 512 } } }, .expected = error.InvalidTensorShape },
-        .{ .base = &config_26b_a4b, .mutation = .{ .encode = .{ .name = "blk.0.ffn_gate_inp.weight", .id = 2 } }, .expected = error.UnsupportedTensorEncoding },
-        .{ .base = &config_26b_a4b, .mutation = .{ .set_unsigned = .{ .key = "gemma4.expert_used_count", .value = 9 } }, .expected = error.UnsupportedConfiguration },
-        .{ .base = &config_26b_a4b, .mutation = .{ .drop_key = "gemma4.expert_feed_forward_length" }, .expected = error.MissingMetadata },
-        .{ .base = &config_26b_a4b, .mutation = .{ .flip_pattern = 11 }, .expected = error.UnsupportedConfiguration },
-        .{ .base = &config_e4b, .mutation = .{ .drop_tensor = "blk.23.attn_v.weight" }, .expected = error.MissingTensor },
+        .{ .mutation = .{ .drop_tensor = "blk.23.attn_v.weight" }, .expected = error.MissingTensor },
+        // Q5_0, Q5_1, and Q3_K, which no pinned file stores.
+        .{ .mutation = .{ .encode = .{ .name = "blk.0.ffn_down.weight", .id = 6 } }, .expected = error.UnsupportedTensorEncoding },
+        .{ .mutation = .{ .encode = .{ .name = "blk.0.ffn_down.weight", .id = 7 } }, .expected = error.UnsupportedTensorEncoding },
+        .{ .mutation = .{ .encode = .{ .name = "blk.0.ffn_down.weight", .id = 11 } }, .expected = error.UnsupportedTensorEncoding },
         // BF16 binds only as the per-layer projection.
-        .{ .base = &config_e4b, .mutation = .{ .encode = .{ .name = "per_layer_token_embd.weight", .id = 30 } }, .expected = error.UnsupportedTensorEncoding },
-        .{ .base = &config_e4b, .mutation = .{ .encode = .{ .name = "blk.0.inp_gate.weight", .id = 30 } }, .expected = error.UnsupportedTensorEncoding },
+        .{ .mutation = .{ .encode = .{ .name = "per_layer_token_embd.weight", .id = 30 } }, .expected = error.UnsupportedTensorEncoding },
+        .{ .mutation = .{ .encode = .{ .name = "blk.0.inp_gate.weight", .id = 30 } }, .expected = error.UnsupportedTensorEncoding },
         // A shared layer's stored K norm is claimed unread, at its own width.
-        .{ .base = &config_e4b, .mutation = .{ .add_tensor = "blk.24.attn_k_norm.weight" }, .expected = error.InvalidTensorShape },
-        .{ .base = &config_e4b, .mutation = .{ .add_tensor = "blk.24.attn_q_proj.weight" }, .expected = error.UnexpectedTensor },
-        .{ .base = &config_e4b, .mutation = .{ .drop_tensor = "per_layer_proj_norm.weight" }, .expected = error.MissingTensor },
-        .{ .base = &config_e4b, .mutation = .{ .drop_tensor = "blk.41.inp_gate.weight" }, .expected = error.MissingTensor },
-        .{ .base = &config_e4b, .mutation = .{ .set_unsigned = .{ .key = "gemma4.attention.shared_kv_layers", .value = 20 } }, .expected = error.UnsupportedConfiguration },
-        .{ .base = &config_e4b, .mutation = .{ .set_unsigned = .{ .key = "gemma4.embedding_length_per_layer_input", .value = 128 } }, .expected = error.UnsupportedConfiguration },
-        .{ .base = &config_e4b, .mutation = .{ .set_unsigned = .{ .key = "gemma4.attention.head_count_kv", .value = 4 } }, .expected = error.UnsupportedConfiguration },
-        .{ .base = &config_e4b, .mutation = .{ .set_unsigned = .{ .key = "gemma4.attention.sliding_window", .value = 1024 } }, .expected = error.UnsupportedConfiguration },
+        .{ .mutation = .{ .add_tensor = "blk.24.attn_k_norm.weight" }, .expected = error.InvalidTensorShape },
+        .{ .mutation = .{ .add_tensor = "blk.24.attn_q_proj.weight" }, .expected = error.UnexpectedTensor },
+        .{ .mutation = .{ .drop_tensor = "per_layer_proj_norm.weight" }, .expected = error.MissingTensor },
+        .{ .mutation = .{ .drop_tensor = "blk.41.inp_gate.weight" }, .expected = error.MissingTensor },
+        .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.attention.shared_kv_layers", .value = 20 } }, .expected = error.UnsupportedConfiguration },
+        .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.embedding_length_per_layer_input", .value = 128 } }, .expected = error.UnsupportedConfiguration },
+        .{ .mutation = .{ .set_unsigned = .{ .key = "gemma4.attention.head_count_kv", .value = 4 } }, .expected = error.UnsupportedConfiguration },
     };
     for (cases) |case| {
-        var doc = try mutated(case.base, case.mutation);
+        var doc = try mutated(case.mutation);
         defer doc.deinit();
         try std.testing.expectError(case.expected, bind(std.testing.allocator, &doc));
     }
 }
 
 test "binding survives allocation failure without leaks" {
-    inline for (.{ inventoryDocument, inventoryDocument26bA4b, inventoryDocumentE4b }) |open| {
-        var doc = try open(std.testing.allocator);
-        defer doc.deinit();
-        try alloc_check.checkAll(std.testing.allocator, struct {
-            fn check(alloc: std.mem.Allocator, d: *const gguf.Document) !void {
-                _ = try bind(alloc, d);
-            }
-        }.check, .{&doc});
-    }
+    var doc = try inventoryDocumentE4b(std.testing.allocator);
+    defer doc.deinit();
+    try alloc_check.checkAll(std.testing.allocator, struct {
+        fn check(alloc: std.mem.Allocator, d: *const gguf.Document) !void {
+            _ = try bind(alloc, d);
+        }
+    }.check, .{&doc});
 }
 
 test "kindOf and the geometry constants" {
     try std.testing.expectEqual(Kind.global, kindOf(5));
-    try std.testing.expectEqual(Kind.global, kindOf(47));
+    try std.testing.expectEqual(Kind.global, kindOf(41));
     try std.testing.expectEqual(Kind.sliding, kindOf(0));
-    try std.testing.expectEqual(Kind.sliding, kindOf(46));
-    try std.testing.expectEqual(@as(usize, 4096), Kind.sliding.queryWidth());
-    try std.testing.expectEqual(@as(usize, 8192), Kind.global.queryWidth());
-    try std.testing.expectEqual(@as(usize, 8), kvHeadsOf(&config_12b, .sliding));
-    try std.testing.expectEqual(@as(usize, 1), kvHeadsOf(&config_12b, .global));
-    try std.testing.expectEqual(@as(usize, 2), kvHeadsOf(&config_26b_a4b, .global));
-    try std.testing.expectEqual(@as(f32, @sqrt(3840.0)), config_12b.embeddingScale());
+    try std.testing.expectEqual(Kind.sliding, kindOf(40));
+    try std.testing.expectEqual(@as(usize, 2048), Kind.sliding.queryWidth());
+    try std.testing.expectEqual(@as(usize, 4096), Kind.global.queryWidth());
+    try std.testing.expectEqual(@as(usize, 2), kvHeadsOf(&config_e4b, .sliding));
+    try std.testing.expectEqual(@as(usize, 2), kvHeadsOf(&config_e4b, .global));
+    try std.testing.expectEqual(@as(f32, @sqrt(2560.0)), config_e4b.embeddingScale());
     try std.testing.expect(executableEncoding(12) and executableEncoding(2) and executableEncoding(30));
     try std.testing.expect(matrixEncoding(12) and !matrixEncoding(30) and !executableEncoding(10));
+    for (configs) |config| {
+        try std.testing.expect(config.heads <= max_heads and config.layer_count <= max_layers);
+        for ([_]Kind{ .sliding, .global }) |kind| try std.testing.expect(kvHeadsOf(config, kind) * kind.headSize() <= max_kv_width);
+    }
 }
 
 test "an E4B file that stores a shared layer's K, V, and K norm binds without them" {
@@ -1016,7 +795,7 @@ test "an E4B file that stores a shared layer's K, V, and K norm binds without th
         .{ .add_shaped = .{ .name = "blk.41.attn_v.weight", .dimensions = &.{ 2560, 1024 } } },
     };
     for (extras) |extra| {
-        var doc = try mutated(&config_e4b, extra);
+        var doc = try mutated(extra);
         defer doc.deinit();
         const binding = try bind(std.testing.allocator, &doc);
         try std.testing.expectEqual(@as(u32, 666), binding.summary.text_tensors);
@@ -1025,7 +804,7 @@ test "an E4B file that stores a shared layer's K, V, and K norm binds without th
 }
 
 test "an E4B file with a BF16 per-layer projection binds it" {
-    var doc = try mutated(&config_e4b, .{ .encode = .{ .name = "per_layer_model_proj.weight", .id = 30 } });
+    var doc = try mutated(.{ .encode = .{ .name = "per_layer_model_proj.weight", .id = 30 } });
     defer doc.deinit();
     const binding = try bind(std.testing.allocator, &doc);
     const ple = binding.per_layer orelse return error.TestUnexpectedResult;

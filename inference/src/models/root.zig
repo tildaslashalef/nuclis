@@ -107,10 +107,10 @@ test "validate through the registry is the adapter's binding summary" {
 }
 
 test "validate through the registry reaches the second family" {
-    var doc = try gemma4.inventoryDocument(std.testing.allocator);
+    var doc = try gemma4.inventoryDocumentE4b(std.testing.allocator);
     defer doc.deinit();
     const summary = try registry.validate(.gemma4, std.testing.allocator, &doc);
-    try std.testing.expectEqual(@as(u32, 48), summary.decoder_layers);
+    try std.testing.expectEqual(@as(u32, 42), summary.decoder_layers);
     try std.testing.expectEqualStrings("global_attention", summary.layer_kinds[1].kind);
     try std.testing.expectError(error.UnsupportedArchitecture, registry.validate(.qwen4exp, std.testing.allocator, &doc));
 }

@@ -26,9 +26,6 @@ inline void nu_segment_sums(device const uchar * w, device const float * x, Matv
         case 0: nu_matvec_f32_body<4>(w, x, p, group, sg, lane, acc); return;
         case 2: nu_matvec_q4_0_body<4>(w, x, p, group, sg, lane, acc); return;
         case 8: nu_matvec_q8_0_body<4>(w, x, p, group, sg, lane, acc); return;
-        case 6: nu_matvec_five_body<4, false>(w, x, p, group, sg, lane, acc); return;
-        case 7: nu_matvec_five_body<4, true>(w, x, p, group, sg, lane, acc); return;
-        case 11: nu_matvec_three_body<4>(w, x, p, group, sg, lane, acc); return;
         case 12: nu_matvec_k_body<4, false>(w, x, p, group, sg, lane, acc, first, last); return;
         case 13: nu_matvec_k_body<4, true>(w, x, p, group, sg, lane, acc, first, last); return;
         case 14: nu_matvec_q6_k_body<4>(w, x, p, group, sg, lane, acc); return;
@@ -98,7 +95,6 @@ kernel void nu_matvec_segments(device const float * input [[buffer(0)]],
 // Host-visible instantiations. ROWS must match `rows_per_simdgroup` (4) in
 // ops/matvec.zig.
 #define NU_MATVEC_ARGS device const uchar *, device const float *, device float *, constant MatvecBlockParams &, uint, uint, uint
-template [[host_name("nu_matvec_q3_k")]] kernel void nu_matvec_three<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_iq3_s")]] kernel void nu_matvec_iq3_s<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_q4_k")]] kernel void nu_matvec_q4_k<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_q5_k")]] kernel void nu_matvec_q5_k<4>(NU_MATVEC_ARGS);
@@ -106,8 +102,6 @@ template [[host_name("nu_matvec_q6_k")]] kernel void nu_matvec_q6_k<4>(NU_MATVEC
 template [[host_name("nu_matvec_iq4_xs")]] kernel void nu_matvec_iq4_xs<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_iq3_xxs")]] kernel void nu_matvec_iq3_xxs<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_q4_0")]] kernel void nu_matvec_q4_0<4>(NU_MATVEC_ARGS);
-template [[host_name("nu_matvec_q5_0")]] kernel void nu_matvec_five<4, false>(NU_MATVEC_ARGS);
-template [[host_name("nu_matvec_q5_1")]] kernel void nu_matvec_five<4, true>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_nvfp4")]] kernel void nu_matvec_nvfp4<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_q8_0")]] kernel void nu_matvec_q8_0<4>(NU_MATVEC_ARGS);
 template [[host_name("nu_matvec_f32")]] kernel void nu_matvec_f32<4>(NU_MATVEC_ARGS);
