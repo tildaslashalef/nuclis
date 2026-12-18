@@ -6,6 +6,7 @@
 //! dense.zig: F32 kernels that run an encoder at usable speed.
 const std = @import("std");
 const quant = @import("../core/quant/decode.zig");
+const lora = @import("../core/runtime/lora.zig");
 const vector = @import("vector.zig");
 pub const rope = @import("rope.zig");
 pub const dense = @import("dense.zig");
@@ -17,6 +18,7 @@ pub const hyper = @import("hyper.zig");
 pub const engram = @import("engram.zig");
 pub const sparse = @import("sparse.zig");
 pub const ExpertMatrix = experts.ExpertMatrix;
+pub const LoraRef = lora.Ref;
 
 pub const rmsNorm = vector.rmsNorm;
 pub const l2Norm = vector.l2Norm;
@@ -39,6 +41,8 @@ pub const Matrix = struct {
     rows: usize,
     columns: usize,
     bytes: []const u8,
+    /// Adapter deltas `matvec` adds after the base product; borrowed.
+    lora: ?LoraRef = null,
 };
 
 pub const Error = quant.Error || vector.Error || rope.Error || error{ScratchTooSmall} || std.Io.Cancelable;
@@ -118,6 +122,9 @@ pub fn matvecScratch(columns: usize) usize {
 /// are modified. Output and scratch must not overlap one another, matrix
 /// bytes, or input. No allocation or I/O occurs. All expected errors are
 /// checked before modifying either output or scratch.
+///
+/// `matrix.lora`, when set, is validated with the rest and its deltas added
+/// to the finished output on the calling thread (`applyLora`).
 pub fn matvec(io: std.Io, matrix: Matrix, input: []const f32, output: []f32, scratch: []f32) Error!void {
     if (matrix.rows == 0 or matrix.columns == 0 or input.len != matrix.columns or output.len != matrix.rows)
         return error.InvalidShape;
@@ -127,17 +134,78 @@ pub fn matvec(io: std.Io, matrix: Matrix, input: []const f32, output: []f32, scr
     if (matrix.bytes.len % matrix.rows != 0) return error.InvalidByteLength;
     const row_bytes = matrix.bytes.len / matrix.rows;
     try quant.validateRow(matrix.encoding, row_bytes, matrix.columns);
+    if (matrix.lora) |ref| try validateLora(ref, input.len, output.len);
     const weights = std.math.mul(usize, matrix.rows, matrix.columns) catch std.math.maxInt(usize);
     const tasks = if (weights < matvec_parallel_weights) 1 else @min(matvecTasks(), matrix.rows, scratch.len / matrix.columns);
     const rows: Rows = .{ .matrix = matrix, .row_bytes = row_bytes, .input = input, .output = output };
-    if (tasks <= 1) return rows.run(0, matrix.rows, scratch[0..matrix.columns]);
-    var failures: [max_matvec_tasks]?quant.Error = @splat(null);
-    var next: std.atomic.Value(usize) = .init(0);
-    const chunk = @max(1, matrix.rows / (tasks * chunks_per_task));
-    var group: std.Io.Group = .init;
-    for (0..tasks) |t| group.async(io, Rows.task, .{ rows, &next, chunk, scratch[t * matrix.columns ..][0..matrix.columns], &failures[t] });
-    try group.await(io);
-    for (failures[0..tasks]) |failure| if (failure) |err| return err;
+    if (tasks <= 1) {
+        try rows.run(0, matrix.rows, scratch[0..matrix.columns]);
+    } else {
+        var failures: [max_matvec_tasks]?quant.Error = @splat(null);
+        var next: std.atomic.Value(usize) = .init(0);
+        const chunk = @max(1, matrix.rows / (tasks * chunks_per_task));
+        var group: std.Io.Group = .init;
+        for (0..tasks) |t| group.async(io, Rows.task, .{ rows, &next, chunk, scratch[t * matrix.columns ..][0..matrix.columns], &failures[t] });
+        try group.await(io);
+        for (failures[0..tasks]) |failure| if (failure) |err| return err;
+    }
+    if (matrix.lora) |ref| addLora(ref, input, output);
+}
+
+/// Checks that every entry of `ref` applies to an `input_len → output_len`
+/// product: rank, dimensions, expert, and factor lengths.
+pub fn validateLora(ref: LoraRef, input_len: usize, output_len: usize) Error!void {
+    for (ref.entries) |entry| if (!entry.fits(ref.expert, input_len, output_len)) return error.InvalidShape;
+}
+
+/// Adds every entry's `scale · B·(A·x)` to `output` (for a tied embedding,
+/// `scale · A·(Bᵀ·x)`), in entry order. The rank-wide intermediate and each
+/// sum are F64 on the stack; each output rounds to F32 once per entry.
+/// Entries at scale zero leave `output` bit for bit. Validates first, so an
+/// error leaves `output` untouched.
+pub fn applyLora(ref: LoraRef, input: []const f32, output: []f32) Error!void {
+    try validateLora(ref, input.len, output.len);
+    addLora(ref, input, output);
+}
+
+/// `applyLora` past its validation.
+fn addLora(ref: LoraRef, input: []const f32, output: []f32) void {
+    var hidden: [lora.max_lora_rank]f64 = undefined;
+    for (ref.entries) |entry| {
+        if (entry.scale == 0) continue;
+        const rank: usize = entry.rank;
+        const scale: f64 = entry.scale;
+        const h = hidden[0..rank];
+        switch (entry.kind) {
+            .matrix, .expert_matrix => {
+                const e: usize = if (entry.kind == .expert_matrix) ref.expert else 0;
+                const a = entry.a[e * rank * input.len ..][0 .. rank * input.len];
+                const b = entry.b[e * output.len * rank ..][0 .. output.len * rank];
+                for (h, 0..) |*hr, r| {
+                    var sum: f64 = 0;
+                    for (a[r * input.len ..][0..input.len], input) |av, x| sum += @as(f64, av) * @as(f64, x);
+                    hr.* = sum;
+                }
+                for (output, 0..) |*y, o| {
+                    var sum: f64 = 0;
+                    for (b[o * rank ..][0..rank], h) |bv, hr| sum += @as(f64, bv) * hr;
+                    y.* = @floatCast(@as(f64, y.*) + scale * sum);
+                }
+            },
+            .embedding => {
+                // B is `[hidden][rank]`: h = Bᵀ·x sums each rank column in hidden order.
+                @memset(h, 0);
+                for (input, 0..) |x, d| {
+                    for (h, entry.b[d * rank ..][0..rank]) |*hr, bv| hr.* += @as(f64, bv) * @as(f64, x);
+                }
+                for (output, 0..) |*y, v| {
+                    var sum: f64 = 0;
+                    for (entry.a[v * rank ..][0..rank], h) |av, hr| sum += @as(f64, av) * hr;
+                    y.* = @floatCast(@as(f64, y.*) + scale * sum);
+                }
+            },
+        }
+    }
 }
 /// Chunks per task: enough that the performance cores can take the chunks
 /// the efficiency cores have not reached.
@@ -240,6 +308,108 @@ test "invalid matrix descriptors and buffers leave writable slices untouched" {
     bad.rows = std.math.maxInt(usize);
     bad.columns = std.math.maxInt(usize);
     try std.testing.expectError(error.InvalidShape, matvec(std.testing.io, bad, input[0..32], &output, &scratch));
+    for (output) |value| try std.testing.expectEqual(@as(f32, 123), value);
+    for (scratch) |value| try std.testing.expectEqual(@as(f32, 456), value);
+}
+
+fn f32Bytes(comptime n: usize, values: [n]f32) [n * 4]u8 {
+    var out: [n * 4]u8 = undefined;
+    for (values, 0..) |v, i| std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(v), .little);
+    return out;
+}
+
+test "matvec with stacked LoRA entries equals the dense adapted matrix" {
+    // W is 3 rows × 4 columns; two entries of rank 2 and rank 1.
+    const w = [12]f32{ 1, -2, 0.5, 3, 0, 1.5, -1, 2, -0.25, 4, 1, -3 };
+    const bytes = f32Bytes(12, w);
+    const a1 = [8]f32{ 0.5, -1, 2, 0.25, 1, 0, -0.5, 1.5 }; // [2][4]
+    const b1 = [6]f32{ 1, -1, 0.5, 2, -2, 0.25 }; // [3][2]
+    const a2 = [4]f32{ -1, 0.75, 0, 2 }; // [1][4]
+    const b2 = [3]f32{ 0.5, -1.5, 1 }; // [3][1]
+    const s1: f32 = 0.5;
+    const s2: f32 = -1.25;
+    var entries = [_]lora.Entry{
+        .{ .kind = .matrix, .rank = 2, .in_dim = 4, .out_dim = 3, .experts = 1, .scale = s1, .a = &a1, .b = &b1 },
+        .{ .kind = .matrix, .rank = 1, .in_dim = 4, .out_dim = 3, .experts = 1, .scale = s2, .a = &a2, .b = &b2 },
+    };
+    const x = [4]f32{ 2, -1, 0.5, 3 };
+    var adapted_w: [12]f64 = undefined;
+    for (0..3) |o| {
+        for (0..4) |i| {
+            var d: f64 = w[o * 4 + i];
+            for (0..2) |r| d += @as(f64, s1) * @as(f64, b1[o * 2 + r]) * @as(f64, a1[r * 4 + i]);
+            d += @as(f64, s2) * @as(f64, b2[o]) * @as(f64, a2[i]);
+            adapted_w[o * 4 + i] = d;
+        }
+    }
+    var output: [3]f32 = undefined;
+    var scratch: [4]f32 = undefined;
+    const base: Matrix = .{ .encoding = 0, .rows = 3, .columns = 4, .bytes = &bytes };
+    var adapted = base;
+    adapted.lora = .{ .entries = &entries };
+    try matvec(std.testing.io, adapted, &x, &output, &scratch);
+    for (0..3) |o| {
+        var want: f64 = 0;
+        for (0..4) |i| want += adapted_w[o * 4 + i] * @as(f64, x[i]);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), output[o], 1e-5);
+    }
+
+    // At scale zero the result is the base product, bit for bit.
+    var plain: [3]f32 = undefined;
+    try matvec(std.testing.io, base, &x, &plain, &scratch);
+    try std.testing.expect(!std.mem.eql(f32, &plain, &output));
+    entries[0].scale = 0;
+    entries[1].scale = 0;
+    try matvec(std.testing.io, adapted, &x, &output, &scratch);
+    try std.testing.expectEqualSlices(u32, @ptrCast(&plain), @ptrCast(&output));
+}
+
+test "a tied embedding's LoRA through matvec equals the dense adapted head" {
+    // E is vocab 5 × hidden 4, read as the output head; rank 2.
+    const e = [20]f32{ 1, 0, -1, 2, 0.5, 0.5, 0, -2, 3, -1, 1, 0, 0, 0.25, -0.5, 1, -1, 2, 2, 0.75 };
+    const bytes = f32Bytes(20, e);
+    const a = [10]f32{ 1, -0.5, 0, 2, 0.25, 1, -1, 0, 0.5, 0.5 }; // [vocab][rank]
+    const b = [8]f32{ 2, 1, -1, 0.5, 0, -2, 1.5, 1 }; // [hidden][rank]
+    const s: f32 = 0.75;
+    const entries = [_]lora.Entry{.{ .kind = .embedding, .rank = 2, .in_dim = 4, .out_dim = 5, .experts = 1, .scale = s, .a = &a, .b = &b }};
+    const x = [4]f32{ -1, 2, 0.5, 1.5 };
+    var output: [5]f32 = undefined;
+    var scratch: [4]f32 = undefined;
+    try matvec(std.testing.io, .{ .encoding = 0, .rows = 5, .columns = 4, .bytes = &bytes, .lora = .{ .entries = &entries } }, &x, &output, &scratch);
+    for (0..5) |v| {
+        var want: f64 = 0;
+        for (0..4) |d| {
+            var adapted: f64 = e[v * 4 + d];
+            for (0..2) |r| adapted += @as(f64, s) * @as(f64, a[v * 2 + r]) * @as(f64, b[d * 2 + r]);
+            want += adapted * @as(f64, x[d]);
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), output[v], 1e-5);
+    }
+}
+
+test "an invalid LoRA reference leaves output and scratch untouched" {
+    const bytes: [48]u8 = @splat(0);
+    const input: [4]f32 = @splat(1);
+    const a: [8]f32 = @splat(1);
+    const b: [6]f32 = @splat(1);
+    const good: lora.Entry = .{ .kind = .matrix, .rank = 2, .in_dim = 4, .out_dim = 3, .experts = 1, .scale = 1, .a = &a, .b = &b };
+    var bad = [_]lora.Entry{ good, good, good, good, good, good };
+    bad[0].in_dim = 5;
+    bad[1].out_dim = 2;
+    bad[2].rank = 0;
+    bad[3].a = a[0..7];
+    bad[4].kind = .expert_matrix; // one expert, but the reference asks for expert 1 below
+    bad[5].rank = lora.max_lora_rank + 1;
+    var output: [3]f32 = @splat(123);
+    var scratch: [4]f32 = @splat(456);
+    for (&bad) |*entry| {
+        const ref: LoraRef = .{ .entries = entry[0..1], .expert = 1 };
+        try std.testing.expectError(error.InvalidShape, matvec(std.testing.io, .{ .encoding = 0, .rows = 3, .columns = 4, .bytes = &bytes, .lora = ref }, &input, &output, &scratch));
+        try std.testing.expectError(error.InvalidShape, applyLora(ref, &input, &output));
+    }
+    // A valid entry after an invalid one is refused with it.
+    const mixed = [_]lora.Entry{ good, bad[0] };
+    try std.testing.expectError(error.InvalidShape, matvec(std.testing.io, .{ .encoding = 0, .rows = 3, .columns = 4, .bytes = &bytes, .lora = .{ .entries = &mixed } }, &input, &output, &scratch));
     for (output) |value| try std.testing.expectEqual(@as(f32, 123), value);
     for (scratch) |value| try std.testing.expectEqual(@as(f32, 456), value);
 }

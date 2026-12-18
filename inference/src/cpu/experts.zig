@@ -7,6 +7,7 @@
 const std = @import("std");
 const cpu = @import("root.zig");
 const vector = @import("vector.zig");
+const lora = @import("../core/runtime/lora.zig");
 
 pub const Error = cpu.Error || error{ InvalidExpert, NonFiniteWeight };
 
@@ -24,6 +25,9 @@ pub const ExpertMatrix = struct {
     rows: usize,
     columns: usize,
     bytes: []const u8,
+    /// Adapter entries on the whole tensor; `expert` selects each one's
+    /// expert. Borrowed.
+    lora: ?[]const lora.Entry = null,
 
     /// Byte length of one expert's matrix, or an error when the tensor
     /// does not divide into `experts` equal matrices of whole rows.
@@ -35,11 +39,15 @@ pub const ExpertMatrix = struct {
         try @import("../core/quant/decode.zig").validateRow(self.encoding, per_expert / self.rows, self.columns);
         return per_expert;
     }
-    /// The `rows × columns` matrix of expert `index`.
+    /// The `rows × columns` matrix of expert `index`, with its adapters.
     pub fn expert(self: ExpertMatrix, index: usize) Error!cpu.Matrix {
         const per_expert = try self.expertBytes();
         if (index >= self.experts) return error.InvalidExpert;
-        return .{ .encoding = self.encoding, .rows = self.rows, .columns = self.columns, .bytes = self.bytes[index * per_expert ..][0..per_expert] };
+        const ref: ?cpu.LoraRef = if (self.lora) |entries|
+            .{ .entries = entries, .expert = std.math.cast(u32, index) orelse return error.InvalidExpert }
+        else
+            null;
+        return .{ .encoding = self.encoding, .rows = self.rows, .columns = self.columns, .bytes = self.bytes[index * per_expert ..][0..per_expert], .lora = ref };
     }
 };
 
@@ -149,7 +157,8 @@ pub const Activation = union(enum) {
 
 /// output = Σ_s weights[s] · scale[e_s] · down[e_s] · act(g, u) with
 /// (g, u) the halves of gate_up_scale[e_s] · gate_up[e_s] · input, summed in
-/// F64 over the slots.
+/// F64 over the slots. An adapter on either tensor adds its delta after
+/// that tensor's per-expert scale: the scales belong to the base weights.
 /// `scratch` needs `spec.scratchLen()` floats and `accumulator` one F64
 /// per output; all slices are borrowed and must not overlap the outputs.
 /// Each expert's matvecs split their rows across `io` tasks as far as the
@@ -167,6 +176,8 @@ pub fn ffn(io: std.Io, spec: Ffn, input: []const f32, indices: []const u32, weig
     if (spec.gate_up_scale) |s| if (s.len != gu.experts) return error.InvalidShape;
     for (indices) |e| if (e >= gu.experts) return error.InvalidExpert;
     for (weights) |w| if (!std.math.isFinite(w)) return error.NonFiniteWeight;
+    if (gu.lora) |entries| for (indices) |e| try cpu.validateLora(.{ .entries = entries, .expert = e }, gu.columns, gu.rows);
+    if (down.lora) |entries| for (indices) |e| try cpu.validateLora(.{ .entries = entries, .expert = e }, down.columns, down.rows);
     const ff = down.columns;
     const gate_up_row = scratch[0..gu.rows];
     const hidden = scratch[gu.rows..][0..ff];
@@ -175,10 +186,15 @@ pub fn ffn(io: std.Io, spec: Ffn, input: []const f32, indices: []const u32, weig
     const acc = accumulator[0..output.len];
     @memset(acc, 0);
     for (indices, weights) |e, w| {
-        try cpu.matvec(io, try gu.expert(e), input, gate_up_row, decode);
+        // Under a per-expert scale the delta is added after it, not through matvec.
+        var gate_up = try gu.expert(e);
+        const gate_up_delta = if (spec.gate_up_scale != null) gate_up.lora else null;
+        if (gate_up_delta != null) gate_up.lora = null;
+        try cpu.matvec(io, gate_up, input, gate_up_row, decode);
         if (spec.gate_up_scale) |s| for (gate_up_row) |*x| {
             x.* *= s[e];
         };
+        if (gate_up_delta) |ref| try cpu.applyLora(ref, input, gate_up_row);
         switch (spec.activation) {
             .gelu => for (hidden, gate_up_row[0..ff], gate_up_row[ff..]) |*h, g, u| {
                 h.* = vector.gelu(g) * u;
@@ -187,9 +203,20 @@ pub fn ffn(io: std.Io, spec: Ffn, input: []const f32, indices: []const u32, weig
                 h.* = vector.situ(g, u, a.beta, a.linear_beta);
             },
         }
-        try cpu.matvec(io, try down.expert(e), hidden, projected, decode);
-        const scale: f64 = if (spec.down_scale) |s| s[e] else 1;
-        for (acc, projected) |*a, y| a.* += @as(f64, w) * (scale * @as(f64, y));
+        var down_matrix = try down.expert(e);
+        const down_delta = if (spec.down_scale != null) down_matrix.lora else null;
+        if (down_delta) |ref| {
+            down_matrix.lora = null;
+            try cpu.matvec(io, down_matrix, hidden, projected, decode);
+            const s: f64 = spec.down_scale.?[e];
+            for (projected) |*y| y.* = @floatCast(s * @as(f64, y.*));
+            try cpu.applyLora(ref, hidden, projected);
+            for (acc, projected) |*a, y| a.* += @as(f64, w) * @as(f64, y);
+        } else {
+            try cpu.matvec(io, down_matrix, hidden, projected, decode);
+            const scale: f64 = if (spec.down_scale) |s| s[e] else 1;
+            for (acc, projected) |*a, y| a.* += @as(f64, w) * (scale * @as(f64, y));
+        }
     }
     for (output, acc) |*o, a| o.* = @floatCast(a);
 }
@@ -358,4 +385,93 @@ test "the SITU expert FFN applies its activation after the gate-up scale" {
     const h: f64 = vector.situ(6, 10, 4, 25);
     try std.testing.expectApproxEqRel(@as(f32, @floatCast(0.75 * h)), output[0], 1e-6);
     try std.testing.expectApproxEqRel(@as(f32, @floatCast(1.5 * h)), output[1], 1e-6);
+}
+
+/// The two-expert FFN of "gathered FFN weights, scales, and sums the
+/// selected experts", its F32 bytes owned by the caller.
+const LoraFixture = struct {
+    gate_up_bytes: [32]u8,
+    down_bytes: [16]u8,
+
+    fn init() LoraFixture {
+        var f: LoraFixture = undefined;
+        for ([_]f32{ 1, 0, 0, 1, 0, 1, 1, 0 }, 0..) |v, i| std.mem.writeInt(u32, f.gate_up_bytes[i * 4 ..][0..4], @bitCast(v), .little);
+        for ([_]f32{ 1, 2, 3, 4 }, 0..) |v, i| std.mem.writeInt(u32, f.down_bytes[i * 4 ..][0..4], @bitCast(v), .little);
+        return f;
+    }
+
+    fn spec(self: *const LoraFixture) Ffn {
+        return .{
+            .gate_up = .{ .encoding = 0, .experts = 2, .rows = 2, .columns = 2, .bytes = &self.gate_up_bytes },
+            .down = .{ .encoding = 0, .experts = 2, .rows = 2, .columns = 1, .bytes = &self.down_bytes },
+        };
+    }
+};
+
+test "a down LoRA is added after the down scale, not scaled by it" {
+    const f = LoraFixture.init();
+    // Rank 1 over two experts: A `[expert][1][ff 1]`, B `[expert][2][1]`.
+    const a = [_]f32{ 7, 2 };
+    const b = [_]f32{ 9, 9, 1, -1 };
+    const entries = [_]lora.Entry{.{ .kind = .expert_matrix, .rank = 1, .in_dim = 1, .out_dim = 2, .experts = 2, .scale = 0.25, .a = &a, .b = &b }};
+    var spec = f.spec();
+    spec.down.lora = &entries;
+    spec.down_scale = &.{ 1, 0.5 };
+    var output: [2]f32 = undefined;
+    var scratch: [16]f32 = undefined;
+    var acc: [2]f64 = undefined;
+    // Expert 1 on (2, 3): gate 3, up 2, hidden h = gelu(3) · 2; the delta is
+    // 0.25 · B₁ · (A₁ · h) = 0.25 · (1, −1) · 2h.
+    try ffn(std.testing.io, spec, &.{ 2, 3 }, &.{1}, &.{1}, &output, &scratch, &acc);
+    const h: f64 = @as(f64, vector.gelu(3)) * 2;
+    try std.testing.expectApproxEqRel(@as(f32, @floatCast(0.5 * 3 * h + 0.25 * 2 * h)), output[0], 1e-6);
+    try std.testing.expectApproxEqRel(@as(f32, @floatCast(0.5 * 4 * h - 0.25 * 2 * h)), output[1], 1e-6);
+    // Scaling the delta too would give 0.5 · (3h + 0.5h).
+    try std.testing.expect(@abs(@as(f64, output[0]) - 0.5 * 3.5 * h) > 0.1);
+
+    // Without a down scale the delta rides through matvec.
+    spec.down_scale = null;
+    try ffn(std.testing.io, spec, &.{ 2, 3 }, &.{1}, &.{1}, &output, &scratch, &acc);
+    try std.testing.expectApproxEqRel(@as(f32, @floatCast(3 * h + 0.25 * 2 * h)), output[0], 1e-6);
+    try std.testing.expectApproxEqRel(@as(f32, @floatCast(4 * h - 0.25 * 2 * h)), output[1], 1e-6);
+
+    // An entry for one expert, asked for expert 1, is refused before any write.
+    const one = [_]lora.Entry{.{ .kind = .expert_matrix, .rank = 1, .in_dim = 1, .out_dim = 2, .experts = 1, .scale = 1, .a = a[0..1], .b = b[0..2] }};
+    spec.down.lora = &one;
+    output = @splat(5);
+    try std.testing.expectError(error.InvalidShape, ffn(std.testing.io, spec, &.{ 2, 3 }, &.{1}, &.{1}, &output, &scratch, &acc));
+    try std.testing.expectEqualSlices(f32, &.{ 5, 5 }, &output);
+}
+
+test "a gate-up LoRA is added after the gate-up scale, before the activation" {
+    const f = LoraFixture.init();
+    // Rank 1 over two experts: A `[expert][1][2]`, B `[expert][2][1]`;
+    // expert 1 adds 0.5 · x₀ to the gate row only.
+    const a = [_]f32{ 0, 0, 1, 0 };
+    const b = [_]f32{ 0, 0, 1, 0 };
+    const entries = [_]lora.Entry{.{ .kind = .expert_matrix, .rank = 1, .in_dim = 2, .out_dim = 2, .experts = 2, .scale = 0.5, .a = &a, .b = &b }};
+    var spec = f.spec();
+    spec.gate_up.lora = &entries;
+    spec.gate_up_scale = &.{ 1, 0.25 };
+    spec.down_scale = &.{ 1, 0.5 };
+    var output: [2]f32 = undefined;
+    var scratch: [16]f32 = undefined;
+    var acc: [2]f64 = undefined;
+    // Expert 1 on (2, 3): (g, u) = 0.25 · (3, 2) + (0.5 · 2, 0) = (1.75, 0.5).
+    try ffn(std.testing.io, spec, &.{ 2, 3 }, &.{1}, &.{1}, &output, &scratch, &acc);
+    const h: f64 = @as(f64, vector.gelu(1.75)) * 0.5;
+    try std.testing.expectApproxEqRel(@as(f32, @floatCast(0.5 * 3 * h)), output[0], 1e-6);
+    try std.testing.expectApproxEqRel(@as(f32, @floatCast(0.5 * 4 * h)), output[1], 1e-6);
+    // Scaling the delta too would give g = 0.25 · (3 + 1) = 1.
+    const wrong: f64 = @as(f64, vector.gelu(1)) * 0.5;
+    try std.testing.expect(@abs(@as(f64, output[0]) - 0.5 * 3 * wrong) > 0.1);
+
+    // Expert 0's entries are zero: its result is the unadapted FFN's.
+    var plain_spec = f.spec();
+    plain_spec.gate_up_scale = spec.gate_up_scale;
+    plain_spec.down_scale = spec.down_scale;
+    var plain: [2]f32 = undefined;
+    try ffn(std.testing.io, plain_spec, &.{ 2, 3 }, &.{0}, &.{1}, &plain, &scratch, &acc);
+    try ffn(std.testing.io, spec, &.{ 2, 3 }, &.{0}, &.{1}, &output, &scratch, &acc);
+    try std.testing.expectEqualSlices(f32, &plain, &output);
 }

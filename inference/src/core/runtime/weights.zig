@@ -5,6 +5,7 @@ const std = @import("std");
 const gguf = @import("../formats/gguf.zig");
 const cpu = @import("../../cpu/root.zig");
 const quant = @import("../quant/decode.zig");
+const lora = @import("lora.zig");
 const alloc_check = @import("../../alloc_check.zig");
 
 /// One shard's mapped bytes and tensor-data offset.
@@ -19,6 +20,9 @@ pub const View = struct {
     /// When non-empty, per-shard mappings indexed by `tensor.shard`; empty
     /// means a single-file view backed by `file` and `data_offset`.
     shards: []const Shard = &.{},
+    /// Adapters loaded against these mappings: `matrix`, `expertMatrix`, and
+    /// `row` attach or add their deltas. Borrowed; must outlive the view.
+    lora: ?*const lora.Set = null,
 
     fn shardOf(self: View, tensor: *const gguf.Tensor) error{TensorOutOfBounds}!Shard {
         if (self.shards.len == 0) {
@@ -46,27 +50,45 @@ pub const View = struct {
         const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(start);
         std.posix.madvise(ptr, @intFromPtr(region.ptr) + region.len - start, std.posix.MADV.RANDOM) catch {};
     }
+    /// The adapter entries on the tensor whose bytes are `raw`, if any.
+    fn loraEntries(self: View, raw: []const u8) ?[]const lora.Entry {
+        const set = self.lora orelse return null;
+        return set.forPtr(raw.ptr);
+    }
     pub fn matrix(self: View, tensor: *const gguf.Tensor) !cpu.Matrix {
         if (tensor.dimensions.len != 2) return error.InvalidShape;
-        return .{ .columns = std.math.cast(usize, tensor.dimensions[0]) orelse return error.Overflow, .rows = std.math.cast(usize, tensor.dimensions[1]) orelse return error.Overflow, .encoding = tensor.encoding_id, .bytes = try self.bytes(tensor) };
+        const raw = try self.bytes(tensor);
+        return .{
+            .columns = std.math.cast(usize, tensor.dimensions[0]) orelse return error.Overflow,
+            .rows = std.math.cast(usize, tensor.dimensions[1]) orelse return error.Overflow,
+            .encoding = tensor.encoding_id,
+            .bytes = raw,
+            .lora = if (self.loraEntries(raw)) |entries| .{ .entries = entries } else null,
+        };
     }
     /// A 3-D tensor `[experts][rows][columns]` (GGUF dimensions
     /// `[columns, rows, experts]`) as contiguous expert matrices.
     pub fn expertMatrix(self: View, tensor: *const gguf.Tensor) !cpu.ExpertMatrix {
         if (tensor.dimensions.len != 3) return error.InvalidShape;
+        const raw = try self.bytes(tensor);
         return .{
             .columns = std.math.cast(usize, tensor.dimensions[0]) orelse return error.Overflow,
             .rows = std.math.cast(usize, tensor.dimensions[1]) orelse return error.Overflow,
             .experts = std.math.cast(usize, tensor.dimensions[2]) orelse return error.Overflow,
             .encoding = tensor.encoding_id,
-            .bytes = try self.bytes(tensor),
+            .bytes = raw,
+            .lora = self.loraEntries(raw),
         };
     }
+    /// Decodes row `index` (a token's embedding, for `token_embd`) and adds
+    /// the adapters' delta row; all checks precede writing `output`.
     pub fn row(self: View, tensor: *const gguf.Tensor, index: usize, output: []f32) !void {
         const m = try self.matrix(tensor);
         if (index >= m.rows or output.len != m.columns or m.rows == 0 or m.bytes.len % m.rows != 0) return error.InvalidShape;
         const width = m.bytes.len / m.rows;
+        if (m.lora) |ref| try lora.checkRow(ref, index, output.len);
         try quant.row(m.encoding, m.bytes[index * width ..][0..width], output);
+        if (m.lora) |ref| lora.addRow(ref, index, output);
     }
     /// Borrowed F32 storage, read explicitly as little endian to avoid alignment
     /// and host-endian assumptions. Used for small weights, not matrix decode.
@@ -117,6 +139,8 @@ pub const Mapped = struct {
     /// Merged document view (shard 0 metadata, all shards' tensors with
     /// `Tensor.shard` set). Borrows `set`; never call `document.deinit()`.
     document: gguf.Document,
+    /// Adapters every `view` carries; see `setLora`.
+    lora: ?*const lora.Set = null,
 
     pub fn open(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Mapped {
         return openDiagnosed(alloc, io, path, null);
@@ -215,7 +239,15 @@ pub const Mapped = struct {
             .file = self.views[0].file,
             .data_offset = self.views[0].data_offset,
             .shards = self.views,
+            .lora = self.lora,
         };
+    }
+
+    /// Attaches adapters (null detaches) to views taken from now on. `set`
+    /// must have been loaded against this mapping and must outlive those
+    /// views; the mapping does not own it.
+    pub fn setLora(self: *Mapped, set: ?*const lora.Set) void {
+        self.lora = set;
     }
 
     /// Shard 0's GGUF directory bytes (for lazy metadata array readers such as vocabulary loading).
@@ -278,6 +310,98 @@ test "multi-shard View resolves tensors from their owning shard" {
     try v.row(&t1, 0, &out);
     try std.testing.expectEqual(@as(f32, 3), out[0]);
     try std.testing.expectError(error.TensorOutOfBounds, v.bytes(&bad));
+}
+
+test "View.row adds an adapter's delta row, exactly the base at scale zero" {
+    const gguf_writer = @import("../formats/gguf_writer.zig");
+    const a = std.testing.allocator;
+    const fill = struct {
+        fn f(_: void, index: usize, out: []u8) void {
+            for (0..out.len / 4) |i| {
+                const step: i32 = @intCast((i * 5 + index * 3) % 7);
+                const v: f32 = @as(f32, @floatFromInt(step - 3)) * 0.25;
+                std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(v), .little);
+            }
+        }
+    }.f;
+    const base_bytes = try gguf_writer.image(a, &.{
+        .{ .key = "general.architecture", .value = .{ .string = "test" } },
+    }, &.{
+        .{ .name = "token_embd.weight", .dimensions = &.{ 4, 5 }, .encoding = 0 }, // hidden 4, vocab 5
+        .{ .name = "blk.0.attn_q.weight", .dimensions = &.{ 4, 3 }, .encoding = 0 },
+    }, {}, fill);
+    defer a.free(base_bytes);
+    const adapter_bytes = try gguf_writer.image(a, &.{
+        .{ .key = "general.architecture", .value = .{ .string = "test" } },
+        .{ .key = "general.type", .value = .{ .string = "adapter" } },
+        .{ .key = "adapter.type", .value = .{ .string = "lora" } },
+    }, &.{
+        .{ .name = "token_embd.weight.lora_a", .dimensions = &.{ 2, 5 }, .encoding = 0 },
+        .{ .name = "token_embd.weight.lora_b", .dimensions = &.{ 2, 4 }, .encoding = 0 },
+        .{ .name = "blk.0.attn_q.weight.lora_a", .dimensions = &.{ 4, 2 }, .encoding = 0 },
+        .{ .name = "blk.0.attn_q.weight.lora_b", .dimensions = &.{ 2, 3 }, .encoding = 0 },
+    }, {}, fill);
+    defer a.free(adapter_bytes);
+    var reader: std.Io.Reader = .fixed(base_bytes);
+    var doc = try gguf.parse(a, &reader, base_bytes.len, .{});
+    defer doc.deinit();
+    const plain: View = .{ .file = base_bytes, .data_offset = doc.data_offset };
+    const embd = &doc.tensors[0];
+    const q = &doc.tensors[1];
+
+    var set = try lora.Set.loadFromMemory(a, &doc, plain, &.{.{ .bytes = adapter_bytes, .scale = 0.75 }});
+    defer set.deinit();
+    var adapted = plain;
+    adapted.lora = &set;
+    try std.testing.expectEqual(@as(usize, 1), (try adapted.matrix(embd)).lora.?.entries.len);
+    try std.testing.expect((try plain.matrix(embd)).lora == null);
+
+    // The embedding: E'[v][d] = E[v][d] + s · Σ_r A[v][r] · B[d][r].
+    const e = set.forPtr((try plain.bytes(embd)).ptr).?[0];
+    var base_row: [4]f32 = undefined;
+    var got: [4]f32 = undefined;
+    for (0..5) |v| {
+        try plain.row(embd, v, &base_row);
+        try adapted.row(embd, v, &got);
+        for (0..4) |d| {
+            var delta: f64 = 0;
+            for (0..2) |r| delta += @as(f64, e.a[v * 2 + r]) * @as(f64, e.b[d * 2 + r]);
+            const want: f32 = @floatCast(@as(f64, base_row[d]) + 0.75 * delta);
+            try std.testing.expectApproxEqAbs(want, got[d], 1e-6);
+        }
+    }
+    // A projection read by row: W'[o][i] = W[o][i] + s · Σ_r B[o][r] · A[r][i].
+    const m = set.forPtr((try plain.bytes(q)).ptr).?[0];
+    for (0..3) |o| {
+        try plain.row(q, o, &base_row);
+        try adapted.row(q, o, &got);
+        for (0..4) |i| {
+            var delta: f64 = 0;
+            for (0..2) |r| delta += @as(f64, m.b[o * 2 + r]) * @as(f64, m.a[r * 4 + i]);
+            const want: f32 = @floatCast(@as(f64, base_row[i]) + 0.75 * delta);
+            try std.testing.expectApproxEqAbs(want, got[i], 1e-6);
+        }
+    }
+    // Some delta is nonzero, so the comparison above saw the adapter.
+    try adapted.row(embd, 1, &got);
+    try plain.row(embd, 1, &base_row);
+    try std.testing.expect(!std.mem.eql(f32, &base_row, &got));
+
+    var zero = try lora.Set.loadFromMemory(a, &doc, plain, &.{.{ .bytes = adapter_bytes, .scale = 0 }});
+    defer zero.deinit();
+    var unchanged = plain;
+    unchanged.lora = &zero;
+    for (0..5) |v| {
+        try plain.row(embd, v, &base_row);
+        try unchanged.row(embd, v, &got);
+        try std.testing.expectEqualSlices(u32, @ptrCast(&base_row), @ptrCast(&got));
+    }
+
+    // Malformed entries are refused (`row` checks before decoding).
+    const wrong_width = [_]lora.Entry{.{ .kind = .embedding, .rank = 2, .in_dim = 3, .out_dim = 5, .experts = 1, .scale = 1, .a = e.a, .b = e.b }};
+    try std.testing.expectError(error.InvalidShape, lora.checkRow(.{ .entries = &wrong_width }, 0, 4));
+    try std.testing.expectError(error.InvalidShape, lora.checkRow(.{ .entries = set.forPtr((try plain.bytes(embd)).ptr).? }, 5, 4));
+    try lora.checkRow(.{ .entries = set.forPtr((try plain.bytes(embd)).ptr).? }, 4, 4);
 }
 
 test "Mapped.open maps a shard set, rejects missing/non-first shards, and cleans up partial opens" {

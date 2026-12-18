@@ -27,6 +27,8 @@ pub const kinds = @import("kinds/root.zig");
 /// Every family's folder, and the tables the kinds' registries use.
 pub const families = @import("families.zig");
 pub const weights = core.weights;
+/// LoRA adapters over a mapped base model.
+pub const lora = core.lora;
 pub const sampling = text.sampling;
 pub const speculative = text.speculative;
 pub const session = core.session;
@@ -99,6 +101,7 @@ test {
     _ = kinds;
     _ = families;
     _ = weights;
+    _ = lora;
     _ = session;
     _ = prefix_cache;
     _ = sampling;

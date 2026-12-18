@@ -9,6 +9,7 @@ pub const quant_encode = @import("quant/encode.zig");
 pub const gguf = @import("formats/gguf.zig");
 pub const safetensors = @import("formats/safetensors.zig");
 pub const weights = @import("runtime/weights.zig");
+pub const lora = @import("runtime/lora.zig");
 pub const session = @import("runtime/session.zig");
 pub const prefix_cache = @import("runtime/prefix_cache.zig");
 pub const draft = @import("runtime/draft.zig");
@@ -21,6 +22,7 @@ test {
     _ = gguf;
     _ = safetensors;
     _ = weights;
+    _ = lora;
     _ = session;
     _ = prefix_cache;
     _ = draft;

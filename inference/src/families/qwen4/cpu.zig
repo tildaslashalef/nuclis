@@ -565,7 +565,7 @@ pub const Runtime = struct {
     /// The routed experts (the top `experts_used`, renormalized softmax) and the
     /// shared expert scaled by its sigmoid gate, over `self.input`.
     fn mixture(self: *Runtime, e: model.Experts, c: LayerConstants) !void {
-        const router: cpu.Matrix = .{ .encoding = 0, .rows = model.experts, .columns = model.hidden, .bytes = std.mem.sliceAsBytes(c.router) };
+        const router: cpu.Matrix = .{ .encoding = 0, .rows = model.experts, .columns = model.hidden, .bytes = std.mem.sliceAsBytes(c.router), .lora = (try self.view.matrix(e.router)).lora };
         try cpu.matvec(self.io, router, self.input, self.router_logits, self.row);
         try cpu.experts.route(self.router_logits, self.indices, self.route_weights);
         const gate = try self.view.expertMatrix(e.gate);
