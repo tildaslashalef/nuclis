@@ -17,7 +17,7 @@
   <meta property="og:image" content="https://engine.nuclis.dev/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="nuclis: right first, then fast. The nuclis mark beside 64 layers of Qwen3.8.">
+  <meta property="og:image:alt" content="nuclis: right first, then fast. The nuclis mark beside 40 hybrid layers of Qwen4 35B-A3B.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="nuclis: right first, then fast">
   <meta name="twitter:description" content="A local inference engine for Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini, Qwen4 35B-A3B, Gemma 4 E4B, embeddings, speech, and a coding agent offline.">
@@ -143,7 +143,7 @@
 <section class="sec" id="inside">
   <div class="wrap">
     <h2>Every layer, cross-examined.</h2>
-    <p class="sec-lede">nuclis started with Qwen3.8-27B, where a token crosses 64 layers, and grew from there to looped mixtures of experts, vision projectors, embeddings, and speech. Every family is written first as a plain CPU reference, and the Metal kernels run beside it on the same input until their answers agree. nuclis is its own witness: a pinned llama.cpp played that role only while the project bootstrapped.</p>
+    <p class="sec-lede">In Qwen4 35B-A3B, a token crosses 40 hybrid layers; alongside it, nuclis runs looped mixtures of experts, vision projectors, embeddings, and speech. Every family is written first as a plain CPU reference, and the Metal kernels run beside it on the same input until their answers agree. nuclis is its own witness: a pinned llama.cpp played that role only while the project bootstrapped.</p>
 
     <div class="engine" id="engine">
       <div class="engine-head">
@@ -151,13 +151,13 @@
         <p class="probe" id="eng-probe">&nbsp;</p>
       </div>
       <div class="engine-row">
-        <div class="layers" id="layers" role="img" aria-label="Qwen3.8-27B's 64 layers: every fourth is full attention, whose cache grows with each token; the other 48 are Gated DeltaNet, whose state stays the same size."></div>
+        <div class="layers" id="layers" role="img" aria-label="Qwen4 35B-A3B's 40 layers: every fourth is sparse attention, whose cache grows with each token; the other 30 are Gated DeltaNet, whose state stays the same size."></div>
         <svg class="kernel" id="kernel" viewBox="216 213 80 80" aria-hidden="true"><path d="M261 218 L291 248 Q296 253 291 258 L261 288 Q256 293 251 288 L221 258 Q216 253 221 248 L251 218 Q256 213 261 218 Z"/></svg>
       </div>
       <p class="stream" id="eng-stream" aria-hidden="true"></p>
       <div class="engine-key">
-        <p><i class="k k-attn"></i><b>16 attention layers</b> remember every token they have seen. Watch their cache grow.</p>
-        <p><i class="k k-delta"></i><b>48 Gated DeltaNet layers</b> fold the past into a state that never grows, at token ten or token thirty thousand.</p>
+        <p><i class="k k-attn"></i><b>10 sparse attention layers</b> remember every token they have seen. Watch their cache grow.</p>
+        <p><i class="k k-delta"></i><b>30 Gated DeltaNet layers</b> fold the past into a state that never grows, at token ten or token thirty thousand.</p>
       </div>
     </div>
 
@@ -182,7 +182,7 @@
 <section class="sec" id="numbers">
   <div class="wrap">
     <h2>Honest numbers, one machine.</h2>
-    <p class="sec-lede">An M4 Pro with 48 GB, measured between 2026-11-19 and 2026-12-16. Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes 32 to 45 tokens a second from a 64K prompt down to 512, prefills up to 459 a second, and passes 34 of 36 agent runs. Qwen4 35B-A3B is the default chat model (45 to 48 a second alone, prompts at up to 625, 34 of 36 agent runs with its drafter); Gemma 4 E4B is the compact 4.2 GB model (33 to 53 a second). Every record is measured against nuclis's own previous one, never against another engine.</p>
+    <p class="sec-lede">An M4 Pro with 48 GB, measured between 2026-11-19 and 2026-12-16. Inkling 2 Mini is the default chat model — Thinking Machines' looped mixture of experts, decoding 32 to 45 tokens a second from a 64K prompt down to 512, prefilling up to 459 a second, and passing 34 of 36 agent runs. Qwen4 35B-A3B is the flagship 35B MoE (45 to 48 a second alone, prompts at up to 625, 34 of 36 agent runs with its drafter); Gemma 4 E4B is the compact 4.2 GB model (33 to 53 a second). Every record is measured against nuclis's own previous one, never against another engine.</p>
 
     <div class="chart-card">
       <div class="chart-head">
@@ -200,7 +200,7 @@
         <span><i class="dot dot-n"></i>65,407</span>
       </div>
       <div class="chart" id="chart-today"></div>
-      <p class="chart-note">128 greedy tokens, a release build, an F16 cache: the warm mean of three runs to 16,384, one run each at 32,639 and 65,407 on a 65,536 context, where nothing swaps. <a class="icon-link" href="https://github.com/tildaslashalef/nuclis/blob/main/docs/benchmarks/README.md">How these were measured<svg><use href="#i-out"/></svg></a></p>
+      <p class="chart-note">128 greedy tokens, a release build, an F16 cache: the warm mean of three runs to 16,384, one run each at 32,639 and 65,407 on a 65,536 context, where nothing swaps. <a class="icon-link" href="https://github.com/tildaslashalef/nuclis/blob/main/docs/benchmarks.md">How these were measured<svg><use href="#i-out"/></svg></a></p>
     </div>
 
     <div class="spec">
@@ -239,32 +239,32 @@
     <div class="shelf">
       <article>
         <h3>Inkling 2 Mini</h3>
-        <p>The headline model: Thinking Machines' looped mixture of experts — 24 stored blocks run as 48 applications with NVFP4 experts, 45 tok/s decode, 459 tok/s prefill, and an opt-in DSpark drafter.</p>
+        <p>The default chat model: Thinking Machines' looped mixture of experts — 24 stored blocks run as 48 applications with NVFP4 experts, 45 tok/s decode, 459 tok/s prefill, and a DSpark drafter.</p>
         <footer><code>inkling-2-mini</code><span>17.6 GB</span></footer>
       </article>
       <article>
         <h3>Qwen4 35B-A3B</h3>
-        <p>The default chat model: Qwen's hybrid mixture of experts, 3B of 35B parameters active, 48 tok/s decode, 625 tok/s prefill, and a drafter inside its own file.</p>
+        <p>The flagship 35B MoE: Qwen's hybrid sparse-attention mixture of experts, 3B of 35B parameters active, 48 tok/s decode, 625 tok/s prefill, and a prediction block inside its own file.</p>
         <footer><code>qwen4-35b-a3b</code><span>36.2 GB</span></footer>
       </article>
       <article>
         <h3>Gemma 4 E4B QAT</h3>
-        <p>The compact brain: per-layer embeddings, shared caches, and native audio understanding. Fast on Metal and light enough for the CPU-only Linux build.</p>
+        <p>The compact brain: per-layer embeddings, shared caches, and native audio understanding, beside MedGemma 2 E4B. Fast on Metal and light enough for the CPU-only Linux build.</p>
         <footer><code>gemma-4-e4b-qat</code><span>4.2 GB</span></footer>
       </article>
       <article>
         <h3>Decisions &amp; embeddings</h3>
-        <p>Laya and clef-flash answer typed questions in a single pass; EmbeddingGemma 2 maps text, images, and audio into one 768-float vector space.</p>
-        <footer><code>laya · clef-flash · embeddinggemma-2</code></footer>
+        <p>Laya answers typed questions in a single pass; EmbeddingGemma 2 maps text, images, and audio into one 768-float vector space.</p>
+        <footer><code>laya · embeddinggemma-2</code></footer>
       </article>
       <article>
         <h3>Voice &amp; ears</h3>
-        <p>Qwen3-TTS and VoiceTut-TTS (Egyptian Arabic with code-switching) speak aloud; NVIDIA's Nemotron ASR transcribes live streams or whole recordings, and Cohere Transcribe whole recordings in 14 languages, Arabic among them, with word times to 10 ms.</p>
+        <p>Qwen3-TTS speaks aloud (nine voices, cloning, and voice design); NVIDIA's Nemotron ASR transcribes live streams or whole recordings, and Cohere Transcribe 2.0 Nano whole recordings in 14 languages, Arabic among them, with word times to 10 ms.</p>
         <footer><code>nuclis model ls --available</code></footer>
       </article>
       <article class="shelf-more">
         <h3>Something else?</h3>
-        <p>Any file whose architecture has an adapter runs — finetunes, other quantizations, even ternary Bonsai. <code>nuclis model inspect</code> checks layout and memory before you download 17&nbsp;GB.</p>
+        <p>Any file whose architecture has an adapter runs — finetunes, other quantizations, and up to eight stacked GGUF LoRAs via <code>--lora</code> (local paths or Hub URLs cached in <code>~/.nuclis/loras/</code>). <code>nuclis model inspect</code> checks layout, adapters, and memory before you download a byte.</p>
       </article>
     </div>
   </div>
@@ -287,7 +287,7 @@
       <li><code>web_fetch</code><span>reads a public page as Markdown</span></li>
       <li><code>web_context</code><span>condensed passages when supported</span></li>
     </ul>
-    <p class="aside">Web tools are off until configured (<a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/configuration.md">configuration guide</a>, <a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/api-chat.md#hosted-web-tools">hosted web tools</a>), so nuclis never calls out to the network on its own.</p>
+    <p class="aside">Web tools are off until configured (<a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/configuration.md">configuration guide</a>, <a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/api.md#hosted-web-tools">hosted web tools</a>), so nuclis never calls out to the network on its own.</p>
   </div>
 </section>
 
@@ -314,7 +314,7 @@ http://127.0.0.1:9000/v1</code></pre>
     <h2>Questions with typed answers.</h2>
     <div class="decide">
       <div>
-        <p class="sec-lede">Not every question needs a paragraph back. <code>nuclis decide</code> asks a model yes or no, which one, or how much, and gets the answer in one pass without writing a word. Laya reads a 500-token log in a fifth of a second. Cloudflare's clef-flash takes on long states and pictures. <code>nuclis serve</code> keeps both warm behind <a href="#api">the API</a>.</p>
+        <p class="sec-lede">Not every question needs a paragraph back. <code>nuclis decide</code> asks Laya yes or no, which one, or how much, and gets the answer in one pass without writing a word. It reads a 500-token log in a fifth of a second, and <code>nuclis serve</code> keeps it warm behind <a href="#api">the API</a>.</p>
         <pre class="snip"><code><span class="c">$</span> nuclis decide --noul 'Does this log need a person now?' \
     --state-file disk.log --state-file payments.log</code></pre>
       </div>
@@ -345,7 +345,7 @@ http://127.0.0.1:9000/v1</code></pre>
 <section class="sec" id="voice">
   <div class="wrap">
     <h2>It hears you, and answers aloud.</h2>
-    <p class="sec-lede">Qwen3-TTS speaks, in nine voices that take direction (&ldquo;warmly, smiling&rdquo;); NVIDIA's Nemotron ASR writes down what it hears while you are still talking; Gemma 4 E4B hears a clip itself. One <code>nuclis serve</code> keeps the ears, the brain and the voice open together, and a spoken question gets the first sound of its spoken answer about half a second after you stop. Speech shares the GPU by staying just ahead of playback, so the chat keeps going while it talks.</p>
+    <p class="sec-lede">Qwen3-TTS speaks, in nine voices that take direction (&ldquo;warmly, smiling&rdquo;); NVIDIA's Nemotron ASR writes down what it hears while you are still talking; Cohere Transcribe 2.0 Nano handles whole recordings in 14 languages with 10&nbsp;ms word times; Gemma 4 E4B hears a clip itself. One <code>nuclis serve</code> keeps the ears, the brain and the voice open together, and a spoken question gets the first sound of its spoken answer about half a second after you stop. Speech shares the GPU by staying just ahead of playback, so the chat keeps going while it talks.</p>
     <ul class="tools trio routes">
       <li><code>audio/speech</code><span>2.3&times; real time, first audio in about 120 ms</span></li>
       <li><code>transcriptions/stream</code><span>the final words 30&ndash;40 ms after you stop</span></li>
@@ -366,8 +366,8 @@ http://127.0.0.1:9000/v1</code></pre>
           <button type="button" role="tab" aria-selected="true" aria-controls="cmd-bin" id="tab-bin">Download</button>
           <button type="button" role="tab" aria-selected="false" aria-controls="cmd-src" id="tab-src">Build from source</button>
         </div>
-        <p class="start-note" data-for="cmd-bin">Unpack it, let macOS trust it, pull a model about the size of a long film. The binary is not notarized, so macOS holds it until the third line says otherwise. Every release is attested: <code>gh attestation verify</code> shows where it was built.</p>
-        <p class="start-note" data-for="cmd-src" hidden>You need Zig 0.17.1 and the Command Line Tools. <code>make metal</code> builds the release binary with the Metal backend.</p>
+        <p class="start-note" data-for="cmd-bin">Unpack it, let macOS trust it, pick the models you want (no config file needed). The binary is not notarized, so macOS holds it until the third line says otherwise. Every release is attested: <code>gh attestation verify</code> shows where it was built.</p>
+        <p class="start-note" data-for="cmd-src" hidden>You need Zig 0.17.1 and the Command Line Tools. <code>make build</code> builds the release binary with Metal on; <code>make install</code> puts it on <code>~/.local/bin</code>.</p>
         <p class="start-links">
           <a class="icon-link" href="https://github.com/tildaslashalef/nuclis/releases/latest" data-release-page><svg><use href="#i-download"/></svg>All downloads and checksums</a>
           <a class="icon-link" href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/getting-started.md"><svg><use href="#i-book"/></svg>Setup guide</a>
@@ -379,14 +379,12 @@ http://127.0.0.1:9000/v1</code></pre>
 tar xzf <span data-release-name>nuclis-vX.Y.Z-aarch64-macos</span>.tar.gz
 cd <span data-release-name>nuclis-vX.Y.Z-aarch64-macos</span>
 xattr -d com.apple.quarantine nuclis
-<span class="c"># fetch a model, then put it to work</span>
-./nuclis model pull qwen4-35b-a3b --all
-./nuclis config init
+<span class="c"># pick models in a checklist (defaults pre-ticked), then start</span>
+./nuclis model pull --full-catalogue
 ./nuclis agent</code></pre>
 <pre id="cmd-src" role="tabpanel" aria-labelledby="tab-src" hidden><code>git clone https://github.com/tildaslashalef/nuclis
-cd nuclis &amp;&amp; make metal
-./zig-out/bin/nuclis model pull qwen4-35b-a3b --all
-./zig-out/bin/nuclis config init
+cd nuclis &amp;&amp; make build
+./zig-out/bin/nuclis model pull --full-catalogue
 ./zig-out/bin/nuclis agent</code></pre>
       </div>
     </div>
@@ -401,7 +399,7 @@ cd nuclis &amp;&amp; make metal
       <ul class="reads">
         <li><a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/README.md"><svg><use href="#i-book"/></svg><span><b>All documents</b>Guides, models, the engine, the app, the benchmarks</span></a></li>
         <li><a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/architecture.md"><svg><use href="#i-book"/></svg><span><b>Architecture</b>How a token flows through the engine</span></a></li>
-        <li><a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/llm-guide.md"><svg><use href="#i-book"/></svg><span><b>The guide</b>Kernels, quantization and the runtime, written as they were built</span></a></li>
+        <li><a href="https://github.com/tildaslashalef/nuclis/blob/main/docs/spec.md"><svg><use href="#i-book"/></svg><span><b>The spec</b>Scope, limits, commands, and what 1.0 stabilizes</span></a></li>
         <li><a href="https://github.com/tildaslashalef/nuclis/pulls?q=is%3Apr+is%3Amerged"><svg><use href="#i-log"/></svg><span><b>Pull requests</b>Every change, with the evidence it merged on</span></a></li>
         <li><a href="https://github.com/tildaslashalef/nuclis/blob/main/AGENTS.md"><svg><use href="#i-log"/></svg><span><b>AGENTS.md</b>The instructions the agents work from</span></a></li>
       </ul>
@@ -424,8 +422,7 @@ cd nuclis &amp;&amp; make metal
   </div>
 </footer>
 
-<!-- Measured on the M4 Pro, copied from README.md's Results and Speculative
-     decoding tables; make site-check fails when they differ. -->
+<!-- Measured on the M4 Pro; `today` matches docs/benchmarks.md, verified by site-check.py. -->
 <script type="application/json" id="bench">
 {
   "speculative": [
@@ -434,9 +431,9 @@ cd nuclis &amp;&amp; make metal
     { "model": "Gemma 4 E4B QAT", "draft": 6, "512": [53.08, 88.53], "32639": [41.56, 47.77], "ratio": { "512": "1.67", "32639": "1.15" } }
   ],
   "today": [
-    { "model": "Inkling 2 Mini", "decode": { "512": 44.95, "4096": 43.07, "16384": 40.08, "32639": 36.79, "65407": 31.76 }, "prefill": { "512": 442.57, "4096": 459.41, "16384": 427.71, "32639": 384.18, "65407": 298.90 } },
+    { "model": "Inkling 2 Mini", "decode": { "512": 44.95, "4096": 43.07, "16384": 40.08, "32639": 36.77, "65407": 31.76 }, "prefill": { "512": 442.57, "4096": 459.41, "16384": 427.71, "32639": 372.12, "65407": 298.90 } },
     { "model": "Qwen4 35B-A3B", "decode": { "512": 48.26, "4096": 46.35, "16384": 45.85, "32639": 45.31, "65407": 44.93 }, "prefill": { "512": 603.79, "4096": 625.48, "16384": 571.96, "32639": 563.77, "65407": 509.39 } },
-    { "model": "Gemma 4 E4B QAT", "decode": { "512": 53.19, "4096": 50.13, "16384": 47.22, "32639": 41.90, "65407": 33.03 }, "prefill": { "512": 585.95, "4096": 551.42, "16384": 500.96, "32639": 437.29, "65407": 337.20 } }
+    { "model": "Gemma 4 E4B QAT", "decode": { "512": 52.88, "4096": 51.53, "16384": 47.18, "32639": 41.94, "65407": 32.65 }, "prefill": { "512": 549.30, "4096": 507.42, "16384": 456.65, "32639": 402.99, "65407": 308.18 } }
   ]
 }
 </script>

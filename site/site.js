@@ -1,6 +1,6 @@
 // engine.nuclis.dev: the agent replay, the engine strip, the drafter, and the charts.
-// Every measured figure is copied from README.md; the engine strip and the
-// drafter are illustrations and say so on the page.
+// Every measured figure comes from docs/benchmarks.md and the recorded
+// runs; the engine strip and the drafter are illustrations and say so on the page.
 (() => {
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const $ = (s, r = document) => r.querySelector(s);
@@ -77,7 +77,7 @@
     "|__| \\__|  \\______/   \\______||_______||__| |_______/",
   ];
   const head = [
-    { text: "nuclis agent 0.15.0-dev", cls: "t-greenb" },
+    { text: "nuclis agent 1.0.0", cls: "t-greenb" },
     { text: "inkling-2-mini · Inkling-2-Mini · metal · kv f16 · inkling2 profile", cls: "t-dim" },
     { text: "ctx 65536 · think medium · /private/tmp/playground", cls: "t-dim" },
   ];
@@ -286,8 +286,8 @@
   };
   const hideTip = () => (tip.hidden = true);
 
-  // Measured figures live in index.html's #bench block, copied from the README's
-  // tables; `make site-check` holds the two equal.
+  // Measured figures live in index.html's #bench block; `site-check.py` holds
+  // `today` equal to docs/benchmarks.md.
   const bench = JSON.parse($("#bench").textContent);
   // nuclis today: per phase, each model's rate at every prompt length.
   const CTX = ["512", "4096", "16384", "32639", "65407"];
@@ -419,7 +419,7 @@
   let sctx = "512";
   const drawSpec = () => specUpdate(spec[sctx],
     ([off, on], i) => `<b>${specNames[i]}</b>, draft ${specDraft[i]}<br>${(+sctx).toLocaleString()} tokens<br>off ${off.toFixed(1)} tok/s<br>on ${on.toFixed(1)} tok/s`,
-    // the README's ratio, from unrounded rates
+    // recorded ratio, from unrounded rates
     ([off, on], i) => [`${specRatio[sctx][i]}×`, on >= off]);
   drawSpec(); styleMoves(specHost);
   document.querySelectorAll("[data-sctx]").forEach((b) => b.addEventListener("click", () => {
@@ -440,19 +440,19 @@
   table(specHost, "Show the numbers: off → on, tokens per second", ["Model", "Draft", "512", "32,639"],
     specNames.map((n, i) => [n, specDraft[i], ...["512", "32639"].map((c) => (spec[c][i] ? `${spec[c][i][0].toFixed(1)} → ${spec[c][i][1].toFixed(1)}` : "—"))]));
 
-  // ---------- the engine strip: Qwen3.8 runs attention where layer % 4 == 3 ----------
+  // ---------- the engine strip: Qwen4 35B-A3B runs sparse attention where layer % 4 == 3 ----------
   const engine = $("#engine");
   const eg = gate(engine);
   const phaseEl = $("#eng-phase"), probeEl = $("#eng-probe"), streamEl = $("#eng-stream"), kernel = $("#kernel");
   const cols = [];
   let cached = 0;
-  for (let i = 0; i < 64; i++) {
+  for (let i = 0; i < 40; i++) {
     const attn = i % 4 === 3;
     const el = document.createElement("div");
     el.className = "L " + (attn ? "attn" : "delta");
     el.innerHTML = `<i class="bar"></i><span class="mem">${attn ? "" : "<i></i>"}</span>`;
     el.addEventListener("mousemove", (e) => showTip(e, attn
-      ? `<b>Layer ${i + 1}</b>, full attention<br>Its cache keeps one entry per token: ${cached} so far.`
+      ? `<b>Layer ${i + 1}</b>, sparse attention<br>Its cache keeps one entry per token: ${cached} so far.`
       : `<b>Layer ${i + 1}</b>, Gated DeltaNet<br>Its state is the same size at any context length.`));
     el.addEventListener("mouseleave", hideTip);
     $("#layers").append(el);
@@ -470,7 +470,7 @@
   // One forward pass: a highlight crosses the layers; attention caches take `add`
   // entries, DeltaNet states update in place.
   const sweep = async (add, dur) => {
-    const per = dur / 64;
+    const per = dur / 40;
     for (const [i, c] of cols.entries()) {
       c.el.classList.add("hot");
       if (i > 1) cols[i - 2].el.classList.remove("hot");
@@ -486,8 +486,8 @@
         st.classList.add("new");
         setTimeout(() => st.classList.remove("new"), 260);
       }
-      if (i % 3 === 0 || i === 63)
-        probeEl.innerHTML = `Layer ${String(i + 1).padStart(2, "0")} of 64, ${c.attn ? "attention" : "DeltaNet"}: <span class="ok">✓ matches the reference</span>`;
+      if (i % 2 === 0 || i === 39)
+        probeEl.innerHTML = `Layer ${String(i + 1).padStart(2, "0")} of 40, ${c.attn ? "sparse attention" : "DeltaNet"}: <span class="ok">✓ matches the reference</span>`;
       await nap(per);
     }
     cols.slice(-2).forEach((c) => c.el.classList.remove("hot"));

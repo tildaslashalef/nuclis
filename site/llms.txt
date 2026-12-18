@@ -1,19 +1,23 @@
 # nuclis
 
-> A local inference engine for open-weight models on Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini (Thinking Machines' looped MoE, up to 45 tok/s plain and 60 on greedy code with DSpark), Qwen4 35B-A3B (the default chat model, with its drafter in the file), and Gemma 4 E4B alongside a bounded coding agent (`nuclis agent`, offline by default with opt-in Holocron web tools), typed decision models (`nuclis decide`), multimodal embeddings, speech in/out, and an OpenAI-compatible server (`nuclis serve`). Every model runs first on nuclis's own CPU reference, and Metal kernels are checked against it. MIT licensed; experimental, version 0.x.
+> A local inference engine for open-weight models on Apple Silicon, written from scratch in Zig and Metal. Runs Inkling 2 Mini (the default chat model: Thinking Machines' looped MoE, up to 45 tok/s plain and 60 on greedy code with DSpark), Qwen4 35B-A3B (the flagship 35B hybrid MoE with its prediction-block drafter inside the file), Gemma 4 E4B QAT, and MedGemma 2 E4B alongside a bounded coding agent (`nuclis agent`, offline by default with opt-in Holocron web tools), typed decision models (`nuclis decide`), multimodal embeddings, speech in/out, and an OpenAI-compatible server (`nuclis serve`). Every model runs first on nuclis's own CPU reference, and Metal kernels are checked against it. MIT licensed; v1.0.0.
 
-- Runs on macOS on Apple Silicon, with Metal; releases also ship an x86-64 Linux build that runs on the CPU only. Download a release binary or build with Zig 0.17.1.
-- Models are pinned to a repository, commit and SHA-256: Inkling 2 Mini (looped MoE, 24 stored blocks run as 48, NVFP4 experts, optional DSpark drafter), Qwen4 35B-A3B (default chat, a mixture of experts with 3B of 35B active), Gemma 4 E4B QAT (compact chat with audio), Laya and clef-flash (typed decisions), EmbeddingGemma 2 (text/image/audio embeddings), Qwen3-TTS and VoiceTut-TTS (speech), and Nemotron ASR (transcription). `nuclis model pull --catalogue` fetches the defaults and `--extra` adds the rest.
+- Runs on macOS on Apple Silicon, with Metal; releases also ship an x86-64 Linux build that runs on the CPU only. Download a release binary or build with Zig 0.17.1 (`make build`).
+- Nine pinned models across five kinds (each pinned to a repository, commit, and SHA-256): Inkling 2 Mini (default chat: looped MoE, 24 stored blocks run as 48, NVFP4 experts, DSpark drafter), Qwen4 35B-A3B (flagship 35B hybrid MoE with 3B of 35B active and embedded prediction-block drafter), Gemma 4 E4B QAT (compact chat with vision and audio, runs on Linux CPU), MedGemma 2 E4B (medical fine-tune with clinical text, images, and audio), Laya (default decision: typed decisions), EmbeddingGemma 2 (default embedding: text/image/audio vectors), Qwen3-TTS 1.7B CustomVoice (default speech, plus Base cloning and VoiceDesign), Nemotron 3.5 ASR (default transcription: streaming or whole recordings), and Cohere Transcribe 2.0 Nano (whole-file transcription in 14 languages with 10 ms word times). `nuclis model pull --catalogue` fetches the five defaults and `nuclis model pull --full-catalogue` opens an interactive checklist for all nine.
+- No configuration file is required to start: `~/.nuclis/nuclis.json` is sparse and stores only settings you change (`nuclis config set`).
+- General GGUF LoRA adapters (`--lora`, up to 8 stacked) run on the CPU reference and Metal from local paths, `~/.nuclis/loras/`, or Hugging Face URLs with pre-download header validation against the base architecture (`nuclis model inspect`).
 - Opt-in web tools (`web_search`, `web_fetch`, `web_context`) in `nuclis agent` (`agent.web`) and `nuclis serve` (`serve.web`) delegate to an external search gateway such as Holocron (`https://github.com/tildaslashalef/holocron`) via `web.url`; off by default.
-- Speech in and out: Qwen3-TTS 1.7B CustomVoice speaks, Nemotron 3.5 ASR streaming 0.6B transcribes live or whole recordings, Gemma 4 E4B hears clips; served as OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` and a WebSocket for live transcription.
+- Speech in and out: Qwen3-TTS 1.7B CustomVoice speaks, Nemotron 3.5 ASR streaming 0.6B transcribes live or whole recordings, Cohere Transcribe 2.0 Nano transcribes whole recordings across 14 languages, and Gemma 4 E4B hears clips; served as OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` and a WebSocket for live transcription.
 - Speculative decoding is on by default where it measured faster.
 
 ## Docs
 
 - [README](https://github.com/tildaslashalef/nuclis/blob/main/README.md): what it is, quick start, measured results
 - [All documents](https://github.com/tildaslashalef/nuclis/blob/main/docs/README.md): every document, by folder
+- [Spec](https://github.com/tildaslashalef/nuclis/blob/main/docs/spec.md): scope, limits, commands, and what 1.0 stabilizes
 - [Architecture](https://github.com/tildaslashalef/nuclis/blob/main/docs/architecture.md): how a token flows through the engine
-- [Benchmarks](https://github.com/tildaslashalef/nuclis/blob/main/docs/benchmarks/README.md): methodology and every record
+- [Benchmarks](https://github.com/tildaslashalef/nuclis/blob/main/docs/benchmarks.md): methodology and every record
+- [LoRA adapters](https://github.com/tildaslashalef/nuclis/blob/main/docs/engine/lora.md): format, deltas, storage, and Hub downloads
 - [The nuclis API](https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/api.md): `nuclis serve`, decisions, OpenAI-compatible chat completions, embeddings, speech and transcription
 - [Releases](https://github.com/tildaslashalef/nuclis/releases): binaries, source and checksums
 

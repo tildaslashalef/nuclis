@@ -7,10 +7,11 @@ the head carries the canonical, description, Open Graph and Twitter tags; no
 inline style or executable inline script exists for the CSP in `_headers`
 to forbid; the JSON-LD and the `#bench` block parse; the download fallback points at
 `/releases/latest` with the `data-release-*` hooks `site.js` updates live;
-and the `#bench` figures equal README.md's *Results* and *Speculative decoding*
-tables, ratios included.
+and the `#bench` `today` figures equal `docs/benchmarks.md` (with `speculative`
+checked against a speculative table if present, or validated for schema, types,
+and ratios).
 
-    make site-check
+    python3 scripts/repo/site-check.py
     python3 scripts/repo/site-check.py --self-test
 
 Standard library only.
@@ -45,11 +46,22 @@ REQUIRED_FILES = [
     "wrangler.jsonc",
     ".assetsignore",
 ]
-# The README's *Results* tables, one per phase, one rate per cell.
+# Canonical speed tables in docs/benchmarks.md, keyed by (Context, Prompt tokens).
 TODAY_CONTEXTS = ("512", "4096", "16384", "32639", "65407")
-RESULTS_HEADERS = {
-    "decode": "| Decode | 512 | 4,096 | 16,384 | 32,639 | 65,407 |",
-    "prefill": "| Prefill | 512 | 4,096 | 16,384 | 32,639 | 65,407 |",
+BENCH_HEADER = (
+    "| Context | Prompt tokens | Samples | Prefill tok/s | Decode tok/s | TTFT ms | Session MiB | Peak RSS MiB |"
+)
+MODEL_DISPLAY = {
+    "inkling-2-mini": "Inkling 2 Mini",
+    "qwen4-35b-a3b": "Qwen4 35B-A3B",
+    "gemma-4-e4b-qat": "Gemma 4 E4B QAT",
+}
+TODAY_SOURCE_CONTEXT = {
+    "512": "32768",
+    "4096": "32768",
+    "16384": "32768",
+    "32639": "65536",
+    "65407": "65536",
 }
 SPEC_HEADER = "| Model | Draft | 512 | 32,639 |"
 
@@ -143,37 +155,106 @@ def table_rows(markdown, header):
     return rows
 
 
-def readme_today(markdown):
-    """{model: {"decode": {"512": rate, ...}, "prefill": {...}}} from the *Results* tables."""
+def benchmarks_today(markdown):
+    """{model: {"decode": {"512": rate, ...}, "prefill": {...}}} from docs/benchmarks.md."""
+    lines = markdown.splitlines()
     out = {}
-    for phase, header in RESULTS_HEADERS.items():
-        rows = table_rows(markdown, header)
-        if rows is None:
-            return None
-        for model, *cells in rows:
-            if len(cells) != len(TODAY_CONTEXTS):
-                raise ValueError(f"{phase} row for {model} has {len(cells)} lengths, not {len(TODAY_CONTEXTS)}")
-            out.setdefault(model, {})[phase] = {ctx: float(cell) for ctx, cell in zip(TODAY_CONTEXTS, cells)}
-    if any(set(entry) != set(RESULTS_HEADERS) for entry in out.values()):
-        raise ValueError("the decode and prefill tables list different models")
-    return out
+    i = 0
+    current_slug = None
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("## "):
+            current_slug = line[3:].strip()
+        elif line == BENCH_HEADER and current_slug is not None:
+            model = MODEL_DISPLAY.get(current_slug, current_slug)
+            rows: dict[tuple[str, str], tuple[float, float]] = {}
+            i += 2
+            while i < len(lines) and lines[i].startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if len(cells) < 5:
+                    raise ValueError(f"{model} benchmark row has {len(cells)} columns, want >= 5")
+                ctx, prompt, _samples, prefill, decode = cells[:5]
+                rows[(ctx, prompt)] = (float(prefill), float(decode))
+                i += 1
+            entry: dict[str, dict[str, float]] = {"decode": {}, "prefill": {}}
+            for prompt in TODAY_CONTEXTS:
+                want_ctx = TODAY_SOURCE_CONTEXT[prompt]
+                if (want_ctx, prompt) not in rows:
+                    raise ValueError(f"{model} missing ({want_ctx}, {prompt}) in docs/benchmarks.md")
+                prefill_rate, decode_rate = rows[(want_ctx, prompt)]
+                entry["decode"][prompt] = decode_rate
+                entry["prefill"][prompt] = prefill_rate
+            out[model] = entry
+            continue
+        i += 1
+    return out or None
 
 
 def compare_today(bench, today):
     problems = []
-    site = {r["model"]: r for r in bench.get("today", [])}
-    if list(site) != list(today):
-        problems.append(f"bench today models {list(site)} != README {list(today)}")
+    rows = bench.get("today", [])
+    site = {r["model"]: r for r in rows}
+    if len(site) != len(rows):
+        problems.append("bench today lists a model more than once")
+    if set(site) != set(today):
+        problems.append(f"bench today models {sorted(site)} != docs/benchmarks.md {sorted(today)}")
     for model, want in today.items():
         got = site.get(model)
         if got is None:
             continue
-        for phase in RESULTS_HEADERS:
+        for phase in ("decode", "prefill"):
             for ctx in TODAY_CONTEXTS:
-                if got[phase].get(ctx) != want[phase][ctx]:
+                if got.get(phase, {}).get(ctx) != want[phase][ctx]:
                     problems.append(
-                        f"{model} today {phase} {ctx}: site {got[phase].get(ctx)} != README {want[phase][ctx]}"
+                        f"{model} today {phase} {ctx}: site {got.get(phase, {}).get(ctx)} != docs/benchmarks.md {want[phase][ctx]}"
                     )
+    return problems
+
+
+RATIO_RE = re.compile(r"^\d+\.\d+$")
+
+
+def validate_spec_schema(bench):
+    """Validate structure, types, and ratio consistency of `#bench.speculative`."""
+    problems = []
+    rows = bench.get("speculative")
+    if not isinstance(rows, list) or not rows:
+        return ["site/index.html: #bench speculative must be a non-empty list"]
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            problems.append(f"speculative[{idx}] must be an object")
+            continue
+        model = row.get("model")
+        if not isinstance(model, str) or not model.strip():
+            problems.append(f"speculative[{idx}].model must be a non-empty string")
+            model = f"speculative[{idx}]"
+        draft = row.get("draft")
+        if isinstance(draft, bool) or not isinstance(draft, int) or draft <= 0:
+            problems.append(f"{model} draft must be a positive int, got {draft!r}")
+        ratio_map = row.get("ratio")
+        if not isinstance(ratio_map, dict):
+            problems.append(f"{model} ratio must be an object")
+            continue
+        for ctx in ("512", "32639"):
+            val = row.get(ctx)
+            shown = ratio_map.get(ctx)
+            if val is None and shown is None:
+                continue
+            if (
+                not isinstance(val, list)
+                or len(val) != 2
+                or any(isinstance(x, bool) or not isinstance(x, (int, float)) or x <= 0 for x in val)
+            ):
+                problems.append(f"{model} speculative {ctx} must be null or [off, on] positive numbers, got {val!r}")
+                continue
+            if not isinstance(shown, str) or not RATIO_RE.match(shown):
+                problems.append(f"{model} speculative {ctx} ratio must be a decimal string, got {shown!r}")
+                continue
+            computed = val[1] / val[0]
+            if abs(float(shown) - computed) > 0.02:
+                problems.append(
+                    f"{model} speculative {ctx} ratio {shown} disagrees with {val[1]} / {val[0]} ({computed:.2f})"
+                )
     return problems
 
 
@@ -363,15 +444,24 @@ def run():
     index = check_page(SITE / "index.html", problems, index=True)
     check_page(SITE / "404.html", problems)
     check_release_hooks(index, problems)
+    benchmarks_md = (ROOT / "docs/benchmarks.md").read_text()
     readme = (ROOT / "README.md").read_text()
-    spec, today = readme_speculative(readme), readme_today(readme)
-    if spec is None or today is None:
-        problems.append("README.md: a Results or Speculative decoding table header changed; update site-check.py")
+    try:
+        today = benchmarks_today(benchmarks_md)
+    except ValueError as e:
+        problems.append(f"docs/benchmarks.md: {e}")
+        today = None
+    spec = readme_speculative(benchmarks_md) or readme_speculative(readme)
+    if today is None:
+        problems.append("docs/benchmarks.md: missing benchmark tables; update site-check.py")
     else:
         try:
             bench = json.loads(index.data_blocks.get("bench", ""))
             problems += compare_today(bench, today)
-            problems += compare_spec(bench, spec)
+            if spec is not None:
+                problems += compare_spec(bench, spec)
+            else:
+                problems += validate_spec_schema(bench)
         except json.JSONDecodeError as e:
             problems.append(f"site/index.html: #bench does not parse: {e}")
     for p in problems:
@@ -379,7 +469,10 @@ def run():
     if problems:
         print(f"site-check: {len(problems)} problem(s)", file=sys.stderr)
         return 1
-    print(f"site-check: ok ({len(index.refs)} references on the home page; bench matches README.md)")
+    spec_note = "speculative table matched" if spec is not None else "speculative schema ok"
+    print(
+        f"site-check: ok ({len(index.refs)} references on the home page; today matches docs/benchmarks.md; {spec_note})"
+    )
     return 0
 
 
@@ -387,30 +480,28 @@ def run():
 
 
 class SelfTest(unittest.TestCase):
-    README = "\n".join(
-        [
-            "## Results",
-            "",
-            RESULTS_HEADERS["decode"],
-            "| --- | ---: | ---: | ---: | ---: | ---: |",
-            "| A | 57.14 | 54.22 | 48.63 | 41.47 | 32.13 |",
-            "",
-            RESULTS_HEADERS["prefill"],
-            "| --- | ---: | ---: | ---: | ---: | ---: |",
-            "| A | 539.50 | 434.52 | 374.42 | 316.58 | 239.04 |",
-            "",
-            SPEC_HEADER,
-            "| --- | ---: | ---: | ---: |",
-            "| A | 7 | 11.5 → 17.4 (1.51×) | 8.9 → 11.2 (1.26×) |",
-            "",
-        ]
+    BENCHMARKS = (
+        f"## inkling-2-mini\n\n"
+        f"{BENCH_HEADER}\n"
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+        "| 32768 | 512 | 3 | 539.50 | 57.14 | 949 | 100 | 200 |\n"
+        "| 32768 | 4096 | 3 | 434.52 | 54.22 | 9426 | 100 | 200 |\n"
+        "| 32768 | 16384 | 3 | 374.42 | 48.63 | 43758 | 100 | 200 |\n"
+        "| 32768 | 32639 | 3 | 310.00 | 41.00 | 99999 | 100 | 200 |\n"
+        "| 65536 | 32639 | 1 | 316.58 | 41.47 | 103100 | 100 | 200 |\n"
+        "| 65536 | 65407 | 1 | 239.04 | 32.13 | 273600 | 100 | 200 |\n"
+    )
+    README = (
+        f"{SPEC_HEADER}\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Inkling 2 Mini | 7 | 11.5 → 17.4 (1.51×) | 8.9 → 11.2 (1.26×) |\n"
     )
 
     def bench(self):
         return {
             "speculative": [
                 {
-                    "model": "A",
+                    "model": "Inkling 2 Mini",
                     "draft": 7,
                     "512": [11.5, 17.4],
                     "32639": [8.9, 11.2],
@@ -419,7 +510,7 @@ class SelfTest(unittest.TestCase):
             ],
             "today": [
                 {
-                    "model": "A",
+                    "model": "Inkling 2 Mini",
                     "decode": {"512": 57.14, "4096": 54.22, "16384": 48.63, "32639": 41.47, "65407": 32.13},
                     "prefill": {"512": 539.5, "4096": 434.52, "16384": 374.42, "32639": 316.58, "65407": 239.04},
                 }
@@ -429,37 +520,47 @@ class SelfTest(unittest.TestCase):
     def test_speculation_parses_and_matches(self):
         spec = readme_speculative(self.README)
         assert spec is not None
-        self.assertEqual(spec["A"]["ratios"], {"512": "1.51", "32639": "1.26"})
+        self.assertEqual(spec["Inkling 2 Mini"]["ratios"], {"512": "1.51", "32639": "1.26"})
         self.assertEqual(compare_spec(self.bench(), spec), [])
+
+    def test_spec_schema_validation(self):
+        self.assertEqual(validate_spec_schema(self.bench()), [])
+        bad = self.bench()
+        bad["speculative"][0]["ratio"]["512"] = "9.99"
+        self.assertTrue(any("disagrees" in p for p in validate_spec_schema(bad)))
+        bad_draft = self.bench()
+        bad_draft["speculative"][0]["draft"] = 0
+        self.assertTrue(any("draft" in p for p in validate_spec_schema(bad_draft)))
 
     def test_a_length_not_measured_matches_null(self):
         readme = self.README.replace("| 8.9 → 11.2 (1.26×) |", "| — |")
         spec = readme_speculative(readme)
         assert spec is not None
-        self.assertIsNone(spec["A"]["32639"])
+        self.assertIsNone(spec["Inkling 2 Mini"]["32639"])
         bench = self.bench()
         bench["speculative"][0]["32639"] = None
         bench["speculative"][0]["ratio"]["32639"] = None
         self.assertEqual(compare_spec(bench, spec), [])
+        self.assertEqual(validate_spec_schema(bench), [])
         self.assertNotEqual(compare_spec(self.bench(), spec), [])
 
     def test_today_parses_and_matches(self):
-        today = readme_today(self.README)
+        today = benchmarks_today(self.BENCHMARKS)
         assert today is not None
-        self.assertEqual(today["A"]["prefill"]["65407"], 239.04)
+        self.assertEqual(today["Inkling 2 Mini"]["prefill"]["65407"], 239.04)
         self.assertEqual(compare_today(self.bench(), today), [])
 
     def test_a_drifted_number_today_is_named(self):
         bench = self.bench()
         bench["today"][0]["prefill"]["65407"] = 239.4
         self.assertEqual(
-            compare_today(bench, readme_today(self.README)),
-            ["A today prefill 65407: site 239.4 != README 239.04"],
+            compare_today(bench, benchmarks_today(self.BENCHMARKS)),
+            ["Inkling 2 Mini today prefill 65407: site 239.4 != docs/benchmarks.md 239.04"],
         )
 
     def test_a_short_row_today_is_an_error(self):
         with self.assertRaises(ValueError):
-            readme_today(self.README.replace("| 32.13 ", ""))
+            benchmarks_today(self.BENCHMARKS.replace("| 239.04 | 32.13 | 273600 | 100 | 200 |", "| 239.04 |"))
 
     def test_a_ratio_that_would_read_differently_is_caught(self):
         readme = self.README.replace("(1.51×)", "(1.52×)")
@@ -467,13 +568,14 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(any("the site shows 1.51×, README 1.52×" in p for p in problems))
 
     def test_a_changed_header_reads_as_missing(self):
-        self.assertIsNone(readme_today(self.README.replace("| Decode | 512", "| Decode | 0.5K")))
+        self.assertIsNone(benchmarks_today(self.BENCHMARKS.replace("| Context |", "| Ctx |")))
 
     def test_a_missing_length_on_the_site_is_named(self):
         bench = self.bench()
         del bench["today"][0]["prefill"]["4096"]
         self.assertEqual(
-            compare_today(bench, readme_today(self.README)), ["A today prefill 4096: site None != README 434.52"]
+            compare_today(bench, benchmarks_today(self.BENCHMARKS)),
+            ["Inkling 2 Mini today prefill 4096: site None != docs/benchmarks.md 434.52"],
         )
 
     def test_page_facts(self):
