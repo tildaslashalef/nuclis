@@ -366,7 +366,7 @@ http://127.0.0.1:9000/v1</code></pre>
           <button type="button" role="tab" aria-selected="true" aria-controls="cmd-bin" id="tab-bin">Download</button>
           <button type="button" role="tab" aria-selected="false" aria-controls="cmd-src" id="tab-src">Build from source</button>
         </div>
-        <p class="start-note" data-for="cmd-bin">Unpack it, let macOS trust it, pick the models you want (no config file needed). The binary is not notarized, so macOS holds it until the third line says otherwise. Every release is attested: <code>gh attestation verify</code> shows where it was built.</p>
+        <p class="start-note" data-for="cmd-bin">Unpack it, let macOS trust it, pick the models you want (no config file needed). The binary is not notarized, so macOS holds it until the third line says otherwise. Every release ships with <code>SHA256SUMS</code> so you can verify the archive before unpacking.</p>
         <p class="start-note" data-for="cmd-src" hidden>You need Zig 0.17.1 and the Command Line Tools. <code>make build</code> builds the release binary with Metal on; <code>make install</code> puts it on <code>~/.local/bin</code>.</p>
         <p class="start-links">
           <a class="icon-link" href="https://github.com/tildaslashalef/nuclis/releases/latest" data-release-page><svg><use href="#i-download"/></svg>All downloads and checksums</a>
