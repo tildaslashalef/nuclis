@@ -117,6 +117,8 @@ pub const Backend = struct {
     /// Bytes of the buffers `create` made and `release` has not freed: the
     /// device memory this backend owns, beside the wrapped (borrowed) ranges.
     created_bytes: u64 = 0,
+    /// The adapters `attachLora` uploaded; null adds no work to any encoder.
+    lora: ?lora_ops.LoraGpu = null,
 
     pub fn init(alloc: std.mem.Allocator, diagnostic: []u8) !Backend {
         if (!enabled) return error.MetalNotEnabled;
@@ -129,6 +131,7 @@ pub const Backend = struct {
         return self;
     }
     pub fn deinit(self: *Backend) void {
+        self.detachLora();
         if (enabled) nu_metal_destroy(self.handle);
         if (self.profile) |*p| p.deinit(self.alloc);
         self.wrapped.deinit(self.alloc);
@@ -331,6 +334,23 @@ pub const Backend = struct {
     const sampling_ops = @import("ops/sampling.zig");
     const tts_ops = @import("ops/tts.zig");
     const depth_ops = @import("ops/depth.zig");
+    const lora_ops = @import("ops/lora.zig");
+    pub const LoraGpu = lora_ops.LoraGpu;
+    pub const LoraEntry = lora_ops.GpuEntry;
+    pub const LoraLinearSite = lora_ops.LinearSite;
+    pub const ExpertLists = lora_ops.ExpertLists;
+    pub const ExpertsLora = lora_ops.ExpertsLora;
+    pub const attachLora = lora_ops.attachLora;
+    pub const detachLora = lora_ops.detachLora;
+    pub const hasLora = lora_ops.hasLora;
+    pub const loraFor = lora_ops.loraFor;
+    pub const hasLoraMatrix = lora_ops.hasLoraMatrix;
+    pub const loraLinear = lora_ops.loraLinear;
+    pub const applyLoraLinear = lora_ops.applyLoraLinear;
+    pub const checkLoraEmbed = lora_ops.checkLoraEmbed;
+    pub const applyLoraEmbed = lora_ops.applyLoraEmbed;
+    pub const checkLoraExperts = lora_ops.checkLoraExperts;
+    pub const applyLoraExperts = lora_ops.applyLoraExperts;
     pub const MatvecParams = matvec_ops.MatvecParams;
     pub const MatvecBlockParams = matvec_ops.MatvecBlockParams;
     pub const rows_per_simdgroup = matvec_ops.rows_per_simdgroup;
@@ -387,7 +407,9 @@ pub const Backend = struct {
     pub const routeBiased = experts_ops.routeBiased;
     pub const ExpertMatvecParams = experts_ops.ExpertMatvecParams;
     pub const matvecExperts = experts_ops.matvecExperts;
+    pub const matvecExpertsScaled = experts_ops.matvecExpertsScaled;
     pub const matvecExpertsGrouped = experts_ops.matvecExpertsGrouped;
+    pub const matvecExpertsGroupedScaled = experts_ops.matvecExpertsGroupedScaled;
     pub const expertMatvecKernel = experts_ops.expertMatvecKernel;
     pub const ExpertSituParams = experts_ops.ExpertSituParams;
     pub const matvecExpertsSitu = experts_ops.matvecExpertsSitu;
@@ -442,6 +464,7 @@ pub const Backend = struct {
     pub const ExpertMatmulMode = experts_ops.ExpertMatmulMode;
     pub const matmulExpertsSpecialized = experts_ops.matmulExpertsSpecialized;
     pub const matmulExperts = experts_ops.matmulExperts;
+    pub const matmulExpertsScaled = experts_ops.matmulExpertsScaled;
     pub const matmulExpertsMode = experts_ops.matmulExpertsMode;
     pub const EmbedParams = rowwise_ops.EmbedParams;
     pub const embed = rowwise_ops.embed;

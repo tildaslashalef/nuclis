@@ -14,14 +14,19 @@ const perElement = Backend.perElement;
 const GeluRowsParams = Backend.GeluRowsParams;
 
 pub const EmbedParams = extern struct { columns: u32, encoding: u32, stride: u32, token: u32 };
+/// Row `token` of `matrix` decoded into `output`, plus an attached tied
+/// embedding adapter's row of its delta.
 pub fn embed(self: *Backend, weights: Buffer, matrix: cpu.Matrix, token: u32, output: Buffer) !void {
     if (matrix.rows == 0 or matrix.columns == 0 or matrix.columns % 16 != 0 or matrix.bytes.len % matrix.rows != 0 or token >= matrix.rows) return error.InvalidShape;
     const stride = matrix.bytes.len / matrix.rows;
     try quant.validateRow(matrix.encoding, stride, matrix.columns);
     if (weights.len < matrix.bytes.len or output.len < matrix.columns * 4) return error.InvalidShape;
+    const adapted = self.loraFor(matrix.bytes.ptr);
+    if (adapted) |entries| try Backend.checkLoraEmbed(entries, token, matrix.columns);
     const p: EmbedParams = .{ .columns = @intCast(matrix.columns), .encoding = matrix.encoding, .stride = @intCast(stride), .token = token };
     // One row is read, so the profiled shape is 1 x columns and `stride` bytes.
     try self.dispatch(.embed, &.{ weights, output }, p, perElement(matrix.columns / 16), 256, .{ .encoding = matrix.encoding, .rows = 1, .columns = @intCast(matrix.columns), .bytes = stride });
+    if (adapted) |entries| try self.applyLoraEmbed(entries, token, output, matrix.columns);
 }
 pub const NormParams = extern struct { width: u32, in_stride: u32, out_stride: u32, mult_stride: u32, eps: f32, flags: u32 };
 pub const Norm = struct {

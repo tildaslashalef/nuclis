@@ -81,7 +81,14 @@ fn splitScratch(self: *Backend) !Buffer {
     self.split_scratch = b;
     return b;
 }
+/// The base product, then the attached adapter's delta (`loraLinear`),
+/// whichever body ran.
 fn matvecImpl(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer, output: Buffer, splits: usize) !void {
+    const adapted = try self.loraLinear(matrix);
+    try matvecBase(self, weights, matrix, input, output, splits);
+    if (adapted) |site| try self.applyLoraLinear(site, input, matrix.columns, output, matrix.rows, 1, matrix.columns, matrix.rows);
+}
+fn matvecBase(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer, output: Buffer, splits: usize) !void {
     if (matrix.rows == 0 or matrix.columns == 0 or matrix.columns % 16 != 0 or matrix.bytes.len % matrix.rows != 0) return error.InvalidShape;
     const stride = matrix.bytes.len / matrix.rows;
     try quant.validateRow(matrix.encoding, stride, matrix.columns);
@@ -149,8 +156,13 @@ pub fn usesMatvecRows(encoding: u32, tokens: usize) bool {
 /// every other encoding the generic one. `input` and `output` hold
 /// `tokens` rows of `in_stride`/`out_stride` floats. `matmul` routes only
 /// the specialized encodings here; `metal-check` calls it directly for
-/// every encoding.
+/// every encoding. An attached adapter's delta follows the base product.
 pub fn matvecRows(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, tokens: usize) !void {
+    const adapted = try self.loraLinear(matrix);
+    try matvecRowsBase(self, weights, matrix, input, in_stride, output, out_stride, tokens);
+    if (adapted) |site| try self.applyLoraLinear(site, input, in_stride, output, out_stride, tokens, matrix.columns, matrix.rows);
+}
+fn matvecRowsBase(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, tokens: usize) !void {
     if (matrix.rows == 0 or matrix.columns == 0 or matrix.columns % 16 != 0 or matrix.bytes.len % matrix.rows != 0) return error.InvalidShape;
     const stride = matrix.bytes.len / matrix.rows;
     try quant.validateRow(matrix.encoding, stride, matrix.columns);
@@ -334,8 +346,9 @@ fn segmentSlot(bindings: *[7]Buffer, used: *usize, buffer: Buffer) !u32 {
 }
 /// Records the merged matvec of up to four projections in one dispatch.
 /// `error.MergeDeclined` (nothing recorded) when a segment's specialized
-/// kernel runs faster alone (`mergeDeclined`); the caller then runs the
-/// segments as standalone matvecs and a pair's activation.
+/// kernel runs faster alone (`mergeDeclined`) or carries an adapter; the
+/// caller then runs the segments as standalone matvecs and a pair's
+/// activation.
 pub fn matvecSegments(self: *Backend, segments: []const Segment, input: Buffer, mode: SegmentMode) !void {
     return matvecSegmentsImpl(self, segments, input, mode, null);
 }
@@ -367,6 +380,8 @@ fn matvecSegmentsImpl(self: *Backend, segments: []const Segment, input: Buffer, 
     // needs no validated shape: a declined merge's segments are validated
     // by the standalone matvecs that run them.
     if (segments.len == 0 or segments.len > 4) return error.InvalidShape;
+    // The merged kernel adds no adapter delta: an adapted segment runs alone.
+    if (self.lora != null) for (segments) |s| if (self.hasLoraMatrix(s.matrix)) return error.MergeDeclined;
     if (splits_override == null and !self.generic_only) for (segments) |s| {
         if (s.matrix.rows == 0) continue;
         const kernel = specializedMatvec(s.matrix.encoding, s.weights.offset, s.matrix.bytes.len / s.matrix.rows, input.offset) orelse continue;
@@ -448,10 +463,11 @@ const MatvecRowsSegments = extern struct { columns: u32, in_stride: u32, count: 
 /// `matvecSegments` over 2 to `segment_rows_max` input rows `in_stride`
 /// floats apart: each weight is read once, and every row gets the bits of
 /// its own `matvecSegments` or `matvec`. `error.InvalidShape`, with nothing
-/// recorded, for anything but aligned Q8_0 and for the GELU pair; a caller
-/// falls back on `matmul`.
+/// recorded, for anything but aligned Q8_0, for the GELU pair, and for an
+/// adapted segment (`hasLoraMatrix`); a caller falls back on `matmul`.
 pub fn matvecSegmentsRows(self: *Backend, segments: []const RowsSegment, input: Buffer, in_stride: usize, tokens: usize, mode: SegmentMode) !void {
     if (segments.len == 0 or segments.len > 4 or tokens < 2 or tokens > segment_rows_max or mode == .gelu_mul_pair or self.generic_only) return error.InvalidShape;
+    if (self.lora != null) for (segments) |s| if (self.hasLoraMatrix(s.matrix)) return error.InvalidShape;
     const columns = segments[0].matrix.columns;
     if (columns == 0 or columns % 16 != 0 or in_stride < columns or in_stride % 4 != 0 or input.offset % 16 != 0) return error.InvalidShape;
     const span = ((tokens - 1) * in_stride + columns) * 4;

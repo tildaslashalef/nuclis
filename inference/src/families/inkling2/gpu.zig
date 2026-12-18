@@ -138,6 +138,30 @@ const Constants = struct {
 const Weight = struct { buffer: Buffer, matrix: cpu.Matrix };
 const ExpertWeight = struct { buffer: Buffer, tensor: cpu.ExpertMatrix };
 
+/// Whether an attached adapter reaches one of a block's attention-input
+/// projections: the span's merged dispatches add no delta, so such a block
+/// projects one matrix at a time.
+fn spanHasLora(b: *const metal.Backend, c: *const Constants) bool {
+    if (b.lora == null) return false;
+    for ([_]Weight{ c.w_query, c.w_gate, c.w_relative, c.w_sink, c.w_key, c.w_value }) |w| {
+        if (b.hasLoraMatrix(w.matrix)) return true;
+    }
+    for ([_]?Weight{ c.w_key_conv_proj, c.w_value_conv_proj }) |maybe| if (maybe) |w| {
+        if (b.hasLoraMatrix(w.matrix)) return true;
+    };
+    return false;
+}
+
+/// Whether an attached adapter reaches one of a core block's loop
+/// controller matrices, which the fused controller kernels read raw.
+fn loopHasLora(b: *const metal.Backend, lw: LoopWeights) bool {
+    if (b.lora == null) return false;
+    for (0..4) |m| for ([_]Weight{ lw.down[m], lw.gain[m], lw.forget[m] }) |w| {
+        if (b.hasLoraMatrix(w.matrix)) return true;
+    };
+    return false;
+}
+
 pub const Plan = struct {
     /// Every `verify` / `verifyGreedy` records its convolution inputs onto the
     /// tape without mutating the recurrent histories, so the engine can skip
@@ -809,7 +833,7 @@ pub const Plan = struct {
         const message = from(self.messages, module * E);
         try b.controlJoin(x, message, self.joined, E, count, stride, 4 * E, 2 * E, eps);
         try self.mmRowsWeight(lw.down[module], self.joined, 2 * E, self.rank, model.gate_rank, count);
-        if (count <= max_verify_rows and !b.generic_only and lw.gain[module].buffer.offset % 16 == 0 and lw.forget[module].buffer.offset % 16 == 0) {
+        if (count <= max_verify_rows and !b.generic_only and lw.gain[module].buffer.offset % 16 == 0 and lw.forget[module].buffer.offset % 16 == 0 and !loopHasLora(b, lw)) {
             try b.controlApply(x, message, self.rank, lw.gain[module].buffer, lw.forget[module].buffer, x, E, model.gate_rank, count, stride, 4 * E, model.gate_rank, stride);
             return;
         }
@@ -825,7 +849,7 @@ pub const Plan = struct {
     /// write into `self.inputs`.
     fn controlAttention(self: *Plan, lw: LoopWeights, shared_input: bool, count: usize) !void {
         const b = self.backend;
-        if (count <= max_verify_rows and 3 * count <= self.capacity_rows and !b.generic_only) if (lw.span) |span| {
+        if (count <= max_verify_rows and 3 * count <= self.capacity_rows and !b.generic_only and !loopHasLora(b, lw)) if (lw.span) |span| {
             const cur_in = if (shared_input) self.mixed else self.inputs;
             const cur_stride: usize = if (shared_input) E else 3 * E;
             const cur_mod_stride: usize = if (shared_input) 0 else E;
@@ -1016,7 +1040,7 @@ pub const Plan = struct {
                 try b.depthMixCurNorm(self.states, self.cur, query, c.norms[0].?, self.plane(0), E, closed, 1, count, state_stride, E, E, 0, 0, eps);
                 normed_done = true;
                 source = .{ 0, 0, 0 };
-            } else if (looped and count <= max_verify_rows and 3 * count <= self.capacity_rows and !b.generic_only and c.loop_weights != null and c.loop_weights.?.span != null) {
+            } else if (looped and count <= max_verify_rows and 3 * count <= self.capacity_rows and !b.generic_only and c.loop_weights != null and c.loop_weights.?.span != null and !loopHasLora(b, c.loop_weights.?)) {
                 const lw = c.loop_weights.?;
                 const span = lw.span.?;
                 shared_loop_input = c.attention_queries == 1;
@@ -1074,10 +1098,11 @@ pub const Plan = struct {
         const dk1 = self.kv_proj_1.slice(2 * kw * 4, dyn_w * 4);
         const dv1 = self.kv_proj_1.slice((2 * kw + dyn_w) * 4, dyn_w * 4);
         const fast_decode = count == 1 and !b.generic_only;
+        const attn_span: ?AttnSpan = if (spanHasLora(b, c)) null else c.attn_span;
         var dynamic_k: ?metal.Backend.DynamicTaps = null;
         var dynamic_v: ?metal.Backend.DynamicTaps = null;
         if (fast_decode) {
-            if (c.attn_span) |span| {
+            if (attn_span) |span| {
                 const plane_stride = self.capacity_rows * E;
                 const q_in = source[0] * plane_stride;
                 const k_in = source[1] * plane_stride;
@@ -1129,8 +1154,8 @@ pub const Plan = struct {
                     try self.mmRowsWeight(c.w_value, in_v, E, pv1, kw, 1);
                 }
             }
-        } else if (count >= 2 and count <= 5 and !b.generic_only and c.attn_span != null) {
-            const span = c.attn_span.?;
+        } else if (count >= 2 and count <= 5 and !b.generic_only and attn_span != null) {
+            const span = attn_span.?;
             const plane_stride = self.capacity_rows * E;
             const q_in = source[0] * plane_stride;
             const k_in = source[1] * plane_stride;
@@ -1299,7 +1324,7 @@ pub const Plan = struct {
             const message = from(self.messages, 3 * E);
             try b.depthMixCurJoin(self.states, self.cur, c.ffn_query, message, f, self.joined, E, closed, 1, 1, count, state_stride, E, E, 0, 4 * E, 2 * E, eps);
             try self.mmRowsWeight(lw.down[3], self.joined, 2 * E, self.rank, model.gate_rank, count);
-            if (lw.gain[3].buffer.offset % 16 == 0 and lw.forget[3].buffer.offset % 16 == 0) {
+            if (lw.gain[3].buffer.offset % 16 == 0 and lw.forget[3].buffer.offset % 16 == 0 and !loopHasLora(b, lw)) {
                 try b.controlApply(f, message, self.rank, lw.gain[3].buffer, lw.forget[3].buffer, f, E, model.gate_rank, count, E, 4 * E, model.gate_rank, E);
             } else {
                 try self.mmRowsWeight(lw.gain[3], self.rank, model.gate_rank, self.gains, E, count);
@@ -1320,6 +1345,15 @@ pub const Plan = struct {
         if (gate_up.tensor.experts != model.experts or down.tensor.experts != model.experts or gate_up.tensor.rows != 2 * ff or down.tensor.columns != ff) return error.InvalidShape;
         const slots = count * k_used;
         const tiles = count > matvec_expert_rows;
+        // An adapter's delta follows its tensor's per-expert scale
+        // (`cpu.experts.ffn`), so an adapted tensor's gathered product takes
+        // the scale and the activation or combine that would apply it does not.
+        const gu_lora_scaled = c.gate_up_scale != null and b.hasLora(gate_up.tensor.bytes.ptr);
+        const down_lora_scaled = c.down_scale != null and b.hasLora(down.tensor.bytes.ptr);
+        const gate_up_scale_product: ?Buffer = if (gu_lora_scaled) c.gate_up_scale else null;
+        const gate_up_scale_rows: ?Buffer = if (gu_lora_scaled) null else c.gate_up_scale;
+        const down_scale_product: ?Buffer = if (down_lora_scaled) c.down_scale else null;
+        const down_scale_combine: ?Buffer = if (down_lora_scaled) null else c.down_scale;
         const fast_expert_chunk = tiles and
             b.matmulExpertsSpecialized(gate_up.buffer, gate_up.tensor) and
             b.matmulExpertsSpecialized(down.buffer, down.tensor) and
@@ -1355,12 +1389,12 @@ pub const Plan = struct {
                 model.situ_linear_beta,
             );
             if (!fused_situ) {
-                try b.matvecExpertsGrouped(gate_up.buffer, gate_up.tensor, indices, slots, f, E, k_used, self.gate_up, 2 * ff);
-                const scaled: ?metal.Backend.RowScales = if (c.gate_up_scale) |s| .{ .indices = indices, .scales = s, .experts = model.experts } else null;
+                try b.matvecExpertsGroupedScaled(gate_up.buffer, gate_up.tensor, indices, gate_up_scale_product, slots, f, E, k_used, self.gate_up, 2 * ff);
+                const scaled: ?metal.Backend.RowScales = if (gate_up_scale_rows) |s| .{ .indices = indices, .scales = s, .experts = model.experts } else null;
                 try b.situMulRows(self.gate_up, from(self.gate_up, ff), self.hidden, ff, slots, 2 * ff, 2 * ff, ff, model.situ_beta, model.situ_linear_beta, scaled);
             }
             if (!try b.matvecExpertsDistinct(down.buffer, down.tensor, self.lists, count, k_used, self.hidden, ff, 1, self.down, E)) {
-                try b.matvecExperts(down.buffer, down.tensor, indices, slots, self.hidden, ff, self.down, E);
+                try b.matvecExpertsScaled(down.buffer, down.tensor, indices, down_scale_product, slots, self.hidden, ff, self.down, E);
             }
         } else {
             const fused_situ = !tiles and try b.matvecExpertsSitu(
@@ -1379,28 +1413,28 @@ pub const Plan = struct {
             );
             if (!fused_situ) {
                 if (count == 1) {
-                    try b.matvecExperts(gate_up.buffer, gate_up.tensor, indices, k_used, f, 0, self.gate_up, 2 * ff);
+                    try b.matvecExpertsScaled(gate_up.buffer, gate_up.tensor, indices, gate_up_scale_product, k_used, f, 0, self.gate_up, 2 * ff);
                 } else if (!tiles) {
                     // A few rows spread over nearly k experts each: the gathered
                     // tiles would run one- or two-row lists, so each slot takes the
                     // decode step's gathered matvec, its row shared by its k slots.
-                    try b.matvecExpertsGrouped(gate_up.buffer, gate_up.tensor, indices, slots, f, E, k_used, self.gate_up, 2 * ff);
+                    try b.matvecExpertsGroupedScaled(gate_up.buffer, gate_up.tensor, indices, gate_up_scale_product, slots, f, E, k_used, self.gate_up, 2 * ff);
                 } else {
                     try b.expertLists(indices, count, k_used, model.experts, self.lists);
-                    try b.matmulExperts(gate_up.buffer, gate_up.tensor, self.lists, count, k_used, f, E, k_used, self.gate_up, 2 * ff);
+                    try b.matmulExpertsScaled(gate_up.buffer, gate_up.tensor, self.lists, gate_up_scale_product, count, k_used, f, E, k_used, self.gate_up, 2 * ff);
                 }
-                const scaled: ?metal.Backend.RowScales = if (c.gate_up_scale) |s| .{ .indices = indices, .scales = s, .experts = model.experts } else null;
+                const scaled: ?metal.Backend.RowScales = if (gate_up_scale_rows) |s| .{ .indices = indices, .scales = s, .experts = model.experts } else null;
                 try b.situMulRows(self.gate_up, from(self.gate_up, ff), self.hidden, ff, slots, 2 * ff, 2 * ff, ff, model.situ_beta, model.situ_linear_beta, scaled);
             }
             if (tiles) {
-                try b.matmulExperts(down.buffer, down.tensor, self.lists, count, k_used, self.hidden, ff, 1, self.down, E);
-            } else try b.matvecExperts(down.buffer, down.tensor, indices, slots, self.hidden, ff, self.down, E);
+                try b.matmulExpertsScaled(down.buffer, down.tensor, self.lists, down_scale_product, count, k_used, self.hidden, ff, 1, self.down, E);
+            } else try b.matvecExpertsScaled(down.buffer, down.tensor, indices, down_scale_product, slots, self.hidden, ff, self.down, E);
         }
         if (count == 1 and !self.taping and !b.generic_only) {
-            try b.combineConvAdd(self.down, self.route_weights, indices, c.down_scale, self.history(il, 2 * kw + E, E), c.ffn_post_conv, self.cur, E, k_used, E, model.experts, taps);
+            try b.combineConvAdd(self.down, self.route_weights, indices, down_scale_combine, self.history(il, 2 * kw + E, E), c.ffn_post_conv, self.cur, E, k_used, E, model.experts, taps);
             return;
         }
-        try b.combineExperts(self.down, self.route_weights, indices, c.down_scale, self.expert_out, .{ .columns = E, .slots = k_used, .rows = count, .experts = model.experts, .in_stride = E, .out_stride = E });
+        try b.combineExperts(self.down, self.route_weights, indices, down_scale_combine, self.expert_out, .{ .columns = E, .slots = k_used, .rows = count, .experts = model.experts, .in_stride = E, .out_stride = E });
         try self.convolve(il, 2 * kw + E, E, self.expert_out, c.ffn_post_conv, null, self.projected, count);
         try b.add(self.cur, self.projected, count * E);
     }

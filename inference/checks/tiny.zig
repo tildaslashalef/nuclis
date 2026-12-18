@@ -1076,6 +1076,190 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
     return passed;
 }
 
+/// One factor of a synthetic adapter: GGUF-order dimensions, F32 or F16.
+const LoraFactor = struct { name: []const u8, dimensions: []const u64, encoding: u32, values: []const f32 };
+
+fn appendInt(gpa: Allocator, list: *std.ArrayList(u8), comptime T: type, value: T) Allocator.Error!void {
+    var word: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &word, value, .little);
+    try list.appendSlice(gpa, &word);
+}
+
+fn appendString(gpa: Allocator, list: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    try appendInt(gpa, list, u64, text.len);
+    try list.appendSlice(gpa, text);
+}
+
+fn padTo32(gpa: Allocator, list: *std.ArrayList(u8)) Allocator.Error!void {
+    while (list.items.len % 32 != 0) try list.append(gpa, 0);
+}
+
+/// A GGUF v3 LoRA adapter for `architecture` holding `factors`, the data
+/// at the default 32-byte alignment. Caller owns the image.
+fn adapterImage(gpa: Allocator, architecture: []const u8, factors: []const LoraFactor) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    try list.appendSlice(gpa, "GGUF");
+    try appendInt(gpa, &list, u32, 3);
+    try appendInt(gpa, &list, u64, factors.len);
+    const metadata = [_][2][]const u8{ .{ "general.architecture", architecture }, .{ "general.type", "adapter" }, .{ "adapter.type", "lora" } };
+    try appendInt(gpa, &list, u64, metadata.len);
+    for (metadata) |entry| {
+        try appendString(gpa, &list, entry[0]);
+        try appendInt(gpa, &list, u32, 8); // GGUF's string value type
+        try appendString(gpa, &list, entry[1]);
+    }
+    var offset: u64 = 0;
+    for (factors) |factor| {
+        try appendString(gpa, &list, factor.name);
+        try appendInt(gpa, &list, u32, @intCast(factor.dimensions.len));
+        for (factor.dimensions) |dimension| try appendInt(gpa, &list, u64, dimension);
+        try appendInt(gpa, &list, u32, factor.encoding);
+        try appendInt(gpa, &list, u64, offset);
+        const width: u64 = if (factor.encoding == 1) 2 else 4;
+        offset = std.mem.alignForward(u64, offset + factor.values.len * width, 32);
+    }
+    try padTo32(gpa, &list);
+    for (factors) |factor| {
+        for (factor.values) |x| switch (factor.encoding) {
+            0 => try appendInt(gpa, &list, u32, @bitCast(x)),
+            1 => try appendInt(gpa, &list, u16, @bitCast(@as(f16, @floatCast(x)))),
+            else => return error.UnsupportedTensorType,
+        };
+        try padTo32(gpa, &list);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn tensorNamed(doc: *const inference.gguf.Document, name: []const u8) ?*const inference.gguf.Tensor {
+    for (doc.tensors) |*tensor| if (std.mem.eql(u8, tensor.name, name)) return tensor;
+    return null;
+}
+
+/// A rank-2 adapter for the tiny model in `base`: the token embedding with
+/// F16 factors, block 0's first projection of `projections`, and its down
+/// experts where the family has them, with F32 ones. Caller owns the image.
+fn loraAdapter(gpa: Allocator, base: []const u8, seed: u64) ![]u8 {
+    const rank = 2;
+    const projections = [_][]const u8{ "blk.0.attn_output.weight", "blk.0.ssm_out.weight", "blk.0.attn_qkv_gate.weight" };
+    var reader: std.Io.Reader = .fixed(base);
+    var doc = try inference.gguf.parse(gpa, &reader, base.len, .{});
+    defer doc.deinit();
+    const architecture = doc.string("general.architecture") orelse return error.MissingMetadata;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(seed ^ 0x10a0);
+    const random = prng.random();
+    var factors: std.ArrayList(LoraFactor) = .empty;
+    const projection: ?[]const u8 = for (projections) |name| {
+        if (tensorNamed(&doc, name) != null) break name;
+    } else null;
+    for ([_]?[]const u8{ "token_embd.weight", projection, "blk.0.ffn_down_exps.weight" }) |target| {
+        const name = target orelse continue;
+        const tensor = tensorNamed(&doc, name) orelse continue;
+        const d = tensor.dimensions;
+        const embedding = std.mem.eql(u8, name, "token_embd.weight");
+        // Per the adapter format: an embedding's A is [rank, vocab] and its B
+        // [rank, hidden]; a projection's A is [in, rank(, experts)] and its
+        // B [rank, out(, experts)].
+        const a_dims: []const u64 = if (embedding) &.{ rank, d[1] } else if (d.len == 2) &.{ d[0], rank } else &.{ d[0], rank, d[2] };
+        const b_dims: []const u64 = if (embedding) &.{ rank, d[0] } else if (d.len == 2) &.{ rank, d[1] } else &.{ rank, d[1], d[2] };
+        for ([_][]const u8{ "lora_a", "lora_b" }, [_][]const u64{ a_dims, b_dims }) |role, dims| {
+            var count: usize = 1;
+            for (dims) |dimension| count *= @intCast(dimension);
+            const values = try arena.alloc(f32, count);
+            for (values) |*x| x.* = random.floatNorm(f32) * 0.1;
+            try factors.append(arena, .{
+                .name = try std.fmt.allocPrint(arena, "{s}.{s}", .{ name, role }),
+                .dimensions = try arena.dupe(u64, dims),
+                .encoding = if (embedding) 1 else 0,
+                .values = values,
+            });
+        }
+    }
+    if (factors.items.len < 4) return error.MissingTensor;
+    return adapterImage(gpa, architecture, factors.items);
+}
+
+/// An engine's logits over `tokens` through `openWithLoras`: a row per step,
+/// then the last row of a fresh prefill on Metal (on the CPU, the last
+/// step's again). Caller owns the rows.
+fn adaptedRows(gpa: Allocator, io: std.Io, path: []const u8, backend: inference.engine.Backend, specs: []const inference.lora.Spec, tokens: []const u32, vocabulary: usize, generic_chunk: bool) ![]f32 {
+    var engine = try Engine.openWithLoras(gpa, io, path, backend, capacity, .f32, null, .none, specs);
+    defer engine.deinit();
+    if (specs.len != 0 and engine.lora_set == null) return error.AdapterNotLoaded;
+    if (engine.vocab.tokens.len != vocabulary) return error.InvalidShape;
+    const rows = try gpa.alloc(f32, (tokens.len + 1) * vocabulary);
+    errdefer gpa.free(rows);
+    for (tokens, 0..) |token, i| try engine.model.step(token, rows[i * vocabulary ..][0..vocabulary], null, null, null, null);
+    const last = rows[tokens.len * vocabulary ..];
+    if (engine.model.gpu()) |gpu| {
+        if (specs.len != 0 and gpu.lora == null) return error.AdapterNotAttached;
+        engine.model.reset();
+        gpu.generic_only = generic_chunk;
+        defer gpu.generic_only = false;
+        try engine.model.prefill(tokens, last, null, null, null, null, null);
+    } else @memcpy(last, rows[(tokens.len - 1) * vocabulary ..][0..vocabulary]);
+    try expectFinite(rows);
+    return rows;
+}
+
+/// A synthetic adapter on the embedding (and so a tied head), a block-0
+/// projection, and block 0's down experts, opened through `openWithLoras`:
+/// Metal at scale 1.5 against the CPU at 1.5 within the family's bounds, the
+/// adapter moving the CPU's logits by ten times the stepped bound, the CPU at
+/// scale 0 bit for bit its base, and Metal at scale 0 within the bounds of
+/// the CPU's base.
+fn checkLoraParity(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir, prefix: []const u8, variant: *const tiny.Variant, seed: u64) !bool {
+    const bounds = boundsOf(variant);
+    const bytes = try tiny.generate(gpa, variant, variant.encodings[0], seed);
+    defer gpa.free(bytes);
+    const path = try writeFile(gpa, io, dir, prefix, "lora-base.gguf", bytes);
+    defer gpa.free(path);
+    const adapter = try loraAdapter(gpa, bytes, seed);
+    defer gpa.free(adapter);
+    const adapter_path = try writeFile(gpa, io, dir, prefix, "lora.gguf", adapter);
+    defer gpa.free(adapter_path);
+    const tokens, const vocabulary = blk: {
+        var engine = try Engine.open(gpa, io, path, .cpu, capacity, .f32, null, .none);
+        defer engine.deinit();
+        break :blk .{ try promptTokens(gpa, &engine), engine.vocab.tokens.len };
+    };
+    defer gpa.free(tokens);
+    const adapted = [_]inference.lora.Spec{.{ .path = adapter_path, .scale = 1.5 }};
+    const muted = [_]inference.lora.Spec{.{ .path = adapter_path, .scale = 0 }};
+    const cpu_base = try adaptedRows(gpa, io, path, .cpu, &.{}, tokens, vocabulary, false);
+    defer gpa.free(cpu_base);
+    const cpu_lora = try adaptedRows(gpa, io, path, .cpu, &adapted, tokens, vocabulary, false);
+    defer gpa.free(cpu_lora);
+    const cpu_zero = try adaptedRows(gpa, io, path, .cpu, &muted, tokens, vocabulary, false);
+    defer gpa.free(cpu_zero);
+    const metal_lora = try adaptedRows(gpa, io, path, .metal, &adapted, tokens, vocabulary, bounds.generic_chunk);
+    defer gpa.free(metal_lora);
+    const metal_zero = try adaptedRows(gpa, io, path, .metal, &muted, tokens, vocabulary, bounds.generic_chunk);
+    defer gpa.free(metal_zero);
+
+    const steps = tokens.len * vocabulary;
+    const stepped = Deviation.of(metal_lora[0..steps], cpu_lora[0..steps]);
+    const chunked = Deviation.of(metal_lora[steps..], cpu_lora[steps..]);
+    const moved = Deviation.of(cpu_lora[0..steps], cpu_base[0..steps]);
+    const muted_stepped = Deviation.of(metal_zero[0..steps], cpu_base[0..steps]);
+    const muted_chunked = Deviation.of(metal_zero[steps..], cpu_base[steps..]);
+    const parity = stepped.within(bounds.step) and chunked.within(bounds.chunk);
+    const effective = moved.max_abs > 10 * bounds.step.max_abs;
+    const zero = same(cpu_zero, cpu_base) and muted_stepped.within(bounds.step) and muted_chunked.within(bounds.chunk);
+    try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, "lora", stepped.max_abs, stepped.rel_rms, chunked.max_abs, chunked.rel_rms, if (parity) "ok" else "OUT OF BOUNDS" });
+    try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "lora moved", moved.max_abs, moved.rel_rms, "", if (effective) "moved" else "NOT MOVED" });
+    try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, "lora 0", muted_stepped.max_abs, muted_stepped.rel_rms, muted_chunked.max_abs, muted_chunked.rel_rms, if (zero) "ok" else "NOT BASE" });
+    try out.flush();
+    return parity and effective and zero;
+}
+
+/// The variants `checkLoraParity` covers, under the default run, `all`, or
+/// their own name.
+const lora_variants = [_][]const u8{ "qwen4", "inkling2", "gemma4-e4b" };
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -1121,6 +1305,13 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
         passed = try checkVariant(gpa, io, out, dir, prefix, variant, seed) and passed;
+        for (lora_variants) |name| if (std.mem.eql(u8, name, variant.name)) {
+            passed = checkLoraParity(gpa, io, out, dir, prefix, variant, seed) catch |err| blk: {
+                try out.print("{s:<16} {s:>8} {t}\n", .{ variant.name, "lora", err });
+                try out.flush();
+                break :blk false;
+            } and passed;
+        };
     }
     try out.print("{d} variants checked\n", .{checked});
     try out.flush();

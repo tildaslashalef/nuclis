@@ -188,7 +188,7 @@ pub fn ffn(io: std.Io, spec: Ffn, input: []const f32, indices: []const u32, weig
     for (indices, weights) |e, w| {
         // Under a per-expert scale the delta is added after it, not through matvec.
         var gate_up = try gu.expert(e);
-        const gate_up_delta = if (spec.gate_up_scale != null) gate_up.lora else null;
+        const gate_up_delta = if (spec.gate_up_scale != null and hasActiveLora(gate_up.lora)) gate_up.lora else null;
         if (gate_up_delta != null) gate_up.lora = null;
         try cpu.matvec(io, gate_up, input, gate_up_row, decode);
         if (spec.gate_up_scale) |s| for (gate_up_row) |*x| {
@@ -204,7 +204,7 @@ pub fn ffn(io: std.Io, spec: Ffn, input: []const f32, indices: []const u32, weig
             },
         }
         var down_matrix = try down.expert(e);
-        const down_delta = if (spec.down_scale != null) down_matrix.lora else null;
+        const down_delta = if (spec.down_scale != null and hasActiveLora(down_matrix.lora)) down_matrix.lora else null;
         if (down_delta) |ref| {
             down_matrix.lora = null;
             try cpu.matvec(io, down_matrix, hidden, projected, decode);
@@ -219,6 +219,14 @@ pub fn ffn(io: std.Io, spec: Ffn, input: []const f32, indices: []const u32, weig
         }
     }
     for (output, acc) |*o, a| o.* = @floatCast(a);
+}
+
+/// Whether `ref` holds an entry with a nonzero scale. An all-zero adapter
+/// takes the unadapted path so its rounding matches the base model's exactly.
+fn hasActiveLora(ref: ?cpu.LoraRef) bool {
+    const r = ref orelse return false;
+    for (r.entries) |entry| if (entry.scale != 0) return true;
+    return false;
 }
 
 test "routing picks the largest logits, lowest index on ties, and renormalizes" {

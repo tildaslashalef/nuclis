@@ -56,6 +56,7 @@ pub fn matmulGeometry(kernel: Kernel) MatmulGeometry {
 /// `specializedMatmulFrag` and `specializedMatmul`) runs it when the weight
 /// range is aligned, the register-fragment tile up to `small_chunk_tokens`
 /// tokens, and every other case the generic F32 tile (`matmulGeometry`).
+/// An attached adapter's delta follows the base product.
 pub fn matmul(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, tokens: usize) !void {
     return matmulImpl(self, weights, matrix, input, in_stride, output, out_stride, tokens, .auto);
 }
@@ -78,6 +79,8 @@ fn matmulImpl(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer
     const padded = matmulPadded(tokens);
     if (weights.len < matrix.bytes.len or input.len < padded * in_stride * 4 or output.len < padded * out_stride * 4) return error.InvalidShape;
     if (input.offset % 16 != 0 or in_stride % 4 != 0 or output.offset % 4 != 0) return error.InvalidShape;
+    // `matvecRows` adds the delta itself; the tile path adds it below.
+    const adapted = try self.loraLinear(matrix);
     // A 2-row batch is a matvec problem, not a tile one, and only the
     // specialized bodies beat the tile: the generic `nu_matvec_rows` is
     // slower there (the sweep measures both).
@@ -102,6 +105,7 @@ fn matmulImpl(self: *Backend, weights: Buffer, matrix: cpu.Matrix, input: Buffer
     // Weights are read once per token tile, so the profile attributes that many bytes.
     const shape: Shape = .{ .encoding = matrix.encoding, .rows = @intCast(matrix.rows), .columns = @intCast(matrix.columns), .bytes = matrix.bytes.len * token_tiles };
     try self.dispatch(kernel, &.{ weights, input, output }, p, @intCast(row_tiles * token_tiles), 128, shape);
+    if (adapted) |site| try self.applyLoraLinear(site, input, in_stride, output, out_stride, tokens, matrix.columns, matrix.rows);
 }
 /// Whether the row start (buffer offset) and the row stride are multiples
 /// of the vector-load width the encoding's block size allows (see the

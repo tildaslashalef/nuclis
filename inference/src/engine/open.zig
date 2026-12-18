@@ -65,6 +65,8 @@ fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, vie
                 return err;
             };
             errdefer gpu.deinit();
+            // The plan's encoders find the adapters by base address on the backend.
+            if (view.lora) |set| try gpu.attachLora(set);
             var plan = try Family.Plan.init(alloc, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft);
             // A plan with host-side helper tasks (Qwen4's engram readers) runs them on this Io.
             if (comptime @hasField(Family.Plan, "io")) plan.io = io else _ = &plan;
@@ -120,6 +122,10 @@ pub const Engine = struct {
     vision: ?*Vision = null,
     /// A companion audio encoder, loaded on demand (`loadAudio`).
     audio: ?*Audio = null,
+    /// The LoRA adapters `openWithLoras` loaded, on the heap so the
+    /// mapping's pointer to them survives the Engine being moved; null
+    /// without adapters. Freed after the model and before the mapping.
+    lora_set: ?*inference.lora.Set = null,
 
     /// Opens the artifact, selects its adapter and binds it, loads the
     /// vocabulary, and prepares a session of `capacity` tokens with an
@@ -128,6 +134,14 @@ pub const Engine = struct {
     /// `models.known` names the ones the tree has. `forced` selects the
     /// prompt profile regardless of the file's template digest.
     pub fn open(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, backend: Backend, capacity: usize, kv: KvPrecision, forced: ?profiles.Profile, draft: DraftRequest) !Engine {
+        return openWithLoras(alloc, io, model_path, backend, capacity, kv, forced, draft, &.{});
+    }
+
+    /// `open` with LoRA adapters applied over the base weights, in the
+    /// order given (`inference.lora`): the CPU reference adds their deltas
+    /// through the mapping's views, the Metal plan through the backend.
+    /// An adapter that does not fit the file is refused with its typed error.
+    pub fn openWithLoras(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, backend: Backend, capacity: usize, kv: KvPrecision, forced: ?profiles.Profile, draft: DraftRequest, loras: []const inference.lora.Spec) !Engine {
         const started = std.Io.Clock.awake.now(io);
         if (capacity == 0 or capacity > inference.max_capacity) return error.InvalidGenerationBudget;
         var mapped = try inference.weights.Mapped.open(alloc, io, model_path);
@@ -137,6 +151,18 @@ pub const Engine = struct {
         const adapter = try models.select(mapped.document.string("general.architecture") orelse "");
         // A window past what the file was trained for is refused, not run.
         if (model_file.declaredContext(&mapped.document)) |declared| if (capacity > declared) return error.ContextBeyondModel;
+        var lora_set: ?*inference.lora.Set = null;
+        errdefer if (lora_set) |set| {
+            set.deinit();
+            alloc.destroy(set);
+        };
+        if (loras.len > 0) {
+            const set = try alloc.create(inference.lora.Set);
+            errdefer alloc.destroy(set);
+            set.* = try inference.lora.Set.load(alloc, io, &mapped, loras);
+            lora_set = set;
+            mapped.setLora(set);
+        }
         const vocab = try alloc.create(inference.vocabulary.Vocabulary);
         errdefer alloc.destroy(vocab);
         vocab.* = try inference.vocabulary.load(alloc, mapped.document, mapped.directory(), .{});
@@ -237,6 +263,7 @@ pub const Engine = struct {
             .load = started.durationTo(std.Io.Clock.awake.now(io)),
             .vision = null,
             .audio = null,
+            .lora_set = lora_set,
         };
     }
 
@@ -244,6 +271,10 @@ pub const Engine = struct {
         if (self.vision) |v| v.deinit(self.alloc, self.io);
         if (self.audio) |a| a.deinit(self.alloc, self.io);
         model_file.deinitModel(&self.model, self.alloc);
+        if (self.lora_set) |set| {
+            set.deinit();
+            self.alloc.destroy(set);
+        }
         if (self.spec) |*s| s.deinit(self.alloc);
         if (self.draft_mapped) |*m| m.deinit(self.io);
         self.encoder.deinit();
@@ -485,6 +516,12 @@ pub const Engine = struct {
     /// generated text; null without a profile.
     pub fn reasoning(self: *const Engine) ?profiles.Reasoning {
         return if (self.profile) |p| p.reasoning() else null;
+    }
+
+    /// What identifies the loaded adapters, their order, and their scales
+    /// (`lora.Set.digest`); null without adapters.
+    pub fn loraDigest(self: *const Engine) ?[32]u8 {
+        return if (self.lora_set) |set| set.digest else null;
     }
 
     pub fn gpuSeconds(self: *const Engine) ?f64 {

@@ -40,14 +40,25 @@ pub const ExpertMatvecParams = extern struct { columns: u32, stride: u32, rows: 
 /// contiguous). `in_stride` 0 shares one input across the slots.
 /// Specialized bodies apply under `matvec`'s alignment rules (the input
 /// stride must keep every slot float4-aligned); otherwise the generic
-/// decoder. Reads only the selected experts' bytes.
+/// decoder. Reads only the selected experts' bytes. An attached adapter's
+/// delta of each slot's expert follows the base product.
 pub fn matvecExperts(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, indices: Buffer, slots: usize, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize) !void {
-    return self.matvecExpertsGrouped(weights, tensor, indices, slots, input, in_stride, 1, output, out_stride);
+    return self.matvecExpertsGroupedScaled(weights, tensor, indices, null, slots, input, in_stride, 1, output, out_stride);
+}
+/// `matvecExperts` with the base product of each slot multiplied by
+/// `base_scale[e]` (one F32 per expert) before an adapter's delta is added:
+/// the order `cpu.experts.ffn` gives a per-expert scale and an adapter.
+pub fn matvecExpertsScaled(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, indices: Buffer, base_scale: ?Buffer, slots: usize, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize) !void {
+    return self.matvecExpertsGroupedScaled(weights, tensor, indices, base_scale, slots, input, in_stride, 1, output, out_stride);
 }
 /// `matvecExperts` with slot `s` reading input row `s / in_group`: a batch
 /// of tokens whose `k` slots each share their token's row (the gate-up
 /// projection of a few-row batch, `in_group` = k).
 pub fn matvecExpertsGrouped(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, indices: Buffer, slots: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize) !void {
+    return self.matvecExpertsGroupedScaled(weights, tensor, indices, null, slots, input, in_stride, in_group, output, out_stride);
+}
+/// `matvecExpertsGrouped` with `matvecExpertsScaled`'s per-expert scale.
+pub fn matvecExpertsGroupedScaled(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, indices: Buffer, base_scale: ?Buffer, slots: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize) !void {
     if (in_group == 0 or in_group > slots) return error.InvalidShape;
     const per_expert = tensor.expertBytes() catch return error.InvalidShape;
     const stride = per_expert / tensor.rows;
@@ -74,7 +85,11 @@ pub fn matvecExpertsGrouped(self: *Backend, weights: Buffer, tensor: cpu.ExpertM
     // The bytes that bound the dispatch are the selected experts', read once each;
     // the row label saturates rather than refusing work it only describes.
     const shape: Shape = .{ .encoding = tensor.encoding, .rows = std.math.lossyCast(u32, tensor.rows * slots), .columns = @intCast(tensor.columns), .bytes = @as(u64, per_expert) * slots };
+    const adapted = self.loraFor(tensor.bytes.ptr);
+    const delta: Backend.ExpertsLora = .{ .indices = indices, .base_scale = base_scale, .slots = slots, .input = input, .in_stride = in_stride, .in_group = in_group, .output = output, .out_stride = out_stride, .experts = tensor.experts, .in_dim = tensor.columns, .out_dim = tensor.rows };
+    if (adapted != null or base_scale != null) try Backend.checkLoraExperts(adapted orelse &.{}, delta);
     try self.dispatch(kernel, &.{ weights, input, output, indices }, p, @intCast(slots * row_groups), 32 * simdgroups_per_matvec_group, shape);
+    if (adapted != null or base_scale != null) try self.applyLoraExperts(adapted orelse &.{}, delta);
 }
 
 /// The gathered-matvec kernel for an `encoding` whose specialized body
@@ -104,9 +119,11 @@ fn expertMatvecRows(kernel: Kernel) usize {
 pub const ExpertSituParams = extern struct { columns: u32, stride: u32, ff: u32, experts: u32, slots: u32, in_stride: u32, out_stride: u32, row_groups: u32, in_group: u32, flags: u32, beta: f32, linear_beta: f32 };
 /// Fused gathered gate-up projection + optional per-expert scale + SITU
 /// activation for NVFP4 (40) and Q8_0 (8) expert tensors. Returns `false`
-/// (nothing recorded) when `generic_only` or alignment/encoding requires the
-/// unfused `matvecExperts` + `situMulRows` path.
+/// (nothing recorded) when `generic_only`, an attached adapter, or
+/// alignment/encoding requires the unfused `matvecExperts` + `situMulRows`
+/// path.
 pub fn matvecExpertsSitu(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, indices: Buffer, scales: ?Buffer, slots: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize, beta: f32, linear_beta: f32) !bool {
+    if (self.hasLora(tensor.bytes.ptr)) return false;
     if (self.generic_only or (tensor.encoding != 40 and tensor.encoding != 8)) return false;
     if (in_group == 0 or in_group > slots or tensor.rows == 0 or tensor.rows % 2 != 0) return error.InvalidShape;
     const per_expert = tensor.expertBytes() catch return error.InvalidShape;
@@ -158,9 +175,10 @@ pub const ExpertDistinctParams = extern struct {
 /// Per-distinct-expert fused gate-up + optional per-expert scale + SITU over
 /// `lists` built by `expertLists` for NVFP4 (40) and Q8_0 (8) expert tensors.
 /// Reads each active expert's weights once across all tokens sharing it.
-/// Returns `false` (nothing recorded) when `generic_only` or encoding/alignment
-/// requires the unfused path.
+/// Returns `false` (nothing recorded) when `generic_only`, an attached
+/// adapter, or encoding/alignment requires the unfused path.
 pub fn matvecExpertsDistinctSitu(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, scales: ?Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize, beta: f32, linear_beta: f32) !bool {
+    if (self.hasLora(tensor.bytes.ptr)) return false;
     if (self.generic_only or (tensor.encoding != 40 and tensor.encoding != 8)) return false;
     if (rows == 0 or k == 0 or in_group == 0 or tensor.rows == 0 or tensor.rows % 2 != 0) return error.InvalidShape;
     const slots = std.math.mul(usize, rows, k) catch return error.InvalidShape;
@@ -201,8 +219,10 @@ pub fn matvecExpertsDistinctSitu(self: *Backend, weights: Buffer, tensor: cpu.Ex
 
 /// Per-distinct-expert projection over `lists` built by `expertLists` for NVFP4
 /// (40) and Q8_0 (8) expert tensors (8 lanes/row NVFP4, 16 lanes/row Q8_0).
-/// Returns `false` when `generic_only` or encoding/alignment requires fallback.
+/// Returns `false` when `generic_only`, an attached adapter, or
+/// encoding/alignment requires fallback.
 pub fn matvecExpertsDistinct(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize) !bool {
+    if (self.hasLora(tensor.bytes.ptr)) return false;
     if (self.generic_only or (tensor.encoding != 40 and tensor.encoding != 8)) return false;
     if (rows == 0 or k == 0 or in_group == 0) return error.InvalidShape;
     const slots = std.math.mul(usize, rows, k) catch return error.InvalidShape;
@@ -406,9 +426,10 @@ pub const ExpertMatmulMode = struct {
     half_contiguous_in: bool = false,
 };
 /// Whether `tensor` at `weights` qualifies for the specialized half expert
-/// tiles (64×64 / 64×32 / 64×16).
+/// tiles (64×64 / 64×32 / 64×16) and their expert-order modes, which an
+/// attached adapter rules out.
 pub fn matmulExpertsSpecialized(self: *const Backend, weights: Buffer, tensor: cpu.ExpertMatrix) bool {
-    if (self.generic_only) return false;
+    if (self.generic_only or self.hasLora(tensor.bytes.ptr)) return false;
     const per_expert = tensor.expertBytes() catch return false;
     const stride = per_expert / tensor.rows;
     return expertHalfTiles(tensor.encoding) != null and blockAligned(tensor.encoding, weights.offset, stride);
@@ -429,12 +450,25 @@ fn expertHalfTiles(encoding: u32) ?ExpertTiles {
 /// Gathered projection over the row lists: for each slot row `s` of the
 /// chunk (`rows · k` of them, expert `e_s` per the lists),
 /// `output[s·out_stride + r] = W[e_s][r] · input[(s / in_group)·in_stride]`.
+/// An attached adapter's delta of each slot's expert follows the base product.
 pub fn matmulExperts(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize) !void {
-    return self.matmulExpertsMode(weights, tensor, lists, rows, k, input, in_stride, in_group, output, out_stride, .{});
+    return matmulExpertsModeImpl(self, weights, tensor, lists, null, rows, k, input, in_stride, in_group, output, out_stride, .{});
+}
+/// `matmulExperts` with `matvecExpertsScaled`'s per-expert scale on the base
+/// product, before the delta.
+pub fn matmulExpertsScaled(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, base_scale: ?Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize) !void {
+    return matmulExpertsModeImpl(self, weights, tensor, lists, base_scale, rows, k, input, in_stride, in_group, output, out_stride, .{});
 }
 /// `matmulExperts` with optional expert-order contiguous output and/or F16
-/// contiguous input (specialized half tiles only).
+/// contiguous input (specialized half tiles only, so never on an adapted
+/// tensor: `InvalidShape`).
 pub fn matmulExpertsMode(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize, mode: ExpertMatmulMode) !void {
+    return matmulExpertsModeImpl(self, weights, tensor, lists, null, rows, k, input, in_stride, in_group, output, out_stride, mode);
+}
+fn matmulExpertsModeImpl(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatrix, lists: Buffer, base_scale: ?Buffer, rows: usize, k: usize, input: Buffer, in_stride: usize, in_group: usize, output: Buffer, out_stride: usize, mode: ExpertMatmulMode) !void {
+    const adapted = self.loraFor(tensor.bytes.ptr);
+    // The expert-order layouts have no slot rows for a delta to find.
+    if ((adapted != null or base_scale != null) and (mode.contiguous_out or mode.half_contiguous_in)) return error.InvalidShape;
     const per_expert = tensor.expertBytes() catch return error.InvalidShape;
     const stride = per_expert / tensor.rows;
     if (tensor.rows % 8 != 0 or tensor.columns % 64 != 0 or tensor.rows > std.math.maxInt(u32) / 4 or tensor.experts > route_max_experts) return error.InvalidShape;
@@ -471,29 +505,47 @@ pub fn matmulExpertsMode(self: *Backend, weights: Buffer, tensor: cpu.ExpertMatr
         .flags = flags,
     };
     const shape: Shape = .{ .encoding = tensor.encoding, .rows = @intCast(tensor.rows), .columns = @intCast(tensor.columns) };
+    const delta: Backend.ExpertsLora = .{
+        .indices = lists,
+        .base_scale = base_scale,
+        .slots = n,
+        .input = input,
+        .in_stride = in_stride,
+        .in_group = in_group,
+        .output = output,
+        .out_stride = out_stride,
+        .experts = tensor.experts,
+        .in_dim = tensor.columns,
+        .out_dim = tensor.rows,
+        .lists = .{ .rows_at = @intCast(layout.rows_at), .pos_experts_at = @intCast(layout.pos_experts_at) },
+    };
+    const adds = adapted != null or base_scale != null;
+    if (adds) try Backend.checkLoraExperts(adapted orelse &.{}, delta);
     if (!specialized) {
         const groups = std.math.cast(u32, row_tiles * expertTileBound(n, tensor.experts)) orelse return error.InvalidShape;
-        return self.dispatch(.matmul_experts, &.{ weights, input, output, lists }, p, groups, 128, shape);
+        try self.dispatch(.matmul_experts, &.{ weights, input, output, lists }, p, groups, 128, shape);
+    } else {
+        const kt = half_tiles.?;
+        if (layout.max_tiles64 > 0) {
+            p.count_at = @intCast(layout.counts_at);
+            p.tiles_at = @intCast(layout.tiles64_at);
+            const groups = std.math.cast(u32, row_tiles * layout.max_tiles64) orelse return error.InvalidShape;
+            try self.dispatch(kt.k64, &.{ weights, input, output, lists }, p, groups, 128, shape);
+        }
+        if (layout.max_tiles32s > 0) {
+            p.count_at = @intCast(layout.counts_at + 1);
+            p.tiles_at = @intCast(layout.tiles32s_at);
+            const groups = std.math.cast(u32, row_tiles * layout.max_tiles32s) orelse return error.InvalidShape;
+            try self.dispatch(kt.k32, &.{ weights, input, output, lists }, p, groups, 64, shape);
+        }
+        if (layout.max_tiles16s > 0) {
+            p.count_at = @intCast(layout.counts_at + 2);
+            p.tiles_at = @intCast(layout.tiles16s_at);
+            const groups = std.math.cast(u32, row_tiles * layout.max_tiles16s) orelse return error.InvalidShape;
+            try self.dispatch(kt.k16, &.{ weights, input, output, lists }, p, groups, 64, shape);
+        }
     }
-    const kt = half_tiles.?;
-    if (layout.max_tiles64 > 0) {
-        p.count_at = @intCast(layout.counts_at);
-        p.tiles_at = @intCast(layout.tiles64_at);
-        const groups = std.math.cast(u32, row_tiles * layout.max_tiles64) orelse return error.InvalidShape;
-        try self.dispatch(kt.k64, &.{ weights, input, output, lists }, p, groups, 128, shape);
-    }
-    if (layout.max_tiles32s > 0) {
-        p.count_at = @intCast(layout.counts_at + 1);
-        p.tiles_at = @intCast(layout.tiles32s_at);
-        const groups = std.math.cast(u32, row_tiles * layout.max_tiles32s) orelse return error.InvalidShape;
-        try self.dispatch(kt.k32, &.{ weights, input, output, lists }, p, groups, 64, shape);
-    }
-    if (layout.max_tiles16s > 0) {
-        p.count_at = @intCast(layout.counts_at + 2);
-        p.tiles_at = @intCast(layout.tiles16s_at);
-        const groups = std.math.cast(u32, row_tiles * layout.max_tiles16s) orelse return error.InvalidShape;
-        try self.dispatch(kt.k16, &.{ weights, input, output, lists }, p, groups, 64, shape);
-    }
+    if (adds) try self.applyLoraExperts(adapted orelse &.{}, delta);
 }
 
 pub const SituRowsParams = extern struct { width: u32, rows: u32, gate_stride: u32, up_stride: u32, out_stride: u32, beta: f32, linear_beta: f32, experts: u32 = 0 };
