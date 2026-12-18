@@ -1026,7 +1026,8 @@ pub fn hubFailure(err: anyerror, repo: []const u8, diag: *config.Diagnostic) any
 /// docs/guide/getting-started.md § Model download). Write failures are
 /// ignored: progress is advisory. The interrupt flag is polled here
 /// because this is the one callback the package makes between chunks.
-const Display = struct {
+/// `cli/lora.zig` shows an adapter's download through it too.
+pub const Display = struct {
     io: std.Io,
     /// stderr's settings: a width means a terminal, where lines redraw.
     ui: kit.Ui = .plain,
@@ -1053,7 +1054,7 @@ const Display = struct {
     done: u64 = 0,
     total: u64 = 0,
 
-    fn update(context: ?*anyopaque, event: hf.ProgressEvent) hf.Progress.Error!void {
+    pub fn update(context: ?*anyopaque, event: hf.ProgressEvent) hf.Progress.Error!void {
         const d: *Display = @ptrCast(@alignCast(context.?));
         if (interrupt.requested()) {
             d.render(.{ .phase = .selection_required }) catch {};
@@ -1183,7 +1184,7 @@ const Display = struct {
 
     /// Ends this file's step as failed when nothing else ended it, so an
     /// error printed next starts on a line of its own.
-    fn fail(d: *Display) void {
+    pub fn fail(d: *Display) void {
         if (d.json or d.ended or d.last_phase == null) return;
         var buffer: [256]u8 = undefined;
         var stderr = std.Io.File.stderr().writerStreaming(d.io, &buffer);

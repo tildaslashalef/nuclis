@@ -40,6 +40,7 @@ to move it.
 | --- | --- |
 | `nuclis.json` | your settings, only the ones you change; absent until the first `nuclis config set` |
 | `models/<owner>/<repo>/<file>` | model files, each with a `<file>.nuclis.json` sidecar naming its commit and digest |
+| `loras/` | LoRA adapters; a Hub download as `<owner>/<repo>/<file>` with its sidecar |
 | `agent/` | the agent's history, recorded sessions, and exports |
 | `cache/prefix/` | the agent's saved model states (`nuclis cache`) |
 | `voices/` | saved voices for speech (`nuclis voice`) |
@@ -127,6 +128,29 @@ effort, and sessions are kept under `~/.nuclis/agent/` (`nuclis agent ls`,
 `nuclis agent rm`, `nuclis agent export`). `nuclis generate` writes one
 completion and stops; `--speculative` turns on the model's drafter
 ([speculative decoding](../engine/speculative-decoding.md)).
+
+### LoRA adapters
+
+`--lora` opens a model with an adapter over its weights, in `agent`,
+`generate`, `bench`, and `eval`. The value is a path, a file name under
+`~/.nuclis/loras/`, or a Hub URL, with an optional `:<scale>` (default 1).
+The flag repeats, for up to eight adapters applied in order:
+
+```sh
+nuclis generate --lora ./style.gguf:0.8 --prompt "Describe the sea."
+nuclis agent --lora style --lora tone:0.5
+nuclis generate --model qwen4-35b-a3b \
+    --lora https://huggingface.co/<owner>/<repo>/blob/main/<file>.gguf \
+    --prompt "Hello"
+```
+
+A Hub adapter is judged from its header against the model's architecture,
+then downloaded once into `~/.nuclis/loras/<owner>/<repo>/`. Later runs
+use the saved copy without a request. `nuclis model inspect <owner/repo>
+--file <file>.gguf` judges one without downloading it, and
+`models.<name>.loras` gives a model its adapters every time
+([configuration](configuration.md#one-models-settings)). The format and
+its limits are in [LoRA adapters](../engine/lora.md).
 
 ### Decisions and embeddings
 

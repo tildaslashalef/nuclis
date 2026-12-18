@@ -140,6 +140,97 @@ pub const ImageMaxTokens = union(enum) {
         }
     }
 };
+/// One LoRA adapter a model entry opens with: a path, a name under
+/// `<root>/loras`, or a Hub URL (`paths.loraPath`, `cli/lora.zig`), and
+/// the factor on its delta.
+pub const LoraEntry = struct { path: []const u8, scale: f32 = 1.0 };
+
+/// The text of one `--lora` value split at its scale: the last `:` after
+/// the last `/` (so a URL's scheme never splits) and a finite number after
+/// it. Null when the text has such a `:` but no reference before it or no
+/// finite number after it; no such `:` is the whole text at scale 1.
+pub fn splitLoraScale(text: []const u8) ?LoraEntry {
+    if (text.len == 0) return null;
+    const slash = if (std.mem.lastIndexOfScalar(u8, text, '/')) |s| s + 1 else 0;
+    const colon = std.mem.lastIndexOfScalar(u8, text[slash..], ':') orelse return .{ .path = text };
+    const at = slash + colon;
+    const ref = text[0..at];
+    const number = text[at + 1 ..];
+    if (ref.len == 0 or number.len == 0) return null;
+    const scale = std.fmt.parseFloat(f32, number) catch return null;
+    if (!std.math.isFinite(scale)) return null;
+    return .{ .path = ref, .scale = scale };
+}
+
+/// `models.<name>.loras`: the adapters the model opens with, in order, as a
+/// JSON list of `{ "path": …, "scale": … }` (scale 1 when left out) or one
+/// string of `path[:scale]` separated by commas (what `config set` writes).
+pub const Loras = union(enum) {
+    entries: []const LoraEntry,
+
+    pub const description = "a list of at most 8 {\"path\": \"…\", \"scale\": n} objects (non-empty path, finite scale), or one string of path[:scale] separated by commas";
+    pub const max = inference.lora.max_adapters;
+
+    pub fn fromJsonAlloc(arena: Allocator, value: std.json.Value) Allocator.Error!?Loras {
+        var list: std.ArrayList(LoraEntry) = .empty;
+        switch (value) {
+            .array => |a| for (a.items) |item| {
+                const object = switch (item) {
+                    .object => |o| o,
+                    else => return null,
+                };
+                var it = object.iterator();
+                while (it.next()) |kv| if (!std.mem.eql(u8, kv.key_ptr.*, "path") and !std.mem.eql(u8, kv.key_ptr.*, "scale")) return null;
+                const path = switch (object.get("path") orelse return null) {
+                    .string => |s| s,
+                    else => return null,
+                };
+                const wide: f64 = if (object.get("scale")) |s| switch (s) {
+                    .float => |f| f,
+                    .integer => |n| @floatFromInt(n),
+                    else => return null,
+                } else 1.0;
+                if (path.len == 0 or !std.math.isFinite(wide) or @abs(wide) > std.math.floatMax(f32)) return null;
+                const scale: f32 = @floatCast(wide);
+                try list.append(arena, .{ .path = try arena.dupe(u8, path), .scale = scale });
+            },
+            .string => |text| {
+                var it = std.mem.splitScalar(u8, text, ',');
+                while (it.next()) |part| {
+                    const one = splitLoraScale(std.mem.trim(u8, part, " ")) orelse return null;
+                    try list.append(arena, .{ .path = try arena.dupe(u8, one.path), .scale = one.scale });
+                }
+            },
+            else => return null,
+        }
+        if (list.items.len > max) return null;
+        return .{ .entries = list.items };
+    }
+    pub fn isEmpty(self: Loras) bool {
+        return self.entries.len == 0;
+    }
+    pub fn format(self: Loras, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        for (self.entries, 0..) |e, i| w.print("{s}{s}:{d}", .{ if (i > 0) "," else "", e.path, e.scale }) catch return "…";
+        return if (self.entries.len == 0) "none" else w.buffered();
+    }
+    /// A float at its own precision (`1.8`, not the `f64` widening).
+    pub fn jsonStringify(self: Loras, jws: anytype) !void {
+        try jws.beginArray();
+        for (self.entries) |e| {
+            try jws.beginObject();
+            try jws.objectField("path");
+            try jws.write(e.path);
+            try jws.objectField("scale");
+            try jws.beginWriteRaw();
+            try jws.writer.print("{d}", .{e.scale});
+            jws.endWriteRaw();
+            try jws.endObject();
+        }
+        try jws.endArray();
+    }
+};
+
 /// `bench` never takes its output budget from the file: the measurement
 /// workload is a command-line matter so runs stay comparable.
 pub const bench_max_tokens = 32;
@@ -328,6 +419,9 @@ pub const ModelEntry = struct {
     /// the file's template digest.
     profile: ?Profile = null,
     ctx_size: ?usize = null,
+    /// The LoRA adapters the model opens with (`Loras`); a `--lora` flag
+    /// replaces the whole list.
+    loras: ?Loras = null,
     generation: Generation = .{},
     agent: Agent = .{},
 
@@ -878,6 +972,9 @@ pub const Resolved = struct {
     draft_choice: ?*const catalog.File = null,
     /// The image token cap the projector loads with.
     image_max_tokens: ImageMaxTokens,
+    /// The model entry's adapters (`models.<name>.loras`), unresolved; a
+    /// `--lora` flag replaces them (`cli/lora.zig`).
+    loras: []const LoraEntry = &.{},
     /// Overrides over the reasoning mode's profile (`generate`, the agent);
     /// for `bench`, the flags alone over neutral greedy options.
     sampling: Overrides,
@@ -1050,6 +1147,7 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         .draft = variant,
         .draft_choice = choice,
         .image_max_tokens = flags.image_max_tokens orelse e.generation.image_max_tokens orelse cfg.generation.image_max_tokens,
+        .loras = if (e.loras) |l| l.entries else &.{},
         .sampling = if (bench) flags.sampling else cfg.generation.sampling.merge(e.generation.sampling).merge(flags.sampling),
         .fold_thinking = e.agent.fold_thinking orelse cfg.agent.fold_thinking,
         .theme = cfg.agent.theme,
@@ -1159,7 +1257,9 @@ fn unset(comptime T: type, value: T) bool {
     inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, Field| {
         if (comptime isSection(Field)) {
             if (!unset(Field, @field(value, field_name))) return false;
-        } else if (@field(value, field_name) != null) return false;
+        } else if (@field(value, field_name)) |v| {
+            if (!emptyList(v)) return false;
+        }
     }
     return true;
 }
@@ -1176,10 +1276,20 @@ fn writeSet(comptime T: type, value: T, s: *std.json.Stringify) !void {
                 try s.endObject();
             }
         } else if (v) |set_value| {
-            try s.objectField(field_name);
-            try writeLeaf(s, set_value);
+            if (!emptyList(set_value)) {
+                try s.objectField(field_name);
+                try writeLeaf(s, set_value);
+            }
         }
     }
+}
+
+/// Whether a registry value is a list with nothing in it (`loras: []`),
+/// which the sparse file leaves out.
+fn emptyList(value: anytype) bool {
+    const T = @TypeOf(value);
+    if (comptime @typeInfo(T) != .@"union" or !@hasDecl(T, "isEmpty")) return false;
+    return value.isEmpty();
 }
 
 /// One key's value. A float is written at its own precision (`0.7`, not the
@@ -1756,6 +1866,91 @@ test "the voice keys: speech and transcription models, the default speaker, pins
     var reloaded = try fromText(alloc, edit.text, "c.json", &diag);
     defer reloaded.deinit();
     try std.testing.expectEqualStrings("qwen3-tts-1.7b-customvoice", reloaded.config.serve.pin.names[1]);
+}
+
+test "a model entry's adapters parse, default to scale 1, resolve, and round-trip sparse" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var loaded = try fromText(alloc,
+        \\{ "schema_version": 1, "engine": { "model": "styled" },
+        \\  "models": { "styled": { "path": "/m.gguf", "loras": [ { "path": "style.gguf", "scale": 1.8 }, { "path": "owner/repo/b.gguf" } ] },
+        \\              "plain": { "path": "/p.gguf", "loras": [] } } }
+    , "l.json", &diag);
+    defer loaded.deinit();
+    const entries = loaded.config.models.find("styled").?.loras.?.entries;
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("style.gguf", entries[0].path);
+    try std.testing.expectEqual(@as(f32, 1.8), entries[0].scale);
+    try std.testing.expectEqual(@as(f32, 1.0), entries[1].scale);
+
+    const r = resolve(&loaded, null, .{}, .generate);
+    try std.testing.expectEqual(@as(usize, 2), r.loras.len);
+    try std.testing.expectEqualStrings("owner/repo/b.gguf", r.loras[1].path);
+    try std.testing.expectEqual(@as(usize, 0), resolve(&loaded, "plain", .{}, .generate).loras.len);
+    try std.testing.expectEqual(@as(usize, 0), resolve(&loaded, "/elsewhere.gguf", .{}, .generate).loras.len);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeSparse(&out.writer, loaded.config, &loaded.origin);
+    // An empty list is left out; the scale is written at its own precision.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"scale\": 1.8") != null);
+    try std.testing.expect(std.mem.count(u8, out.written(), "\"loras\"") == 1);
+    var again = try fromText(alloc, out.written(), "l.json", &diag);
+    defer again.deinit();
+    const back = again.config.models.find("styled").?.loras.?.entries;
+    try std.testing.expectEqual(@as(usize, 2), back.len);
+    try std.testing.expectEqualStrings("owner/repo/b.gguf", back[1].path);
+    try std.testing.expectEqual(@as(f32, 1.8), back[0].scale);
+    try std.testing.expectEqual(@as(f32, 1.0), back[1].scale);
+    try std.testing.expect(again.config.models.find("plain").?.loras == null);
+
+    // `config set` takes the string form, and its scale.
+    var edit = try set(alloc, null, "c.json", "models.inkling-2-mini.loras", "a.gguf:0.5,b", &diag);
+    defer edit.deinit(alloc);
+    var reloaded = try fromText(alloc, edit.text, "c.json", &diag);
+    defer reloaded.deinit();
+    const set_entries = reloaded.config.models.find("inkling-2-mini").?.loras.?.entries;
+    try std.testing.expectEqual(@as(usize, 2), set_entries.len);
+    try std.testing.expectEqual(@as(f32, 0.5), set_entries[0].scale);
+    try std.testing.expectEqualStrings("b", set_entries[1].path);
+    // `config keys` lists it among an entry's keys.
+    const listed = for (entry_keys) |k| {
+        if (std.mem.eql(u8, k.path, "loras")) break true;
+    } else false;
+    try std.testing.expect(listed);
+
+    const refused = [_][]const u8{
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": [ { \"path\": \"\" } ] } } }",
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": [ { \"path\": \"a\", \"scale\": \"big\" } ] } } }",
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": [ { \"path\": \"a\", \"scale\": 1e300 } ] } } }",
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": [ { \"path\": \"a\", \"weight\": 1 } ] } } }",
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": [ \"a\" ] } } }",
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": 3 } } }",
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": \"a:inf\" } } }",
+        "{ \"models\": { \"g\": { \"path\": \"/x\", \"loras\": [ {\"path\":\"1\"},{\"path\":\"2\"},{\"path\":\"3\"},{\"path\":\"4\"},{\"path\":\"5\"},{\"path\":\"6\"},{\"path\":\"7\"},{\"path\":\"8\"},{\"path\":\"9\"} ] } } }",
+    };
+    for (refused) |text| {
+        try std.testing.expectError(error.InvalidConfigValue, fromText(alloc, text, "r.json", &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "models.g.loras must be") != null);
+    }
+}
+
+test "a --lora value splits at the last colon after the last slash" {
+    const Case = struct { text: []const u8, path: []const u8, scale: f32 };
+    const cases = [_]Case{
+        .{ .text = "style.gguf", .path = "style.gguf", .scale = 1 },
+        .{ .text = "style.gguf:1.8", .path = "style.gguf", .scale = 1.8 },
+        .{ .text = "./a/b.gguf:-0.5", .path = "./a/b.gguf", .scale = -0.5 },
+        .{ .text = "https://hf.co/o/r/blob/main/a.gguf", .path = "https://hf.co/o/r/blob/main/a.gguf", .scale = 1 },
+        .{ .text = "https://hf.co/o/r/blob/main/a.gguf:2", .path = "https://hf.co/o/r/blob/main/a.gguf", .scale = 2 },
+        .{ .text = "dir:x/a.gguf", .path = "dir:x/a.gguf", .scale = 1 },
+    };
+    for (cases) |case| {
+        const got = splitLoraScale(case.text).?;
+        try std.testing.expectEqualStrings(case.path, got.path);
+        try std.testing.expectEqual(case.scale, got.scale);
+    }
+    for ([_][]const u8{ "", ":1", "a.gguf:", "a.gguf:big", "a.gguf:nan", "a.gguf:inf" }) |text| try std.testing.expect(splitLoraScale(text) == null);
 }
 
 test "registry entries parse by name with their overrides and companions" {

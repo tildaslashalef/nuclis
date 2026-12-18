@@ -92,7 +92,7 @@ pub fn run(
     const draft_path = try engine.draftPath(alloc, model_path, try settings.draftFile());
     defer if (draft_path) |path| alloc.free(path);
     const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-    var eng = try engine.Engine.open(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft);
+    var eng = try engine.Engine.openWithLoras(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, options.loras);
     defer eng.deinit();
     const profile = eng.profile orelse return error.UnsupportedPromptTemplate;
     const sampling = profile.samplingOptions(settings.think, settings.sampling);
@@ -156,7 +156,7 @@ pub fn run(
         .observer = trace.observer(),
         .speculative = .{ .enabled = settings.speculative, .draft_length = settings.draft_length, .stop = settings.draft_stop, .max_position = settings.draft_max_depth },
         .cache = .{ .alloc = alloc, .budget = settings.cache.memory_bytes },
-        .disk = loop.cache.openDisk(alloc, io, root, settings.cache.disk_bytes, model_path, if (eng.model.drafter() != null) draft_path else null, @tagName(settings.backend)),
+        .disk = loop.cache.openDisk(alloc, io, root, settings.cache.disk_bytes, model_path, if (eng.model.drafter() != null) draft_path else null, eng.loraDigest(), @tagName(settings.backend)),
         .save_turns = options.session != null,
         .reserve = .{ .step = config.answer_reserve },
     };
@@ -248,6 +248,8 @@ pub const Options = struct {
     seed: ?u64 = null,
     /// `--system-prompt`: a file whose text replaces the built prompt sections.
     system_prompt: ?[]const u8 = null,
+    /// The LoRA adapters to open the model with, resolved to files; borrowed.
+    loras: []const inference.lora.Spec = &.{},
 };
 
 /// The sink the loop drives: terminal events become what print mode writes,

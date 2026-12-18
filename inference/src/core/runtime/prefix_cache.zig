@@ -80,6 +80,14 @@ fn hashFileHead(io: std.Io, hasher: *std.hash.Wyhash, path: []const u8, head: *[
 /// entry's draft companion: each shard's size and first MiB. A companion that
 /// does not exist (a family that loaded its embedded block) hashes as missing.
 pub fn modelDigest(io: std.Io, model_path: []const u8, draft_path: ?[]const u8) !u64 {
+    return modelDigestWithLora(io, model_path, draft_path, null);
+}
+
+/// `modelDigest` extended by the loaded adapter set's `lora.Set.digest`, so a
+/// prefix computed with adapters never serves a run without them (or with
+/// others). A null digest yields exactly `modelDigest`, keeping existing
+/// unadapted caches valid.
+pub fn modelDigestWithLora(io: std.Io, model_path: []const u8, draft_path: ?[]const u8, lora_digest: ?[32]u8) !u64 {
     var hasher = std.hash.Wyhash.init(0);
     var head: [4096]u8 = undefined;
     const limits: gguf.Limits = .{};
@@ -106,6 +114,10 @@ pub fn modelDigest(io: std.Io, model_path: []const u8, draft_path: ?[]const u8) 
                 };
             }
         };
+    }
+    if (lora_digest) |d| {
+        hasher.update("lora");
+        hasher.update(&d);
     }
     return hasher.final();
 }
@@ -389,4 +401,24 @@ test "modelDigest hashes every shard so a change in shard 2 changes the digest" 
     try tmp.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = "GGUFshard2-v2" });
     const d2 = try modelDigest(io, p0, null);
     try std.testing.expect(d1 != d2);
+}
+
+test "modelDigestWithLora keeps the unadapted digest and separates adapter sets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const p = try std.fs.path.join(a, &.{ dir, "m.gguf" });
+    defer a.free(p);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = "GGUFmodel" });
+
+    const plain = try modelDigest(io, p, null);
+    try std.testing.expectEqual(plain, try modelDigestWithLora(io, p, null, null));
+    const one = try modelDigestWithLora(io, p, null, @as([32]u8, @splat(1)));
+    const two = try modelDigestWithLora(io, p, null, @as([32]u8, @splat(2)));
+    try std.testing.expect(one != plain);
+    try std.testing.expect(two != plain);
+    try std.testing.expect(one != two);
 }

@@ -95,13 +95,19 @@ pub const Open = struct {
     alive: bool = true,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, settings: config.Resolved) !Open {
+        return initWithLoras(alloc, io, model_path, settings, &.{});
+    }
+
+    /// `init` with LoRA adapters over the base weights
+    /// (`Engine.openWithLoras`); `loras` is borrowed for the call only.
+    pub fn initWithLoras(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, settings: config.Resolved, loras: []const inference.lora.Spec) !Open {
         if (settings.ctx_size == 0 or settings.ctx_size > config.max_context or settings.max_tokens == 0 or settings.max_tokens > config.max_output_tokens) return error.InvalidGenerationBudget;
         const path = try alloc.dupe(u8, model_path);
         errdefer alloc.free(path);
         const draft_path = try engine.draftPath(alloc, path, try settings.draftFile());
         errdefer if (draft_path) |d| alloc.free(d);
         const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-        var eng = try engine.Engine.open(alloc, io, path, settings.backend, settings.ctx_size, settings.kv_precision, settings.forced_profile, draft);
+        var eng = try engine.Engine.openWithLoras(alloc, io, path, settings.backend, settings.ctx_size, settings.kv_precision, settings.forced_profile, draft, loras);
         errdefer eng.deinit();
         // The file's own profile from here on: the configuration guessed one
         // from the catalogue name without opening the file (`config show`).

@@ -16,6 +16,9 @@ const prefix_cache = inference.prefix_cache;
 /// the output budget (32 unless flagged) and the sampling flags never come
 /// from the file, so a run is comparable from its command line alone.
 pub const Options = struct {
+    /// The LoRA adapters to open the model with, resolved to files
+    /// (`lora.zig`); borrowed.
+    loras: []const inference.lora.Spec = &.{},
     prompt: ?[]const u8 = null,
     prompt_file: ?[]const u8 = null,
     /// A JSON array of token IDs fed as the prompt without tokenization, so a
@@ -641,7 +644,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
     const draft_path = try engine.draftPath(alloc, model_path, try settings.draftFile());
     defer if (draft_path) |path| alloc.free(path);
     const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-    var eng = try engine.Engine.open(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft);
+    var eng = try engine.Engine.openWithLoras(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, options.loras);
     defer eng.deinit();
     const speculate = eng.model.drafter() != null;
     var stop = settings.draft_stop;
@@ -723,7 +726,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         var key: prefix_cache.Key = undefined;
         var path: ?[]const u8 = null;
         if (dir) |d| {
-            key = .{ .model = try prefix_cache.modelDigest(io, model_path, if (speculate) draft_path else null), .tokens = prefix_cache.tokenDigest(prefix_tokens), .layout = eng.model.session().layout_digest };
+            key = .{ .model = try prefix_cache.modelDigestWithLora(io, model_path, if (speculate) draft_path else null, eng.loraDigest()), .tokens = prefix_cache.tokenDigest(prefix_tokens), .layout = eng.model.session().layout_digest };
             var name: [64]u8 = undefined;
             path = try std.fmt.bufPrint(&prefix_path, "{s}/{s}", .{ options.prefix_cache.?, prefix_cache.fileName(&name, key) });
             prefix = prefix_cache.load(alloc, io, d, key) catch |err| switch (err) {

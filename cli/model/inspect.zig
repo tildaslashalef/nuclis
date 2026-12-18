@@ -784,10 +784,10 @@ fn checkpointReport(arena: Allocator, a: *const catalog.Artifact, remote: *const
 
 /// The production range reader: one `readRange` per window, bytes owned by
 /// the client's allocator (the `gpa` `inspectDirectory` frees with).
-const HubRange = struct {
+pub const HubRange = struct {
     client: hf.Client,
     request: hf.Request,
-    fn read(self: *HubRange, start: u64, count: usize) ![]u8 {
+    pub fn read(self: *HubRange, start: u64, count: usize) ![]u8 {
         return self.client.readRange(self.request, start, count);
     }
 };
@@ -829,8 +829,9 @@ const Head = struct {
 
 /// Fetches the head of the file in `max_range_bytes` steps until the
 /// directory parses. A parse error passes through with `rejection` filled
-/// and `head` holding what was read, for the caller to judge.
-fn fetchHead(gpa: Allocator, reader: anytype, file: []const u8, size: u64, head: *std.ArrayList(u8), requests: *usize, rejection: *inference.gguf.Rejection, diag: *config.Diagnostic) !inference.gguf.Document {
+/// and `head` holding what was read, for the caller to judge. The caller
+/// keeps `head` until the document is freed.
+pub fn fetchHead(gpa: Allocator, reader: anytype, file: []const u8, size: u64, head: *std.ArrayList(u8), requests: *usize, rejection: *inference.gguf.Rejection, diag: *config.Diagnostic) !inference.gguf.Document {
     const limit: u64 = @min(size, max_inspect_bytes);
     while (true) {
         var fixed: std.Io.Reader = .fixed(head.items);
@@ -1063,6 +1064,8 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
     const pinned = catalog.findFile(id.repo, id.file);
     const in_catalog = pinned != null and std.mem.eql(u8, pinned.?.file.sha256, id.sha256);
     const architecture = doc.string("general.architecture") orelse "";
+    // A LoRA adapter is no model of its own: it runs over a base with `--lora`.
+    if (doc.string("general.type")) |general_type| if (std.mem.eql(u8, general_type, "adapter")) return loraVerdict(arena, gpa, doc);
     // A decision, embedding, or speech model's GGUF has no text adapter;
     // its own command opens it, and the pinned digest is the check.
     if (in_catalog and pinned.?.file.role == .main and pinned.?.artifact.kind != .generation) {
@@ -1134,6 +1137,18 @@ fn judge(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document, 
         else
             try arena.print("the {s} adapter binds it ({s}); not in the index", .{ @tagName(adapter), bound }),
     };
+}
+
+/// The verdict on a `general.type = adapter` directory: runnable over a base
+/// of its architecture when `inference.lora.inspectHeader` accepts it.
+fn loraVerdict(arena: Allocator, gpa: Allocator, doc: *const inference.gguf.Document) !Verdict {
+    const s = inference.lora.inspectHeader(gpa, doc, null) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{ .status = .not_runnable, .reason = try arena.print("LoRA adapter rejected: {s}", .{@errorName(err)}) },
+    };
+    const alpha = if (s.alpha) |a| try arena.print("{d}", .{a}) else "rank";
+    const rank = if (s.min_rank == s.max_rank) try arena.print("rank {d}", .{s.max_rank}) else try arena.print("rank {d}–{d}", .{ s.min_rank, s.max_rank });
+    return .{ .status = .runnable, .reason = try arena.print("adapter (lora, {s}, {d} sites, {s}, alpha {s}); load with --lora on a {s} model", .{ s.architecture, s.sites, rank, alpha, s.architecture }) };
 }
 
 fn renderInspect(arena: Allocator, out: *std.Io.Writer, report: InspectReport, json: bool, ui: kit.Ui) !void {
@@ -1432,6 +1447,71 @@ pub fn writeTestShard(alloc: Allocator, arch: []const u8, split_no: u16, split_c
     for (0..4) |_| try w.writeInt(u32, @bitCast(fill_f32), .little);
     try w.splatByteAll(0, 16);
     return out.toOwnedSlice();
+}
+
+/// A small LoRA adapter GGUF over `arch`: one rank-2 F32 pair on
+/// `blk.0.attn_q.weight` (in 4, out 3), with `adapter.lora.alpha` 4; without
+/// its `lora_b` when `broken`. Data follows the 32-byte-aligned directory.
+pub fn writeTestLora(alloc: Allocator, arch: []const u8, broken: bool) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const Pair = struct { name: []const u8, dims: [2]u64, offset: u64 };
+    const all = [_]Pair{
+        .{ .name = "blk.0.attn_q.weight.lora_a", .dims = .{ 4, 2 }, .offset = 0 },
+        .{ .name = "blk.0.attn_q.weight.lora_b", .dims = .{ 2, 3 }, .offset = 32 },
+    };
+    const tensors = if (broken) all[0..1] else all[0..];
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, tensors.len, .little);
+    try w.writeInt(u64, 4, .little);
+    try writeGgufString(w, "general.architecture");
+    try w.writeInt(u32, 8, .little);
+    try writeGgufString(w, arch);
+    try writeGgufString(w, "general.type");
+    try w.writeInt(u32, 8, .little);
+    try writeGgufString(w, "adapter");
+    try writeGgufString(w, "adapter.type");
+    try w.writeInt(u32, 8, .little);
+    try writeGgufString(w, "lora");
+    try writeGgufString(w, "adapter.lora.alpha");
+    try w.writeInt(u32, 6, .little);
+    try w.writeInt(u32, @bitCast(@as(f32, 4)), .little);
+    for (tensors) |t| {
+        try writeGgufString(w, t.name);
+        try w.writeInt(u32, 2, .little);
+        for (t.dims) |d| try w.writeInt(u64, d, .little);
+        try w.writeInt(u32, 0, .little);
+        try w.writeInt(u64, t.offset, .little);
+    }
+    try w.splatByteAll(0, (32 - out.written().len % 32) % 32);
+    for (0..8 + 6) |i| try w.writeInt(u32, @bitCast(@as(f32, @floatFromInt(i)) * 0.125), .little);
+    try w.splatByteAll(0, 8);
+    return out.toOwnedSlice();
+}
+
+test "inspect judges a LoRA adapter by its directory, and names why one is refused" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const id: Identity = .{ .name = null, .repo = "someone/style-lora", .file = "style.gguf", .requested_revision = "main", .revision = "main", .size = 0, .sha256 = "" };
+    for ([_]bool{ false, true }) |broken| {
+        const bytes = try writeTestLora(gpa, "qwen4exp", broken);
+        defer gpa.free(bytes);
+        var reader: std.Io.Reader = .fixed(bytes);
+        var doc = try inference.gguf.parse(gpa, &reader, bytes.len, .{});
+        defer doc.deinit();
+        const verdict = try judge(arena, gpa, &doc, id);
+        if (broken) {
+            try std.testing.expectEqual(.not_runnable, verdict.status);
+            try std.testing.expectEqualStrings("LoRA adapter rejected: MissingLoraPair", verdict.reason);
+        } else {
+            try std.testing.expectEqual(.runnable, verdict.status);
+            try std.testing.expectEqualStrings("adapter (lora, qwen4exp, 1 sites, rank 2, alpha 4); load with --lora on a qwen4exp model", verdict.reason);
+        }
+    }
 }
 
 test "remote GGUF shard-set inspect renders SHARDS table, SHARD column, and peeks shard 2" {

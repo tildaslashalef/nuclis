@@ -18,6 +18,9 @@ const build_options = @import("build_options");
 /// What only this command reads from the command line; the model, backend,
 /// cache precision, and forced profile arrive resolved (`config.Resolved`).
 pub const Options = struct {
+    /// The LoRA adapters to open the model with, resolved to files
+    /// (`lora.zig`); borrowed.
+    loras: []const inference.lora.Spec = &.{},
     file: ?[]const u8 = null,
     /// Tokens per window; the reference's when one is given, else `default_ctx`.
     ctx: ?usize = null,
@@ -363,7 +366,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         return error.ReferenceMismatch;
     };
 
-    var eng = try engine.Engine.open(alloc, io, model_path, settings.backend, ctx, settings.kv_precision, settings.forced_profile, .none);
+    var eng = try engine.Engine.openWithLoras(alloc, io, model_path, settings.backend, ctx, settings.kv_precision, settings.forced_profile, .none, options.loras);
     defer eng.deinit();
     interrupt.install();
     // The reference tokenizes without parsing special markers. The merge

@@ -16,6 +16,9 @@ const tui_style = @import("term").style;
 /// context, output budget, reasoning effort, and sampling overrides arrive
 /// resolved (`config.Resolved`: defaults < file < flags).
 pub const Options = struct {
+    /// The LoRA adapters to open the model with, resolved to files
+    /// (`lora.zig`); borrowed.
+    loras: []const inference.lora.Spec = &.{},
     prompt: ?[]const u8 = null,
     prompt_file: ?[]const u8 = null,
     /// A JSON array of token ids fed untokenized (a reference run's exact
@@ -357,7 +360,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
     const draft_path = try engine.draftPath(alloc, model_path, try settings.draftFile());
     defer if (draft_path) |path| alloc.free(path);
     const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-    var eng = try engine.Engine.open(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft);
+    var eng = try engine.Engine.openWithLoras(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, options.loras);
     defer eng.deinit();
     // The configuration resolved the profile from the catalogue name (a
     // bare path takes the first profile); the file's own template decides.

@@ -38,6 +38,8 @@ pub const Value = union(enum) {
     model,
     /// A model of any kind `serve` opens: decision, chat, or embedding.
     served,
+    /// A LoRA adapter: a saved one under `<root>/loras`, a path, or a Hub URL.
+    lora,
     /// What `model pull`/`inspect` name: a catalogue or registry name, or
     /// an `owner/repo` typed out.
     repo,
@@ -125,6 +127,7 @@ const backend: Flag = .{ .name = "--backend", .value = .{ .choice = names(engine
 const ctx_size: Flag = .{ .name = "--ctx-size", .value = .number, .summary = "context window in tokens" };
 const kv: Flag = .{ .name = "--kv", .value = .{ .choice = names(config.KvPrecision) }, .summary = "attention cache precision" };
 const prompt_profile: Flag = .{ .name = "--prompt-profile", .value = .{ .choice = names(inference.profiles.Profile) }, .summary = "force a prompt profile" };
+const lora_flag: Flag = .{ .name = "--lora", .value = .lora, .repeat = true, .summary = "LoRA path, name under ~/.nuclis/loras, or Hub URL (optional :scale)" };
 
 /// Every draft variant the index names, once each.
 const draft_variants: []const []const u8 = blk: {
@@ -150,6 +153,7 @@ const engine_flags = [_]Flag{
     .{ .name = "--draft-length", .value = .number, .summary = "drafts per verify batch" },
     .{ .name = "--draft-max-depth", .value = .number, .summary = "context depth drafting stops at; 0 never" },
     prompt_profile,
+    lora_flag,
     .{ .name = "--seed", .value = .number, .summary = "sampler seed" },
     .{ .name = "--temperature", .value = .number, .summary = "0 is greedy" },
     .{ .name = "--top-k", .value = .number, .summary = "sampling override" },
@@ -235,6 +239,7 @@ pub const commands = [_]Command{
         backend,
         kv,
         prompt_profile,
+        lora_flag,
         json,
     } }} },
     .{ .name = "inspect", .summary = "an artifact's identity and encodings", .actions = &.{.{ .flags = &.{
@@ -465,6 +470,8 @@ pub const State = struct {
     sessions: []const Candidate = &.{},
     /// Saved voices, by name.
     voices: []const Candidate = &.{},
+    /// Saved adapters, as paths relative to `<root>/loras`, sorted.
+    loras: []const Candidate = &.{},
 };
 
 pub const Answer = union(enum) {
@@ -505,6 +512,16 @@ pub fn candidates(arena: Allocator, target: Target, current: []const u8, state: 
                 // offers both.
                 if (isPathLike(current)) return .file;
                 try list.appendSlice(arena, state.served);
+            },
+            .lora => {
+                // Saved adapters are named relative to `<root>/loras`, so a
+                // `/` alone is not a path: only a word no saved one extends.
+                if (std.mem.startsWith(u8, current, ".") or std.mem.startsWith(u8, current, "/") or std.mem.startsWith(u8, current, "~")) return .file;
+                const saved = for (state.loras) |c| {
+                    if (std.mem.startsWith(u8, c.text, current)) break true;
+                } else false;
+                if (!saved and std.mem.indexOfScalar(u8, current, '/') != null) return .file;
+                try list.appendSlice(arena, state.loras);
             },
             .present => try list.appendSlice(arena, state.present),
             .session => try list.appendSlice(arena, state.sessions),
@@ -635,11 +652,15 @@ fn gather(arena: Allocator, io: std.Io, environ: *const std.process.Environ.Map,
     const wants_present = kind.kind == .present;
     const wants_registry = kind.kind == .config_key and std.mem.startsWith(u8, "models.", current[0..@min(current.len, "models.".len)]);
     const wants_voices = kind.kind == .voice or kind.kind == .saved_voice;
-    if (!wants_models and !wants_served and !wants_present and !wants_registry and !wants_voices and kind.kind != .session) return .{};
+    if (!wants_models and !wants_served and !wants_present and !wants_registry and !wants_voices and kind.kind != .session and kind.kind != .lora) return .{};
     const root = (paths.root(arena, environ.get("NUCLIS_HOME"), environ.get("HOME")) catch null) orelse return .{};
     var state: State = .{};
     if (kind.kind == .session) {
         state.sessions = sessions(arena, io, root) catch &.{};
+        return state;
+    }
+    if (kind.kind == .lora) {
+        state.loras = savedLoras(arena, io, root) catch &.{};
         return state;
     }
     if (wants_voices) {
@@ -663,6 +684,65 @@ fn savedVoices(arena: Allocator, io: std.Io, root: []const u8) ![]const Candidat
     var list: std.ArrayList(Candidate) = .empty;
     for (try store.list(arena)) |v| try list.append(arena, .{ .text = v.name, .description = try arena.print("saved voice · {d:.1} s", .{v.seconds}) });
     return list.items;
+}
+
+/// Bytes of an adapter's start read for its architecture: its directory is
+/// a few kilobytes, and a longer one is described by its size alone.
+const lora_head_bytes = 64 * 1024;
+
+/// The `*.gguf` files below `<root>/loras` (at most `paths.max_lora_depth`
+/// levels and `max_candidates` files), as `/`-joined paths relative to it,
+/// sorted, each described by its architecture and size.
+fn savedLoras(arena: Allocator, io: std.Io, root: []const u8) ![]const Candidate {
+    const base = try paths.lorasPath(arena, root);
+    var dir = try std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true });
+    defer dir.close(io);
+    var list: std.ArrayList(Candidate) = .empty;
+    try walkLoras(arena, io, dir, "", 0, &list);
+    std.mem.sort(Candidate, list.items, {}, struct {
+        fn less(_: void, a: Candidate, b: Candidate) bool {
+            return std.mem.lessThan(u8, a.text, b.text);
+        }
+    }.less);
+    return list.items;
+}
+
+fn walkLoras(arena: Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const u8, depth: usize, list: *std.ArrayList(Candidate)) !void {
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (list.items.len == max_candidates) return;
+        if (!paths.isListedLoraEntry(entry.name)) continue;
+        const text = if (prefix.len == 0) try arena.dupe(u8, entry.name) else try std.mem.concat(arena, u8, &.{ prefix, "/", entry.name });
+        switch (entry.kind) {
+            .directory => {
+                if (depth + 1 > paths.max_lora_depth) continue;
+                var child = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+                defer child.close(io);
+                try walkLoras(arena, io, child, text, depth + 1, list);
+            },
+            .file, .sym_link => {
+                if (!std.mem.endsWith(u8, entry.name, ".gguf")) continue;
+                try list.append(arena, .{ .text = text, .description = loraDescription(arena, io, dir, entry.name) });
+            },
+            else => {},
+        }
+    }
+}
+
+/// "qwen4exp · 107.3 MB", the size alone when the header does not say, or
+/// nothing when the file cannot be read.
+fn loraDescription(arena: Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) []const u8 {
+    const file = dir.openFile(io, name, .{}) catch return "";
+    defer file.close(io);
+    const size = (file.stat(io) catch return "").size;
+    const megabytes = @as(f64, @floatFromInt(size)) / 1e6;
+    const sized = arena.print("{d:.1} MB", .{megabytes}) catch return "";
+    const head = arena.alloc(u8, @intCast(@min(size, lora_head_bytes))) catch return sized;
+    const got = file.readPositionalAll(io, head, 0) catch return sized;
+    var reader: std.Io.Reader = .fixed(head[0..got]);
+    const doc = inference.gguf.parse(arena, &reader, size, .{}) catch return sized;
+    const arch = doc.string("general.architecture") orelse return sized;
+    return arena.print("{s} · {s}", .{ arch, sized }) catch sized;
 }
 
 fn loadRegistry(arena: Allocator, io: std.Io, root: []const u8) config.Models {
@@ -939,6 +1019,43 @@ test "paths go to the shell, and the user's state fills models, sessions, and ke
     try testing.expect(try answerFor(a, &.{ "voice", "add", "anna", "" }, .{}) == .file);
 }
 
+test "--lora offers the saved adapters, and hands a path to the shell" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const state: State = .{ .loras = &.{ .{ .text = "owner/style-lora/style.gguf", .description = "qwen4exp · 1.0 MB" }, .{ .text = "tone.gguf" } } };
+    try testing.expect(try answerFor(a, &.{ "agent", "--lora", "./f" }, state) == .file);
+    try testing.expect(try answerFor(a, &.{ "generate", "--lora", "/abs" }, state) == .file);
+    try testing.expect(try answerFor(a, &.{ "eval", "--lora", "adapters/x" }, state) == .file);
+    try expectTexts(a, &.{ "agent", "--lora", "" }, state, &.{ "owner/style-lora/style.gguf", "tone.gguf" });
+    try expectTexts(a, &.{ "bench", "--lora", "owner/" }, state, &.{"owner/style-lora/style.gguf"});
+    // Repeatable: a second adapter is offered after the first.
+    try expectTexts(a, &.{ "agent", "--lora", "tone.gguf", "--lo" }, state, &.{"--lora"});
+}
+
+test "the saved adapters are the gguf files below loras, nested or not" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "loras/owner/repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/owner/repo/sub/deep.gguf", .data = "not a gguf" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/owner/repo/sub/deep.gguf.nuclis.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/top.gguf", .data = try @import("model/inspect.zig").writeTestLora(a, "qwen4exp", false) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/half.gguf.partial", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/.hidden.gguf", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/notes.txt", .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const found = try savedLoras(a, io, root);
+    try testing.expectEqual(@as(usize, 2), found.len);
+    try testing.expectEqualStrings("owner/repo/sub/deep.gguf", found[0].text);
+    try testing.expectEqualStrings("0.0 MB", found[0].description);
+    try testing.expectEqualStrings("top.gguf", found[1].text);
+    try testing.expect(std.mem.startsWith(u8, found[1].description, "qwen4exp · "));
+}
+
 test "the answer is one line per candidate, a description never breaks one" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
@@ -953,7 +1070,7 @@ test "the answer is one line per candidate, a description never breaks one" {
 fn sample(value: Value) []const u8 {
     return switch (value) {
         .none => unreachable,
-        .text, .file, .dir, .session, .model, .served, .present, .voice, .saved_voice => "x",
+        .text, .file, .dir, .session, .model, .served, .lora, .present, .voice, .saved_voice => "x",
         .number => "1",
         .choice => |c| c[0],
         .repo => "owner/repo",

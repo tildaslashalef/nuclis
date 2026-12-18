@@ -86,17 +86,35 @@ itself are not set directly; set a key inside a model entry instead.
 
 `models.<name>` overrides settings for one model, above the file's
 top-level values and below flags. An entry holds `ctx_size`, `profile`,
-`generation.*`, and `agent.*`:
+`loras`, `generation.*`, and `agent.*`:
 
 ```sh
 nuclis config set models.inkling-2-mini.ctx_size 16384
 nuclis config set models.inkling-2-mini.generation.draft dspark
 nuclis config set models.qwen4-35b-a3b.agent.think high
+nuclis config set models.inkling-2-mini.loras style:0.8,tone
 ```
 
 For a catalogue name, the first key set creates the entry. Clearing its
 last key removes it. `generation.draft` picks among a catalogue model's
 draft variants (for `inkling-2-mini`, `dspark`).
+
+`loras` lists the [LoRA adapters](../engine/lora.md) the model opens
+with, up to eight, applied in order. Each is a path, a file name under
+`~/.nuclis/loras/`, or a Hub URL, with a scale that defaults to 1. In the
+file, the list is an array:
+
+```json
+"models": {
+  "inkling-2-mini": {
+    "loras": [{ "path": "style", "scale": 0.8 }, { "path": "tone" }]
+  }
+}
+```
+
+`--lora` on the command line replaces the list for that run. A Hub adapter
+is downloaded the first time a command opens the model. `/model` in the
+chat and `nuclis serve` use only adapters already on disk.
 
 ### Models outside the catalogue
 
@@ -186,11 +204,12 @@ serve.*          host, port, log, request_log, timeout, memory_bytes, web,
                  pin, transcription_bytes
 web.*            url
 cache.*          memory_bytes, disk_bytes
-models.<name>.*  Overrides for one model: ctx_size, profile, generation.*,
-                 agent.*; generation.draft picks a catalogue model's draft
-                 variant (inkling-2-mini: dspark). A name outside the
-                 catalogue also needs path, or repo + file (+ revision,
-                 mmproj, draft), which model pull --register writes.
+models.<name>.*  Overrides for one model: ctx_size, profile, loras ([{"path",
+                 "scale"}], or "a.gguf:0.5,b"), generation.*, agent.*;
+                 generation.draft picks a catalogue model's draft variant
+                 (inkling-2-mini: dspark). A name outside the catalogue also
+                 needs path, or repo + file (+ revision, mmproj, draft), which
+                 model pull --register writes.
 A null sampling key takes the profile's value. agent.instructions is auto
 (AGENTS.md then CLAUDE.md), off, or a path.
 ```

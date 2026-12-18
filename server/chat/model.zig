@@ -83,11 +83,24 @@ pub const Language = struct {
         const file_bytes = fileSize(io, path);
         var bytes = openingBytes(settings, file_bytes);
         self.needed = bytes;
+        // Adapters resolve on disk only (serve downloads nothing), and before
+        // the open model closes, so a missing one keeps it.
+        const specs = try self.gpa.alloc(inference.lora.Spec, settings.loras.len);
+        var resolved: usize = 0;
+        defer {
+            for (specs[0..resolved]) |s| self.gpa.free(s.path);
+            self.gpa.free(specs);
+        }
+        for (settings.loras, specs) |entry, *spec| {
+            spec.* = .{ .path = try paths.loraPath(self.gpa, io, entry.path, self.root), .scale = entry.scale };
+            resolved += 1;
+            std.Io.Dir.cwd().access(io, spec.path, .{}) catch return error.LoraNotFound;
+        }
         // Asked before the open model closes, so a refusal keeps it.
         if (self.budget) |b| try b.canFit(io, bytes, self.name);
         self.close(io);
         if (self.budget) |b| try b.reserve(io, bytes, null);
-        self.open = try completer_mod.Open.init(self.gpa, io, path, settings);
+        self.open = try completer_mod.Open.initWithLoras(self.gpa, io, path, settings, specs);
         const open = &self.open.?; // checked: assigned on the line above
         const profile = open.profile();
         const effort = profile.nearestEffort(settings.think);

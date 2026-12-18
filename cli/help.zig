@@ -328,7 +328,13 @@ fn engineOptions(p: *Page) !void {
     try row(p, "--draft-max-depth <n>", "depth drafting stops at; 0 never; default measured");
     try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e,");
     try more(p, "or inkling2 on an unpinned template");
+    try loraOption(p);
     try row(p, "--seed <n>", "sampler seed; default 0");
+}
+
+/// `--lora`, shared by the engine commands and `eval`.
+fn loraOption(p: *Page) !void {
+    try row(p, "--lora <ref>[:<scale>]", "LoRA path, saved name, or Hub URL; repeatable");
 }
 
 fn samplingOptions(p: *Page) !void {
@@ -381,6 +387,7 @@ fn overview(p: *Page, version: []const u8) !void {
     try heading(p, "Files:");
     try row(p, "~/.nuclis/nuclis.json", "engine, generation, agent settings; the registry");
     try row(p, "~/.nuclis/models/", "artifacts as <owner>/<repo>/<file> plus sidecars");
+    try row(p, "~/.nuclis/loras/", "LoRA adapters; Hub ones as <owner>/<repo>/<file>");
     try row(p, "~/.nuclis/agent/", "sessions, exports, prompt history");
     try plain(p, "NUCLIS_HOME (an absolute path) moves the root; NO_COLOR drops colour.");
     try p.flush();
@@ -582,6 +589,7 @@ fn eval(p: *Page) !void {
     try row(p, "--kv f16|f32|q8_0", "attention cache precision on the GPU; default f16 (on the CPU, Inkling 2 rounds only if given)");
     try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e,");
     try more(p, "or inkling2 (its BOS)");
+    try loraOption(p);
     try row(p, "--json", "the report: every window's running perplexity");
 
     try heading(p, "Examples:");
@@ -1128,7 +1136,8 @@ fn config(p: *Page) !void {
 
     try heading(p, "Keys:");
     try configKeys(p);
-    try row(p, "models.<name>.*", "overrides for one model: ctx_size, profile,");
+    try row(p, "models.<name>.*", "overrides for one model: ctx_size, profile, loras");
+    try more(p, "([{\"path\", \"scale\"}], or \"a.gguf:0.5,b\"),");
     try more(p, "generation.*, agent.*; generation.draft picks a");
     try more(p, "catalogue model's draft variant (inkling-2-mini:");
     try more(p, "dspark). A name outside the catalogue also needs path,");
@@ -1142,6 +1151,7 @@ fn config(p: *Page) !void {
     try example(p, "nuclis config set engine.model gemma-4-e4b-qat", "the default model");
     try example(p, "nuclis config set models.inkling-2-mini.ctx_size 16384", "one model's context");
     try example(p, "nuclis config set models.inkling-2-mini.generation.draft dspark", "the drafter for one model");
+    try example(p, "nuclis config set models.inkling-2-mini.loras style:0.8", "an adapter one model opens with");
     try example(p, "nuclis config set generation.sampling.temperature 0.7", "a sampling override");
     try example(p, "nuclis config set generation.sampling.temperature null", "clear an override");
 

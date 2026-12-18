@@ -113,6 +113,7 @@ the named block; every other document links there.
 | [sampling.md](engine/sampling.md) | the selection chain and its bounds |
 | [session.md](engine/session.md) | session state, snapshots, rewind, saved prefixes |
 | [speculative-decoding.md](engine/speculative-decoding.md) | the draft contract, draft sources, the verify batch |
+| [lora.md](engine/lora.md) | LoRA adapters: the format, the deltas, storage, Hub downloads |
 | [cpu-reference.md](engine/cpu-reference.md) | the CPU executor and its arithmetic rules |
 | [gpu.md](engine/gpu.md) | the seam between the engine and a GPU backend |
 | [metal.md](engine/metal.md) | the Metal backend, attention, profiling |

@@ -4,6 +4,7 @@
 const std = @import("std");
 const catalog = @import("catalog.zig");
 const config = @import("config.zig");
+const sidecar_suffix = @import("registry.zig").sidecar_suffix;
 const Allocator = std.mem.Allocator;
 
 pub const config_file = "nuclis.json";
@@ -57,7 +58,103 @@ pub fn voicesPath(alloc: Allocator, root_dir: []const u8) ![]u8 {
     return std.fs.path.join(alloc, &.{ root_dir, "voices" });
 }
 
+/// `<root>/loras`, the saved LoRA adapters (`<owner>/<repo>/<file>` for a
+/// Hub download, any layout for a file put there by hand). Not created
+/// here. Caller-owned storage.
+pub fn lorasPath(alloc: Allocator, root_dir: []const u8) ![]u8 {
+    return std.fs.path.join(alloc, &.{ root_dir, loras_dir });
+}
+
+/// Directory levels below `<root>/loras` a bare adapter name is searched.
+pub const max_lora_depth = 4;
+
+/// The adapter file a `--lora` value or a `models.<name>.loras` path names:
+/// an absolute or `./`/`../` path as given; a path that exists relative to
+/// the working directory as given; else `<root>/loras/<ref>`. A bare name
+/// (no `/`) that is not a file there is looked up below `<root>/loras` by
+/// file name or by stem (`name` for `name.gguf`): one match is its path,
+/// several are `AmbiguousLoraName`, none leaves `<root>/loras/<ref>` for
+/// the open to report. A `..` segment cannot leave the directory
+/// (`InvalidLoraPath`). Caller-owned storage.
+pub fn loraPath(alloc: Allocator, io: std.Io, ref: []const u8, root_dir: ?[]const u8) ![]u8 {
+    return loraPathFrom(alloc, io, .cwd(), ref, root_dir);
+}
+
+/// `loraPath` with `base` standing in for the working directory.
+fn loraPathFrom(alloc: Allocator, io: std.Io, base: std.Io.Dir, ref: []const u8, root_dir: ?[]const u8) ![]u8 {
+    if (ref.len == 0) return error.EmptyLoraPath;
+    if (std.fs.path.isAbsolute(ref) or std.mem.startsWith(u8, ref, "./") or std.mem.startsWith(u8, ref, "../")) return alloc.dupe(u8, ref);
+    // Only a regular file: `.` and `..` exist too, as directories.
+    if (base.statFile(io, ref, .{})) |st| {
+        if (st.kind == .file) return alloc.dupe(u8, ref);
+    } else |_| {}
+    const dir = root_dir orelse return error.MissingHome;
+    var segments = std.mem.splitScalar(u8, ref, '/');
+    while (segments.next()) |segment| if (std.mem.eql(u8, segment, "..")) return error.InvalidLoraPath;
+
+    const loras = try lorasPath(alloc, dir);
+    defer alloc.free(loras);
+    const joined = try std.fs.path.join(alloc, &.{ loras, ref });
+    errdefer alloc.free(joined);
+    if (std.mem.indexOfScalar(u8, ref, '/') != null) return joined;
+    if (std.Io.Dir.cwd().access(io, joined, .{})) |_| return joined else |_| {}
+
+    var handle = std.Io.Dir.cwd().openDir(io, loras, .{ .iterate = true }) catch return joined;
+    defer handle.close(io);
+    var search: LoraSearch = .{ .name = ref };
+    defer if (search.found) |f| alloc.free(f);
+    try search.walk(alloc, io, handle, loras, 0);
+    if (search.count > 1) return error.AmbiguousLoraName;
+    const found = search.found orelse return joined;
+    search.found = null;
+    alloc.free(joined);
+    return found;
+}
+
+/// A bounded walk of `<root>/loras` for `*.gguf` files named `name` or
+/// `name.gguf`; hidden entries, partial downloads, and sidecars are skipped.
+const LoraSearch = struct {
+    name: []const u8,
+    /// The first match's full path, owned.
+    found: ?[]u8 = null,
+    count: usize = 0,
+
+    fn walk(self: *LoraSearch, alloc: Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const u8, depth: usize) !void {
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (!isListedLoraEntry(entry.name)) continue;
+            switch (entry.kind) {
+                .directory => {
+                    if (depth + 1 > max_lora_depth) continue;
+                    var child = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+                    defer child.close(io);
+                    const child_prefix = try std.fs.path.join(alloc, &.{ prefix, entry.name });
+                    defer alloc.free(child_prefix);
+                    try self.walk(alloc, io, child, child_prefix, depth + 1);
+                },
+                .file, .sym_link => {
+                    if (!std.mem.endsWith(u8, entry.name, ".gguf")) continue;
+                    const stem = entry.name[0 .. entry.name.len - ".gguf".len];
+                    if (!std.mem.eql(u8, entry.name, self.name) and !std.mem.eql(u8, stem, self.name)) continue;
+                    self.count += 1;
+                    if (self.found == null) self.found = try std.fs.path.join(alloc, &.{ prefix, entry.name });
+                },
+                else => {},
+            }
+        }
+    }
+};
+
+/// Whether a directory entry under `<root>/loras` is one a listing or a
+/// name lookup considers: not hidden, not a `.partial` download, not a
+/// provenance sidecar.
+pub fn isListedLoraEntry(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.') return false;
+    return !std.mem.endsWith(u8, name, ".partial") and !std.mem.endsWith(u8, name, sidecar_suffix);
+}
+
 /// Named beside `config_file` so the layout is stated once.
+pub const loras_dir = "loras";
 pub const agent_dir = "agent";
 pub const history_file = "history.jsonl";
 pub const sessions_dir = "sessions";
@@ -130,6 +227,68 @@ pub fn modelArgFor(alloc: Allocator, path: []const u8, recorded: ?[]const u8, ro
         if (std.mem.eql(u8, located, path)) return alloc.dupe(u8, name);
     };
     return alloc.dupe(u8, path);
+}
+
+test "adapter paths: given paths, the working directory, then <root>/loras" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root_dir);
+    try tmp.dir.createDirPath(io, "loras/owner/repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/owner/repo/style.gguf", .data = "GGUF" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/top.gguf", .data = "GGUF" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/owner/repo/style.gguf.nuclis.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/owner/repo/half.gguf.partial", .data = "GG" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "here.gguf", .data = "GGUF" });
+
+    const Case = struct { ref: []const u8, want: []const u8 };
+    const loras = try lorasPath(alloc, root_dir);
+    defer alloc.free(loras);
+    const style = try std.fs.path.join(alloc, &.{ loras, "owner/repo/style.gguf" });
+    defer alloc.free(style);
+    const top = try std.fs.path.join(alloc, &.{ loras, "top.gguf" });
+    defer alloc.free(top);
+    const missing = try std.fs.path.join(alloc, &.{ loras, "nothing" });
+    defer alloc.free(missing);
+    const partial = try std.fs.path.join(alloc, &.{ loras, "half.gguf.partial" });
+    defer alloc.free(partial);
+    const cases = [_]Case{
+        // Given as paths: returned untouched, no root needed.
+        .{ .ref = "/abs/a.gguf", .want = "/abs/a.gguf" },
+        .{ .ref = "./rel.gguf", .want = "./rel.gguf" },
+        .{ .ref = "../up.gguf", .want = "../up.gguf" },
+        // An existing file relative to the working directory.
+        .{ .ref = "here.gguf", .want = "here.gguf" },
+        // A subpath under <root>/loras, existing or not.
+        .{ .ref = "owner/repo/style.gguf", .want = style },
+        // A file directly in <root>/loras.
+        .{ .ref = "top.gguf", .want = top },
+        // A unique file name or stem found below <root>/loras.
+        .{ .ref = "style.gguf", .want = style },
+        .{ .ref = "style", .want = style },
+        .{ .ref = "top", .want = top },
+        // No match: the joined path, for the open to report.
+        .{ .ref = "nothing", .want = missing },
+        // A partial download is never a match.
+        .{ .ref = "half.gguf.partial", .want = partial },
+    };
+    for (cases) |case| {
+        const got = try loraPathFrom(alloc, io, tmp.dir, case.ref, root_dir);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
+
+    try std.testing.expectError(error.EmptyLoraPath, loraPathFrom(alloc, io, tmp.dir, "", root_dir));
+    try std.testing.expectError(error.MissingHome, loraPathFrom(alloc, io, tmp.dir, "style", null));
+    try std.testing.expectError(error.InvalidLoraPath, loraPathFrom(alloc, io, tmp.dir, "owner/../../x.gguf", root_dir));
+    try std.testing.expectError(error.InvalidLoraPath, loraPathFrom(alloc, io, tmp.dir, "..", root_dir));
+
+    // The same stem in two repositories is ambiguous.
+    try tmp.dir.createDirPath(io, "loras/other/repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loras/other/repo/style.gguf", .data = "GGUF" });
+    try std.testing.expectError(error.AmbiguousLoraName, loraPathFrom(alloc, io, tmp.dir, "style", root_dir));
 }
 
 test "a session's model file is reopened by the name that locates exactly it" {

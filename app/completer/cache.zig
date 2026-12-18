@@ -155,7 +155,8 @@ pub const Memory = struct {
     }
 };
 
-/// The model half of a disk key: the model files (`prefix_cache.modelDigest`),
+/// The model half of a disk key: the model files and adapters
+/// (`prefix_cache.modelDigestWithLora`),
 /// the executor, and the build, so a state is restored only into the code
 /// that computed it.
 pub fn modelKey(files: u64, backend: []const u8, build: []const u8) u64 {
@@ -440,15 +441,16 @@ pub fn buildId(io: std.Io, buffer: []u8) ?[]const u8 {
 }
 
 /// The disk tier for the model at `model_path` (and `draft_path`, when a
-/// drafter is loaded) on `backend`, or null: no user root, a zero budget, an
-/// unidentifiable build, or a directory that cannot be opened. A cache that
-/// cannot open costs prefill time, never the session.
-pub fn openDisk(alloc: Allocator, io: std.Io, root_dir: ?[]const u8, budget: u64, model_path: []const u8, draft_path: ?[]const u8, backend: []const u8) ?Disk {
+/// drafter is loaded) with the adapters `lora_digest` names
+/// (`Engine.loraDigest`) on `backend`, or null: no user root, a zero budget,
+/// an unidentifiable build, or a directory that cannot be opened. A cache
+/// that cannot open costs prefill time, never the session.
+pub fn openDisk(alloc: Allocator, io: std.Io, root_dir: ?[]const u8, budget: u64, model_path: []const u8, draft_path: ?[]const u8, lora_digest: ?[32]u8, backend: []const u8) ?Disk {
     const root = root_dir orelse return null;
     if (budget == 0) return null;
     var buffer: [256]u8 = undefined;
     const build = buildId(io, &buffer) orelse return null;
-    const files = prefix_cache.modelDigest(io, model_path, draft_path) catch return null;
+    const files = prefix_cache.modelDigestWithLora(io, model_path, draft_path, lora_digest) catch return null;
     const path = paths.prefixCachePath(alloc, root) catch return null;
     defer alloc.free(path);
     return Disk.open(io, path, modelKey(files, backend, build), budget) catch null;

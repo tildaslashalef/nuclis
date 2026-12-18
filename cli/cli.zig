@@ -31,6 +31,7 @@ const embedding_catalog = app.embedding.catalog;
 const transcribe = @import("transcribe.zig");
 const audio_catalog = app.audio.catalog;
 const api = @import("server");
+const lora_cli = @import("lora.zig");
 
 // Derived from the Git release tags in build.zig through build_options;
 // never edit a version string here.
@@ -91,11 +92,27 @@ pub const Options = struct {
     /// judged files when the verdict says they run.
     inspect_pull: bool = false,
     json: bool = false,
+    /// `--lora <path|name|hub-url>[:<scale>]` on `generate`, `bench`,
+    /// `eval`, and `agent`, in order (`lora.zig` resolves them).
+    loras: [inference.lora.max_adapters][]const u8 = undefined,
+    lora_count: usize = 0,
+
+    /// The `--lora` values given, borrowing this `Options`.
+    pub fn loraArgs(self: *const Options) []const []const u8 {
+        return self.loras[0..self.lora_count];
+    }
+
+    fn addLora(self: *Options, value: []const u8) !void {
+        if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.MissingOptionValue;
+        if (self.lora_count == self.loras.len) return error.TooManyLoras;
+        self.loras[self.lora_count] = value;
+        self.lora_count += 1;
+    }
 };
 
 /// The flags `generate`, `bench`, `agent`, and `tokenize` read with a value;
 /// which command accepts which is decided where the value is read.
-const value_flags = [_][]const u8{ "--accept", "--audio", "--backend", "--capture", "--ctx-size", "--draft", "--draft-length", "--draft-max-depth", "--draft-p-min", "--draft-chain-min", "--image", "--image-max-tokens", "--kv", "--logits", "--max-tokens", "--min-p", "--prefix-cache", "--presence-penalty", "--prompt", "--prompt-file", "--prompt-profile", "--prompt-tokens", "--repeat", "--repetition-penalty", "--seed", "--speculative", "--temperature", "--think", "--thinking-budget", "--max-steps", "--top-k", "--top-p", "--trace-dir", "--verify-rows", "--warmup" };
+const value_flags = [_][]const u8{ "--accept", "--audio", "--backend", "--capture", "--ctx-size", "--draft", "--draft-length", "--draft-max-depth", "--draft-p-min", "--draft-chain-min", "--image", "--image-max-tokens", "--kv", "--logits", "--lora", "--max-tokens", "--min-p", "--prefix-cache", "--presence-penalty", "--prompt", "--prompt-file", "--prompt-profile", "--prompt-tokens", "--repeat", "--repetition-penalty", "--seed", "--speculative", "--temperature", "--think", "--thinking-budget", "--max-steps", "--top-k", "--top-p", "--trace-dir", "--verify-rows", "--warmup" };
 
 fn isValueFlag(flag: []const u8) bool {
     for (value_flags) |known| if (std.mem.eql(u8, flag, known)) return true;
@@ -383,6 +400,8 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             } else if (std.mem.eql(u8, flag, "--prompt-profile")) {
                 if (f.prompt_profile != null) return error.DuplicateOption;
                 f.prompt_profile = std.meta.stringToEnum(inference.profiles.Profile, value) orelse return error.UnknownPromptProfile;
+            } else if (std.mem.eql(u8, flag, "--lora")) {
+                try options.addLora(value);
             } else return error.UnknownOption;
         } else if (generates or command == .tokenize) {
             const flag = args[i];
@@ -401,6 +420,8 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             if (std.mem.eql(u8, flag, "--backend")) {
                 if (f.backend != null) return error.DuplicateOption;
                 f.backend = std.meta.stringToEnum(engine.Backend, value) orelse return error.UnsupportedBackend;
+            } else if (std.mem.eql(u8, flag, "--lora")) {
+                try options.addLora(value);
             } else if (std.mem.eql(u8, flag, "--prompt")) {
                 if (g.prompt != null) return error.DuplicateOption;
                 g.prompt = value;
@@ -977,22 +998,38 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     // Progress of a long command (a benchmark's runs, an evaluation's
     // windows) goes to stderr, apart from the result on stdout.
     var step = kit.Step.init(io, environ);
+    // The LoRA adapters the model opens with: `--lora`, else the entry's
+    // `loras`, as files (a Hub adapter downloaded once, before the engine opens).
+    const opens_engine = options.command == .generate or options.command == .bench or options.command == .eval or options.command == .agent;
+    var loras: lora_cli.Resolved = if (opens_engine)
+        try lora_cli.resolve(alloc, io, environ, options.loraArgs(), config.resolve(&loaded, model_name, flags, .generate).loras, root, path, diag)
+    else
+        .init(alloc);
+    defer loras.deinit();
+    var print_options = options.print;
+    print_options.loras = loras.specs;
+    var generation = options.generation;
+    generation.loras = loras.specs;
+    var benchmark = options.benchmark;
+    benchmark.loras = loras.specs;
+    var evaluation = options.evaluation;
+    evaluation.loras = loras.specs;
     // The engine reports an architecture without an adapter as a typed
     // error; the reason (which ids the tree has) is added here, where the
     // diagnostic lives.
     (switch (options.command) {
         .help, .version, .config, .model, .cache, .decide, .embed, .transcribe, .speak, .voice, .serve, .completion, .complete, .index => unreachable,
-        .generate => generate.run(alloc, io, path, config.resolve(&loaded, model_name, options.flags, .generate), options.generation, options.json, out, ui),
-        .bench => bench.run(alloc, io, path, config.resolve(&loaded, model_name, options.flags, .bench), options.benchmark, options.json, out, ui, &step),
+        .generate => generate.run(alloc, io, path, config.resolve(&loaded, model_name, options.flags, .generate), generation, options.json, out, ui),
+        .bench => bench.run(alloc, io, path, config.resolve(&loaded, model_name, options.flags, .bench), benchmark, options.json, out, ui, &step),
         .tokenize => blk: {
             const resolved = config.resolve(&loaded, model_name, options.flags, .generate);
             break :blk tokenize.run(alloc, io, path, resolved.think, resolved.forced_profile, options.generation, options.json, out, ui);
         },
-        .eval => eval.run(alloc, io, path, config.resolve(&loaded, model_name, options.flags, .bench), options.evaluation, options.json, out, ui, &step, diag),
+        .eval => eval.run(alloc, io, path, config.resolve(&loaded, model_name, options.flags, .bench), evaluation, options.json, out, ui, &step, diag),
         .agent => if (options.printing)
-            agent.print_mode.run(alloc, io, environ, path, config.resolve(&loaded, model_name, flags, .agent), options.print, out, diag)
+            agent.print_mode.run(alloc, io, environ, path, config.resolve(&loaded, model_name, flags, .agent), print_options, out, diag)
         else
-            agent.run(alloc, io, environ, path, root, config.resolve(&loaded, model_name, flags, .agent), .{ .loaded = &loaded, .flags = options.flags, .model_given = options.model != null }, options.generation.seed, options.resume_id, options.system_prompt_file, out),
+            agent.run(alloc, io, environ, path, root, config.resolve(&loaded, model_name, flags, .agent), .{ .loaded = &loaded, .flags = options.flags, .model_given = options.model != null }, loras.specs, options.generation.seed, options.resume_id, options.system_prompt_file, out),
         .inspect, .validate => blk: {
             if (try isSafetensors(io, path)) {
                 if (options.command == .validate) {

@@ -27,6 +27,7 @@ const catalog = @import("app").catalog;
 const version = @import("build_options").version;
 const paths = @import("app").paths;
 const model = @import("../model/root.zig");
+const lora_cli = @import("../lora.zig");
 const interrupt = @import("app").interrupt;
 const web = @import("app").web;
 const tui = @import("tui.zig");
@@ -248,6 +249,11 @@ const Ui = struct {
     /// from `run`.
     root_dir: ?[]const u8 = null,
     cwd: []const u8 = "",
+    /// The LoRA adapters the open model runs with: borrowed from `run` for
+    /// the starting model, else owned by `lora_store` (the switched-to
+    /// entry's `loras`, resolved without the network).
+    loras: []const inference.lora.Spec = &.{},
+    lora_store: ?lora_cli.Resolved = null,
     /// A session path to replay on the next main-loop pass, set by the picker
     /// and consumed there because the loop owns the session file. Owned.
     resume_request: ?[]u8 = null,
@@ -2569,7 +2575,7 @@ fn bind(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, label: []con
     c.speculative = .{ .enabled = settings.speculative, .draft_length = settings.draft_length, .stop = settings.draft_stop, .max_position = settings.draft_max_depth };
     c.dropCache();
     if (c.disk) |*d| d.close();
-    c.disk = loop.cache.openDisk(ui.alloc, ui.io, ui.root_dir, settings.cache.disk_bytes, open.model_path, if (open.eng.model.drafter() != null) open.draft_path else null, @tagName(settings.backend));
+    c.disk = loop.cache.openDisk(ui.alloc, ui.io, ui.root_dir, settings.cache.disk_bytes, open.model_path, if (open.eng.model.drafter() != null) open.draft_path else null, open.eng.loraDigest(), @tagName(settings.backend));
     try sampler.setOptions(ui.profile.samplingOptions(ui.effort, ui.overrides));
 }
 
@@ -2586,10 +2592,20 @@ fn modelLabel(settings: config.Resolved, eng: *const engine.Engine) []const u8 {
 /// clips encoded again by its encoders. Same file means a context change. On
 /// failure the previous model is opened again and the error returned; when
 /// that fails too, `open` is left unloaded (`alive` false) and the caller
-/// must end the session.
+/// must end the session. The same file keeps its adapters; another opens
+/// with its entry's `loras`, resolved before anything is unloaded.
 fn switchModel(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, path: []const u8, settings: config.Resolved, effort: Profile.Effort) !void {
     const alloc = ui.alloc;
     const same_file = std.mem.eql(u8, path, open.model_path);
+    var lora_diag: config.Diagnostic = .{};
+    var next_store: ?lora_cli.Resolved = null;
+    if (!same_file) next_store = lora_cli.resolveCached(alloc, ui.io, settings.loras, ui.root_dir, path, &lora_diag) catch |err| {
+        var note: [288]u8 = undefined;
+        ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s}", .{lora_diag.message()}) catch "  — a LoRA adapter of that model did not resolve" }) catch {};
+        return err;
+    };
+    errdefer if (next_store) |*s| s.deinit();
+    const next_loras = if (next_store) |s| s.specs else ui.loras;
     const previous_path = try alloc.dupe(u8, open.model_path);
     defer alloc.free(previous_path);
     const previous_settings = open.settings;
@@ -2602,9 +2618,9 @@ fn switchModel(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, path:
     // Encoded attachments belong to the projector being unloaded.
     ui.ahead.reset();
     open.deinit(alloc);
-    open.* = Open.init(alloc, ui.io, path, settings) catch |err| {
+    open.* = Open.initWithLoras(alloc, ui.io, path, settings, next_loras) catch |err| {
         // Fall back rather than lose the session over a failed open.
-        open.* = Open.init(alloc, ui.io, previous_path, previous_settings) catch |again| {
+        open.* = Open.initWithLoras(alloc, ui.io, previous_path, previous_settings, ui.loras) catch |again| {
             ui.quit = true;
             return again;
         };
@@ -2613,6 +2629,13 @@ fn switchModel(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, path:
         primeSession(ui);
         return err;
     };
+    // The new model's adapters are in use: the previous set's files go.
+    if (next_store) |store| {
+        if (ui.lora_store) |*old| old.deinit();
+        ui.lora_store = store;
+        ui.loras = store.specs;
+        next_store = null;
+    }
     try bind(ui, open, sampler, if (same_file) previous_label else modelLabel(settings, &open.eng), effort);
     ui.completer.reset(if (same_file) .context else .model);
     if (same_file) {
@@ -2646,14 +2669,15 @@ fn switchModel(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, path:
 /// almost always ends the turn earlier; the 2,048 default keeps long code
 /// answers whole), the backend, the starting effort, the sampling
 /// overrides, and the initial thinking fold. `switching` lets `/model`
-/// resolve another entry the same way.
-pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, model_path: []const u8, root_dir: ?[]const u8, settings: config.Resolved, switching: Switching, seed: ?u64, resume_id: ?[]const u8, system_prompt_file: ?[]const u8, out: *std.Io.Writer) !void {
+/// resolve another entry the same way. `loras` are the starting model's
+/// adapters as files (`lora.zig`), borrowed for the run.
+pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, model_path: []const u8, root_dir: ?[]const u8, settings: config.Resolved, switching: Switching, loras: []const inference.lora.Spec, seed: ?u64, resume_id: ?[]const u8, system_prompt_file: ?[]const u8, out: *std.Io.Writer) !void {
     // Validates the overrides against the starting effort's profile before
     // the model loads; later efforts are rebuilt per turn (see `runTurn`).
     var sampler = try inference.sampling.Sampler.init(seed orelse 0, settings.samplingOptions());
     try out.writeAll("Loading model…\n");
     try out.flush();
-    var open = try Open.init(alloc, io, model_path, settings);
+    var open = try Open.initWithLoras(alloc, io, model_path, settings, loras);
     defer open.deinit(alloc);
 
     // The prompt editor, seeded from `~/.nuclis/agent/history.jsonl` when
@@ -2731,8 +2755,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         workspace.web = service;
     }
     var agent: loop.Agent = undefined;
-    var ui: Ui = .{ .alloc = alloc, .io = io, .environ = environ, .eng = &open.eng, .term = &term, .scr = &scr, .ed = &ed, .tr = &tr, .log = &log, .comp = &comp, .pick = &pick, .switching = switching, .th = th, .agent = &agent, .completer = &completer, .effort = start_effort, .overrides = settings.sampling, .profile = open.profile(), .tokens_seen = &open.history, .turn_started = std.Io.Clock.awake.now(io), .notify = terminal.notificationsEnabled(environ), .preview = tui.graphics.enabled(environ), .root_dir = root_dir, .cwd = cwd, .ahead = &ahead, .thread = std.Thread.getCurrentId() };
+    var ui: Ui = .{ .alloc = alloc, .io = io, .environ = environ, .eng = &open.eng, .term = &term, .scr = &scr, .ed = &ed, .tr = &tr, .log = &log, .comp = &comp, .pick = &pick, .switching = switching, .th = th, .agent = &agent, .completer = &completer, .effort = start_effort, .overrides = settings.sampling, .profile = open.profile(), .tokens_seen = &open.history, .turn_started = std.Io.Clock.awake.now(io), .notify = terminal.notificationsEnabled(environ), .preview = tui.graphics.enabled(environ), .root_dir = root_dir, .cwd = cwd, .ahead = &ahead, .thread = std.Thread.getCurrentId(), .loras = loras };
     defer ui.deinit();
+    defer if (ui.lora_store) |*store| store.deinit();
     ed.probe = .{ .context = &ui, .call = Ui.dropProbe };
     // A polling tool reaches back into the driver while it runs, so keys are
     // read and the running call's spinner advances during a long `bash`.
