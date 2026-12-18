@@ -190,7 +190,7 @@ release-draft: ## What landed since the last tag, the suggested version, where t
 	python3 scripts/repo/release.py --self-test
 	python3 scripts/repo/release.py draft $(ARGS)
 
-release: ## On the user's word only: the annotated tag V=X.Y.Z on main, pushed (scripts/repo/release.py tag)
+release: ## On the user's word only: tag V=X.Y.Z on main, build & package dist/, and publish (scripts/repo/release.py tag)
 	python3 scripts/repo/release.py tag "$(V)" $(ARGS)
 
 # ---- housekeeping ----------------------------------------------------------

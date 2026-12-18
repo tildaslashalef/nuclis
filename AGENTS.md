@@ -265,12 +265,15 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
 ## Versioning and releases
 
 Annotated Git tags (`vX.Y.Z`) are the single source of truth for the version:
-`build.zig` derives `nuclis --version` from `git describe` (`src/version_tag.zig`),
-and the three packages' `build.zig.zon` `.version` is `"1.0.0"`, which no
-build reads. Semantic Versioning; until `v1.0.0` is tagged, the 0.x
-convention holds: the minor is the breaking axis. Tags never move. The Zig
-toolchain is its own axis, and a Zig upgrade is its own unit
+`build.zig` derives `nuclis --version` from `git describe`, and the
+packages' `build.zig.zon` `.version` is `"1.0.0"`, which no build reads.
+Semantic Versioning; tags never move. The Zig toolchain is its own axis, and
+a Zig upgrade is its own unit
 ([docs/guide/development.md](docs/guide/development.md)).
+
+There is no CI. Branches are built, verified, and merged into `main`
+locally, and releases are built, packaged, and published from this machine
+once `main` is pushed.
 
 When the user says "release", an agent:
 
@@ -282,11 +285,21 @@ When the user says "release", an agent:
    some; the gates may be skipped when no engine code changed);
 3. shows the user the highlights and stops.
 
-`make release V=X.Y.Z` happens only on the user's word for that release.
-Releases are local; there is no CI. It creates the annotated tag on `main`
-from the highlights and pushes it, and is to build and package the release
-binaries into `dist/` on this machine once the local packager lands
-(milestone 10); until then it tags and pushes only.
+`make release V=X.Y.Z` (`scripts/repo/release.py tag`) happens only on the
+user's word for that release, after `main` matches `origin/main`:
+
+1. creates the annotated tag `vX.Y.Z` on `main` from
+   `.zig-cache/highlights-vX.Y.Z.txt` and pushes the tag;
+2. checks out `vX.Y.Z` in a clean detached worktree, builds macOS Apple
+   Silicon Metal and Linux x86-64 CPU `ReleaseSafe` binaries, verifies both
+   carry `nuclis X.Y.Z`, and packages rooted tarballs, the source archive,
+   `SHA256SUMS`, and composed `notes.md` into gitignored `dist/`;
+3. uploads the four assets (`nuclis-vX.Y.Z-aarch64-macos.tar.gz`,
+   `nuclis-vX.Y.Z-x86_64-linux.tar.gz`, `nuclis-vX.Y.Z-src.tar.gz`,
+   `SHA256SUMS`) and publishes the GitHub Release via `gh` (pass
+   `ARGS=--no-publish` to package `dist/` locally without uploading, or run
+   `python3 scripts/repo/release.py package X.Y.Z [--publish]` to package
+   and upload an existing tag).
 
 ## Repository hygiene
 
