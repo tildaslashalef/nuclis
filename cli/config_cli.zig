@@ -208,12 +208,12 @@ test "show without a file names default, profile, or catalogue for every value" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try show(arena, &loaded, &out.writer, false, .plain);
-    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · not found; built-in defaults · inkling-2-mini (catalogue name, profile inkling2)\n"));
-    try expectRow(out.written(), "engine.model", "inkling-2-mini", "default");
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · not found; built-in defaults · qwen4-35b-a3b (catalogue name, profile qwen4)\n"));
+    try expectRow(out.written(), "engine.model", "qwen4-35b-a3b", "default");
     try expectRow(out.written(), "engine.ctx_size", "65536", "default");
     try expectRow(out.written(), "generation.speculative", "true", "catalogue");
-    try expectRow(out.written(), "agent.think", "medium", "catalogue");
-    try expectRow(out.written(), "agent.thinking_budget", "2048", "catalogue");
+    try expectRow(out.written(), "agent.think", "low", "default");
+    try expectRow(out.written(), "agent.thinking_budget", "2048", "default");
     try expectRow(out.written(), "agent.max_steps", "32", "default");
     out.clearRetainingCapacity();
     try show(arena, &loaded, &out.writer, true, .plain);
@@ -295,7 +295,7 @@ test "show prints the effective value of every key with its source in both forms
     , "/r/nuclis.json", &diag);
     defer active.deinit();
     try show(arena, &active, &out.writer, false, .plain);
-    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · mine (registry entry, profile inkling2)\n"));
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "◆ /r/nuclis.json · mine (registry entry, profile qwen4)\n"));
     try expectRow(out.written(), "engine.model", "mine", "file");
     try expectRow(out.written(), "engine.ctx_size", "2048", "model");
     // Styled: a default reads muted, the padding outside the span.

@@ -10,7 +10,10 @@
 //! outlive them. Exceeding the output bound returns the prefix with
 //! `truncated` set. A command quiet 15 s with a process of its group
 //! listening on TCP is a server in the foreground and is stopped the same
-//! way (`listening`). An output longer than
+//! way (`listening`). A command the user types (`runTyped`) is checked
+//! sooner, and its server, or a `&` job left holding its output, runs on
+//! as a `Job` in the caller's `Jobs` instead, its output still read so it
+//! never blocks on a full pipe. An output longer than
 //! `head_lines + tail_lines` reaches the model as its head and tail with the
 //! omitted count marked between them.
 //!
@@ -93,6 +96,18 @@ const server_check_ms: i64 = if (builtin.is_test) 200 else 5_000;
 /// The most of `lsof`'s output read, and how long it may take.
 const lsof_max: usize = 4096;
 const lsof_timeout_ms: i64 = 2000;
+/// A typed command (`runTyped`) is checked for a server once quiet this
+/// long, every `typed_check_ms` after: the user is waiting at the prompt.
+const typed_quiet_ms: i64 = if (builtin.is_test) 300 else 1500;
+const typed_check_ms: i64 = if (builtin.is_test) 200 else 1000;
+/// Background jobs one `Jobs` holds; past it a server is stopped as a
+/// model's is.
+pub const max_jobs: usize = 8;
+/// The most of a job's recent output kept (`Job.tail`).
+pub const job_tail_max: usize = 8 * 1024;
+/// Polls of a job's output per `Jobs.poll`, so a job that writes without
+/// pause cannot hold the caller.
+const job_fills: usize = 16;
 
 const Outcome = enum { completed, timed_out, cancelled, truncated, read_failed, left_running, serving };
 
@@ -101,13 +116,37 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
         return root.fail(alloc, "bash: arguments must be a JSON object with a \"command\" string", .{});
     };
     defer parsed.deinit();
-    const command = parsed.value.command;
+    return execute(workspace, alloc, parsed.value.command, null);
+}
+
+/// Runs a command the user typed (`!`): `run`'s bounds and result, except
+/// that a server it starts, or a `&` job left holding its output, runs on
+/// as a `Job` in `jobs` while fewer than `max_jobs` do. The result is
+/// owned by `jobs.alloc`.
+pub fn runTyped(workspace: root.Workspace, jobs: *Jobs, command: []const u8) std.mem.Allocator.Error!root.Result {
+    return execute(workspace, jobs.alloc, command, jobs);
+}
+
+/// The readers of a command's output, on the heap: a kept job takes them
+/// over mid-read, and their pending reads point into `storage`.
+const Pipes = struct {
+    reader: std.Io.File.MultiReader,
+    storage: std.Io.File.MultiReader.Buffer(2),
+};
+
+fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const u8, jobs: ?*Jobs) std.mem.Allocator.Error!root.Result {
     if (command.len == 0) return root.fail(alloc, "bash: command is empty", .{});
     if (command.len > max_command) return root.fail(alloc, "bash: command is too long ({d} bytes, max {d})", .{ command.len, max_command });
     if (std.mem.indexOfScalar(u8, command, 0) != null) return root.fail(alloc, "bash: command contains a NUL byte", .{});
 
     var env = try childEnv(alloc, workspace);
     defer env.deinit();
+    // Python buffers a pipe's stdout, so a server's banner (its address)
+    // would reach the user only when it exits.
+    if (jobs != null) try env.put("PYTHONUNBUFFERED", "1");
+    const pipes = try alloc.create(Pipes);
+    var pipes_owned = true;
+    defer if (pipes_owned) alloc.destroy(pipes);
 
     const script = try alloc.print("exec 2>&1\n{s}", .{command});
     defer alloc.free(script);
@@ -125,15 +164,14 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
         .pgid = 0,
     }) catch |err| return root.fail(alloc, "bash: could not start a shell: {s}", .{@errorName(err)});
 
-    var reader: std.Io.File.MultiReader = undefined;
+    const reader = &pipes.reader;
     var reader_ready = false;
     var child_live = true;
     defer {
         if (reader_ready) reader.deinit();
         if (child_live) stop(&child, workspace.io);
     }
-    var storage: std.Io.File.MultiReader.Buffer(2) = undefined;
-    reader.init(alloc, workspace.io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? }); // checked: both spawned as pipes
+    reader.init(alloc, workspace.io, pipes.storage.toStreams(), &.{ child.stdout.?, child.stderr.? }); // checked: both spawned as pipes
     reader_ready = true;
 
     const started = std.Io.Clock.awake.now(workspace.io);
@@ -145,6 +183,8 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     var heard_at = started;
     var checked_at: ?std.Io.Timestamp = null;
     var ports: Ports = .{};
+    const quiet_ms = if (jobs != null) typed_quiet_ms else server_quiet_ms;
+    const check_ms = if (jobs != null) typed_check_ms else server_check_ms;
     while (true) {
         // The agent's beat, before anything else: read the keyboard and
         // repaint while the command holds the loop. A Ctrl-C read here sets
@@ -187,8 +227,8 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
             if (size != heard) {
                 heard = size;
                 heard_at = now;
-            } else if (heard_at.durationTo(now).nanoseconds >= server_quiet_ms * std.time.ns_per_ms and
-                (if (checked_at) |at| at.durationTo(now).nanoseconds >= server_check_ms * std.time.ns_per_ms else true))
+            } else if (heard_at.durationTo(now).nanoseconds >= quiet_ms * std.time.ns_per_ms and
+                (if (checked_at) |at| at.durationTo(now).nanoseconds >= check_ms * std.time.ns_per_ms else true))
             {
                 checked_at = now;
                 if (listening(alloc, workspace.io, child.id.?, &ports)) { // checked: spawned
@@ -204,12 +244,29 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     defer alloc.free(stdout_owned);
     const stderr_owned = try capture(alloc, reader.reader(1));
     defer alloc.free(stderr_owned);
-    reader.deinit();
-    reader_ready = false;
+
+    // A typed command's server, or the job it left, runs on as a `Job`
+    // with its readers as they are, emptied of what this result holds.
+    var kept: ?*Job = null;
+    if (jobs) |list| if (list.list.items.len < max_jobs and (outcome == .serving or outcome == .left_running)) {
+        if (outcome == .left_running) _ = listening(alloc, workspace.io, child.id.?, &ports); // checked: spawned
+        reader.reader(0).tossBuffered();
+        reader.reader(1).tossBuffered();
+        kept = try list.adopt(child, pipes, command, ports, outcome == .serving);
+        pipes_owned = false;
+        reader_ready = false;
+        child_live = false;
+    };
+    if (reader_ready) {
+        reader.deinit();
+        reader_ready = false;
+    }
 
     var term: std.process.Child.Term = .{ .exited = 0 };
     var stopped_left = false;
-    if (outcome == .left_running) {
+    if (kept != null) {
+        // Its shell is the job's: reaped when the job ends or is stopped.
+    } else if (outcome == .left_running) {
         // The shell is done: end what it left in its group while the
         // unreaped shell still holds the group's id, then reap it.
         stopped_left = endGroup(child.id.?, workspace.io); // checked: spawned
@@ -236,7 +293,16 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
     var summary: std.ArrayList(u8) = .empty;
     errdefer summary.deinit(alloc);
     var is_error = false;
-    switch (outcome) {
+    if (kept) |job| {
+        var buf: [96]u8 = undefined;
+        const address = job.url(&buf);
+        try text.print(alloc, "\n[bash: still running in the background as job {d} (pid {d})", .{ job.id, job.child.id.? }); // checked: spawned
+        if (job.ports.len > 0) try text.print(alloc, ", listening on {s}", .{job.ports.buf[0..job.ports.len]});
+        if (address) |u| try text.print(alloc, " ({s})", .{u});
+        try text.appendSlice(alloc, "; /jobs lists it and stops it, and it stops when the agent exits]");
+        try summary.print(alloc, "running in the background as job {d}", .{job.id});
+        if (address) |u| try summary.print(alloc, " · {s}", .{u});
+    } else switch (outcome) {
         // The loop marks the call cancelled and the row says so with its
         // time; the summary keeps only what the command had printed.
         .cancelled => {
@@ -298,7 +364,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
         if (summary.items.len > 0 and outcome != .cancelled) try summary.print(alloc, " · {d} line{s}", .{ lines, if (lines == 1) "" else "s" });
     }
     // Only a shell that was waited for has a status of its own.
-    const exit_code: ?u8 = if ((outcome == .completed or outcome == .left_running) and term == .exited) term.exited else null;
+    const exit_code: ?u8 = if (kept == null and (outcome == .completed or outcome == .left_running) and term == .exited) term.exited else null;
     const owned_summary: ?[]u8 = if (summary.items.len > 0) try summary.toOwnedSlice(alloc) else null;
     errdefer if (owned_summary) |s| alloc.free(s);
     return .{ .text = try text.toOwnedSlice(alloc), .truncated = outcome == .truncated, .is_error = is_error, .summary = owned_summary, .exit_code = exit_code };
@@ -365,12 +431,168 @@ fn endGroup(pid: std.posix.pid_t, io: std.Io) bool {
 }
 
 /// The addresses `listening` found, as `lsof` names them (`*:3000`).
-const Ports = struct {
+pub const Ports = struct {
     buf: [128]u8 = undefined,
     len: usize = 0,
 
     fn slice(self: *const Ports) []const u8 {
         return if (self.len == 0) "a port" else self.buf[0..self.len];
+    }
+
+    /// The first address as a URL a browser on this machine opens (`*:8000`
+    /// is `http://localhost:8000`), written into `buf`; null with none.
+    /// The scheme is a guess: a TLS server's answers on https.
+    pub fn url(self: *const Ports, buf: []u8) ?[]const u8 {
+        const all = self.buf[0..self.len];
+        const first = all[0 .. std.mem.indexOf(u8, all, ", ") orelse all.len];
+        const colon = std.mem.lastIndexOfScalar(u8, first, ':') orelse return null;
+        const host = first[0..colon];
+        const any = std.mem.eql(u8, host, "*") or std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "[::]");
+        return std.fmt.bufPrint(buf, "http://{s}:{s}", .{ if (any) "localhost" else host, first[colon + 1 ..] }) catch null;
+    }
+};
+
+/// A typed command that runs on in the background (`runTyped`): its shell,
+/// which leads the process group, and the readers still draining its output.
+pub const Job = struct {
+    /// Numbered from 1 within its `Jobs`, never reused.
+    id: usize,
+    child: std.process.Child,
+    pipes: *Pipes,
+    /// Owned.
+    command: []u8,
+    ports: Ports,
+    started: std.Io.Timestamp,
+    /// Whether the shell runs the server itself, so its status is the
+    /// server's; a `&` job's shell had already exited when it was kept.
+    shell_runs: bool,
+    /// The newest `tail_len` bytes of output, oldest first.
+    tail: [job_tail_max]u8 = undefined,
+    tail_len: usize = 0,
+    status: Status = .running,
+
+    /// `ended` once its output closed and its shell was reaped: the
+    /// shell's status, or null for a `&` job, whose shell says nothing.
+    pub const Status = union(enum) { running, ended: ?std.process.Child.Term };
+
+    pub fn url(self: *const Job, buf: []u8) ?[]const u8 {
+        return self.ports.url(buf);
+    }
+
+    /// The output kept, oldest first.
+    pub fn output(self: *const Job) []const u8 {
+        return self.tail[0..self.tail_len];
+    }
+
+    fn remember(self: *Job, bytes: []const u8) void {
+        const take = bytes[bytes.len -| job_tail_max..];
+        const drop = (self.tail_len + take.len) -| job_tail_max;
+        if (drop > 0) {
+            std.mem.copyForwards(u8, self.tail[0 .. self.tail_len - drop], self.tail[drop..self.tail_len]);
+            self.tail_len -= drop;
+        }
+        @memcpy(self.tail[self.tail_len..][0..take.len], take);
+        self.tail_len += take.len;
+    }
+
+    /// Reads what arrived without waiting; once both outputs closed, ends
+    /// the job: the readers go and the shell is reaped. A process that
+    /// closed its output on purpose (a daemon) is left alone, as `run`
+    /// leaves one a finished command started.
+    fn drain(self: *Job, io: std.Io) void {
+        const reader = &self.pipes.reader;
+        var open = true;
+        for (0..job_fills) |_| {
+            reader.fill(64, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => break,
+                else => {
+                    open = false;
+                    break;
+                },
+            };
+        }
+        for (0..2) |i| {
+            const r = reader.reader(i);
+            self.remember(r.buffered());
+            r.tossBuffered();
+        }
+        if (open) return;
+        reader.deinit();
+        const pid = self.child.id.?; // checked: spawned
+        if (!exited(pid)) {
+            // Output closed with the shell still running: end the group.
+            stop(&self.child, io);
+            self.status = .{ .ended = null };
+            return;
+        }
+        const term = self.child.wait(io) catch {
+            self.status = .{ .ended = null };
+            return;
+        };
+        self.status = .{ .ended = if (self.shell_runs) term else null };
+    }
+};
+
+/// The background jobs of one interactive session. Single-threaded: the
+/// driver polls it between keys (`poll`) and stops what is left on exit.
+pub const Jobs = struct {
+    /// Owns the jobs, and the results `runTyped` returns.
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    list: std.ArrayList(*Job) = .empty,
+    next_id: usize = 1,
+
+    pub fn init(alloc: std.mem.Allocator, io: std.Io) Jobs {
+        return .{ .alloc = alloc, .io = io };
+    }
+
+    /// Stops every job still running (TERM, a grace, KILL) and frees all.
+    pub fn deinit(self: *Jobs) void {
+        for (self.list.items) |job| self.release(job);
+        self.list.deinit(self.alloc);
+    }
+
+    fn adopt(self: *Jobs, child: std.process.Child, pipes: *Pipes, command: []const u8, ports: Ports, shell_runs: bool) std.mem.Allocator.Error!*Job {
+        try self.list.ensureUnusedCapacity(self.alloc, 1);
+        const owned = try self.alloc.dupe(u8, command);
+        errdefer self.alloc.free(owned);
+        const job = try self.alloc.create(Job);
+        job.* = .{ .id = self.next_id, .child = child, .pipes = pipes, .command = owned, .ports = ports, .started = std.Io.Clock.awake.now(self.io), .shell_runs = shell_runs };
+        self.next_id += 1;
+        self.list.appendAssumeCapacity(job);
+        return job;
+    }
+
+    /// Reads what each running job wrote since the last call, without
+    /// waiting, keeping its newest `job_tail_max` bytes; marks a job whose
+    /// output closed as ended. Cheap enough for every key poll.
+    pub fn poll(self: *Jobs) void {
+        for (self.list.items) |job| if (job.status == .running) job.drain(self.io);
+    }
+
+    /// Removes the first ended job from the list and returns it; the caller
+    /// reads it, then hands it to `release`.
+    pub fn takeEnded(self: *Jobs) ?*Job {
+        for (self.list.items, 0..) |job, i| if (job.status != .running) return self.list.orderedRemove(i);
+        return null;
+    }
+
+    /// Removes job `id` and returns it, still running; null when no job
+    /// has that id. The caller hands it to `release`, which stops it.
+    pub fn take(self: *Jobs, id: usize) ?*Job {
+        for (self.list.items, 0..) |job, i| if (job.id == id) return self.list.orderedRemove(i);
+        return null;
+    }
+
+    /// Stops a job taken from the list if it still runs, and frees it.
+    pub fn release(self: *Jobs, job: *Job) void {
+        if (job.status == .running) {
+            job.pipes.reader.deinit();
+            stop(&job.child, self.io);
+        }
+        self.alloc.destroy(job.pipes);
+        self.alloc.free(job.command);
+        self.alloc.destroy(job);
     }
 };
 
@@ -1407,6 +1629,128 @@ test "a quiet command listening on TCP is stopped as a server in the foreground"
     try testing.expect(std.mem.indexOf(u8, result.text, "listening on 127.0.0.1:") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "so it was stopped as a server in the foreground") != null);
     try testing.expect(std.mem.startsWith(u8, result.summary.?, "a server in the foreground, stopped after "));
+}
+
+/// Polls `jobs` until `done` says so or about 10 s pass.
+fn pollUntil(jobs: *Jobs, context: anytype, comptime done: fn (@TypeOf(context), *Jobs) bool) !void {
+    for (0..200) |_| {
+        jobs.poll();
+        if (done(context, jobs)) return;
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+fn haveTools(alloc: std.mem.Allocator) bool {
+    const tools = std.process.run(alloc, testing.io, .{ .argv = &.{ "/bin/sh", "-c", "command -v lsof && command -v python3" } }) catch return false;
+    defer alloc.free(tools.stdout);
+    defer alloc.free(tools.stderr);
+    return tools.term == .exited and tools.term.exited == 0;
+}
+
+test "a typed command's server runs on as a job, its output still read, until it is stopped" {
+    const alloc = testing.allocator;
+    if (!haveTools(alloc)) return error.SkipZigTest;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var jobs = Jobs.init(alloc, testing.io);
+    defer jobs.deinit();
+    // `print` with no flush: the job's environment unbuffers Python.
+    var result = try runTyped(fixture.ws, &jobs, "python3 -c \"import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print('serving'); time.sleep(1); print('later'); time.sleep(60)\"");
+    defer result.deinit(alloc);
+    try testing.expect(!result.is_error);
+    try testing.expect(result.exit_code == null);
+    try testing.expect(std.mem.startsWith(u8, result.text, "serving\n"));
+    try testing.expect(std.mem.indexOf(u8, result.text, "still running in the background as job 1 (pid ") != null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "listening on 127.0.0.1:") != null);
+    try testing.expect(std.mem.startsWith(u8, result.summary.?, "running in the background as job 1 · http://127.0.0.1:"));
+    try testing.expectEqual(@as(usize, 1), jobs.list.items.len);
+    const Later = struct {
+        fn done(_: void, j: *Jobs) bool {
+            return std.mem.indexOf(u8, j.list.items[0].output(), "later") != null;
+        }
+    };
+    try pollUntil(&jobs, {}, Later.done);
+    try testing.expect(std.mem.indexOf(u8, jobs.list.items[0].output(), "serving") == null);
+    const job = jobs.take(1).?;
+    const pid = job.child.id.?;
+    jobs.release(job);
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+    try testing.expect(jobs.take(1) == null);
+}
+
+test "a job that exits on its own is reported with its status" {
+    const alloc = testing.allocator;
+    if (!haveTools(alloc)) return error.SkipZigTest;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var jobs = Jobs.init(alloc, testing.io);
+    defer jobs.deinit();
+    var result = try runTyped(fixture.ws, &jobs, "python3 -c \"import socket, time, sys; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); time.sleep(2); sys.exit(3)\"");
+    defer result.deinit(alloc);
+    try testing.expect(!result.is_error);
+    const Ended = struct {
+        fn done(_: void, j: *Jobs) bool {
+            return j.list.items[0].status != .running;
+        }
+    };
+    try pollUntil(&jobs, {}, Ended.done);
+    const job = jobs.takeEnded().?;
+    defer jobs.release(job);
+    try testing.expectEqual(@as(u8, 3), job.status.ended.?.exited);
+    try testing.expect(jobs.takeEnded() == null);
+}
+
+test "a typed command's & job holding the output runs on as a job" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var jobs = Jobs.init(alloc, testing.io);
+    defer jobs.deinit();
+    var result = try runTyped(fixture.ws, &jobs, "echo started; sleep 30 &");
+    defer result.deinit(alloc);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("running in the background as job 1 · 1 line", result.summary.?);
+    try testing.expect(!jobs.list.items[0].shell_runs);
+    const started = std.Io.Clock.awake.now(testing.io);
+    jobs.release(jobs.take(1).?);
+    try testing.expect(started.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds < 3 * std.time.ns_per_s);
+}
+
+test "a full job list stops a typed server as a model's" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var jobs = Jobs.init(alloc, testing.io);
+    defer jobs.deinit();
+    for (0..max_jobs) |_| {
+        var kept = try runTyped(fixture.ws, &jobs, "sleep 30 &");
+        kept.deinit(alloc);
+    }
+    try testing.expectEqual(max_jobs, jobs.list.items.len);
+    var result = try runTyped(fixture.ws, &jobs, "sleep 30 &");
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("a background process was stopped · 0 lines", result.summary.?);
+    try testing.expectEqual(max_jobs, jobs.list.items.len);
+}
+
+test "a listener's address reads as a URL a browser opens" {
+    var buf: [96]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "*:8000", "http://localhost:8000" },
+        .{ "127.0.0.1:5173, [::1]:5173", "http://127.0.0.1:5173" },
+        .{ "[::1]:3000", "http://[::1]:3000" },
+        .{ "[::]:8080", "http://localhost:8080" },
+        .{ "0.0.0.0:9000", "http://localhost:9000" },
+    };
+    for (cases) |case| {
+        var ports: Ports = .{};
+        @memcpy(ports.buf[0..case[0].len], case[0]);
+        ports.len = case[0].len;
+        try testing.expectEqualStrings(case[1], ports.url(&buf).?);
+    }
+    const none: Ports = .{};
+    try testing.expect(none.url(&buf) == null);
 }
 
 test "the tick can request cancellation mid-command" {

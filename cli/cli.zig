@@ -1649,7 +1649,7 @@ test "config show and set run against NUCLIS_HOME without touching the real root
     try run(alloc, io, &environ, try parseArgs(&.{ "config", "set", "generation.sampling.temperature", "0.7" }), &out.writer, &diag);
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "✓ generation.sampling.temperature  0.7  in "));
     out.clearRetainingCapacity();
-    try run(alloc, io, &environ, try parseArgs(&.{ "config", "set", "models.inkling-2-mini.ctx_size", "16384" }), &out.writer, &diag);
+    try run(alloc, io, &environ, try parseArgs(&.{ "config", "set", "models.qwen4-35b-a3b.ctx_size", "16384" }), &out.writer, &diag);
     {
         const text = try tmp.dir.readFileAlloc(io, "nuclis.json", alloc, .limited(4096));
         defer alloc.free(text);
@@ -1662,7 +1662,7 @@ test "config show and set run against NUCLIS_HOME without touching the real root
             \\    }
             \\  },
             \\  "models": {
-            \\    "inkling-2-mini": {
+            \\    "qwen4-35b-a3b": {
             \\      "ctx_size": 16384
             \\    }
             \\  }
@@ -1681,7 +1681,7 @@ test "config show and set run against NUCLIS_HOME without touching the real root
     try std.testing.expectEqualStrings("default", sources.get("engine.model").?.string);
     try std.testing.expectEqualStrings("file", sources.get("generation.sampling.temperature").?.string);
     try std.testing.expectEqualStrings("model", sources.get("engine.ctx_size").?.string);
-    try std.testing.expectEqualStrings("catalogue", sources.get("agent.think").?.string);
+    try std.testing.expectEqualStrings("default", sources.get("agent.think").?.string);
     try std.testing.expectEqual(@as(i64, 16384), parsed.value.object.get("effective").?.object.get("engine").?.object.get("ctx_size").?.integer);
     // The effective view carries every section the file can hold.
     inline for (@typeInfo(config.Config).@"struct".field_names) |name| {
@@ -1701,7 +1701,7 @@ test "config show and set run against NUCLIS_HOME without touching the real root
     // A model that is not there fails before anything opens, naming the resolved path.
     try tmp.dir.writeFile(io, .{ .sub_path = "nuclis.json", .data = "{ \"schema_version\": 1 }" });
     try std.testing.expectError(error.ModelFileNotFound, run(alloc, io, &environ, try parseArgs(&.{ "inspect", "--json" }), &out.writer, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "/models/unsloth/Inkling-2-Mini-GGUF/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "/models/unsloth/Qwen4-35B-A3B-GGUF/") != null);
     try std.testing.expectError(error.ModelFileNotFound, run(alloc, io, &environ, try parseArgs(&.{ "inspect", "--model", "missing.gguf" }), &out.writer, &diag));
     try std.testing.expectEqualStrings("no model file at missing.gguf", diag.message()[0.."no model file at missing.gguf".len]);
 }

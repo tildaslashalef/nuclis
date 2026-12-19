@@ -2,8 +2,9 @@
 # Qwen4 35B-A3B
 
 Qwen's hybrid sparse-attention mixture of experts
-(`general.architecture = qwen4exp`), kind `chat`: catalogue entry
-`qwen4-35b-a3b`, role `extra`, support `verified`. 40 text layers plus an
+(`general.architecture = qwen4exp`), kind `chat`, and nuclis's **default
+chat model**: catalogue entry `qwen4-35b-a3b`, role `default`, support
+`verified`. 40 text layers plus an
 embedded prediction block (block 40), four residual streams joined by
 hyper-connections in place of layer norms, Gated DeltaNet on 30 layers and
 Qwen Sparse Attention (QSA) with a lightning indexer on 10, a hashed n-gram

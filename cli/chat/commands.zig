@@ -5,7 +5,8 @@
 //! rule is what keeps `/usr/bin/env is fine` a question and `/model qwen` an
 //! instruction, without a mode, a prefix key, or an escape (docs/spec.md
 //! § 7.2). A line that starts with `!` is a shell command: `!cmd` runs it and
-//! sends its output to the model, `!!cmd` runs it for the user alone.
+//! sends its output to the model, `!!cmd` runs it for the user alone; a
+//! server either starts runs on in the background, listed by `/jobs`.
 //!
 //! A command is an *action* (no argument, acts now) or a *chooser* (no
 //! argument opens its picker; the choice typed as the argument skips it).
@@ -19,7 +20,7 @@ const status = @import("status.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { clear, compact, resume_session, model, steps, help, shell };
+pub const Kind = enum { clear, compact, resume_session, model, steps, jobs, help, shell };
 
 pub const Form = enum { action, chooser };
 
@@ -39,6 +40,7 @@ pub const table = [_]Spec{
     .{ .kind = .resume_session, .name = "resume", .form = .chooser, .argument = "[id]", .summary = "continue a saved session (Ctrl-D in the list deletes one)" },
     .{ .kind = .compact, .name = "compact", .form = .chooser, .argument = "[focus]", .summary = "replace the conversation with a hand-off summary, to continue with room" },
     .{ .kind = .steps, .name = "steps", .form = .chooser, .argument = "[n]", .summary = "show or set the steps one turn may take (1..128)" },
+    .{ .kind = .jobs, .name = "jobs", .form = .chooser, .argument = "[stop [n]]", .summary = "list what ! commands left running in the background; stop ends one or all" },
     .{ .kind = .clear, .name = "clear", .summary = "start over; the old session stays resumable", .keys = "Ctrl-N" },
     .{ .kind = .help, .name = "help", .summary = "this page" },
 };
@@ -73,6 +75,8 @@ pub const Command = union(enum) {
     model: ?[]const u8,
     /// The new step budget as typed, or null to show the current one.
     steps: ?[]const u8,
+    /// `stop` and an optional job number as typed, or null to list them.
+    jobs: ?[]const u8,
     help,
     shell: Shell,
 };
@@ -87,10 +91,16 @@ pub const Result = union(enum) {
     usage: Spec,
 };
 
+/// Whether a line, submitted or still being typed, is a `!` shell command.
+pub fn isShell(line: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, line, " \t\r\n");
+    return trimmed.len >= 1 and trimmed[0] == '!';
+}
+
 /// Parses a submitted line. Null means "this is a prompt, not a command".
 pub fn parse(line: []const u8) ?Result {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    if (trimmed.len >= 1 and trimmed[0] == '!') {
+    if (isShell(trimmed)) {
         const send = !(trimmed.len >= 2 and trimmed[1] == '!');
         const command = std.mem.trim(u8, trimmed[if (send) 1 else 2..], " \t");
         if (command.len == 0) return .{ .usage = shell_spec };
@@ -118,6 +128,7 @@ pub fn parse(line: []const u8) ?Result {
                 .resume_session => .{ .resume_session = argument },
                 .model => .{ .model = argument },
                 .steps => .{ .steps = argument },
+                .jobs => .{ .jobs = argument },
                 .shell => unreachable, // never in the table
             },
         };
@@ -349,6 +360,10 @@ test "a line that starts with ! is a shell command, sent or shown" {
     try testing.expectEqual(Kind.shell, parse("!").?.usage.kind);
     try testing.expectEqual(Kind.shell, parse("!!").?.usage.kind);
     try testing.expectEqual(Kind.shell, parse("!!   ").?.usage.kind);
+    try testing.expect(isShell("  !python3 -m http.server"));
+    try testing.expect(isShell("!"));
+    try testing.expect(!isShell("run ! twice"));
+    try testing.expect(!isShell(""));
     // Only at the start: an exclamation elsewhere is prose.
     try testing.expect(parse("what!") == null);
     try testing.expect(parse("really? ! yes") == null);

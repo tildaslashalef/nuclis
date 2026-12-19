@@ -2125,7 +2125,7 @@ test "resolve applies defaults < file < flags per command and records the source
     , "t.json", &diag);
     defer loaded.deinit();
     const gen = resolve(&loaded, null, .{ .ctx_size = 1024, .sampling = .{ .top_k = 10 } }, .generate);
-    try std.testing.expectEqualStrings("inkling-2-mini", gen.model);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", gen.model);
     try std.testing.expect(gen.entry == null);
     try std.testing.expectEqual(.default, gen.source("engine.model"));
     try std.testing.expectEqual(.cpu, gen.backend);
@@ -2145,7 +2145,7 @@ test "resolve applies defaults < file < flags per command and records the source
     // An unset override takes the profile's value, and says so.
     try std.testing.expectEqual(.profile, gen.source("generation.sampling.min_p"));
     try std.testing.expectEqual(.profile, gen.source("generation.sampling.top_p"));
-    try std.testing.expectEqual(inference.sampling.Options{ .temperature = 0.5, .top_k = 10, .top_p = 1 }, gen.samplingOptions());
+    try std.testing.expectEqual(inference.sampling.Options{ .temperature = 0.5, .top_k = 10, .top_p = 0.95 }, gen.samplingOptions());
     try std.testing.expectEqualStrings("t.json", gen.config_file.?);
     const agent = resolve(&loaded, "/abs/m.gguf", .{ .think = .low }, .agent);
     try std.testing.expectEqualStrings("/abs/m.gguf", agent.model);
@@ -2179,16 +2179,20 @@ test "resolve applies defaults < file < flags per command and records the source
     try std.testing.expectEqual(@as(usize, 65536), plain.ctx_size);
     try std.testing.expectEqual(@as(usize, 8192), plain.max_tokens);
     try std.testing.expectEqual(.off, plain.think);
-    try std.testing.expectEqual(.inkling2, plain.profile);
-    try std.testing.expectEqual(inference.profiles.Profile.inkling2.samplingDefaults(plain.think), plain.samplingOptions());
+    try std.testing.expectEqual(.qwen4, plain.profile);
+    try std.testing.expectEqual(inference.profiles.Profile.qwen4.samplingDefaults(plain.think), plain.samplingOptions());
     // A model nothing names a profile for samples as the default model does.
     const unknown = resolve(&none, "/abs/m.gguf", .{}, .generate);
-    try std.testing.expectEqual(.inkling2, unknown.profile);
+    try std.testing.expectEqual(.qwen4, unknown.profile);
     try std.testing.expect(unknown.forced_profile == null);
-    // The default model's measured agent effort is the catalogue's.
+    // The default model names no agent effort, so the built-in one applies;
+    // a model that measured one has the catalogue's.
     const agent_plain = resolve(&none, null, .{}, .agent);
-    try std.testing.expectEqual(catalog.find("inkling-2-mini").?.defaults.think.?, agent_plain.think);
-    try std.testing.expectEqual(.catalogue, agent_plain.source("agent.think"));
+    try std.testing.expectEqual((Config.Agent{}).think, agent_plain.think);
+    try std.testing.expectEqual(.default, agent_plain.source("agent.think"));
+    const agent_inkling = resolve(&none, "inkling-2-mini", .{}, .agent);
+    try std.testing.expectEqual(catalog.find("inkling-2-mini").?.defaults.think.?, agent_inkling.think);
+    try std.testing.expectEqual(.catalogue, agent_inkling.source("agent.think"));
     try std.testing.expectEqual(.low, resolve(&none, "/abs/m.gguf", .{}, .agent).think);
     try std.testing.expectEqual(.default, resolve(&none, "/abs/m.gguf", .{}, .agent).source("agent.think"));
     try std.testing.expect(plain.config_file == null);
@@ -2328,13 +2332,13 @@ test "set writes only what was set, validates it, and reports the previous value
     try std.testing.expect(think.previous == null);
     // A catalogue name's overrides need no entry first; clearing the last
     // one removes the entry.
-    var catalogue = try set(alloc, null, "t.json", "models.inkling-2-mini.ctx_size", "16384", &diag);
+    var catalogue = try set(alloc, null, "t.json", "models.qwen4-35b-a3b.ctx_size", "16384", &diag);
     defer catalogue.deinit(alloc);
-    try std.testing.expectEqualStrings("{\n  \"schema_version\": 1,\n  \"models\": {\n    \"inkling-2-mini\": {\n      \"ctx_size\": 16384\n    }\n  }\n}\n", catalogue.text);
+    try std.testing.expectEqualStrings("{\n  \"schema_version\": 1,\n  \"models\": {\n    \"qwen4-35b-a3b\": {\n      \"ctx_size\": 16384\n    }\n  }\n}\n", catalogue.text);
     var overridden = try fromText(alloc, catalogue.text, "t.json", &diag);
     defer overridden.deinit();
     try std.testing.expectEqual(@as(usize, 16384), resolve(&overridden, null, .{}, .generate).ctx_size);
-    var removed = try set(alloc, catalogue.text, "t.json", "models.inkling-2-mini.ctx_size", "null", &diag);
+    var removed = try set(alloc, catalogue.text, "t.json", "models.qwen4-35b-a3b.ctx_size", "null", &diag);
     defer removed.deinit(alloc);
     try std.testing.expectEqualStrings("16384", removed.previous.?);
     try std.testing.expectEqualStrings("{\n  \"schema_version\": 1\n}\n", removed.text);
@@ -2424,7 +2428,7 @@ test "an entry named as a catalogue entry may not locate another file" {
     try std.testing.expect(sparse.config.models.find("inkling-2-mini") != null);
     try std.testing.expect(sparse.config.models.locator("inkling-2-mini") == null);
     // The overrides apply; the model's files stay the catalogue's.
-    const r = resolve(&sparse, null, .{}, .generate);
+    const r = resolve(&sparse, "inkling-2-mini", .{}, .generate);
     try std.testing.expect(r.entry == null);
     try std.testing.expectEqual(@as(usize, 16384), r.ctx_size);
     try std.testing.expectEqual(.model, r.source("engine.ctx_size"));
@@ -2436,18 +2440,21 @@ test "an entry named as a catalogue entry may not locate another file" {
 test "precedence: the catalogue's measured defaults sit between the profile and the file" {
     const alloc = std.testing.allocator;
     var diag: Diagnostic = .{};
-    const inkling = catalog.find("inkling-2-mini").?;
-    const verdict = inkling.verdict();
-    // No file: the catalogue's verdict and agent defaults, named as such.
+    const default = catalog.defaultFor(.generation);
+    const verdict = default.verdict();
+    // No file: the default model's verdict, named as the catalogue's; it
+    // measured no agent effort, so the built-in ones stand.
     var none: Loaded = .{ .arena = .init(alloc) };
     defer none.deinit();
     const view = Effective.from(&none);
     try std.testing.expectEqual(verdict.speculative, view.generation.speculative);
     try std.testing.expectEqual(verdict.draft_length, view.generation.draft_length);
-    try std.testing.expectEqual(inkling.defaults.think.?, view.agent.think);
-    try std.testing.expectEqual(inkling.defaults.thinking_budget.?, view.agent.thinking_budget);
-    inline for (.{ "generation.speculative", "generation.draft_length", "agent.think", "agent.thinking_budget" }) |key| {
+    try std.testing.expect(default.defaults.think == null and default.defaults.thinking_budget == null);
+    inline for (.{ "generation.speculative", "generation.draft_length" }) |key| {
         try std.testing.expectEqual(Source.catalogue, view.origin[comptime leafIndex(Config, key)]);
+    }
+    inline for (.{ "agent.think", "agent.thinking_budget" }) |key| {
+        try std.testing.expectEqual(Source.default, view.origin[comptime leafIndex(Config, key)]);
     }
     try std.testing.expectEqual(Source.profile, view.origin[comptime leafIndex(Config, "generation.sampling.temperature")]);
     try std.testing.expectEqual(Source.default, view.origin[comptime leafIndex(Config, "engine.ctx_size")]);
@@ -2469,7 +2476,7 @@ test "precedence: the catalogue's measured defaults sit between the profile and 
     // The model's entry overrides the file, and a flag the entry.
     var entry = try fromText(alloc,
         \\{ "generation": { "speculative": false }, "agent": { "think": "off" },
-        \\  "models": { "inkling-2-mini": { "generation": { "speculative": true }, "agent": { "think": "high" } } } }
+        \\  "models": { "qwen4-35b-a3b": { "generation": { "speculative": true }, "agent": { "think": "high" } } } }
     , "t.json", &diag);
     defer entry.deinit();
     const by_entry = resolve(&entry, null, .{}, .agent);

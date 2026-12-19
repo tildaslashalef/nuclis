@@ -9,10 +9,10 @@ each one command away, with embeddings and typed decisions beside them:
 
 - **A brain: chat and coding.** `nuclis agent` opens a bounded coding agent
   in the working directory; `nuclis generate` writes one completion. The
-  default is **Inkling 2 Mini** (`inkling-2-mini`), a looped mixture of
-  experts (24 blocks run as 48) with its DSpark drafter. **Qwen4 35B-A3B**
-  (`qwen4-35b-a3b`), a hybrid mixture of experts with 3B of 35B active
-  that drafts for itself, and **Gemma 4 E4B QAT** (`gemma-4-e4b-qat`), a
+  default is **Qwen4 35B-A3B** (`qwen4-35b-a3b`), a hybrid mixture of
+  experts with 3B of 35B active that drafts for itself. **Inkling 2 Mini**
+  (`inkling-2-mini`), a looped mixture of experts (24 blocks run as 48)
+  with its DSpark drafter, and **Gemma 4 E4B QAT** (`gemma-4-e4b-qat`), a
   small model that sees images, hears audio, and runs on the Linux CPU
   build, sit beside it.
 - **Ears: live and whole-recording transcription.** `nuclis transcribe`
@@ -79,14 +79,14 @@ entry pins its repository, commit, and SHA-256, so `nuclis model pull
 <name>` fetches exactly the bytes that were measured.
 
 <!-- gen:models-by-kind -->
-**Chat**
+**Language**
 
 | Name | What it is | Size |
 | --- | --- | --- |
-| `inkling-2-mini` (default) | the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter | 17.6 GB |
+| `qwen4-35b-a3b` (default) | Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself | 36.2 GB |
+| `inkling-2-mini` | a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter | 17.6 GB |
 | `gemma-4-e4b-qat` | the small, efficient brain: hears audio, runs on the Linux CPU build | 4.2 GB |
 | `medgemma-2-e4b` | Google's medical E4B: clinical text, medical images, and audio; fine-tuned from `google/medgemma-2-E4B-it` | 5.1 GB |
-| `qwen4-35b-a3b` | Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself | 36.2 GB |
 
 **Decision**
 

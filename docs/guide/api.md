@@ -148,7 +148,7 @@ under load for backoff retry.
 ## Chat completions
 
 `POST /v1/chat/completions` implements OpenAI Chat Completions for
-`inkling-2-mini` (default), `qwen4-35b-a3b`, `gemma-4-e4b-qat`, and
+`qwen4-35b-a3b` (default), `inkling-2-mini`, `gemma-4-e4b-qat`, and
 `medgemma-2-e4b`. Any OpenAI SDK or compatible coding agent works by setting
 `base_url="http://127.0.0.1:9000/v1"` and any non-empty API key.
 

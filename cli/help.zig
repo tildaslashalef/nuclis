@@ -1094,7 +1094,7 @@ fn model(p: *Page) !void {
     try more(p, "(a pull from several repositories: an array)");
 
     try heading(p, "Examples:");
-    try example(p, "nuclis model pull inkling-2-mini --all", "the default model, its projector and drafter");
+    try example(p, "nuclis model pull qwen4-35b-a3b --all", "the default model and its projector");
     try example(p, "nuclis model pull --catalogue", "the defaults, each ready by name");
     try code(p, "nuclis model pull unsloth/medgemma-2-E4B-it-GGUF \\");
     try example(p, "    --file medgemma-2-E4B-it-UD-Q4_K_XL.gguf --register medic", "any file of a repository, under a name");

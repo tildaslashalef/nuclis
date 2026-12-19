@@ -1,9 +1,8 @@
 <!-- kind: reference -->
 # Inkling 2 Mini
 
-Thinking Machines' looped mixture of experts, kind `chat`, and nuclis's
-**default chat model**: catalogue entry `inkling-2-mini` (role `default`,
-support `verified`). 24 stored blocks run as 48 layer applications, 128
+Thinking Machines' looped mixture of experts, kind `chat`: catalogue entry
+`inkling-2-mini`, role `extra`, support `verified`. 24 stored blocks run as 48 layer applications, 128
 experts (top 8) per block, sliding and global attention without RoPE, a
 learned relative-position bias, short convolutions, and attention over the
 depth in place of a plain residual stream.

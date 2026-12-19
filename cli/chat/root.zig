@@ -169,6 +169,9 @@ const Ui = struct {
     tool_name_len: usize = 0,
     /// A `!` command is running: busy, but no loop step on the bar.
     shell: bool = false,
+    /// What `!` commands left running in the background (`/jobs`);
+    /// drained on every poll, stopped by `deinit`.
+    jobs: tools.bash.Jobs,
     /// The project instructions file in the prompt, for the warm-up notice.
     instructions_name: ?[]const u8 = null,
     instructions_tokens: usize = 0,
@@ -288,7 +291,25 @@ const Ui = struct {
         self.status = toolsStatus(self.tr.tools, applied);
     }
 
+    fn reportEndedJobs(self: *Ui) !void {
+        while (self.jobs.takeEnded()) |job| {
+            defer self.jobs.release(job);
+            var how_buf: [48]u8 = undefined;
+            const how: []const u8 = switch (job.status) {
+                .running => unreachable, // takeEnded returns ended jobs only
+                .ended => |term| if (term) |t| switch (t) {
+                    .exited => |code| std.fmt.bufPrint(&how_buf, " (exit {d})", .{code}) catch "",
+                    .signal => |sig| std.fmt.bufPrint(&how_buf, " (killed by signal {d})", .{sig}) catch "",
+                    else => "",
+                } else "",
+            };
+            var note: [320]u8 = undefined;
+            try self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — background job {d} ended{s}: {s}", .{ job.id, how, job.command }) catch "  — a background job ended" });
+        }
+    }
+
     fn deinit(self: *Ui) void {
+        self.jobs.deinit();
         self.forgetFrame();
         self.last_frame.deinit(self.alloc);
         self.queued.deinit(self.alloc);
@@ -472,13 +493,14 @@ const Ui = struct {
             .max_rows = editor_cap,
             .theme = self.th,
         });
-        // The frame says what the next turn thinks with: the effort's colour.
+        // The frame says what the next turn thinks with: the effort's colour,
+        // or the shell's while the input is a `!` command the user runs.
         // A running turn animates in the chat body only. An empty box holds
         // the keys that matter now; the full list is one `/help` away.
         try rows.appendSlice(a, try editor.frame(a, layout, .{
             .width = columns,
             .theme = self.th,
-            .style = frameStyle(self.effort),
+            .style = if (commands.isShell(self.ed.text())) .frame_shell else frameStyle(self.effort),
             .placeholder = if (self.ed.isEmpty()) self.placeholder() else "",
         }));
         try rows.append(a, .{ .text = try self.statusLine(a, columns), .bar = true, .raw = true });
@@ -927,6 +949,10 @@ const Ui = struct {
     /// end mid-sequence (split escape or UTF-8) wait in `pending` for the
     /// next read.
     fn poll(self: *Ui, timeout: i32) !void {
+        // Every beat drains the background jobs, so none blocks on a full
+        // pipe; one that ended is reported between turns.
+        self.jobs.poll();
+        if (!self.busy) try self.reportEndedJobs();
         // Large enough that a paste of a few KB takes a handful of reads,
         // each followed by one repaint, rather than dozens.
         var bytes: [4096]u8 = undefined;
@@ -2174,6 +2200,7 @@ fn runCommand(ui: *Ui, sampler: *inference.sampling.Sampler, parsed: commands.Re
             .resume_session => |query| try ui.resumeCommand(a, query),
             .model => |query| try ui.modelCommand(a, query),
             .steps => |value| try stepsCommand(ui, a, value),
+            .jobs => |value| try jobsCommand(ui, a, value),
             .shell => |shell| try runShell(ui, sampler, shell),
         },
     }
@@ -2187,6 +2214,84 @@ fn stepsCommand(ui: *Ui, a: std.mem.Allocator, value: ?[]const u8) !void {
     if (n == 0 or n > config.max_steps) return ui.emit(.{ .notice = try a.print("  — /steps takes a number of steps, 1..{d}", .{config.max_steps}) });
     ui.agent.budget = n;
     try ui.emit(.{ .notice = try a.print("  — a turn may now take {d} steps", .{n}) });
+}
+
+/// `/jobs [stop [n]]`: what `!` commands left running in the background,
+/// each with its address and newest output, or stop one or all of them.
+fn jobsCommand(ui: *Ui, a: std.mem.Allocator, value: ?[]const u8) !void {
+    ui.jobs.poll();
+    try ui.reportEndedJobs();
+    const usage = "  — /jobs lists the background jobs; /jobs stop ends them all, /jobs stop <n> one";
+    if (value) |text| {
+        var words = std.mem.tokenizeAny(u8, text, " \t");
+        if (!std.mem.eql(u8, words.next() orelse "", "stop")) return ui.emit(.{ .notice = usage });
+        if (words.next()) |number| {
+            if (words.next() != null) return ui.emit(.{ .notice = usage });
+            const id = std.fmt.parseInt(usize, number, 10) catch return ui.emit(.{ .notice = usage });
+            const job = ui.jobs.take(id) orelse return ui.emit(.{ .notice = try a.print("  — no background job {d}; /jobs lists them", .{id}) });
+            const command = try a.dupe(u8, job.command);
+            ui.jobs.release(job);
+            return ui.emit(.{ .notice = try a.print("  — stopped job {d}: {s}", .{ id, command }) });
+        }
+        const count = ui.jobs.list.items.len;
+        if (count == 0) return ui.emit(.{ .notice = "  — no job runs in the background" });
+        while (ui.jobs.list.items.len > 0) ui.jobs.release(ui.jobs.list.orderedRemove(0));
+        return ui.emit(.{ .notice = try a.print("  — stopped {d} background job{s}", .{ count, if (count == 1) "" else "s" }) });
+    }
+    if (ui.jobs.list.items.len == 0) return ui.emit(.{ .notice = "  — no job runs in the background; a server a ! command starts stays running here" });
+    var rows: std.ArrayList(u8) = .empty;
+    try rows.appendSlice(a, "\n  background jobs\n");
+    const now = std.Io.Clock.awake.now(ui.io);
+    for (ui.jobs.list.items) |job| {
+        var buf: [96]u8 = undefined;
+        const up: u64 = @intCast(@max(0, @divFloor(job.started.durationTo(now).nanoseconds, std.time.ns_per_s)));
+        try rows.print(a, "\n    {d}  {s}\n       pid {d} · up {s}", .{ job.id, job.command, job.child.id.?, try uptime(a, up) }); // checked: a job's shell was spawned
+        if (job.ports.len > 0) try rows.print(a, " · listening on {s}", .{job.ports.buf[0..job.ports.len]});
+        if (job.url(&buf)) |u| try rows.print(a, " · {s}", .{u});
+        try rows.append(a, '\n');
+        var tail: [jobs_tail_rows][]const u8 = undefined;
+        for (lastLines(job.output(), &tail)) |line| try rows.print(a, "       {s}\n", .{line});
+    }
+    try rows.appendSlice(a, "\n  /jobs stop [n] ends one or all; they stop when the agent exits");
+    try ui.emit(.{ .info = rows.items });
+}
+
+/// Rows of a job's newest output `/jobs` shows.
+const jobs_tail_rows: usize = 3;
+
+/// The last `out.len` non-blank lines of `text`, oldest first, borrowed
+/// from `text` into the end of `out`.
+fn lastLines(text: []const u8, out: [][]const u8) []const []const u8 {
+    const n = out.len;
+    var count: usize = 0;
+    var end = text.len;
+    while (count < n and end > 0) {
+        const start = if (std.mem.lastIndexOfScalar(u8, text[0..end], '\n')) |i| i + 1 else 0;
+        const line = std.mem.trimEnd(u8, text[start..end], " \t\r");
+        if (line.len > 0) {
+            count += 1;
+            out[n - count] = line;
+        }
+        end = if (start == 0) 0 else start - 1;
+    }
+    return out[n - count ..];
+}
+
+test "lastLines keeps the newest non-blank lines, oldest first" {
+    var out: [3][]const u8 = undefined;
+    const got = lastLines("a\nb\n\nc\r\nd\n\n", &out);
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqualStrings("b", got[0]);
+    try std.testing.expectEqualStrings("c", got[1]);
+    try std.testing.expectEqualStrings("d", got[2]);
+    try std.testing.expectEqual(@as(usize, 1), lastLines("only", &out).len);
+    try std.testing.expectEqual(@as(usize, 0), lastLines("\n\n", &out).len);
+}
+
+fn uptime(a: std.mem.Allocator, s: u64) ![]const u8 {
+    if (s < 60) return a.print("{d}s", .{s});
+    if (s < 3600) return a.print("{d}m {d:0>2}s", .{ s / 60, s % 60 });
+    return a.print("{d}h {d:0>2}m", .{ s / 3600, s % 3600 / 60 });
 }
 
 /// Rows of a `!` command's output shown in the transcript; the rest is
@@ -2219,8 +2324,10 @@ fn runShell(ui: *Ui, sampler: *inference.sampling.Sampler, shell: commands.Shell
     interrupt.clear();
     try ui.emit(.{ .tool_call = .{ .id = id, .name = "bash", .summary = described.summary, .detail = described.detail } });
     try ui.draw();
-    var result = try tools.bash.tool.run(ui.agent.workspace, ui.alloc, args.written());
+    const jobs_before = ui.jobs.next_id;
+    var result = try tools.bash.runTyped(ui.agent.workspace, &ui.jobs, shell.command);
     defer result.deinit(ui.alloc);
+    const kept = ui.jobs.next_id != jobs_before;
     ui.busy = false;
     ui.shell = false;
     // As in the loop: a command that failed because Ctrl-C stopped it was cancelled.
@@ -2256,6 +2363,7 @@ fn runShell(ui: *Ui, sampler: *inference.sampling.Sampler, shell: commands.Shell
         if (hidden > 0) try shown.print(a, "\n{s} {d} more line{s}", .{ ui.th.glyphs().ellipsis, hidden, if (hidden == 1) "" else "s" });
         try ui.emit(.{ .info = shown.items });
     } else try ui.emit(.{ .turn_end = .{ .stop = .eos } });
+    if (kept) try ui.emit(.{ .notice = try a.print("  — job {d} runs on in the background: /jobs shows its output, /jobs stop {d} ends it; it stops when you quit", .{ ui.jobs.next_id - 1, ui.jobs.next_id - 1 }) });
     if (!shell.send) return;
 
     const message = try ui.alloc.print("$ {s}\n{s}", .{ shell.command, result.text });
@@ -2755,7 +2863,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         workspace.web = service;
     }
     var agent: loop.Agent = undefined;
-    var ui: Ui = .{ .alloc = alloc, .io = io, .environ = environ, .eng = &open.eng, .term = &term, .scr = &scr, .ed = &ed, .tr = &tr, .log = &log, .comp = &comp, .pick = &pick, .switching = switching, .th = th, .agent = &agent, .completer = &completer, .effort = start_effort, .overrides = settings.sampling, .profile = open.profile(), .tokens_seen = &open.history, .turn_started = std.Io.Clock.awake.now(io), .notify = terminal.notificationsEnabled(environ), .preview = tui.graphics.enabled(environ), .root_dir = root_dir, .cwd = cwd, .ahead = &ahead, .thread = std.Thread.getCurrentId(), .loras = loras };
+    var ui: Ui = .{ .alloc = alloc, .io = io, .environ = environ, .eng = &open.eng, .term = &term, .scr = &scr, .ed = &ed, .tr = &tr, .log = &log, .comp = &comp, .pick = &pick, .switching = switching, .th = th, .agent = &agent, .completer = &completer, .effort = start_effort, .overrides = settings.sampling, .profile = open.profile(), .tokens_seen = &open.history, .turn_started = std.Io.Clock.awake.now(io), .notify = terminal.notificationsEnabled(environ), .preview = tui.graphics.enabled(environ), .root_dir = root_dir, .cwd = cwd, .ahead = &ahead, .thread = std.Thread.getCurrentId(), .loras = loras, .jobs = .init(alloc, io) };
     defer ui.deinit();
     defer if (ui.lora_store) |*store| store.deinit();
     ed.probe = .{ .context = &ui, .call = Ui.dropProbe };

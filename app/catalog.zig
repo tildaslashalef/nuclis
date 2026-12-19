@@ -261,6 +261,49 @@ fn qwen3TtsCodec() File {
 }
 
 pub const artifacts = [_]Artifact{
+    // The hybrid sparse-attention mixture of experts, a two-shard set: the
+    // second shard is the engram table, read by the CPU (docs/models/qwen4.md).
+    .{
+        .name = "qwen4-35b-a3b",
+        .title = "Qwen4 35B-A3B",
+        .kind = .generation,
+        .role = .default,
+        .summary = "Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself",
+        .repo = "unsloth/Qwen4-35B-A3B-GGUF",
+        .revision = "85a51187d937d87d799be9a10fa30732ee31432c",
+        .architecture = "qwen4exp",
+        .quantization = "UD-Q4_K_XL",
+        .defaults = .{ .profile = .qwen4 },
+        .files = &.{
+            // The prediction block in the file, at any depth to 65,407: geometric
+            // mean 1.27x greedy and 1.30x sampled, no pair below 1.10x
+            // (docs/benchmarks/record/qwen4.md § The drafter's verdict (2026-12-16)).
+            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", .size = 24_719_106_144, .sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8", .verdict = .{ .speculative = true, .draft_length = 2, .stop = .{ .p_min = 0, .chain_min = 0.3 } } },
+            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", .size = 11_520_258_240, .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 902_822_144, .sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e", .used_for = "image input" },
+        },
+    },
+    // The looped mixture-of-experts model: 24 stored blocks run as 48
+    // applications (docs/models/inkling2.md).
+    .{
+        .name = "inkling-2-mini",
+        .title = "Inkling 2 Mini",
+        .kind = .generation,
+        .summary = "a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter",
+        .repo = "unsloth/Inkling-2-Mini-GGUF",
+        .revision = "8078d149286eec7193795413b9e0643da6d11fa1",
+        .architecture = "inkling2_loop",
+        .quantization = "UD-Q4_K_XL",
+        .defaults = .{ .profile = .inkling2, .think = .medium, .thinking_budget = 2048 },
+        .files = &.{
+            .{ .role = .main, .path = "Inkling-2-Mini-UD-Q4_K_XL.gguf", .size = 17_629_760_736, .sha256 = "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3" },
+            .{ .role = .mmproj, .path = "mmproj-F16.gguf", .size = 639_348_160, .sha256 = "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f", .used_for = "image input" },
+            // On to 32,768: the agent's file writes keep 90-98 % of drafts
+            // (docs/benchmarks/record/inkling2.md § Drafting in agent
+            // sessions (2026-11-29)); deeper, the sessions gained nothing.
+            .{ .role = .draft, .variant = "dspark", .path = "dspark-Inkling-2-Mini-Q8_0.gguf", .size = 503_889_952, .sha256 = "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0", .used_for = "speculative decoding (a DSpark drafter)", .verdict = .{ .speculative = true, .draft_length = 3, .max_depth = 32768, .stop = .{ .chain_min = 0.4 } } },
+        },
+    },
     // Google's on-device E4B, quantization-aware trained to Q4_0: per-layer
     // embeddings, shared KV layers, its own template revision, and an audio
     // encoder. The Hub name says UD-Q4_K_XL; the header says Q4_0.
@@ -302,49 +345,6 @@ pub const artifacts = [_]Artifact{
         .files = &.{
             .{ .role = .main, .path = "medgemma-2-E4B-it-UD-Q4_K_XL.gguf", .size = 5_126_245_600, .sha256 = "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551" },
             .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 991_552_448, .sha256 = "6dd54a6b0c646b85e467ac5abadc82da84de1ea36bbc0bc569986ed8e4a34eb6", .used_for = "image and audio input" },
-        },
-    },
-    // The looped mixture-of-experts model: 24 stored blocks run as 48
-    // applications (docs/models/inkling2.md).
-    .{
-        .name = "inkling-2-mini",
-        .title = "Inkling 2 Mini",
-        .kind = .generation,
-        .role = .default,
-        .summary = "the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter",
-        .repo = "unsloth/Inkling-2-Mini-GGUF",
-        .revision = "8078d149286eec7193795413b9e0643da6d11fa1",
-        .architecture = "inkling2_loop",
-        .quantization = "UD-Q4_K_XL",
-        .defaults = .{ .profile = .inkling2, .think = .medium, .thinking_budget = 2048 },
-        .files = &.{
-            .{ .role = .main, .path = "Inkling-2-Mini-UD-Q4_K_XL.gguf", .size = 17_629_760_736, .sha256 = "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3" },
-            .{ .role = .mmproj, .path = "mmproj-F16.gguf", .size = 639_348_160, .sha256 = "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f", .used_for = "image input" },
-            // On to 32,768: the agent's file writes keep 90-98 % of drafts
-            // (docs/benchmarks/record/inkling2.md § Drafting in agent
-            // sessions (2026-11-29)); deeper, the sessions gained nothing.
-            .{ .role = .draft, .variant = "dspark", .path = "dspark-Inkling-2-Mini-Q8_0.gguf", .size = 503_889_952, .sha256 = "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0", .used_for = "speculative decoding (a DSpark drafter)", .verdict = .{ .speculative = true, .draft_length = 3, .max_depth = 32768, .stop = .{ .chain_min = 0.4 } } },
-        },
-    },
-    // The hybrid sparse-attention mixture of experts, a two-shard set: the
-    // second shard is the engram table, read by the CPU (docs/models/qwen4.md).
-    .{
-        .name = "qwen4-35b-a3b",
-        .title = "Qwen4 35B-A3B",
-        .kind = .generation,
-        .summary = "Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself",
-        .repo = "unsloth/Qwen4-35B-A3B-GGUF",
-        .revision = "85a51187d937d87d799be9a10fa30732ee31432c",
-        .architecture = "qwen4exp",
-        .quantization = "UD-Q4_K_XL",
-        .defaults = .{ .profile = .qwen4 },
-        .files = &.{
-            // The prediction block in the file, at any depth to 65,407: geometric
-            // mean 1.27x greedy and 1.30x sampled, no pair below 1.10x
-            // (docs/benchmarks/record/qwen4.md § The drafter's verdict (2026-12-16)).
-            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", .size = 24_719_106_144, .sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8", .verdict = .{ .speculative = true, .draft_length = 2, .stop = .{ .p_min = 0, .chain_min = 0.3 } } },
-            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", .size = 11_520_258_240, .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
-            .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 902_822_144, .sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e", .used_for = "image input" },
         },
     },
     // Laya's English root checkpoint, a ModernBERT-large encoder with a
@@ -785,14 +785,14 @@ pub fn status(alloc: Allocator, io: std.Io, path: []const u8, sha256: []const u8
 
 test "the picks: one default per kind and the extras, nine verified entries in all" {
     const picks = [_]struct { ModelKind, []const u8 }{
-        .{ .generation, "inkling-2-mini" },
+        .{ .generation, "qwen4-35b-a3b" },
         .{ .decision, "laya" },
         .{ .embedding, "embeddinggemma-2" },
         .{ .speech, "qwen3-tts-1.7b-customvoice" },
         .{ .transcription, "nemotron-asr-0.6b" },
     };
     for (picks) |pick| try std.testing.expectEqualStrings(pick[1], defaultFor(pick[0]).name);
-    const extras = [_][]const u8{ "gemma-4-e4b-qat", "medgemma-2-e4b", "qwen4-35b-a3b", "cohere-transcribe-2.0-nano" };
+    const extras = [_][]const u8{ "inkling-2-mini", "gemma-4-e4b-qat", "medgemma-2-e4b", "cohere-transcribe-2.0-nano" };
     for (extras) |name| try std.testing.expectEqual(Role.extra, find(name).?.role);
     // Names are unique (comptime-checked), so these are the whole table.
     try std.testing.expectEqual(picks.len + extras.len, artifacts.len);

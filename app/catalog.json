@@ -3,6 +3,108 @@
  "schema_version": 2,
  "artifacts": [
   {
+   "name": "qwen4-35b-a3b",
+   "title": "Qwen4 35B-A3B",
+   "kind": "generation",
+   "role": "default",
+   "support": "verified",
+   "summary": "Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself",
+   "base": null,
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+   "architecture": "qwen4exp",
+   "quantization": "UD-Q4_K_XL",
+   "defaults": {
+    "profile": "qwen4",
+    "draft": null
+   },
+   "files": [
+    {
+     "role": "main",
+     "variant": null,
+     "local": "unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+     "size": 24719106144,
+     "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+     "verdict": {
+      "speculative": true,
+      "draft_length": 2,
+      "max_depth": null,
+      "stop": {
+       "p_min": 0,
+       "chain_min": 0.30000001192092896
+      }
+     }
+    },
+    {
+     "role": "main",
+     "variant": null,
+     "local": "unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+     "size": 11520258240,
+     "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+     "verdict": null
+    },
+    {
+     "role": "mmproj",
+     "variant": null,
+     "local": "unsloth/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf",
+     "size": 902822144,
+     "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+     "verdict": null
+    }
+   ]
+  },
+  {
+   "name": "inkling-2-mini",
+   "title": "Inkling 2 Mini",
+   "kind": "generation",
+   "role": "extra",
+   "support": "verified",
+   "summary": "a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter",
+   "base": null,
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "architecture": "inkling2_loop",
+   "quantization": "UD-Q4_K_XL",
+   "defaults": {
+    "profile": "inkling2",
+    "draft": null
+   },
+   "files": [
+    {
+     "role": "main",
+     "variant": null,
+     "local": "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+     "size": 17629760736,
+     "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+     "verdict": null
+    },
+    {
+     "role": "mmproj",
+     "variant": null,
+     "local": "unsloth/Inkling-2-Mini-GGUF/mmproj-F16.gguf",
+     "size": 639348160,
+     "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+     "verdict": null
+    },
+    {
+     "role": "draft",
+     "variant": "dspark",
+     "local": "unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
+     "size": 503889952,
+     "sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+     "verdict": {
+      "speculative": true,
+      "draft_length": 3,
+      "max_depth": 32768,
+      "stop": {
+       "p_min": 0,
+       "chain_min": 0.4000000059604645
+      }
+     }
+    }
+   ]
+  },
+  {
    "name": "gemma-4-e4b-qat",
    "title": "Gemma 4 E4B QAT",
    "kind": "generation",
@@ -81,108 +183,6 @@
      "local": "unsloth/medgemma-2-E4B-it-GGUF/mmproj-BF16.gguf",
      "size": 991552448,
      "sha256": "6dd54a6b0c646b85e467ac5abadc82da84de1ea36bbc0bc569986ed8e4a34eb6",
-     "verdict": null
-    }
-   ]
-  },
-  {
-   "name": "inkling-2-mini",
-   "title": "Inkling 2 Mini",
-   "kind": "generation",
-   "role": "default",
-   "support": "verified",
-   "summary": "the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter",
-   "base": null,
-   "repo": "unsloth/Inkling-2-Mini-GGUF",
-   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
-   "architecture": "inkling2_loop",
-   "quantization": "UD-Q4_K_XL",
-   "defaults": {
-    "profile": "inkling2",
-    "draft": null
-   },
-   "files": [
-    {
-     "role": "main",
-     "variant": null,
-     "local": "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf",
-     "size": 17629760736,
-     "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
-     "verdict": null
-    },
-    {
-     "role": "mmproj",
-     "variant": null,
-     "local": "unsloth/Inkling-2-Mini-GGUF/mmproj-F16.gguf",
-     "size": 639348160,
-     "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
-     "verdict": null
-    },
-    {
-     "role": "draft",
-     "variant": "dspark",
-     "local": "unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf",
-     "size": 503889952,
-     "sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
-     "verdict": {
-      "speculative": true,
-      "draft_length": 3,
-      "max_depth": 32768,
-      "stop": {
-       "p_min": 0,
-       "chain_min": 0.4000000059604645
-      }
-     }
-    }
-   ]
-  },
-  {
-   "name": "qwen4-35b-a3b",
-   "title": "Qwen4 35B-A3B",
-   "kind": "generation",
-   "role": "extra",
-   "support": "verified",
-   "summary": "Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself",
-   "base": null,
-   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-   "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
-   "architecture": "qwen4exp",
-   "quantization": "UD-Q4_K_XL",
-   "defaults": {
-    "profile": "qwen4",
-    "draft": null
-   },
-   "files": [
-    {
-     "role": "main",
-     "variant": null,
-     "local": "unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-     "size": 24719106144,
-     "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
-     "verdict": {
-      "speculative": true,
-      "draft_length": 2,
-      "max_depth": null,
-      "stop": {
-       "p_min": 0,
-       "chain_min": 0.30000001192092896
-      }
-     }
-    },
-    {
-     "role": "main",
-     "variant": null,
-     "local": "unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
-     "size": 11520258240,
-     "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-     "verdict": null
-    },
-    {
-     "role": "mmproj",
-     "variant": null,
-     "local": "unsloth/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf",
-     "size": 902822144,
-     "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
      "verdict": null
     }
    ]

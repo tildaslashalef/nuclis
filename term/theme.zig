@@ -86,6 +86,9 @@ pub const Style = enum {
     frame_medium,
     frame_high,
     frame_xhigh,
+    /// The editor's frame while the input is a `!` shell command, which runs
+    /// as the user rather than going to the model.
+    frame_shell,
     /// The command-output kit's roles (`ui/style.zig`): titles and
     /// identifiers, muted text and borders, the three outcomes, a changed
     /// value, emphasis, and a high-impact word.
@@ -431,6 +434,7 @@ fn role(style: Style) Role {
         .frame_medium => .{ .fg = .aqua },
         .frame_high => .{ .fg = .yellow },
         .frame_xhigh => .{ .fg = .orange, .attrs = .{ .bold = true } },
+        .frame_shell => .{ .fg = .purple, .attrs = .{ .bold = true } },
         .ui_title => .{ .fg = .blue, .attrs = .{ .bold = true } },
         .ui_id => .{ .fg = .blue },
         .ui_muted => .{ .fg = .fg4, .plain = .{ .dim = true } },

@@ -99,7 +99,7 @@
   <div class="wrap">
     <h1>Right first. <span>Then fast.</span></h1>
     <div class="hero-sub">
-      <p class="lede">nuclis is a local inference engine for Apple Silicon, written from scratch in Zig and Metal. Its headline model, Inkling 2 Mini — Thinking Machines' looped mixture of experts — decodes up to 45 tokens a second plain and 60 on code with its DSpark drafter — now on by default, writing an agent's files at 46 a second with 90% of its guesses landing — running beside Qwen4 35B-A3B and Gemma 4 E4B with a coding agent on top. Every kernel is proven against nuclis's own CPU reference before it is tuned.</p>
+      <p class="lede">nuclis is a local inference engine for Apple Silicon, written from scratch in Zig and Metal. Its default model, Qwen4 35B-A3B — Qwen's hybrid mixture of experts, 3B of 35B active — decodes up to 48 tokens a second alone and 62 with the prediction block inside its own file, running beside Inkling 2 Mini, Thinking Machines' looped mixture of experts (up to 45 a second plain and 60 on code with its DSpark drafter), and Gemma 4 E4B, with a coding agent on top. Every kernel is proven against nuclis's own CPU reference before it is tuned.</p>
       <div class="hero-cta">
         <div class="hero-actions">
           <a class="btn btn-primary" href="https://github.com/tildaslashalef/nuclis/releases/latest" data-release-asset>
@@ -182,7 +182,7 @@
 <section class="sec" id="numbers">
   <div class="wrap">
     <h2>Honest numbers, one machine.</h2>
-    <p class="sec-lede">An M4 Pro with 48 GB, measured between 2026-11-19 and 2026-12-16. Inkling 2 Mini is the default chat model — Thinking Machines' looped mixture of experts, decoding 32 to 45 tokens a second from a 64K prompt down to 512, prefilling up to 459 a second, and passing 34 of 36 agent runs. Qwen4 35B-A3B is the flagship 35B MoE (45 to 48 a second alone, prompts at up to 625, 34 of 36 agent runs with its drafter); Gemma 4 E4B is the compact 4.2 GB model (33 to 53 a second). Every record is measured against nuclis's own previous one, never against another engine.</p>
+    <p class="sec-lede">An M4 Pro with 48 GB, measured between 2026-11-19 and 2026-12-16. Qwen4 35B-A3B is the default chat model — Qwen's hybrid mixture of experts, decoding 45 to 48 tokens a second alone, prefilling up to 625 a second, and passing 34 of 36 agent runs with its drafter. Inkling 2 Mini is Thinking Machines' looped mixture of experts (32 to 45 a second from a 64K prompt down to 512, prompts at up to 459, 34 of 36 agent runs); Gemma 4 E4B is the compact 4.2 GB model (33 to 53 a second). Every record is measured against nuclis's own previous one, never against another engine.</p>
 
     <div class="chart-card">
       <div class="chart-head">
@@ -238,14 +238,14 @@
     <p class="sec-lede">Each model is pinned to a repository, a commit, and a SHA-256: you get the exact bytes that were measured, or you get an error. Every chat model reads images, and each brings its own drafter.</p>
     <div class="shelf">
       <article>
-        <h3>Inkling 2 Mini</h3>
-        <p>The default chat model: Thinking Machines' looped mixture of experts — 24 stored blocks run as 48 applications with NVFP4 experts, 45 tok/s decode, 459 tok/s prefill, and a DSpark drafter.</p>
-        <footer><code>inkling-2-mini</code><span>17.6 GB</span></footer>
+        <h3>Qwen4 35B-A3B</h3>
+        <p>The default chat model: Qwen's hybrid sparse-attention mixture of experts, 3B of 35B parameters active, 48 tok/s decode, 625 tok/s prefill, and a prediction block inside its own file.</p>
+        <footer><code>qwen4-35b-a3b</code><span>36.2 GB</span></footer>
       </article>
       <article>
-        <h3>Qwen4 35B-A3B</h3>
-        <p>The flagship 35B MoE: Qwen's hybrid sparse-attention mixture of experts, 3B of 35B parameters active, 48 tok/s decode, 625 tok/s prefill, and a prediction block inside its own file.</p>
-        <footer><code>qwen4-35b-a3b</code><span>36.2 GB</span></footer>
+        <h3>Inkling 2 Mini</h3>
+        <p>Thinking Machines' looped mixture of experts: 24 stored blocks run as 48 applications with NVFP4 experts, 45 tok/s decode, 459 tok/s prefill, and a DSpark drafter.</p>
+        <footer><code>inkling-2-mini</code><span>17.6 GB</span></footer>
       </article>
       <article>
         <h3>Gemma 4 E4B QAT</h3>

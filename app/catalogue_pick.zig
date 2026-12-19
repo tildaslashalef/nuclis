@@ -154,7 +154,7 @@ test "the picker ticks each kind's default and nothing else" {
     var ticked: std.ArrayList([]const u8) = .empty;
     for (&catalog.artifacts) |*a| if (defaultTicked(a)) try ticked.append(arena_state.allocator(), a.name);
     try testing.expectEqual(@as(usize, 5), ticked.items.len);
-    for ([_][]const u8{ "inkling-2-mini", "laya", "embeddinggemma-2", "qwen3-tts-1.7b-customvoice", "nemotron-asr-0.6b" }) |name| {
+    for ([_][]const u8{ "qwen4-35b-a3b", "laya", "embeddinggemma-2", "qwen3-tts-1.7b-customvoice", "nemotron-asr-0.6b" }) |name| {
         const found = for (ticked.items) |t| {
             if (std.mem.eql(u8, t, name)) break true;
         } else false;

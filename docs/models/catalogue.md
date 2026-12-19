@@ -15,10 +15,10 @@ one `default`, the model its command opens when nothing names another.
 <!-- gen:catalogue -->
 | Name | Kind | Role | Support | Encoding | Main file |
 | --- | --- | --- | --- | --- | --- |
+| `qwen4-35b-a3b` | generation | default | verified | UD-Q4_K_XL | 36.24 GB |
+| `inkling-2-mini` | generation | extra | verified | UD-Q4_K_XL | 17.63 GB |
 | `gemma-4-e4b-qat` | generation | extra | verified | Q4_0 (QAT) | 4.22 GB |
 | `medgemma-2-e4b` | generation | extra | verified | UD-Q4_K_XL | 5.13 GB |
-| `inkling-2-mini` | generation | default | verified | UD-Q4_K_XL | 17.63 GB |
-| `qwen4-35b-a3b` | generation | extra | verified | UD-Q4_K_XL | 36.24 GB |
 | `laya` | decision | default | verified | F16 | 842.6 MB |
 | `embeddinggemma-2` | embedding | default | verified | Q8_0 | 309.9 MB |
 | `qwen3-tts-1.7b-customvoice` | speech | default | verified | BF16 | 3.83 GB |
@@ -35,12 +35,12 @@ model ls` prints it as "chat". Every chat entry pins its prompt profile
 
 | Entry | Family | Companions |
 | --- | --- | --- |
-| `inkling-2-mini` (default) | [inkling2.md](inkling2.md): looped mixture of experts, 24 stored blocks run as 48 | `mmproj` (image input), `draft` variant `dspark` |
-| `qwen4-35b-a3b` | [qwen4.md](qwen4.md): hybrid mixture of experts, 3B of 35B active, two GGUF shards | `mmproj` ([qwen3vl.md](qwen3vl.md)); its drafter is the prediction block inside the main file |
+| `qwen4-35b-a3b` (default) | [qwen4.md](qwen4.md): hybrid mixture of experts, 3B of 35B active, two GGUF shards | `mmproj` ([qwen3vl.md](qwen3vl.md)); its drafter is the prediction block inside the main file |
+| `inkling-2-mini` | [inkling2.md](inkling2.md): looped mixture of experts, 24 stored blocks run as 48 | `mmproj` (image input), `draft` variant `dspark` |
 | `gemma-4-e4b-qat` | [gemma4.md](gemma4.md): on-device E4B, quantization-aware trained to Q4_0 | `mmproj` (image and audio input), `draft` (an MTP head) |
 | `medgemma-2-e4b` | [gemma4.md](gemma4.md): Google's medical fine-tune of the E4B (`base` `google/medgemma-2-E4B-it`) | `mmproj` (image and audio input) |
 
-`inkling-2-mini` is the default, so `engine.model` names it when the
+`qwen4-35b-a3b` is the default, so `engine.model` names it when the
 configuration does not. The two E4B entries carry the `hears` trait: their
 projector holds an audio encoder as well as the vision tower
 ([engine/audio.md](../engine/audio.md)). Image input in general is

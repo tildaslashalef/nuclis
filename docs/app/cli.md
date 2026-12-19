@@ -100,7 +100,7 @@ ahead. An entry that fails is reported and the rest continue
 | `cli/chat/tui.zig` | re-exports | The surface's public face: `term`'s modules plus `transcript`, `status`, and the agent's `event` and `diff`. |
 | `cli/chat/transcript.zig` | `Transcript`, `Block`, `Row` | Events in, rows out; a closed block is written to scrollback exactly once (`takeClosed`, `liveRows`, `replayRows`). |
 | `cli/chat/status.zig` | `Status`, `Paint`, `causePhrase` | The status bar as a value with a pure `paint`; only measurements and settings, an unmeasured rate prints `—`. |
-| `cli/chat/commands.zig` | `table`, `parse`, `help`, `retired`, `completePaths` | Slash commands (`/model`, `/resume`, `/compact`, `/steps`, `/clear`, `/help`), the `!` and `!!` shell forms, and `@path` completion. |
+| `cli/chat/commands.zig` | `table`, `parse`, `help`, `retired`, `completePaths` | Slash commands (`/model`, `/resume`, `/compact`, `/steps`, `/jobs`, `/clear`, `/help`), the `!` and `!!` shell forms (`isShell`), and `@path` completion. |
 | `cli/chat/resume_replay.zig` | `ls`, `render`, `replay` | `nuclis agent ls` as a table, and a stored conversation replayed into the transcript. |
 
 The screen owns no full-screen grid: startup clears the visible screen
@@ -108,7 +108,13 @@ The screen owns no full-screen grid: startup clears the visible screen
 bottom; finished turns are written once above it. Keys are listed by
 `commands.help` (the `/help` page): Enter steers a running turn,
 Alt-Enter queues, Esc cancels, Ctrl-T cycles effort, Ctrl-W the context
-window, Ctrl-S speculative decoding, Ctrl-O the tool rows' view.
+window, Ctrl-S speculative decoding, Ctrl-O the tool rows' view. The
+input box's frame takes the effort's colour, or purple while the input is a
+`!` command. A `!` command runs through `bash.runTyped`: a server it
+starts, or a `&` job it leaves holding the output, keeps running as a job
+(`bash.Jobs`, at most 8) whose output the driver drains on every poll;
+the result names its address (`*:8000` reads `http://localhost:8000`),
+`/jobs` lists and stops the jobs, and quitting stops them.
 
 ## Contracts, ownership, and invariants
 

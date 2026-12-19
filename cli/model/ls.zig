@@ -888,7 +888,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expect(std.mem.indexOf(u8, text, "e64276656f07") == null);
     out.clearRetainingCapacity();
     try listing_view.render(listing, arena, &out.writer, .{ .long = true }, false, .plain);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\ninkling-2-mini chat · UD-Q4_K_XL · 12 B  ✗ mismatch  engine.model, registered as big\n  the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n  ROLE          SIZE  COMMIT        SHA256        STATUS        PATH\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\ninkling-2-mini chat · UD-Q4_K_XL · 12 B  ✗ mismatch  engine.model, registered as big\n  a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n  ROLE          SIZE  COMMIT        SHA256        STATUS        PATH\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  main           4 B  8078d149286e  e64276656f07  ✓ verified    unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  draft dspark   4 B  --            --            ▲ unverified  unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\n  Runs with  speculative on (length 3), think medium, thinking budget 2048, profile inkling2\n") != null);
@@ -899,7 +899,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try std.testing.expectEqual(@as(i64, 8), parsed.value.object.get("schema_version").?.integer);
     const rows = parsed.value.object.get("installed").?.array.items;
     try std.testing.expectEqualStrings("inkling-2-mini", rows[0].object.get("name").?.string);
-    try std.testing.expectEqualStrings("default", rows[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("extra", rows[0].object.get("role").?.string);
     try std.testing.expectEqualStrings("verified", rows[0].object.get("support").?.string);
     try std.testing.expect(rows[0].object.get("legacy") == null);
     // `configured` is engine.model naming it; `role` is the catalogue's.
@@ -914,10 +914,10 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     try ls(alloc, io, root, .{}, null, .{ .available = true }, false, &out.writer, .plain);
     const view = try arena.dupe(u8, out.written());
     try std.testing.expect(std.mem.startsWith(u8, view, "◆ the catalogue · 9 entries, pinned and verified by name\n\nNAME   "));
-    try std.testing.expect(std.mem.indexOf(u8, view, "\ninkling-2-mini              chat           default  UD-Q4_K_XL  17.63 GB  ✓ installed\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "\ninkling-2-mini              chat           extra    UD-Q4_K_XL  17.63 GB  ✓ installed\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\nlaya                        decision       default  F16         842.6 MB  – not pulled\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, view, "\ncohere-transcribe-2.0-nano  transcription  extra    Q8_0        527.8 MB  – not pulled\n") != null);
-    const order = [_][]const u8{ "\ninkling-2-mini ", "\ngemma-4-e4b-qat ", "\nqwen4-35b-a3b ", "\nqwen3-tts-1.7b-customvoice ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nembeddinggemma-2 " };
+    const order = [_][]const u8{ "\nqwen4-35b-a3b ", "\ngemma-4-e4b-qat ", "\ninkling-2-mini ", "\nqwen3-tts-1.7b-customvoice ", "\nnemotron-asr-0.6b ", "\nlaya ", "\nembeddinggemma-2 " };
     for (order[0 .. order.len - 1], order[1..]) |before, after| try std.testing.expect(std.mem.indexOf(u8, view, before).? < std.mem.indexOf(u8, view, after).?);
     // Every entry is verified: nothing is hidden, and --all adds nothing.
     try std.testing.expect(std.mem.indexOf(u8, view, "archived") == null and std.mem.indexOf(u8, view, "SUPPORT") == null);
@@ -927,7 +927,7 @@ test "ls lists what is installed, grouped by kind, with the index one flag away"
     out.clearRetainingCapacity();
     try ls(alloc, io, root, .{}, null, .{ .available = true, .long = true }, false, &out.writer, .plain);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  default\n  the flagship: a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "  ✓ installed  extra\n  a looped mixture of experts, 24 blocks run as 48, with a DSpark drafter\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "  – not pulled  extra\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "; fine-tuned from google/medgemma-2-E4B-it\n") != null);
     out.clearRetainingCapacity();

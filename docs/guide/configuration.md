@@ -224,7 +224,7 @@ is the computed budget.
 {
   "schema_version": 1,
   "engine": {
-    "model": "inkling-2-mini",
+    "model": "qwen4-35b-a3b",
     "backend": "metal",
     "ctx_size": 65536,
     "kv_precision": "f16"

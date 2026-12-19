@@ -1398,8 +1398,9 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
         try std.testing.expect(e.artifact.support != .archived);
         try std.testing.expectEqual(@as(u64, 0), e.present);
     }
-    const e4b = empty[0];
-    try std.testing.expectEqualStrings("gemma-4-e4b-qat", e4b.artifact.name);
+    const e4b = for (empty) |e| {
+        if (std.mem.eql(u8, e.artifact.name, "gemma-4-e4b-qat")) break e;
+    } else unreachable;
     try std.testing.expectEqual(@as(usize, 3), e4b.files.len);
     const inkling = for (empty) |e| {
         if (std.mem.eql(u8, e.artifact.name, "inkling-2-mini")) break e;
@@ -1414,7 +1415,10 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
         try writeSidecar(arena, io, .cwd(), try sidecarPath(arena, local), .{ .repo = e4b.artifact.repo, .file = f.path, .revision = e4b.artifact.revision, .sha256 = sha, .size = f.size, .role = f.role, .downloaded_at = "2026-11-20T00:00:00Z", .nuclis_version = "test" });
     }
     const after = try catalogueSelection(arena, io, models, true);
-    try std.testing.expectEqual(files[0].size, after[0].present);
+    const e4b_after = for (after) |e| {
+        if (e.artifact == e4b.artifact) break e;
+    } else unreachable;
+    try std.testing.expectEqual(files[0].size, e4b_after.present);
     var out: std.Io.Writer.Allocating = .init(arena);
     try renderCataloguePlan(arena, &out.writer, after, .plain);
     try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 9 entries, 18 files, 75.23 GB · ");

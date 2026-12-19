@@ -433,7 +433,7 @@ def size(n):
 
 
 KIND_TITLES = {
-    "generation": "Chat",
+    "generation": "Language",
     "decision": "Decision",
     "embedding": "Embedding",
     "speech": "Speech",
@@ -651,7 +651,7 @@ class SelfTest(unittest.TestCase):
             + [entry(k, k, "default", "verified") for k in kinds]
         }
         out = models_by_kind(catalog)
-        self.assertTrue(out.startswith("**Chat**\n\n| Name | What it is | Size |\n| --- | --- | --- |\n"))
+        self.assertTrue(out.startswith("**Language**\n\n| Name | What it is | Size |\n| --- | --- | --- |\n"))
         self.assertIn(
             "| `generation` (default) | generation | 2.0 GB |\n| `x` | *preview:* x; fine-tuned from `o/base` |", out
         )
