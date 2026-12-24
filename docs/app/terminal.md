@@ -167,7 +167,10 @@ paste stops growing and is refused at its end marker. A long paste
 becomes a chip over the buffer, never a copy; a dropped path is asked of
 the caller's `Probe`, so the editor never touches the file system and an
 image, an audio clip, or a text file becomes an `[image #N]`,
-`[audio #N]`, or `[file …]` chip.
+`[audio #N]`, or `[file …]` chip. A name with spaces is written
+`@"my shot.png"` (what completion inserts, `atWord`), or escaped as a
+terminal drops it (`my\ shot.png`); an image or clip accepted from the
+`@path` list becomes its chip at once, a typed one at Enter.
 
 `Choice` (completion), `Picker` (search, options, `confirm`), and the
 checklist all copy the strings they are given, so callers may build them

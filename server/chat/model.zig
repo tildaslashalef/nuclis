@@ -11,7 +11,6 @@ const inference = @import("inference");
 const config = @import("app").config;
 const catalog = @import("app").catalog;
 const paths = @import("app").paths;
-const engine = @import("app").engine;
 const completer_mod = @import("app").completer;
 const wire = @import("wire.zig");
 const memory = @import("../memory.zig");
@@ -282,8 +281,7 @@ pub const Language = struct {
     fn companion(self: *Language, io: std.Io, missing: Error) ![]u8 {
         const open = &self.open.?; // checked: called from the loaders, under `run`
         const name = self.name.?; // checked: `ensure` names the model it opens
-        const mmproj = if (self.settings.entry) |entry| entry.mmproj else if (catalog.find(name)) |entry| if (entry.companion(.mmproj)) |c| c.path else null else null;
-        const path = (try engine.visionPath(self.gpa, open.model_path, mmproj)) orelse return missing;
+        const path = (try self.settings.projectorPath(self.gpa, open.model_path)) orelse return missing;
         errdefer self.gpa.free(path);
         std.Io.Dir.cwd().access(io, path, .{}) catch return missing;
         if (!self.companion_counted) {

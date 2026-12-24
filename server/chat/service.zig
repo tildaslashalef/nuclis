@@ -12,7 +12,6 @@ const catalog = @import("app").catalog;
 const model_registry = @import("app").registry;
 const values = @import("term").ui.values;
 const paths = @import("app").paths;
-const engine = @import("app").engine;
 const http = @import("../http.zig");
 const request_log = @import("../request_log.zig");
 const errors = @import("../errors.zig");
@@ -150,8 +149,7 @@ pub const Service = struct {
         const registered = settings.entry != null;
         var efforts: std.json.Array = .init(arena);
         for (profile.efforts()) |e| try efforts.append(.{ .string = @tagName(e) });
-        const mmproj = if (settings.entry) |entry| entry.mmproj else if (pinned_entry) |entry| if (entry.companion(.mmproj)) |c| c.path else null else null;
-        const projector = mmproj != null;
+        const projector: ?[]const u8 = if (paths.modelPath(arena, name, "", self.language.root, loaded.config.models)) |path| settings.projectorPath(arena, path) catch null else |_| null;
         // A registry entry naming a catalogue file pulls what the catalogue pins.
         const catalogue_file = if (settings.entry) |e| if (e.repo != null and e.file != null) catalog.findFile(e.repo.?, e.file.?) else null else null; // checked: both checked non-null in the same line
         const download: ?u64 = if (pinned_entry != null and !registered) pinned_entry.?.mainSize() else if (catalogue_file) |m| if (m.file.role == .main) m.artifact.mainSize() else null else null; // checked: checked non-null in the same line
@@ -176,8 +174,8 @@ pub const Service = struct {
         // What `nuclis model pull <name>` fetches: the model alone.
         try details.put(arena, "download_bytes", if (download) |b| .{ .integer = @intCast(b) } else .null); // checked: a catalogue size, compiled in
         try details.put(arena, "context_length", .{ .integer = @intCast(settings.ctx_size) }); // checked: a catalogue size, compiled in
-        try details.put(arena, "images", .{ .bool = projector });
-        try details.put(arena, "audio", .{ .bool = present and profile.audioPlaceholder() != null and hearsAudio(arena, io, self.language.root.?, loaded.config.models, name, mmproj) }); // checked: a `u32`
+        try details.put(arena, "images", .{ .bool = projector != null });
+        try details.put(arena, "audio", .{ .bool = present and profile.audioPlaceholder() != null and if (projector) |path| hearsAudio(arena, io, path) else false });
         try details.put(arena, "efforts", .{ .array = efforts });
         var features: std.json.ObjectMap = .empty;
         // Every prompt profile renders native tool calls.
@@ -270,11 +268,9 @@ fn requestOptions(arena: std.mem.Allocator, profile: inference.profiles.Profile,
     return o;
 }
 
-/// Whether the model's projector on disk carries an audio encoder, as the
+/// Whether the projector at `path` is on disk and carries an audio encoder, as the
 /// first clip's `loadAudio` checks (Gemma 4 E4B's does, Qwen4's does not).
-fn hearsAudio(arena: std.mem.Allocator, io: std.Io, root: []const u8, registry: config.Models, name: []const u8, mmproj: ?[]const u8) bool {
-    const model_path = paths.modelPath(arena, name, "", root, registry) catch return false;
-    const path = (engine.visionPath(arena, model_path, mmproj) catch return false) orelse return false;
+fn hearsAudio(arena: std.mem.Allocator, io: std.Io, path: []const u8) bool {
     var doc = inference.gguf.open(arena, io, path, .{}) catch return false;
     defer doc.deinit();
     return inference.chat.hasAudioEncoder(&doc);

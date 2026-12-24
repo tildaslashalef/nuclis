@@ -400,7 +400,7 @@ pub const max_steps: usize = 128;
 /// unless absolute) or `repo` + `file` (the layout `model pull` writes,
 /// `<root>/models/<repo>/<file>`) locate it; `revision` pins the commit
 /// `model pull <name>` fetches; `mmproj` and `draft` name companion files
-/// relative to the main file's directory. An entry under a catalogue name
+/// relative to `companionDir` (or absolute). An entry under a catalogue name
 /// may locate nothing: it is overrides on the catalogue's model. Every other
 /// key is `null` by default, meaning "the layers below decide".
 pub const ModelEntry = struct {
@@ -444,12 +444,27 @@ pub const ModelEntry = struct {
         thinking_budget: ?usize = null,
     };
 
+    /// The directory `mmproj` and `draft` are relative to, given the path of
+    /// the entry's main file: the repository's for `repo` + `file` (Hub names,
+    /// as `model pull` stores and records them), else the file's own.
+    pub fn companionDir(self: *const ModelEntry, main_path: []const u8) ?[]const u8 {
+        return directoryAbove(main_path, if (self.path == null) self.file else null);
+    }
+
     /// Whether the entry names its own file; false for overrides on a
     /// catalogue model.
     pub fn locates(self: *const ModelEntry) bool {
         return self.path != null or (self.repo != null and self.file != null);
     }
 };
+
+/// `main_path` without its trailing `file` (which may hold directories), or
+/// the file's own directory when `file` is null or not its end.
+fn directoryAbove(main_path: []const u8, file: ?[]const u8) ?[]const u8 {
+    if (file) |f| if (main_path.len > f.len + 1 and std.mem.endsWith(u8, main_path, f) and main_path[main_path.len - f.len - 1] == '/')
+        return main_path[0 .. main_path.len - f.len - 1];
+    return std.fs.path.dirname(main_path);
+}
 
 pub const NamedModel = struct { name: []const u8, entry: ModelEntry };
 
@@ -1002,8 +1017,7 @@ pub const Resolved = struct {
         return self.origin[comptime leafIndex(Config, path)];
     }
 
-    /// The drafter to attach, relative to the model file's directory (or
-    /// absolute): the asked variant's index file, else the entry's `draft`,
+    /// The drafter to attach, as `draftPath` resolves it: the asked variant's index file, else the entry's `draft`,
     /// else the artifact's default. `NoSuchDraft` (said in `diag`) when the
     /// variant names nothing.
     pub fn draftFile(self: *const Resolved) error{NoSuchDraft}!?[]const u8 {
@@ -1013,6 +1027,31 @@ pub const Resolved = struct {
         }
         if (self.entry) |e| if (e.draft) |f| return f;
         return if (self.draft_choice) |c| c.path else null;
+    }
+
+    /// `draftFile` as a path, given the model file's. Null when there is no
+    /// draft file; caller owns the result.
+    pub fn draftPath(self: *const Resolved, alloc: Allocator, model_path: []const u8) !?[]u8 {
+        return try self.companionPath(alloc, model_path, try self.draftFile() orelse return null);
+    }
+
+    /// The projector for image and audio input, as a path: the registry
+    /// entry's `mmproj`, else the index artifact's. Null when neither names
+    /// one; the file itself may not be pulled. Caller owns the result.
+    pub fn projectorPath(self: *const Resolved, alloc: Allocator, model_path: []const u8) !?[]u8 {
+        const file = if (self.entry) |e| e.mmproj else if (self.indexed(model_path)) |a| if (a.companion(.mmproj)) |c| c.path else null else null;
+        return try self.companionPath(alloc, model_path, file orelse return null);
+    }
+
+    fn companionPath(self: *const Resolved, alloc: Allocator, model_path: []const u8, file: []const u8) ![]u8 {
+        if (std.fs.path.isAbsolute(file)) return alloc.dupe(u8, file);
+        const dir = if (self.entry) |e| e.companionDir(model_path) else directoryAbove(model_path, if (self.indexed(model_path)) |a| a.main().path else null);
+        return std.fs.path.join(alloc, &.{ dir orelse return error.MissingModelDirectory, file });
+    }
+
+    /// The index artifact a model without an entry is, by name or by path.
+    fn indexed(self: *const Resolved, model_path: []const u8) ?*const catalog.Artifact {
+        return catalog.find(self.model) orelse catalog.ofPath(model_path);
     }
 
     /// The reasoning mode's profile with the overrides applied: the
@@ -2528,6 +2567,46 @@ test "an entry restating a catalogue file resolves as the catalogue model does" 
     try std.testing.expectEqual(.catalogue, twin.source("generation.speculative"));
     // A flag still wins over the catalogue's verdict.
     try std.testing.expect(!resolve(&plain, "gemma-4-e4b-qat", .{ .speculative = false }, .generate).speculative);
+}
+
+test "the projector is the catalogue's in its repository, or the entry's beside its file" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var loaded = try fromText(alloc,
+        \\{ "schema_version": 1, "models": {
+        \\  "inkling-2-mini": { "ctx_size": 4096 },
+        \\  "pulled": { "repo": "acme/M-GGUF", "file": "Q4/m.gguf", "mmproj": "mm.gguf", "draft": "MTP/d.gguf" },
+        \\  "beside": { "path": "acme/q/m.gguf", "mmproj": "mm.gguf" },
+        \\  "away": { "path": "acme/q/m.gguf", "mmproj": "/data/mm.gguf" },
+        \\  "blind": { "path": "acme/q/m.gguf" } } }
+    , "t.json", &diag);
+    defer loaded.deinit();
+    const qwen = "/r/models/unsloth/Qwen4-35B-A3B-GGUF/" ++ comptime catalog.find("qwen4-35b-a3b").?.main().path;
+    const inkling = "/r/models/unsloth/Inkling-2-Mini-GGUF/" ++ comptime catalog.find("inkling-2-mini").?.main().path;
+    const Case = struct { model: ?[]const u8, path: []const u8, want: ?[]const u8 };
+    for ([_]Case{
+        // The main file sits in a directory of its own, the projector above it.
+        .{ .model = null, .path = qwen, .want = "/r/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf" },
+        .{ .model = qwen, .path = qwen, .want = "/r/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf" },
+        // An entry of overrides keeps the catalogue's files.
+        .{ .model = "inkling-2-mini", .path = inkling, .want = "/r/models/unsloth/Inkling-2-Mini-GGUF/mmproj-F16.gguf" },
+        // Hub names are the repository's, as pull stores them.
+        .{ .model = "pulled", .path = "/r/models/acme/M-GGUF/Q4/m.gguf", .want = "/r/models/acme/M-GGUF/mm.gguf" },
+        .{ .model = "beside", .path = "/r/models/acme/q/m.gguf", .want = "/r/models/acme/q/mm.gguf" },
+        .{ .model = "away", .path = "/r/models/acme/q/m.gguf", .want = "/data/mm.gguf" },
+        .{ .model = "blind", .path = "/r/models/acme/q/m.gguf", .want = null },
+        .{ .model = "/elsewhere/x.gguf", .path = "/elsewhere/x.gguf", .want = null },
+    }) |case| {
+        const got = try resolve(&loaded, case.model, .{}, .agent).projectorPath(alloc, case.path);
+        defer if (got) |path| alloc.free(path);
+        if (case.want) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expect(got == null);
+    }
+    const draft = (try resolve(&loaded, "pulled", .{}, .agent).draftPath(alloc, "/r/models/acme/M-GGUF/Q4/m.gguf")).?;
+    defer alloc.free(draft);
+    try std.testing.expectEqualStrings("/r/models/acme/M-GGUF/MTP/d.gguf", draft);
+    const pinned = (try resolve(&loaded, "gemma-4-e4b-qat", .{}, .agent).draftPath(alloc, "/r/models/unsloth/gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf")).?;
+    defer alloc.free(pinned);
+    try std.testing.expectEqualStrings("/r/models/unsloth/gemma-4-E4B-it-qat-GGUF/MTP/mtp-gemma-4-E4B-it-Q4_0.gguf", pinned);
 }
 
 test "a draft variant selects its file and its measured verdict" {

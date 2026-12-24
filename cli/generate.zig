@@ -357,7 +357,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
     // is on, and a missing source then reports `DraftSourceMissing` rather
     // than running silently. The entry's preference is its own embedded block
     // (Qwen) or the companion it names (Gemma 4, Inkling 2).
-    const draft_path = try engine.draftPath(alloc, model_path, try settings.draftFile());
+    const draft_path = try settings.draftPath(alloc, model_path);
     defer if (draft_path) |path| alloc.free(path);
     const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
     var eng = try engine.Engine.openWithLoras(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, options.loras);
@@ -386,7 +386,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         if (options.raw or options.prompt_tokens != null) return error.ImagesNeedChatPrompt;
     }
     if (options.image_count > 0) {
-        const projector = try engine.visionPath(alloc, model_path, if (settings.entry) |entry| entry.mmproj else null) orelse return error.NoProjector;
+        const projector = try settings.projectorPath(alloc, model_path) orelse return error.NoProjector;
         defer alloc.free(projector);
         try eng.loadVision(projector, settings.image_max_tokens.count());
         const encode_started = std.Io.Clock.awake.now(io);
@@ -395,7 +395,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         prepared = try encodeAll(alloc, options.image_count, &images);
     }
     if (options.clip_count > 0) {
-        const projector = try engine.visionPath(alloc, model_path, if (settings.entry) |entry| entry.mmproj else null) orelse return error.NoProjector;
+        const projector = try settings.projectorPath(alloc, model_path) orelse return error.NoProjector;
         defer alloc.free(projector);
         try eng.loadAudio(projector);
         const encode_started = std.Io.Clock.awake.now(io);

@@ -576,7 +576,7 @@ fn catalogueFiles(arena: Allocator, io: std.Io, models: []const u8, name: []cons
 
 /// A registry entry's files, located as `model ls` locates them: the main
 /// file, its support files when it is safetensors, and the `mmproj`/`draft`
-/// it names (relative to the main file's directory) as `selection` takes
+/// it names (relative to its `companionDir`) as `selection` takes
 /// them. Empty for an entry that locates no file: overrides on a catalogue
 /// model, whose files are the catalogue's.
 fn registryFiles(arena: Allocator, io: std.Io, models: []const u8, name: []const u8, entry: *const config.ModelEntry, selection: Selection, diag: *config.Diagnostic) ![]const []const u8 {
@@ -601,7 +601,7 @@ fn registryFiles(arena: Allocator, io: std.Io, models: []const u8, name: []const
         const recorded = readSidecar(arena, io, .cwd(), try sidecarPath(arena, main)) catch null;
         if (entry.repo orelse if (recorded) |r| r.repo else null) |repo| try discoverSupport(arena, io, models, main, repo, &files);
     }
-    const dir = std.fs.path.dirname(main).?;
+    const dir = entry.companionDir(main).?;
     for ([_]struct { role: Role, file: ?[]const u8 }{ .{ .role = .mmproj, .file = entry.mmproj }, .{ .role = .draft, .file = entry.draft } }) |c| {
         const file = c.file orelse continue;
         if (selection.takes(c.role)) try addFile(arena, &files, models, &.{ dir, file });

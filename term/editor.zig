@@ -146,6 +146,41 @@ pub fn droppedPath(alloc: Allocator, pasted: []const u8) !?[]u8 {
     return try out.toOwnedSlice(alloc);
 }
 
+/// The path an `@word` names: the `@`, a pair of quotes or one still open,
+/// and otherwise backslash escapes removed. Caller owns the result.
+pub fn atPath(alloc: Allocator, word: []const u8) ![]u8 {
+    const t = if (word.len > 0 and word[0] == '@') word[1..] else word;
+    if (t.len > 0 and (t[0] == '"' or t[0] == '\'')) {
+        const closed = t.len >= 2 and t[t.len - 1] == t[0];
+        return alloc.dupe(u8, t[1 .. t.len - @intFromBool(closed)]);
+    }
+    var out: std.ArrayList(u8) = try .initCapacity(alloc, t.len);
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < t.len) : (i += 1) {
+        if (t[i] == '\\' and i + 1 < t.len) i += 1;
+        out.appendAssumeCapacity(t[i]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// The `@word` that names `path`, the inverse of `atPath`: bare when it can
+/// be, else quoted (left open after a directory, to go on into it), else
+/// escaped when the path holds a quote itself. Caller owns the result.
+pub fn atWord(alloc: Allocator, path: []const u8) ![]u8 {
+    if (std.mem.indexOfAny(u8, path, " \t\\'\"") == null) return alloc.print("@{s}", .{path});
+    if (std.mem.indexOfScalar(u8, path, '"') == null)
+        return alloc.print("@\"{s}{s}", .{ path, if (std.mem.endsWith(u8, path, "/")) "" else "\"" });
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '@');
+    for (path) |c| {
+        if (std.mem.indexOfScalar(u8, " \t\\'\"", c) != null) try out.append(alloc, '\\');
+        try out.append(alloc, c);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// What a key did. `ignored` means the editor does not own that key and the
 /// caller should decide (the agent's Ctrl-T, Ctrl-W, Tab, quit keys).
 pub const Action = enum { none, ignored, submit };
@@ -384,11 +419,11 @@ pub const Editor = struct {
         try self.insertChip(bytes, .{ .start = 0, .end = 0, .lines = std.mem.count(u8, body, "\n") + 1, .kind = .file, .attachment = self.attachments.items.len - 1 });
     }
 
-    /// At submit: every whitespace-separated word outside a chip that names
-    /// an image or a clip the probe accepts (a path as a terminal without
-    /// bracketed paste types a drop, or an `@path`) becomes its chip in
-    /// place, so what is recorded shows what was attached. Returns how many
-    /// were.
+    /// At submit: every word outside a chip (`wordEnd`: a quoted or escaped
+    /// path is one) that names an image or a clip the probe accepts (a path
+    /// as a terminal without bracketed paste types a drop, or an `@path`)
+    /// becomes its chip in place, so what is recorded shows what was
+    /// attached. Returns how many were.
     pub fn attachTypedMedia(self: *Editor) !usize {
         const probe = self.probe orelse return 0;
         // The words first, so a replacement never moves one still to be
@@ -408,9 +443,9 @@ pub const Editor = struct {
                 at += 1;
                 continue;
             }
-            var end = at;
-            while (end < items.len and !std.ascii.isWhitespace(items[end]) and self.chipStartingAt(end) == null) end += 1;
-            if (looksLikeImage(items[at..end]) or looksLikeAudio(items[at..end])) try words.append(self.alloc, .{ .start = at, .end = end });
+            const end = self.wordEnd(at);
+            const name = std.mem.trimEnd(u8, items[at..end], "'\"");
+            if (looksLikeImage(name) or looksLikeAudio(name)) try words.append(self.alloc, .{ .start = at, .end = end });
             at = end;
         }
         var attached: usize = 0;
@@ -420,7 +455,7 @@ pub const Editor = struct {
             const end: usize = @intCast(@as(isize, @intCast(word.end)) + shift_by);
             const typed = self.buffer.items[start..end];
             // `@path` names a workspace file the way completion offers it.
-            const path = (if (typed.len > 1 and typed[0] == '@') try self.alloc.dupe(u8, typed[1..]) else try droppedPath(self.alloc, typed)) orelse continue;
+            const path = (if (typed[0] == '@') try atPath(self.alloc, typed) else try droppedPath(self.alloc, typed)) orelse continue;
             defer self.alloc.free(path);
             const full = if (looksLikeImage(path)) self.imageCount() >= max_images else self.clipCount() >= max_clips;
             if (full) continue;
@@ -441,6 +476,27 @@ pub const Editor = struct {
         }
         self.cursor = self.buffer.items.len;
         return attached;
+    }
+
+    /// The end of the word starting at `at`, never inside a chip: a quoted
+    /// path whole (`'/a b.png'`, `@"a b.png"`; other quoted text is words),
+    /// else up to the next whitespace no backslash escapes.
+    fn wordEnd(self: *const Editor, at: usize) usize {
+        const items = self.buffer.items;
+        const open = at + @intFromBool(items[at] == '@');
+        if (open + 1 < items.len and (items[open] == '"' or items[open] == '\'') and
+            (open > at or std.mem.indexOfScalar(u8, "/~.", items[open + 1]) != null))
+        {
+            var end = open + 1;
+            while (end < items.len and items[end] != '\n' and self.chipStartingAt(end) == null) : (end += 1) {
+                if (items[end] == items[open]) return end + 1;
+            }
+        }
+        var end = at;
+        while (end < items.len and self.chipStartingAt(end) == null) : (end += 1) {
+            if (std.ascii.isWhitespace(items[end]) and !(items[end] == ' ' and end > at and items[end - 1] == '\\')) break;
+        }
+        return end;
     }
 
     /// Inserts `bytes` at the cursor as one chip (`kind` and `attachment`
@@ -741,7 +797,8 @@ pub const Editor = struct {
     // ----- completion -----
 
     /// The word the cursor is at the end of: everything back to the last
-    /// space or newline. Empty when the cursor follows one of those, or when
+    /// space or newline, an escaped space and those of an open `@"` being
+    /// part of the word. Empty when the cursor follows one of those, or when
     /// it sits inside a paste chip, where a completion would be meaningless.
     pub fn wordBefore(self: *const Editor) []const u8 {
         for (self.chips.items) |chip| {
@@ -751,13 +808,26 @@ pub const Editor = struct {
     }
 
     fn wordStart(self: *const Editor) usize {
-        var start = self.cursor;
-        while (start > 0) {
-            const c = self.buffer.items[start - 1];
-            if (c == ' ' or c == '\t' or c == '\n') break;
-            start -= 1;
+        const items = self.buffer.items[0..self.cursor];
+        if (self.openQuote(items)) |at| return at;
+        var start = items.len;
+        while (start > 0) : (start -= 1) {
+            const c = items[start - 1];
+            const escaped = c == ' ' and start >= 2 and items[start - 2] == '\\';
+            if (!escaped and (c == ' ' or c == '\t' or c == '\n')) break;
         }
         return start;
+    }
+
+    /// Where the `@"` on the last line of `items` starts, when its quote is
+    /// still open and no chip lies in or after it.
+    fn openQuote(self: *const Editor, items: []const u8) ?usize {
+        const line = if (std.mem.lastIndexOfScalar(u8, items, '\n')) |n| n + 1 else 0;
+        const at = line + (std.mem.lastIndexOf(u8, items[line..], "@\"") orelse return null);
+        if (at > 0 and !std.ascii.isWhitespace(items[at - 1])) return null;
+        if (std.mem.indexOfScalar(u8, items[at + 2 ..], '"') != null) return null;
+        for (self.chips.items) |chip| if (chip.end > at and chip.start < items.len) return null;
+        return at;
     }
 
     /// Whether the word under the cursor is the first thing in the buffer,
@@ -775,6 +845,16 @@ pub const Editor = struct {
             self.cursor = start;
         }
         try self.insert(replacement);
+    }
+
+    /// Deletes `word` before the cursor (just accepted, about to become its
+    /// chip). False when it is not there: an insert past the limit is refused.
+    pub fn dropBefore(self: *Editor, word: []const u8) !bool {
+        if (!std.mem.endsWith(u8, self.buffer.items[0..self.cursor], word)) return false;
+        const start = self.cursor - word.len;
+        try self.remove(start, self.cursor);
+        self.cursor = start;
+        return true;
     }
 
     // ----- history -----
@@ -1425,6 +1505,22 @@ test "the word before the cursor is what a completion replaces" {
     try testing.expectEqualStrings("@src/ma", e.wordBefore());
     try e.replaceWord("@src/main.zig");
     try testing.expectEqualStrings("/ctx look at @src/main.zig", e.text());
+    // A name with spaces: escaped, or in a quote still open.
+    e.clear();
+    try typeText(&e, "see @my\\ sh");
+    try testing.expectEqualStrings("@my\\ sh", e.wordBefore());
+    try e.replaceWord("@\"my shots/");
+    try typeText(&e, "a b");
+    try testing.expectEqualStrings("@\"my shots/a b", e.wordBefore());
+    try e.replaceWord("@\"my shots/a b.md\"");
+    try testing.expectEqualStrings("see @\"my shots/a b.md\"", e.text());
+    try testing.expect(!try e.dropBefore("@other.md"));
+    try testing.expect(try e.dropBefore("@\"my shots/a b.md\""));
+    try testing.expectEqualStrings("see ", e.text());
+    try e.replaceWord("@\"my shots/a b.md\"");
+    // Closed, the quote holds nothing typed after it.
+    try typeText(&e, " and");
+    try testing.expectEqualStrings("and", e.wordBefore());
     // Inside or at the end of a paste chip there is nothing to complete.
     var pasted = editor();
     defer pasted.deinit();
@@ -1717,6 +1813,42 @@ test "typed image paths are attached at submit, and the ninth image is refused" 
     defer testing.allocator.free(before);
     try paste(&e, "/tmp/nine.png");
     try testing.expectEqualStrings(before, e.text());
+}
+
+test "typed paths with spaces attach whole, escaped or quoted, and quoted prose does not" {
+    var e = probedEditor();
+    defer e.deinit();
+    try typeText(&e, "a /tmp/Shot\\ 1.png b '/tmp/Shot 2.png' c @\"Shot 3.png\" d @Shot\\ 4.png e");
+    try testing.expectEqual(@as(usize, 4), try e.attachTypedMedia());
+    try testing.expectEqualStrings("a [image #1] b [image #2] c [image #3] d [image #4] e", e.text());
+    for ([_][]const u8{ "/tmp/Shot 1.png", "/tmp/Shot 2.png", "Shot 3.png", "Shot 4.png" }, e.attachmentList()) |want, att|
+        try testing.expectEqualStrings(want, att.path);
+    // Words inside quoted prose are still words; an unclosed quote is one too.
+    e.clear();
+    try typeText(&e, "\"look at /tmp/a.png please\" @\"open.png");
+    try testing.expectEqual(@as(usize, 2), try e.attachTypedMedia());
+    try testing.expectEqualStrings("\"look at [image #1] please\" [image #2]", e.text());
+    try testing.expectEqualStrings("open.png", e.attachmentList()[1].path);
+}
+
+test "an @word names its path back, whatever the name holds" {
+    const alloc = testing.allocator;
+    const Case = struct { path: []const u8, word: []const u8 };
+    for ([_]Case{
+        .{ .path = "src/main.zig", .word = "@src/main.zig" },
+        .{ .path = "Shot 1.png", .word = "@\"Shot 1.png\"" },
+        .{ .path = "my shots/", .word = "@\"my shots/" },
+        .{ .path = "a \"b\".png", .word = "@a\\ \\\"b\\\".png" },
+        .{ .path = "it's.md", .word = "@\"it's.md\"" },
+        .{ .path = "", .word = "@" },
+    }) |case| {
+        const word = try atWord(alloc, case.path);
+        defer alloc.free(word);
+        try testing.expectEqualStrings(case.word, word);
+        const path = try atPath(alloc, word);
+        defer alloc.free(path);
+        try testing.expectEqualStrings(case.path, path);
+    }
 }
 
 test "a dropped clip is an [audio #N] chip, numbered apart from the images" {

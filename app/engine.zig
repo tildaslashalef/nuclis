@@ -51,23 +51,6 @@ pub fn readPromptTokens(alloc: std.mem.Allocator, io: std.Io, path: []const u8, 
     return alloc.dupe(u32, parsed.value);
 }
 
-/// The companion draft file's path: `mtp` (a name relative to the model
-/// file's directory, or an absolute path) resolved against `model_path`'s
-/// directory. Null when the entry names none; caller owns the result.
-pub fn draftPath(alloc: std.mem.Allocator, model_path: []const u8, mtp: ?[]const u8) !?[]u8 {
-    const file = mtp orelse return null;
-    if (std.fs.path.isAbsolute(file)) return try alloc.dupe(u8, file);
-    const parent = std.fs.path.dirname(model_path) orelse return error.MissingModelDirectory;
-    return try std.fs.path.join(alloc, &.{ parent, file });
-}
-
-/// The companion projector's path: `mmproj` (relative to the model file's
-/// directory, or absolute) resolved against `model_path`'s directory. Null
-/// when the entry names none; caller owns the result.
-pub fn visionPath(alloc: std.mem.Allocator, model_path: []const u8, mmproj: ?[]const u8) !?[]u8 {
-    return draftPath(alloc, model_path, mmproj);
-}
-
 /// Reads an image file's bytes, bounded by the vision contract's limit.
 pub fn readImage(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(inference.media.image.max_bytes));

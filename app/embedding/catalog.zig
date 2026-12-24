@@ -33,7 +33,7 @@ pub fn resolve(arena: std.mem.Allocator, root: ?[]const u8, registry: config.Mod
             return error.InvalidRegistryEntry;
         };
         const path = try catalog.underModels(arena, root, located, diag);
-        const mmproj = if (entry.mmproj) |m| try std.fs.path.join(arena, &.{ std.fs.path.dirname(path) orelse ".", m }) else null;
+        const mmproj = if (entry.mmproj) |m| try std.fs.path.join(arena, &.{ entry.companionDir(path) orelse ".", m }) else null;
         return .{ .path = path, .mmproj = mmproj };
     }
     if (catalog.find(name)) |entry| {
@@ -107,6 +107,7 @@ test "names resolve: embedding entries, the catalogue, paths; other kinds refuse
     var diag: config.Diagnostic = .{};
     const registry: config.Models = .{ .entries = &.{
         .{ .name = "bf16", .entry = .{ .kind = .embedding, .repo = "unsloth/embeddinggemma-2-GGUF", .file = "embeddinggemma-2-BF16.gguf", .mmproj = "mmproj-BF16.gguf" } },
+        .{ .name = "nested", .entry = .{ .kind = .embedding, .repo = "me/E-GGUF", .file = "Q8/e.gguf", .mmproj = "mm.gguf" } },
         .{ .name = "local", .entry = .{ .kind = .embedding, .path = "/data/e.gguf" } },
         .{ .name = "qwen", .entry = .{ .repo = "me/Qwen-GGUF", .file = "q.gguf" } },
         .{ .name = "multi", .entry = .{ .kind = .decision, .path = "/data/laya" } },
@@ -118,6 +119,7 @@ test "names resolve: embedding entries, the catalogue, paths; other kinds refuse
     const bf16 = try resolve(arena, "/r", registry, "bf16", &diag);
     try std.testing.expectEqualStrings("/r/models/unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf", bf16.path);
     try std.testing.expectEqualStrings("/r/models/unsloth/embeddinggemma-2-GGUF/mmproj-BF16.gguf", bf16.mmproj.?);
+    try std.testing.expectEqualStrings("/r/models/me/E-GGUF/mm.gguf", (try resolve(arena, "/r", registry, "nested", &diag)).mmproj.?);
     try std.testing.expectEqualStrings("/data/e.gguf", (try resolve(arena, "/r", registry, "local", &diag)).path);
     try std.testing.expectEqualStrings("./e.gguf", (try resolve(arena, null, registry, "./e.gguf", &diag)).path);
     try std.testing.expectEqualStrings("/r/models/me/e.gguf", (try resolve(arena, "/r", registry, "me/e.gguf", &diag)).path);

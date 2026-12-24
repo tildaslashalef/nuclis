@@ -266,9 +266,9 @@ const Ui = struct {
     attachments_pending: []const loop.Image = &.{},
     /// The terminal draws inline images (kitty graphics), by environment.
     preview: bool = false,
-    /// The entry's projector file, loaded on the first attachment; null when
-    /// the entry names none, which is the refusal at attach time.
-    mmproj: ?[]const u8 = null,
+    /// The model's projector file, loaded on the first attachment; null when
+    /// the model has none, which is the refusal at attach time. Owned.
+    projector: ?[]u8 = null,
     /// The image token cap the projector loads with (null: its maximum).
     image_max_tokens: ?usize = null,
     model_path: []const u8 = "",
@@ -319,6 +319,7 @@ const Ui = struct {
         if (self.resume_request) |path| self.alloc.free(path);
         if (self.model_request) |request| self.alloc.free(request.name);
         if (self.model_label.len != 0) self.alloc.free(self.model_label);
+        if (self.projector) |path| self.alloc.free(path);
     }
     fn newSession(self: *Ui) void {
         // The log is replaced by the main loop, which owns its storage.
@@ -868,17 +869,14 @@ const Ui = struct {
     fn audioAvailable(self: *Ui) bool {
         if (self.eng.audio != null) return true;
         var sentence: [clip_mod.sentence_bytes]u8 = undefined;
-        if (self.eng.audioPadId() == null or self.mmproj == null) {
+        const path = (if (self.eng.audioPadId() == null) null else self.projector) orelse {
             self.emit(.{ .notice = clip_mod.deaf(&sentence, self.model_label) }) catch {};
             return false;
-        }
+        };
         if (self.ticking) {
             self.emit(.{ .notice = "  — the audio encoder loads between steps: drop the clip again when the turn ends" }) catch {};
             return false;
         }
-        const resolved = engine.visionPath(self.alloc, self.model_path, self.mmproj) catch return false;
-        const path = resolved orelse return false;
-        defer self.alloc.free(path);
         // A background encode uses the backend the encoder is bound on.
         self.ahead.settle();
         const was_busy = self.busy;
@@ -900,18 +898,23 @@ const Ui = struct {
         return true;
     }
 
-    /// Loads the entry's projector on first use. False, with the reason as
-    /// a notice, when the entry has none or it cannot be bound: the chip is
-    /// refused, never silently dropped.
+    /// Loads the model's projector on first use. False, with the reason as
+    /// a notice, when the model has none, it is not pulled, or it cannot be
+    /// bound: the chip is refused, never silently dropped. Inside a GPU
+    /// wait's tick a projector on disk is enough: the chip is taken, and the
+    /// turn that sends it loads the projector.
     fn visionAvailable(self: *Ui) bool {
         if (self.eng.vision != null) return true;
-        const mmproj = self.mmproj orelse {
-            self.emit(.{ .notice = "  — no vision support yet for this model: the entry names no projector" }) catch {};
+        var note: [256]u8 = undefined;
+        const path = self.projector orelse {
+            self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s} cannot read images: it has no projector", .{self.model_label}) catch "  — this model cannot read images" }) catch {};
             return false;
         };
-        const resolved = engine.visionPath(self.alloc, self.model_path, mmproj) catch return false;
-        const path = resolved orelse return false;
-        defer self.alloc.free(path);
+        std.Io.Dir.cwd().access(self.io, path, .{}) catch {
+            self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s} reads images through its projector: nuclis model pull {s} --with mmproj", .{ self.model_label, self.model_label }) catch "  — the model's projector is not pulled" }) catch {};
+            return false;
+        };
+        if (self.ticking) return true;
         const was_busy = self.busy;
         const was_preparing = self.preparing;
         // A background encode uses the backend the projector is bound on.
@@ -923,8 +926,7 @@ const Ui = struct {
             self.preparing = was_preparing;
         }
         self.eng.loadVision(path, self.image_max_tokens) catch |err| {
-            var note: [160]u8 = undefined;
-            self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — no vision support yet for this model: {s} loading the projector", .{@errorName(err)}) catch "  — no vision support yet for this model" }) catch {};
+            self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — {s} cannot read images: {s} loading its projector", .{ self.model_label, @errorName(err) }) catch "  — the model's projector did not load" }) catch {};
             return false;
         };
         return true;
@@ -1222,8 +1224,7 @@ const Ui = struct {
         if (self.ed.isEmpty()) return;
         // The queue holds text; attachments stay in the editor with theirs.
         if (self.ed.attachmentList().len > 0) {
-            self.status = "attachments go with the next turn: Enter once this one ends";
-            return;
+            return self.emit(.{ .notice = "  — attachments go with the next turn: press Enter once this one ends" });
         }
         self.queued.clearRetainingCapacity();
         try self.queued.appendSlice(self.alloc, self.ed.text());
@@ -1240,9 +1241,9 @@ const Ui = struct {
         if (commands.parse(self.ed.text()) != null) return self.queue();
         // Steering carries text only: a message with an image or a clip
         // stays in the editor, whole, for the turn that can take it.
+        _ = self.ed.attachTypedMedia() catch 0;
         if (self.ed.attachmentList().len > 0) {
-            self.status = "attachments go with the next turn: Enter once this one ends";
-            return;
+            return self.emit(.{ .notice = "  — attachments go with the next turn: press Enter once this one ends" });
         }
         self.agent.steer(self.ed.text()) catch |err| switch (err) {
             error.TooManySteered => {
@@ -1545,7 +1546,7 @@ const Ui = struct {
     /// key rather than opened and closed, so the list can never disagree with
     /// what is typed.
     fn refreshCompletion(self: *Ui) !void {
-        const word = self.ed.wordBefore();
+        var word = self.ed.wordBefore();
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1563,7 +1564,9 @@ const Ui = struct {
         } else if (word.len >= 1 and word[0] == '@') {
             self.comp_kind = .path;
             // The workspace is the process's working directory, always.
-            for (try commands.completePaths(a, self.io, .cwd(), word[1..])) |path| {
+            const query = try editor.atPath(a, word);
+            word = try a.print("@{s}", .{query});
+            for (try commands.completePaths(a, self.io, .cwd(), query)) |path| {
                 try items.append(a, .{ .label = try a.print("@{s}", .{path}) });
             }
         } else {
@@ -1576,16 +1579,34 @@ const Ui = struct {
     /// Takes the highlighted completion into the editor. A command keeps only
     /// its name (the argument sketch is a hint, not text), and gains a space
     /// so the argument can be typed straight away; a directory keeps its
-    /// separator, so the next Tab walks into it.
+    /// separator, so the next Tab walks into it; an image or a clip the
+    /// model takes becomes its chip.
     fn accept(self: *Ui) !void {
         const item = self.comp.current() orelse return;
+        if (self.comp_kind == .path) return self.acceptPath(item.label[1..]);
         const label = item.label[0 .. std.mem.indexOfScalar(u8, item.label, ' ') orelse item.label.len];
         try self.ed.replaceWord(label);
-        if (self.comp_kind == .command) try self.ed.insert(" ");
+        try self.ed.insert(" ");
+        try self.refreshCompletion();
+    }
+
+    fn acceptPath(self: *Ui, offered: []const u8) !void {
+        // The list that owns `offered` is rebuilt below.
+        const path = try self.alloc.dupe(u8, offered);
+        defer self.alloc.free(path);
+        const word = try editor.atWord(self.alloc, path);
+        defer self.alloc.free(word);
+        try self.ed.replaceWord(word);
+        if (std.mem.endsWith(u8, path, "/")) return self.refreshCompletion();
         // A file is a choice made: the list closes even when the accepted
         // name still fuzzily matches others. The next edit rebuilds it.
-        if (self.comp_kind == .path and !std.mem.endsWith(u8, label, "/")) return self.comp.set(&.{});
-        try self.refreshCompletion();
+        try self.comp.set(&.{});
+        const image = editor.looksLikeImage(path);
+        if (!image and !editor.looksLikeAudio(path)) return;
+        if (if (image) self.ed.imageCount() >= editor.max_images else self.ed.clipCount() >= editor.max_clips) return;
+        if (try self.probe(self.alloc, path) == null) return;
+        if (!try self.ed.dropBefore(word)) return;
+        if (image) try self.ed.attachImage(path) else try self.ed.attachAudio(path);
     }
 
     /// Takes the highlighted command's name into the editor and submits it.
@@ -2663,7 +2684,9 @@ fn bind(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, label: []con
     ui.profile = open.profile();
     ui.effort = ui.profile.nearestEffort(effort);
     ui.overrides = settings.sampling;
-    ui.mmproj = if (settings.entry) |entry| entry.mmproj else null;
+    const projector = try settings.projectorPath(ui.alloc, open.model_path);
+    if (ui.projector) |path| ui.alloc.free(path);
+    ui.projector = projector;
     ui.image_max_tokens = settings.image_max_tokens.count();
     ui.model_path = open.model_path;
     ui.draft_length = settings.draft_length;
