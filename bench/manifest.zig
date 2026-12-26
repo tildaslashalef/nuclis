@@ -26,7 +26,7 @@ const max_name_bytes = 64;
 
 pub const Kind = enum { speed, speculative, quality, memory, agent, kernels };
 
-pub const Kv = enum { f32, f16, q8_0 };
+pub const Kv = enum { f32, f16, q8_0, fp8_e4m3 };
 
 pub const Workload = struct {
     /// `<group>/<shape>`: 1-64 of `[a-z0-9_.-/]`.

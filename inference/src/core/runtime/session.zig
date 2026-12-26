@@ -22,14 +22,16 @@ pub const max_capacity: usize = @import("build_options").max_context;
 pub const supported_context: usize = 65536;
 
 /// Storage precision of an attention layer's cache rows. The CPU reference
-/// runtime always uses `f32`; `f16` and `q8_0` are GPU options that cut
-/// cache traffic and memory at long context. `q8_0` is GGML's block of 32
-/// values (an F16 scale, then 32 `i8` codes; docs/engine/quantization.md),
-/// so its rows are whole blocks.
+/// runtime always uses `f32`; `f16`, `q8_0`, and `fp8_e4m3` are GPU options
+/// that cut cache traffic and memory at long context. `q8_0` is GGML's block
+/// of 32 values (an F16 scale, then 32 `i8` codes; docs/engine/quantization.md),
+/// so its rows are whole blocks. `fp8_e4m3` is plain unscaled OCP
+/// `float8_e4m3fn` (`1 byte/element`, range `[-448, +448]`).
 pub const Precision = enum {
     f32,
     f16,
     q8_0,
+    fp8_e4m3,
     pub const q8_block = 32;
     pub const q8_block_bytes = 34;
     /// Bytes of `elements` values; for `q8_0` a multiple of the block.
@@ -38,6 +40,7 @@ pub const Precision = enum {
             .f32 => elements * 4,
             .f16 => elements * 2,
             .q8_0 => elements / q8_block * q8_block_bytes,
+            .fp8_e4m3 => elements,
         };
     }
     /// Whether a row of `elements` values is storable at this precision;
@@ -1602,7 +1605,7 @@ test "a windowed keys-only region compacts its keys and moves both bases" {
 
 test "keys-only regions at every precision; empty keys are refused" {
     const a = std.testing.allocator;
-    for ([_]Precision{ .f32, .f16, .q8_0 }) |p| try std.testing.expect(p.fits(0));
+    for ([_]Precision{ .f32, .f16, .q8_0, .fp8_e4m3 }) |p| try std.testing.expect(p.fits(0));
     var half = try Session.init(a, &.{.{ .attention = .{ .key_row = 128, .value_row = 0, .precision = .f16 } }}, 4, false);
     defer half.deinit();
     try std.testing.expectEqual(@as(usize, 256), half.layers[0].attention.keys.rowBytes());

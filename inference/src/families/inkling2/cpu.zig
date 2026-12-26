@@ -527,6 +527,10 @@ pub const Runtime = struct {
                     x.* = @as(f16, @floatCast(x.*));
                 };
             },
+            .fp8_e4m3 => for (values) |*x| {
+                // Every finite E4M3FN value is exact in F16, so `half_reads` is a no-op.
+                x.* = quant_decode.fp8E4m3Decode(quant_encode.fp8E4m3Encode(x.*));
+            },
         }
     }
 

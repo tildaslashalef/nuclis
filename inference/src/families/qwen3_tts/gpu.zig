@@ -127,7 +127,7 @@ pub const Plan = struct {
     /// Wraps `binding`'s matrices and uploads its vectors; `kv` is the
     /// talker cache's precision (F32 or F16).
     pub fn init(gpa: Allocator, backend: *Backend, binding: *const tts.Binding, config: *const tts.Config, kv: Precision) !Plan {
-        if (kv == .q8_0) return error.UnsupportedConfiguration;
+        if (kv == .q8_0 or kv == .fp8_e4m3) return error.UnsupportedConfiguration;
         for ([_]tts.Stack{ config.talker, config.predictor }) |s| {
             if (s.heads * s.head_dim > 4096 or s.head_dim > 512 or s.heads % s.kv_heads != 0) return error.UnsupportedConfiguration;
         }

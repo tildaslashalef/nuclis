@@ -687,6 +687,7 @@ const Bounds = struct {
     chunk: Deviation,
     half: Deviation,
     q8: Deviation,
+    fp8: Deviation,
     /// The chunked prefill runs on the generic F32 tiles: where the router's
     /// top-k turns the half tiles' rounding into swaps the size of a
     /// corruption, the row then holds the chunk schedule alone.
@@ -701,6 +702,7 @@ const gemma_bounds: Bounds = .{
     .chunk = .{ .max_abs = 2e-2, .rel_rms = 6e-3 },
     .half = .{ .max_abs = 3e-2, .rel_rms = 6e-3 },
     .q8 = .{ .max_abs = 1.5e-1, .rel_rms = 5e-2 },
+    .fp8 = .{ .max_abs = 3e-2, .rel_rms = 6e-3 },
 };
 
 /// The stepped plan is the schedule's rounding, and so is the chunked one
@@ -714,6 +716,7 @@ const inkling_bounds: Bounds = .{
     .generic_chunk = true,
     .half = .{ .max_abs = 2e0, .rel_rms = 5e-1 },
     .q8 = .{ .max_abs = 2e0, .rel_rms = 5e-1 },
+    .fp8 = .{ .max_abs = 3e0, .rel_rms = 8e-1 },
 };
 
 /// Qwen4's prompt passes its 4-block budget (16 rows here), so the steps
@@ -724,6 +727,7 @@ const qwen4_bounds: Bounds = .{
     .chunk = .{ .max_abs = 5e-2, .rel_rms = 3e-2 },
     .half = .{ .max_abs = 4e-2, .rel_rms = 2e-2 },
     .q8 = .{},
+    .fp8 = .{ .max_abs = 4e-2, .rel_rms = 2e-2 },
     .q8_refused = true,
 };
 
@@ -1020,8 +1024,8 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
         passed = passed and ok;
         try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, encoding_name, run.stepped.max_abs, run.stepped.rel_rms, run.chunked.max_abs, run.chunked.rel_rms, if (ok) "ok" else "OUT OF BOUNDS" });
         if (index == 0) {
-            // The two lossy caches, once per variant.
-            for ([_]Precision{ .f16, .q8_0 }, [_]Deviation{ bounds.half, bounds.q8 }) |kv, bound| {
+            // The lossy caches, once per variant.
+            for ([_]Precision{ .f16, .q8_0, .fp8_e4m3 }, [_]Deviation{ bounds.half, bounds.q8, bounds.fp8 }) |kv, bound| {
                 if (kv == .q8_0 and bounds.q8_refused) {
                     const refused = if (metalRun(gpa, io, path, reference, null, kv, bounds.generic_chunk)) |_| false else |err| err == error.UnsupportedConfiguration;
                     passed = passed and refused;

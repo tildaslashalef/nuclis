@@ -216,9 +216,9 @@ fn selectedRows(out: []u32, list: []const u32, budget: usize, n: usize) []u32 {
 
 /// Indexed attention over `count` rows at `position` (the verify split pass,
 /// or with `materialized` the masked chunk body and its mask) against
-/// `cpu.attention.apply` over each row's gathered rows; F16 caches compare
+/// `cpu.attention.apply` over each row's gathered rows; lossy caches compare
 /// against the rounded operands.
-fn checkIndexed(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Geometry, position: usize, count: usize, half: bool, materialized: bool) !f64 {
+fn checkIndexed(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Geometry, position: usize, count: usize, precision: inference.session.Precision, materialized: bool) !f64 {
     const total = position + count;
     const kw = g.kv_heads * g.head_size;
     const qw = g.heads * g.head_size;
@@ -229,25 +229,39 @@ fn checkIndexed(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Ge
     defer alloc.free(values32);
     fill(random, keys32, 0.5);
     fill(random, values32, 0.5);
-    if (half) for ([_][]f32{ keys32, values32 }) |xs| for (xs) |*x| {
-        x.* = @as(f16, @floatCast(x.*));
-    };
+    switch (precision) {
+        .f32 => {},
+        .f16 => for ([_][]f32{ keys32, values32 }) |xs| for (xs) |*x| {
+            x.* = @as(f16, @floatCast(x.*));
+        },
+        .fp8_e4m3 => for ([_][]f32{ keys32, values32 }) |xs| for (xs) |*x| {
+            x.* = inference.quant.fp8E4m3Decode(inference.quant_encode.fp8E4m3Encode(x.*));
+        },
+        .q8_0 => unreachable,
+    }
     const queries = try alloc.alloc(f32, padded * qw);
     defer alloc.free(queries);
     fill(random, queries, 0.5);
-    const precision: inference.session.Precision = if (half) .f16 else .f32;
     const keys = try b.create(total * precision.bytes(kw));
     defer b.release(keys) catch {};
     const values = try b.create(total * precision.bytes(kw));
     defer b.release(values) catch {};
-    if (half) {
-        for ([_]struct { dst: Buffer, src: []const f32 }{ .{ .dst = keys, .src = keys32 }, .{ .dst = values, .src = values32 } }) |pair| {
-            const halves = @as([*]f16, @ptrCast(@alignCast(pair.dst.host)))[0 .. total * kw];
-            for (halves, pair.src) |*h, x| h.* = @floatCast(x);
-        }
-    } else {
-        @memcpy(keys.floats()[0 .. total * kw], keys32);
-        @memcpy(values.floats()[0 .. total * kw], values32);
+    switch (precision) {
+        .f16 => {
+            for ([_]struct { dst: Buffer, src: []const f32 }{ .{ .dst = keys, .src = keys32 }, .{ .dst = values, .src = values32 } }) |pair| {
+                const halves = @as([*]f16, @ptrCast(@alignCast(pair.dst.host)))[0 .. total * kw];
+                for (halves, pair.src) |*h, x| h.* = @floatCast(x);
+            }
+        },
+        .fp8_e4m3 => {
+            try inference.quant_encode.fp8E4m3Row(keys32, keys.host[0 .. total * kw]);
+            try inference.quant_encode.fp8E4m3Row(values32, values.host[0 .. total * kw]);
+        },
+        .f32 => {
+            @memcpy(keys.floats()[0 .. total * kw], keys32);
+            @memcpy(values.floats()[0 .. total * kw], values32);
+        },
+        .q8_0 => unreachable,
     }
     const q = try upload(b, queries);
     defer b.release(q) catch {};
@@ -316,7 +330,7 @@ fn checkIndexed(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Ge
         const n = chosen.len;
         try cpu.attention.apply(.{ .query_heads = g.heads, .kv_heads = g.kv_heads, .key_width = g.head_size, .value_width = g.head_size, .tokens = n, .visible_tokens = n, .scale = shape.scale, .queries = queries[r * qw ..][0..qw], .keys = gathered_keys[0 .. n * kw], .values = gathered_values[0 .. n * kw] }, want, scratch[0..n]);
         worst = @max(worst, expectNear(if (materialized) "masked materialized attention" else "indexed verify attention", out.floats()[r * qw ..][0..qw], want, 1e-5) catch |err| {
-            std.debug.print("  heads {d}, half {}, position {d}, count {d}, row {d}\n", .{ g.heads, half, position, count, r });
+            std.debug.print("  heads {d}, precision {s}, position {d}, count {d}, row {d}\n", .{ g.heads, @tagName(precision), position, count, r });
             return err;
         });
     }
@@ -346,14 +360,16 @@ pub fn check(alloc: std.mem.Allocator, b: *Backend) !void {
     }
     var verify: f64 = 0;
     var chunk: f64 = 0;
-    for ([_]bool{ false, true }) |half| {
+    for ([_]inference.session.Precision{ .f32, .f16, .fp8_e4m3 }) |precision| {
         for ([_]struct { position: usize, count: usize }{ .{ .position = 2045, .count = 8 }, .{ .position = 2647, .count = 1 }, .{ .position = 9000, .count = 16 }, .{ .position = 2051, .count = 3 } }) |case|
-            verify = @max(verify, try checkIndexed(alloc, b, random, qwen4, case.position, case.count, half, false));
+            verify = @max(verify, try checkIndexed(alloc, b, random, qwen4, case.position, case.count, precision, false));
         for ([_]struct { position: usize, count: usize }{ .{ .position = 15, .count = 1 }, .{ .position = 14, .count = 7 }, .{ .position = 40, .count = 16 } }) |case|
-            verify = @max(verify, try checkIndexed(alloc, b, random, tiny, case.position, case.count, half, false));
-        chunk = @max(chunk, try checkIndexed(alloc, b, random, qwen4, 2600, 40, half, true));
-        chunk = @max(chunk, try checkIndexed(alloc, b, random, qwen4, 2030, 70, half, true));
-        chunk = @max(chunk, try checkIndexed(alloc, b, random, tiny, 10, 37, half, true));
+            verify = @max(verify, try checkIndexed(alloc, b, random, tiny, case.position, case.count, precision, false));
+        if (precision != .fp8_e4m3) {
+            chunk = @max(chunk, try checkIndexed(alloc, b, random, qwen4, 2600, 40, precision, true));
+            chunk = @max(chunk, try checkIndexed(alloc, b, random, qwen4, 2030, 70, precision, true));
+            chunk = @max(chunk, try checkIndexed(alloc, b, random, tiny, 10, 37, precision, true));
+        }
     }
-    std.debug.print("sparse attention vs cpu.sparse and the gathered CPU attention, Qwen4 (indexer 4 × 128, 512 blocks; 16 / 2 × 256) and tiny (2 × 32, 4 blocks; 4 / 1 × 64) geometry: block keys within {e:.3}, scores {e:.3}, selection exact with ties, indexed verify (1-16 rows, F32 and F16) {e:.3}, masked materialized chunk and its mask {e:.3}\n", .{ keys, scores, verify, chunk });
+    std.debug.print("sparse attention vs cpu.sparse and the gathered CPU attention, Qwen4 (indexer 4 × 128, 512 blocks; 16 / 2 × 256) and tiny (2 × 32, 4 blocks; 4 / 1 × 64) geometry: block keys within {e:.3}, scores {e:.3}, selection exact with ties, indexed verify (1-16 rows, F32/F16/FP8) {e:.3}, masked materialized chunk and its mask {e:.3}\n", .{ keys, scores, verify, chunk });
 }

@@ -27,7 +27,7 @@ Each family's CPU `Runtime` and Metal `Plan` own one `Session` (`state`);
 
 | Layout | Regions | View the layer sees |
 | --- | --- | --- |
-| `attention { key_row, value_row, precision, window, room }` | `capacity` key rows and `capacity` value rows, or `windowRows(window, room, capacity)` of each with a `window`, stored as F32, F16, or Q8_0 (`Precision`) | `Rows`: `range(first, count)` is the byte range a GPU binds, `first` a logical row at or past `base`; `floats(first, count)` is the F32 view the CPU reference reads (asserts `f32`) |
+| `attention { key_row, value_row, precision, window, room }` | `capacity` key rows and `capacity` value rows, or `windowRows(window, room, capacity)` of each with a `window`, stored as F32, F16, Q8_0, or FP8 E4M3FN (`Precision`) | `Rows`: `range(first, count)` is the byte range a GPU binds, `first` a logical row at or past `base`; `floats(first, count)` is the F32 view the CPU reference reads (asserts `f32`) |
 | `recurrent { history, matrix }` | that many F32 values each, whole | `[]f32` |
 
 - **One block.** `Session.memory` is one page-aligned byte block
@@ -35,13 +35,14 @@ Each family's CPU `Runtime` and Metal `Plan` own one `Session` (`state`);
   copy (`offsetOf` gives a region's byte offset). Every region starts on a
   16-byte boundary; padding belongs to nobody. Past `max_bytes` (16 GiB)
   `init` is `SessionTooLarge`.
-- **Precision.** `Precision.bytes(n)`: 4n for F32, 2n for F16, and for
-  Q8_0 `n / 32 × 34` (an F16 scale and 32 `i8` codes,
+- **Precision.** `Precision.bytes(n)`: 4n for F32, 2n for F16, `n` for
+  FP8 E4M3FN (plain unscaled OCP `float8_e4m3fn`, range `[-448, +448]`),
+  and for Q8_0 `n / 32 × 34` (an F16 scale and 32 `i8` codes,
   [quantization.md](quantization.md)), so a Q8_0 row is whole blocks
   (`Precision.fits`). The CPU reference stores F32; a runtime with
   `cache_rounding` rounds each row as a lossy cache would, for the cache
-  gates. Recurrent state is always F32. Qwen4's plan refuses a Q8_0 cache
-  (`UnsupportedConfiguration`).
+  gates. Recurrent state is always F32. Qwen4's plan accepts F32, F16,
+  and FP8 E4M3FN, and refuses Q8_0 (`UnsupportedConfiguration`).
 - **Keys-only.** `value_row = 0` carves an empty values view: Qwen4's
   sparse-attention indexer keeps index keys and no values. It holds no
   bytes, reports its keys' `slots()` so ranges stay bounded, and costs

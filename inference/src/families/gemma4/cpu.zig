@@ -37,6 +37,8 @@ const assistant = @import("draft.zig");
 const weights = @import("../../core/runtime/weights.zig");
 const session = @import("../../core/runtime/session.zig");
 const cpu = @import("../../cpu/root.zig");
+const quant_encode = @import("../../core/quant/encode.zig");
+const quant_decode = @import("../../core/quant/decode.zig");
 const Tensor = @import("../../core/formats/gguf.zig").Tensor;
 
 pub const Observer = @import("../../core/runtime/observer.zig").Observer;
@@ -158,6 +160,9 @@ pub const Runtime = struct {
     per_layer_scratch: []f32,
     per_layer_gate: []f32,
     per_layer_norm: []f32,
+    /// The precision a GPU cache would store keys and values at: each row is
+    /// rounded to it before storing so the CPU serves as an exact oracle.
+    cache_rounding: session.Precision = .f32,
     /// The companion draft head, present only when one was bound and asked for.
     draft: ?Head,
     has_draft: bool,
@@ -210,6 +215,7 @@ pub const Runtime = struct {
                 .per_layer_norm = if (layer.per_layer) |p| try view.vector(a, p.post_norm) else null,
             };
         }
+        result.cache_rounding = .f32;
         result.has_draft = draft and binding.draft != null;
         result.draft = if (result.has_draft) try Head.init(a, binding.draft.?) else null;
         // The arena moves only after its last allocation.
@@ -381,9 +387,32 @@ pub const Runtime = struct {
             try cpu.rmsNorm(value, value, model.rms_epsilon);
         }
         const cache = self.state.layers[self.binding.config.kvSource(il)].attention;
+        try roundRow(self.cache_rounding, k);
+        try roundRow(self.cache_rounding, v);
         // The reference cache is F32 by decision: the views assert it.
         @memcpy(cache.keys.floats(position, 1), k);
         @memcpy(cache.values.floats(position, 1), v);
+    }
+
+    fn roundRow(precision: session.Precision, values: []f32) !void {
+        switch (precision) {
+            .f32 => {},
+            .f16 => for (values) |*x| {
+                x.* = @as(f16, @floatCast(x.*));
+            },
+            .q8_0 => {
+                var off: usize = 0;
+                while (off < values.len) : (off += quant_encode.q8_0_block) {
+                    var bytes: [quant_encode.q8_0_block_bytes]u8 = undefined;
+                    const slice = values[off..][0..quant_encode.q8_0_block];
+                    try quant_encode.q8_0Row(slice, &bytes);
+                    try quant_decode.row(8, &bytes, slice);
+                }
+            },
+            .fp8_e4m3 => for (values) |*x| {
+                x.* = quant_decode.fp8E4m3Decode(quant_encode.fp8E4m3Encode(x.*));
+            },
+        }
     }
 
     /// Attention of `q` over the cache rows `[first, last)`, then the output

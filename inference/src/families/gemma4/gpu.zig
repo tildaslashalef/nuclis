@@ -337,7 +337,7 @@ pub const Plan = struct {
         // global layer, the region of a sliding one.
         const sliding_rows = session.windowRows(config.window, room, capacity);
         self.kv_stage_half = @max(capacity * config.global_kv_heads * model.Kind.global.headSize(), sliding_rows * config.sliding_kv_heads * model.Kind.sliding.headSize());
-        self.kv_stage = if (kv == .q8_0) try created.create(2 * self.kv_stage_half * 2) else null;
+        self.kv_stage = if (kv == .q8_0 or kv == .fp8_e4m3) try created.create(2 * self.kv_stage_half * 2) else null;
         self.strips = try created.create(metal.Backend.attentionStripScratch(model.max_heads, chunk, capacity));
         // Up to `verify_max_rows` rows for a verify batch's split pass.
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.max_heads, head_max) * 4);
@@ -980,13 +980,14 @@ pub const Plan = struct {
         var operands = precision;
         if (!few and precision != .f32) {
             // The F16 chunk kernel multiplies half operands, the
-            // materialized one reads half rows into F32 tiles: a Q8_0
-            // cache's rows are expanded first either way.
-            if (precision == .q8_0) {
+            // materialized one reads half rows into F32 tiles: a Q8_0 or
+            // FP8 cache's rows are expanded first either way.
+            if (precision == .q8_0 or precision == .fp8_e4m3) {
                 const stage = self.kv_stage.?;
                 const half_keys = stage.slice(0, total * kvw * 2);
                 const half_values = stage.slice(self.kv_stage_half * 2, total * kvw * 2);
-                try b.unpackQ8(&.{ .{ .dst = half_keys, .src = keys, .count = total * kvw }, .{ .dst = half_values, .src = values, .count = total * kvw } });
+                const pairs = [_]metal.Backend.Pack{ .{ .dst = half_keys, .src = keys, .count = total * kvw }, .{ .dst = half_values, .src = values, .count = total * kvw } };
+                if (precision == .q8_0) try b.unpackQ8(&pairs) else try b.unpackFp8(&pairs);
                 keys = half_keys;
                 values = half_values;
                 operands = .f16;

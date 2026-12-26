@@ -52,7 +52,7 @@ pub const AttentionShape = struct { query_heads: usize, kv_heads: usize, key_wid
 /// Three dispatches; `scores` needs query_heads * visible floats.
 pub fn attention(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, scores: Buffer, output: Buffer, s: AttentionShape) !void {
     if (s.query_heads == 0 or s.kv_heads == 0 or s.query_heads % s.kv_heads != 0 or s.key_width == 0 or s.value_width == 0 or s.visible == 0 or !std.math.isFinite(s.scale) or s.scale <= 0) return error.InvalidShape;
-    if (s.precision == .q8_0 or s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.gate != null) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.precision == .fp8_e4m3 or s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.gate != null) return error.InvalidShape;
     try checkCache(s.precision, keys, values, s.visible * s.kv_heads, s.key_width, s.value_width);
     if (queries.len < s.query_heads * s.key_width * 4 or scores.len < s.query_heads * s.visible * 4 or output.len < s.query_heads * s.value_width * 4) return error.InvalidShape;
     const p: AttentionParams = .{ .query_heads = @intCast(s.query_heads), .kv_heads = @intCast(s.kv_heads), .key_width = @intCast(s.key_width), .value_width = @intCast(s.value_width), .visible = @intCast(s.visible), .scale = s.scale };
@@ -140,10 +140,12 @@ fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_wid
             .f32 => .{ .kernel = if (rel_bias) .attention_heads_f32_128_g3_rel else if (biased) .attention_heads_f32_128_g3_biased else .attention_heads_f32_128_g3, .group = 3, .lanes = 4, .stage_acc = 1536, .stage_ml = 32 },
             .f16 => .{ .kernel = if (rel_bias) .attention_heads_f16_128_g3_rel else if (biased) .attention_heads_f16_128_g3_biased else .attention_heads_f16_128_g3, .group = 3, .lanes = 4, .stage_acc = 1536, .stage_ml = 32 },
             .q8_0 => .{ .kernel = if (rel_bias) .attention_heads_q8_128_g3_rel else if (biased) .attention_heads_q8_128_g3_biased else .attention_heads_q8_128_g3, .group = 3, .lanes = 4, .stage_acc = 1536, .stage_ml = 32 },
+            .fp8_e4m3 => .{ .kernel = if (rel_bias) .attention_heads_fp8_128_g3_rel else if (biased) .attention_heads_fp8_128_g3_biased else .attention_heads_fp8_128_g3, .group = 3, .lanes = 4, .stage_acc = 1536, .stage_ml = 32 },
         } else switch (precision) {
             .f32 => .{ .kernel = if (rel_bias) .attention_heads_f32_128_rel else if (biased) .attention_heads_f32_128_biased else .attention_heads_f32_128, .group = 4, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
             .f16 => .{ .kernel = if (rel_bias) .attention_heads_f16_128_rel else if (biased) .attention_heads_f16_128_biased else .attention_heads_f16_128, .group = 4, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
             .q8_0 => .{ .kernel = if (rel_bias) .attention_heads_q8_128_rel else if (biased) .attention_heads_q8_128_biased else .attention_heads_q8_128, .group = 4, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+            .fp8_e4m3 => .{ .kernel = if (rel_bias) .attention_heads_fp8_128_rel else if (biased) .attention_heads_fp8_128_biased else .attention_heads_fp8_128, .group = 4, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
         },
         256 => blk: {
             if (rel_bias) return error.InvalidShape;
@@ -151,6 +153,7 @@ fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_wid
                 .f32 => .{ .kernel = if (biased) .attention_heads_f32_256_biased else .attention_heads_f32_256, .group = 2, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
                 .f16 => .{ .kernel = if (biased) .attention_heads_f16_256_biased else .attention_heads_f16_256, .group = 2, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
                 .q8_0 => .{ .kernel = if (biased) .attention_heads_q8_256_biased else .attention_heads_q8_256, .group = 3, .lanes = 4, .stage_acc = 3840, .stage_ml = 128 },
+                .fp8_e4m3 => .{ .kernel = if (biased) .attention_heads_fp8_256_biased else .attention_heads_fp8_256, .group = 2, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
             };
         },
         512 => blk: {
@@ -159,6 +162,7 @@ fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_wid
                 .f32 => .{ .kernel = if (biased) .attention_heads_f32_512_biased else .attention_heads_f32_512, .group = 1, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
                 .f16 => .{ .kernel = if (biased) .attention_heads_f16_512_biased else .attention_heads_f16_512, .group = 1, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
                 .q8_0 => .{ .kernel = if (biased) .attention_heads_q8_512_biased else .attention_heads_q8_512, .group = 1, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
+                .fp8_e4m3 => .{ .kernel = if (biased) .attention_heads_fp8_512_biased else .attention_heads_fp8_512, .group = 1, .lanes = 2, .stage_acc = 3840, .stage_ml = 128 },
             };
         },
         else => {
@@ -180,17 +184,32 @@ fn decodePlan(precision: Precision, query_heads: usize, kv_heads: usize, key_wid
     return .{ .kernel = choice.kernel, .groups_per_split = 1, .rows_per_tg = rows_per_tg, .threads = @intCast(rg_slots * lanes * 32) };
 }
 /// The `INDEXED` instantiations: the head-split one at width 256 (Qwen4),
-/// the general one for widths up to 256 otherwise; F32 or F16 caches.
+/// the general one for widths up to 256 otherwise; F32, F16, or FP8 caches.
 fn indexedPlan(precision: Precision, query_heads: usize, kv_heads: usize, key_width: usize, value_width: usize, rows: usize) error{InvalidShape}!DecodePlan {
     if (precision == .q8_0 or key_width > 256 or value_width > 256) return error.InvalidShape;
     if (key_width == 256 and value_width == 256) {
         var plan = try decodePlan(precision, query_heads, kv_heads, key_width, value_width, rows, false, false, false);
-        if (plan.kernel == .attention_heads_f32_256 or plan.kernel == .attention_heads_f16_256) {
-            plan.kernel = if (precision == .f16) .attention_heads_f16_256_indexed else .attention_heads_f32_256_indexed;
+        if (plan.kernel == .attention_heads_f32_256 or plan.kernel == .attention_heads_f16_256 or plan.kernel == .attention_heads_fp8_256) {
+            plan.kernel = switch (precision) {
+                .f32 => .attention_heads_f32_256_indexed,
+                .f16 => .attention_heads_f16_256_indexed,
+                .fp8_e4m3 => .attention_heads_fp8_256_indexed,
+                .q8_0 => unreachable,
+            };
             return plan;
         }
     }
-    return .{ .kernel = if (precision == .f16) .attention_decode_h_indexed else .attention_decode_indexed, .groups_per_split = attentionDecodeHeadGroups(query_heads, kv_heads, key_width, value_width), .rows_per_tg = 1, .threads = 128 };
+    return .{
+        .kernel = switch (precision) {
+            .f32 => .attention_decode_indexed,
+            .f16 => .attention_decode_h_indexed,
+            .fp8_e4m3 => .attention_decode_fp8_indexed,
+            .q8_0 => unreachable,
+        },
+        .groups_per_split = attentionDecodeHeadGroups(query_heads, kv_heads, key_width, value_width),
+        .rows_per_tg = 1,
+        .threads = 128,
+    };
 }
 /// Flash-decoding attention: two dispatches (split pass, merge)
 /// and no score buffer; `partials` needs `attentionDecodePartials`
@@ -383,20 +402,31 @@ pub fn packQ8(self: *Backend, pairs: []const Pack) !void {
 pub fn unpackQ8(self: *Backend, pairs: []const Pack) !void {
     try packPairs(self, .unpack_q8_0, pairs, .f16, .q8_0);
 }
+/// Quantizes one or two F32 vectors to plain OCP `float8_e4m3fn` in one
+/// dispatch, bit-identical to `quant_encode.fp8E4m3Row`.
+pub fn packFp8(self: *Backend, pairs: []const Pack) !void {
+    try packPairs(self, .pack_fp8_e4m3, pairs, .fp8_e4m3, .f32);
+}
+/// Expands one or two `fp8_e4m3` vectors to F16 (lossless) for the prefill
+/// chunk's half view.
+pub fn unpackFp8(self: *Backend, pairs: []const Pack) !void {
+    try packPairs(self, .unpack_fp8_e4m3, pairs, .f16, .fp8_e4m3);
+}
 /// Writes F32 rows into a cache region at `precision`: a copy, an F16
-/// pack, or a Q8_0 pack, so a plan's cache write is one call.
+/// pack, a Q8_0 pack, or an FP8 E4M3FN pack, so a plan's cache write is one call.
 pub fn storeRows(self: *Backend, pairs: []const Pack, precision: Precision) !void {
     switch (precision) {
         .f32 => for (pairs) |pair| try self.copy(pair.dst, pair.src, pair.count),
         .f16 => try self.packHalf(pairs),
         .q8_0 => try self.packQ8(pairs),
+        .fp8_e4m3 => try self.packFp8(pairs),
     }
 }
 fn packPairs(self: *Backend, kernel: Kernel, pairs: []const Pack, dst: Precision, src: Precision) !void {
     if (pairs.len == 0 or pairs.len > 2) return error.InvalidShape;
     var total: usize = 0;
     for (pairs) |pair| {
-        if (pair.count == 0 or pair.count % Precision.q8_block != 0) return error.InvalidShape;
+        if (pair.count == 0 or !dst.fits(pair.count) or !src.fits(pair.count)) return error.InvalidShape;
         const dst_bytes = dst.bytes(pair.count);
         const src_bytes = src.bytes(pair.count);
         if (pair.dst.len < dst_bytes or pair.src.len < src_bytes or pair.dst.offset % cacheAlignment(dst) != 0 or pair.src.offset % cacheAlignment(src) != 0) return error.InvalidShape;
@@ -408,11 +438,12 @@ fn packPairs(self: *Backend, kernel: Kernel, pairs: []const Pack, dst: Precision
     try self.dispatch(kernel, &.{ pairs[0].dst, pairs[0].src, second.dst, second.src }, p, perElement(total), 256, .{});
 }
 /// Byte alignment a binding of `precision` values needs (Q8_0 blocks
-/// are 2-byte aligned, by their F16 scale).
+/// are 2-byte aligned, by their F16 scale; FP8 E4M3FN is byte-packed).
 fn cacheAlignment(precision: Precision) usize {
     return switch (precision) {
         .f32 => 4,
         .f16, .q8_0 => 2,
+        .fp8_e4m3 => 1,
     };
 }
 /// The split-pass instantiation for a cache precision and widths.
@@ -422,11 +453,13 @@ fn decodeKernel(precision: Precision, key_width: usize, value_width: usize, bias
         .f32 => if (wide) .attention_decode_w_biased else .attention_decode_biased,
         .f16 => if (wide) .attention_decode_wh_biased else .attention_decode_h_biased,
         .q8_0 => if (wide) .attention_decode_wq8_biased else .attention_decode_q8_biased,
+        .fp8_e4m3 => if (wide) .attention_decode_wfp8_biased else .attention_decode_fp8_biased,
     };
     return switch (precision) {
         .f32 => if (wide) .attention_decode_w else .attention_decode,
         .f16 => if (wide) .attention_decode_wh else .attention_decode_h,
         .q8_0 => if (wide) .attention_decode_wq8 else .attention_decode_q8,
+        .fp8_e4m3 => if (wide) .attention_decode_wfp8 else .attention_decode_fp8,
     };
 }
 /// `rows` rows of keys and values at `precision`: lengths, alignment,
@@ -473,7 +506,7 @@ pub fn attentionChunkRows(count: usize) usize {
 /// (up to 512) take one threadgroup per 256 columns. Counts at or below
 /// `attention_reuse_max_rows` take the register-reuse body instead.
 pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0 or s.rel_bias != null or s.clip != null or s.gate != null or s.index != null or s.mask != null) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.precision == .fp8_e4m3 or s.rel_bias != null or s.clip != null or s.gate != null or s.index != null or s.mask != null) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
     const p = attentionChunkParams(s);
     const tiles = @divCeil(s.count, 32);
@@ -497,7 +530,7 @@ pub fn attentionChunk(self: *Backend, keys: Buffer, values: Buffer, queries: Buf
 /// query rows, so the published P tile makes a V block serve four
 /// multiplies. Measured against `attentionChunk` by `--attention-bench`.
 pub fn attentionChunkReuse(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.precision == .fp8_e4m3) return error.InvalidShape;
     try checkAttentionChunk(s, keys, values, queries, output, s.precision.bytes(1));
     if (s.span.end != 0 or s.bias != null or s.rel_bias != null or s.clip != null or s.sinks != null or s.gate != null or s.index != null or s.mask != null) return error.InvalidShape;
     const p = attentionChunkParams(s);
@@ -549,7 +582,7 @@ pub fn attentionStripScratch(query_heads: usize, chunk: usize, capacity: usize) 
 /// takes the scores' biased instantiation, `sinks` the statistics' sink one,
 /// a `mask` (no other mode, no window) the scores' masked one.
 pub fn attentionChunkMaterialized(self: *Backend, keys: Buffer, values: Buffer, queries: Buffer, output: Buffer, scratch: Buffer, s: AttentionChunkShape) !void {
-    if (s.precision == .q8_0 or s.span.end != 0 or s.clip != null or s.gate != null or s.index != null) return error.InvalidShape;
+    if (s.precision == .q8_0 or s.precision == .fp8_e4m3 or s.span.end != 0 or s.clip != null or s.gate != null or s.index != null) return error.InvalidShape;
     if (s.mask) |m| {
         if (s.bias != null or s.rel_bias != null or s.sinks != null or s.window != 0 or m.block == 0) return error.InvalidShape;
         if (m.stride * 32 * m.block < s.position + s.count or m.words.offset % 4 != 0 or m.words.len < s.count * m.stride * 4) return error.InvalidShape;

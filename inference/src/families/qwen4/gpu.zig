@@ -282,6 +282,10 @@ pub const Plan = struct {
     v: Buffer, // kv
     strips: Buffer,
     partials: Buffer,
+    /// Half-precision staging for `fp8_e4m3` materialized prefill chunks
+    /// (`total <= masked_max_rows`); null for `f32`/`f16`.
+    kv_stage: ?Buffer,
+    kv_stage_half: usize,
     index_rows: Buffer, // index width
     /// The indexer's queries, `[row][heads · width]`; with the buffers below
     /// a 4-byte stand-in when the capacity never passes the budget.
@@ -344,11 +348,11 @@ pub const Plan = struct {
     pub const verify_uses_tape = true;
 
     /// `chunk` bounds a prefill command buffer's rows. `kv`
-    /// is the attention caches' precision, F32 or F16; the index keys and
-    /// the recurrent state stay F32. A Q8_0 cache is refused: rounding the
-    /// keys and values to it moves this model's logits by half their RMS
-    /// (docs/models/qwen4.md § Metal). `draft` adds the prediction block, its
-    /// caches, and the verify batch's rows and tape.
+    /// is the attention caches' precision (`f32`, `f16`, or `fp8_e4m3`);
+    /// the index keys and the recurrent state stay F32. A Q8_0 cache is
+    /// refused: rounding the keys and values to it moves this model's logits
+    /// by half their RMS (docs/models/qwen4.md § Metal). `draft` adds the
+    /// prediction block, its caches, and the verify batch's rows and tape.
     pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
         if (draft and binding.draft == null) return error.NoDraftBlock;
         if (kv == .q8_0) return error.UnsupportedConfiguration;
@@ -435,6 +439,9 @@ pub const Plan = struct {
         self.delta_gram = try created.create(metal.Backend.deltaGramFloats(vh, self.chunk) * 4);
         self.strips = try created.create(@min(strip_bytes, metal.Backend.attentionStripScratch(model.heads, self.chunk, @min(rows, masked_max_rows))));
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hs) * 4);
+        const stage_rows: usize = @min(rows, masked_max_rows);
+        self.kv_stage_half = stage_rows * model.kv_width;
+        self.kv_stage = if (kv == .fp8_e4m3) try created.create(2 * self.kv_stage_half * 2) else null;
         self.expert_lists = try created.create(metal.Backend.expertListsLayout(n * k_used, model.experts).words * 4);
         // Selection buffers exist only when a row can pass the budget.
         self.max_blocks = rows / ratio;
@@ -1293,11 +1300,23 @@ pub const Plan = struct {
             }
         } else {
             var chunk = shape;
+            var chunk_keys = keys;
+            var chunk_values = values;
+            if (precision == .fp8_e4m3) {
+                const stage = self.kv_stage orelse return error.InvalidShape;
+                if (total * kw > self.kv_stage_half) return error.InvalidShape;
+                const half_keys = stage.slice(0, total * kw * 2);
+                const half_values = stage.slice(self.kv_stage_half * 2, total * kw * 2);
+                try b.unpackFp8(&.{ .{ .dst = half_keys, .src = keys, .count = total * kw }, .{ .dst = half_values, .src = values, .count = total * kw } });
+                chunk_keys = half_keys;
+                chunk_values = half_values;
+                chunk.precision = .f16;
+            }
             if (sparse) {
                 try b.sparseMask(self.lists, self.mask, position, count, ratio, budget, budget, self.mask_words);
                 chunk.mask = .{ .words = self.mask, .stride = self.mask_words, .block = ratio };
             }
-            try b.attentionChunkMaterialized(keys, values, self.q, self.mixed_out, self.strips, chunk);
+            try b.attentionChunkMaterialized(chunk_keys, chunk_values, self.q, self.mixed_out, self.strips, chunk);
         }
         try b.sigmoidGate(self.mixed_out, self.qg, count * heads, hs, 2 * hs, hs);
         try self.mm(s.output, self.mixed_out, qw, self.output, hidden, count);

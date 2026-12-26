@@ -479,6 +479,164 @@ pub fn checkQ8Cache(alloc: std.mem.Allocator, b: *Backend) !void {
     try b.commit();
 }
 
+/// The `fp8_e4m3` cache (plain unscaled OCP `float8_e4m3fn`, 1 byte/element):
+/// `packFp8` bit-identical to `quant_encode.fp8E4m3Row` (all 256 codes,
+/// midpoints, subnormals, saturation, and NaN), lossless `unpackFp8` -> F16,
+/// and `attentionDecode` / `attentionVerify` parity against the F64 CPU
+/// reference over dequantized rows with NaN-poisoned (`0x7F`) out-of-range
+/// rows.
+pub fn checkFp8Cache(alloc: std.mem.Allocator, b: *Backend) !void {
+    // 1. Edge cases: every code, midpoints, saturation, infinities, NaNs.
+    {
+        var edge: [1024]f32 = @splat(0);
+        var idx: usize = 0;
+        for (0..256) |i| {
+            edge[idx] = inference.quant.fp8E4m3Decode(@intCast(i));
+            idx += 1;
+        }
+        for (0..0x7e) |i| {
+            const b0: u8 = @intCast(i);
+            const b1: u8 = @intCast(i + 1);
+            const mid = (inference.quant.fp8E4m3Decode(b0) + inference.quant.fp8E4m3Decode(b1)) * 0.5;
+            const mb: u32 = @bitCast(mid);
+            edge[idx] = mid;
+            edge[idx + 1] = @bitCast(mb - 1);
+            edge[idx + 2] = @bitCast(mb + 1);
+            edge[idx + 3] = -mid;
+            idx += 4;
+        }
+        edge[idx] = 500.0;
+        edge[idx + 1] = -1e9;
+        edge[idx + 2] = std.math.inf(f32);
+        edge[idx + 3] = -std.math.inf(f32);
+        edge[idx + 4] = std.math.nan(f32);
+        edge[idx + 5] = -std.math.nan(f32);
+        edge[idx + 6] = 0x1p-10;
+        edge[idx + 7] = @bitCast(@as(u32, @bitCast(@as(f32, 0x1p-10))) + 1);
+
+        const src = try b.create(edge.len * 4);
+        defer b.release(src) catch {};
+        @memcpy(src.floats(), &edge);
+        const dst = try b.create(edge.len);
+        defer b.release(dst) catch {};
+        const half_dst = try b.create(edge.len * 2);
+        defer b.release(half_dst) catch {};
+        try b.begin();
+        try b.packFp8(&.{.{ .dst = dst, .src = src, .count = edge.len }});
+        try b.unpackFp8(&.{.{ .dst = half_dst, .src = dst, .count = edge.len }});
+        try b.commit();
+
+        var want: [edge.len]u8 = undefined;
+        try inference.quant_encode.fp8E4m3Row(&edge, &want);
+        for (want, dst.host[0..edge.len], 0..) |w, g, i| {
+            if (w != g) {
+                std.debug.print("fp8 pack edge mismatch at {d}: input {d} got 0x{x:0>2} want 0x{x:0>2}\n", .{ i, edge[i], g, w });
+                return error.MetalMismatch;
+            }
+        }
+        const unpacked = @as([*]const f16, @ptrCast(@alignCast(half_dst.host)))[0..edge.len];
+        for (want, unpacked, 0..) |code, h, i| {
+            const dec = inference.quant.fp8E4m3Decode(code);
+            if (std.math.isNan(dec)) {
+                if (!std.math.isNan(@as(f32, h))) return error.MetalMismatch;
+            } else {
+                const want_h: f16 = @floatCast(dec);
+                if (@as(u16, @bitCast(want_h)) != @as(u16, @bitCast(h))) {
+                    std.debug.print("fp8 unpack edge mismatch at {d}: code 0x{x:0>2} got {d} want {d}\n", .{ i, code, @as(f32, h), @as(f32, want_h) });
+                    return error.MetalMismatch;
+                }
+            }
+        }
+    }
+
+    // 2. Attention parity with NaN-poisoned out-of-range rows across geometries.
+    var prng = std.Random.DefaultPrng.init(0xf8e4);
+    const random = prng.random();
+    const Geometries = [_]struct { qh: usize, kvh: usize, hd: usize, visible: usize, rows: usize }{
+        .{ .qh = 16, .kvh = 2, .hd = 256, .visible = 700, .rows = 1 }, // Qwen4 decode
+        .{ .qh = 16, .kvh = 2, .hd = 256, .visible = 700, .rows = 5 }, // Qwen4 verify
+        .{ .qh = 16, .kvh = 1, .hd = 512, .visible = 400, .rows = 1 }, // Gemma 4 global
+        .{ .qh = 12, .kvh = 4, .hd = 128, .visible = 1025, .rows = 4 }, // Inkling 2 (g3)
+        .{ .qh = 4, .kvh = 1, .hd = 64, .visible = 300, .rows = 3 }, // general kernel
+    };
+    const poison_rows: usize = 32;
+    for (Geometries) |g| {
+        const kvw = g.kvh * g.hd;
+        const qw = g.qh * g.hd;
+        const total = g.visible + poison_rows;
+        const n = g.visible * kvw;
+        const total_elems = total * kvw;
+        const k32 = try b.create(total_elems * 4);
+        defer b.release(k32) catch {};
+        const v32 = try b.create(total_elems * 4);
+        defer b.release(v32) catch {};
+        for (k32.floats()[0..n]) |*x| x.* = random.floatNorm(f32) * 1.5;
+        for (v32.floats()[0..n]) |*x| x.* = random.floatNorm(f32) * 1.5;
+        @memset(k32.floats()[n..], std.math.nan(f32));
+        @memset(v32.floats()[n..], std.math.nan(f32));
+        const k8 = try b.create(total_elems);
+        defer b.release(k8) catch {};
+        const v8 = try b.create(total_elems);
+        defer b.release(v8) catch {};
+        try b.begin();
+        try b.packFp8(&.{ .{ .dst = k8, .src = k32, .count = total_elems }, .{ .dst = v8, .src = v32, .count = total_elems } });
+        try b.commit();
+        // Verify out-of-range rows are poisoned with NaN (0x7F).
+        for (k8.host[n..total_elems]) |byte| try std.testing.expectEqual(@as(u8, 0x7f), byte & 0x7f);
+        // Decode valid rows on CPU for the F64 oracle.
+        const ref_k = try alloc.alloc(f32, n);
+        defer alloc.free(ref_k);
+        const ref_v = try alloc.alloc(f32, n);
+        defer alloc.free(ref_v);
+        try inference.quant.fp8E4m3Row(k8.host[0..n], ref_k);
+        try inference.quant.fp8E4m3Row(v8.host[0..n], ref_v);
+
+        const padded = Backend.attentionChunkRows(g.rows);
+        const queries = try b.create(padded * qw * 4);
+        defer b.release(queries) catch {};
+        for (queries.floats()) |*q| q.* = random.floatNorm(f32) * 0.5;
+        const partials = try b.create(Backend.attentionVerifyPartials(g.rows, g.qh, g.hd) * 4);
+        defer b.release(partials) catch {};
+        const out8 = try b.create(padded * qw * 4);
+        defer b.release(out8) catch {};
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(g.hd)));
+        try b.begin();
+        if (g.rows == 1) {
+            try b.attentionDecode(k8, v8, queries, partials, out8, .{ .query_heads = g.qh, .kv_heads = g.kvh, .key_width = g.hd, .value_width = g.hd, .visible = g.visible, .scale = scale, .precision = .fp8_e4m3 });
+        } else {
+            try b.attentionVerify(k8, v8, queries, partials, out8, .{ .query_heads = g.qh, .kv_heads = g.kvh, .key_width = g.hd, .value_width = g.hd, .position = g.visible - g.rows, .count = g.rows, .q_stride = qw, .out_stride = qw, .scale = scale, .precision = .fp8_e4m3 });
+        }
+        try b.commit();
+
+        const scratch = try alloc.alloc(f64, g.visible);
+        defer alloc.free(scratch);
+        const expected = try alloc.alloc(f32, qw);
+        defer alloc.free(expected);
+        const bound: f32 = 2e-5;
+        var own: check_stats.Worst = .{};
+        for (0..g.rows) |r| {
+            const seen = g.visible - (g.rows - 1 - r);
+            try inference.cpu.attention.apply(.{ .query_heads = g.qh, .kv_heads = g.kvh, .key_width = g.hd, .value_width = g.hd, .tokens = g.visible, .visible_tokens = seen, .scale = scale, .queries = queries.floats()[r * qw ..][0..qw], .keys = ref_k, .values = ref_v }, expected, scratch);
+            for (expected, out8.floats()[r * qw ..][0..qw]) |e, a| {
+                own.observe(@abs(a - e));
+                try expectClose("fp8_e4m3 split pass vs CPU over dequantized rows", a, e, bound);
+            }
+        }
+        std.debug.print("FP8 E4M3FN KV split pass, {d}×{d} heads of {d}, {d} visible (+{d} NaN poison), {d} row(s): vs CPU F64 {e:.3} (bound {e:.0})\n", .{ g.qh, g.kvh, g.hd, g.visible, poison_rows, g.rows, own.shown(), bound });
+    }
+    // 3. Contract refusals (overlap, chunk bodies, three-pass attention).
+    const small = try b.create(256);
+    defer b.release(small) catch {};
+    const other = try b.create(256);
+    defer b.release(other) catch {};
+    try b.begin();
+    try std.testing.expectError(error.InvalidShape, b.packFp8(&.{.{ .dst = small, .src = small, .count = 16 }}));
+    try std.testing.expectError(error.InvalidShape, b.attentionChunk(small, small, other, other, .{ .query_heads = 1, .kv_heads = 1, .key_width = 32, .value_width = 32, .position = 0, .count = 1, .q_stride = 32, .out_stride = 32, .scale = 1.0, .precision = .fp8_e4m3 }));
+    try std.testing.expectError(error.InvalidShape, b.attentionChunkMaterialized(small, small, other, other, other, .{ .query_heads = 1, .kv_heads = 1, .key_width = 32, .value_width = 32, .position = 0, .count = 1, .q_stride = 32, .out_stride = 32, .scale = 1.0, .precision = .fp8_e4m3 }));
+    try std.testing.expectError(error.InvalidShape, b.attention(small, small, other, other, other, .{ .query_heads = 1, .kv_heads = 1, .key_width = 32, .value_width = 32, .visible = 1, .scale = 1.0, .precision = .fp8_e4m3 }));
+    try b.commit();
+}
+
 /// The attention geometry Gemma 4 adds — the sliding window on prefill
 /// chunks (`window`), 16 query heads of 512 channels over one KV head (the
 /// 12B) or two (the 26B-A4B): the wide decode instantiation and the chunk
@@ -1526,6 +1684,7 @@ pub fn gemmaAttentionBench(alloc: std.mem.Allocator, filter: ?[]const u8) !void 
             .f32 => .{ k32, v32 },
             .f16 => .{ try b.create(kv_elems * 2), try b.create(kv_elems * 2) },
             .q8_0 => .{ try b.create(kv_elems / 32 * 34), try b.create(kv_elems / 32 * 34) },
+            .fp8_e4m3 => .{ try b.create(kv_elems), try b.create(kv_elems) },
         };
         defer if (c.precision != .f32) {
             b.release(keys) catch {};
@@ -1534,7 +1693,12 @@ pub fn gemmaAttentionBench(alloc: std.mem.Allocator, filter: ?[]const u8) !void 
         if (c.precision != .f32) {
             try b.begin();
             const pairs = [_]Backend.Pack{ .{ .dst = keys, .src = k32, .count = kv_elems }, .{ .dst = values, .src = v32, .count = kv_elems } };
-            if (c.precision == .f16) try b.packHalf(&pairs) else try b.packQ8(&pairs);
+            switch (c.precision) {
+                .f16 => try b.packHalf(&pairs),
+                .q8_0 => try b.packQ8(&pairs),
+                .fp8_e4m3 => try b.packFp8(&pairs),
+                .f32 => unreachable,
+            }
             try b.commit();
         }
         const q_stride = c.qh * c.kw;
@@ -1705,26 +1869,31 @@ pub fn decodeBench(alloc: std.mem.Allocator) !void {
     const v16 = try b.create(n * 2);
     const k8 = try b.create(n / 32 * 34);
     const v8 = try b.create(n / 32 * 34);
+    const kfp8 = try b.create(n);
+    const vfp8 = try b.create(n);
     try b.begin();
     try b.packHalf(&.{ .{ .dst = k16, .src = k32, .count = n }, .{ .dst = v16, .src = v32, .count = n } });
     try b.packQ8(&.{ .{ .dst = k8, .src = k32, .count = n }, .{ .dst = v8, .src = v32, .count = n } });
+    try b.packFp8(&.{ .{ .dst = kfp8, .src = k32, .count = n }, .{ .dst = vfp8, .src = v32, .count = n } });
     try b.commit();
     const queries = try b.create(24 * 256 * 4);
     for (queries.floats(), 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 11)) / 11 - 0.5;
     const partials = try b.create(Backend.attentionDecodePartials(24, 256) * 4);
     const out = try b.create(24 * 256 * 4);
-    std.debug.print("{s:>8} {s:>5} {s:>9} {s:>8}\n", .{ "visible", "prec", "best ms", "GB/s" });
+    std.debug.print("{s:>8} {s:>8} {s:>9} {s:>8}\n", .{ "visible", "prec", "best ms", "GB/s" });
     for ([_]usize{ 4096, 16384, 32640 }) |visible| {
-        for ([_]inference.session.Precision{ .f32, .f16, .q8_0 }) |precision| {
+        for ([_]inference.session.Precision{ .f32, .f16, .q8_0, .fp8_e4m3 }) |precision| {
             const keys = switch (precision) {
                 .f32 => k32,
                 .f16 => k16,
                 .q8_0 => k8,
+                .fp8_e4m3 => kfp8,
             };
             const values = switch (precision) {
                 .f32 => v32,
                 .f16 => v16,
                 .q8_0 => v8,
+                .fp8_e4m3 => vfp8,
             };
             const repeats = 16;
             var best: f64 = std.math.inf(f64);

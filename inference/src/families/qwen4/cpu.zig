@@ -491,7 +491,8 @@ pub const Runtime = struct {
     }
 
     /// Rounds a K or V row as a cache of `precision` stores it: F16 to
-    /// nearest, Q8_0 through `quant_encode.q8_0Row` and back.
+    /// nearest, Q8_0 through `quant_encode.q8_0Row` and back, FP8 E4M3FN
+    /// through `quant_encode.fp8E4m3Encode` and back.
     fn roundRow(precision: session.Precision, values: []f32) !void {
         switch (precision) {
             .f32 => {},
@@ -502,6 +503,9 @@ pub const Runtime = struct {
                 var bytes: [model.kv_width / quant_encode.q8_0_block * quant_encode.q8_0_block_bytes]u8 = undefined;
                 try quant_encode.q8_0Row(values, &bytes);
                 try quant_decode.row(8, &bytes, values);
+            },
+            .fp8_e4m3 => for (values) |*x| {
+                x.* = quant_decode.fp8E4m3Decode(quant_encode.fp8E4m3Encode(x.*));
             },
         }
     }

@@ -476,7 +476,7 @@ pub const Plan = struct {
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hd) * 4);
         const materialized = chunk > metal.Backend.verify_max_rows;
         self.strips = if (materialized) try created.create(metal.Backend.attentionStripScratch(model.heads, chunk, capacity)) else null;
-        self.kv_stage = if (materialized and kv == .q8_0) try created.create(2 * capacity * kw * 2) else null;
+        self.kv_stage = if (materialized and (kv == .q8_0 or kv == .fp8_e4m3)) try created.create(2 * capacity * kw * 2) else null;
         self.router_logits = try created.create(n * model.experts * 4);
         self.indices = try created.create(n * k_used * 4);
         self.route_weights = try created.create(n * k_used * 4);
@@ -1275,14 +1275,15 @@ pub const Plan = struct {
             try b.attentionVerify(keys, values, self.q, self.partials, self.mixed_out, shape);
         } else {
             var operands = precision;
-            if (precision == .q8_0) {
-                // The materialized body reads half rows: a Q8_0 cache's are
-                // expanded first.
+            if (precision == .q8_0 or precision == .fp8_e4m3) {
+                // The materialized body reads half rows: a Q8_0 or FP8 cache's
+                // rows are expanded first.
                 const stage = self.kv_stage orelse return error.InvalidShape;
                 const half = stage.len / 2;
                 const half_keys = stage.slice(0, total * kw * 2);
                 const half_values = stage.slice(half, total * kw * 2);
-                try b.unpackQ8(&.{ .{ .dst = half_keys, .src = keys, .count = total * kw }, .{ .dst = half_values, .src = values, .count = total * kw } });
+                const pairs = [_]metal.Backend.Pack{ .{ .dst = half_keys, .src = keys, .count = total * kw }, .{ .dst = half_values, .src = values, .count = total * kw } };
+                if (precision == .q8_0) try b.unpackQ8(&pairs) else try b.unpackFp8(&pairs);
                 keys = half_keys;
                 values = half_values;
                 operands = .f16;

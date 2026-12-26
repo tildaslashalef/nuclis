@@ -58,7 +58,7 @@ pub const Options = struct {
 pub const usage =
     \\usage: nuclis-bench ab --save-base
     \\       nuclis-bench ab [--model NAME] [--contexts N,N] [--pairs N]
-    \\                       [--max-tokens N] [--kv f16|f32|q8_0] [--dry-run]
+    \\                       [--max-tokens N] [--kv f16|f32|q8_0|fp8_e4m3] [--dry-run]
     \\
     \\  --save-base       copy ./zig-out/bin/nuclis to the main checkout's
     \\                    .zig-cache/speed/base/ with its revision
@@ -115,7 +115,7 @@ pub fn parseArgs(arena: Allocator, args: []const []const u8, diag: *Diagnostic) 
             options.max_tokens = try positive(try value(args, &i, diag, "--max-tokens needs a count"), diag, "--max-tokens must be a positive whole number");
         } else if (std.mem.eql(u8, arg, "--kv")) {
             const text = try value(args, &i, diag, "--kv needs a precision");
-            options.kv = std.meta.stringToEnum(Kv, text) orelse return fail(diag, "--kv must be f16, f32, or q8_0");
+            options.kv = std.meta.stringToEnum(Kv, text) orelse return fail(diag, "--kv must be f16, f32, q8_0, or fp8_e4m3");
         } else {
             diag.message = try arena.print("ab: unknown argument {s}", .{arg});
             return error.Usage;

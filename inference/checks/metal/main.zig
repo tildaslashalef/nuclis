@@ -115,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
     try attention.checkHalfCache(alloc, b);
     try attention.checkDecodeAttention(alloc, b);
     try attention.checkQ8Cache(alloc, b);
+    try attention.checkFp8Cache(alloc, b);
     // The Gemma 4 attention geometry, both chunk bodies.
     try attention.checkWindowedAndWideAttention(alloc, b, false);
     try attention.checkWindowedAndWideAttention(alloc, b, true);

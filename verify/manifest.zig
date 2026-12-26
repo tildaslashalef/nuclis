@@ -20,7 +20,7 @@ pub const Template = enum {
 
 pub const Executor = enum { cpu, metal, none };
 
-pub const CachePrecision = enum { f32, f16, q8_0 };
+pub const CachePrecision = enum { f32, f16, q8_0, fp8_e4m3 };
 
 /// `fast` gates run in `verify`; `full` ones (over a minute, depth, whole
 /// perplexity) only in `verify-all`.

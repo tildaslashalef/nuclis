@@ -4,11 +4,12 @@
 A GGUF tensor stores its values in an encoding: a block of a fixed number
 of values in a fixed number of bytes. nuclis sizes
 <!-- gen:encodings-count -->14<!-- /gen --> encodings, decodes thirteen of
-them on the CPU, and writes one (Q8_0) at run time. The layouts live in
-`inference/src/core/encoding.zig`; the CPU decoders, the Q8_0 encoder, and
-the codebooks live in `inference/src/core/quant/`. The decoders are the
-numerical reference: every Metal decoder and every CPU matrix product is
-held to them ([cpu-reference.md](cpu-reference.md),
+them on the CPU, and writes two KV cache formats (Q8_0 and FP8 E4M3FN) at
+run time. The layouts live in `inference/src/core/encoding.zig`; the CPU
+decoders, the cache encoders, and the codebooks live in
+`inference/src/core/quant/`. The decoders are the numerical reference:
+every Metal decoder and every CPU matrix product is held to them
+([cpu-reference.md](cpu-reference.md),
 [metal-kernels.md](metal-kernels.md)).
 
 <!-- gen:encodings -->
@@ -41,8 +42,8 @@ tensor. That file's other low-bit matrices are IQ3_XXS, which is decoded.
 | File | Entry symbols | Role |
 | --- | --- | --- |
 | [encoding.zig](../../inference/src/core/encoding.zig) | `layout(id)`, `Layout.byteCount(dims)` | block sizes; the only list of known IDs |
-| [quant/decode.zig](../../inference/src/core/quant/decode.zig) | `row(id, bytes, out)`, `validateRow(id, bytes, elements)`, `ue4m3`, `e2m1_values` | CPU row decoders |
-| [quant/encode.zig](../../inference/src/core/quant/encode.zig) | `q8_0Row(input, output)` | the Q8_0 encoder of the attention cache |
+| [quant/decode.zig](../../inference/src/core/quant/decode.zig) | `row(id, bytes, out)`, `validateRow(id, bytes, elements)`, `ue4m3`, `e2m1_values`, `fp8E4m3Decode`, `fp8E4m3Row` | CPU row decoders |
+| [quant/encode.zig](../../inference/src/core/quant/encode.zig) | `q8_0Row(input, output)`, `fp8E4m3Encode`, `fp8E4m3Row(input, output)` | the Q8_0 and FP8 E4M3FN encoders of the attention cache |
 | [quant/iq3-grid.zig](../../inference/src/core/quant/iq3-grid.zig) | `values` (512 entries) | the IQ3_S codebook |
 | [quant/iq-codebooks.zig](../../inference/src/core/quant/iq-codebooks.zig) | `iq3_xxs` (256 entries) | the IQ3_XXS codebook |
 | [quant/sample.zig](../../inference/src/core/quant/sample.zig) | `row(id, random, rms, bytes)` | seeded legal blocks for generated test models |
@@ -112,12 +113,21 @@ Details that the table does not carry:
   beside NVFP4 experts are not part of the block; the expert FFN applies
   them (`cpu.experts.Ffn`).
 
-### Q8_0 written at run time
+### Cache formats written at run time
 
-`quant_encode.q8_0Row` is the one encoder, used by the `q8_0` attention
-cache ([session.md](session.md)). Per block, `d = f16(max |x| / 127)` and
-`q = clamp(round(x / d), −127, 127)`, rounding half away from zero. A block
-whose `d` is zero or not finite stores zero codes, and a NaN codes as zero.
+- **Q8_0 (`quant_encode.q8_0Row`).** Used by the `q8_0` attention cache
+  ([session.md](session.md)). Per 32-value block, `d = f16(max |x| / 127)`
+  and `q = clamp(round(x / d), −127, 127)`, rounding half away from zero. A
+  block whose `d` is zero or not finite stores zero codes, and a NaN codes
+  as zero.
+- **FP8 E4M3FN (`quant_encode.fp8E4m3Row`, `quant.fp8E4m3Row`).** Used by
+  the `fp8_e4m3` attention cache: plain, unscaled OCP `float8_e4m3fn`
+  (1 byte/element, S=1, E=4 bias 7, M=3; finite `[-448, +448]` plus quiet
+  NaN `0x7F`/`0xFF`, no infinities). Encoded with pure `u32` IEEE-754
+  round-to-nearest-even (saturating `|x| >= 448` and infinities to `±448`,
+  preserving NaN as `sign | 0x7F`), bit-identical to Metal's
+  `nu_pack_fp8_e4m3`. Every finite E4M3FN value is an exact F16 normal or
+  signed zero, so unpacking to F16 for chunk prefill is lossless.
 Metal's `nu_pack_q8_0` computes the same arithmetic and is held bit-identical
 to it under `make check-gpu`; `quant.row` reads the blocks back.
 

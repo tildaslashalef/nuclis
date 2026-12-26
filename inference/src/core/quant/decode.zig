@@ -243,6 +243,48 @@ pub fn ue4m3(byte: u8) f32 {
     return std.math.ldexp(1 + mantissa / 8, exponent - 7);
 }
 
+/// IEEE-754 F32 bit patterns for all 256 OCP `float8_e4m3fn` codes (S=1,
+/// E=4 bias 7, M=3; finite `[-448, +448]` + NaN `0x7F`/`0xFF`, no infinities).
+/// Shared with Metal via `gpu/metal/kernels.zig` so CPU and GPU decode one table.
+pub const fp8_e4m3_bits: [256]u32 = blk: {
+    var table: [256]u32 = undefined;
+    for (0..256) |i| {
+        const byte: u8 = @intCast(i);
+        const sign: u32 = @as(u32, byte & 0x80) << 24;
+        const code: u32 = byte & 0x7f;
+        if (code == 0x7f) {
+            table[i] = sign | 0x7fc0_0000;
+        } else {
+            const e = code >> 3;
+            const m = code & 7;
+            if (e == 0) {
+                if (m == 0) {
+                    table[i] = sign;
+                } else {
+                    const mag: f32 = @as(f32, @floatFromInt(m)) * 0x1p-9;
+                    table[i] = sign | @as(u32, @bitCast(mag));
+                }
+            } else {
+                table[i] = sign | ((e + 120) << 23) | (m << 20);
+            }
+        }
+    }
+    break :blk table;
+};
+
+/// Decodes one OCP `float8_e4m3fn` byte to F32: `0x7F`/`0xFF` are quiet NaNs,
+/// `0x00`/`0x80` are signed zeros, subnormals `m · 2⁻⁹`, normals up to `±448`.
+pub fn fp8E4m3Decode(byte: u8) f32 {
+    return @bitCast(fp8_e4m3_bits[byte]);
+}
+
+/// Decodes a nonempty OCP `float8_e4m3fn` row (`1 byte/element`) into `output`.
+pub fn fp8E4m3Row(bytes: []const u8, output: []f32) Error!void {
+    if (output.len == 0) return error.InvalidRowLength;
+    if (bytes.len != output.len) return error.InvalidByteLength;
+    for (bytes, output) |b, *y| y.* = fp8E4m3Decode(b);
+}
+
 fn half(bytes: *const [2]u8) f32 {
     const value: f16 = @bitCast(std.mem.readInt(u16, bytes, .little));
     return @floatCast(value);
@@ -558,4 +600,30 @@ test "IQ3_XXS pairs grid entries per octet and halves the scale step" {
     try std.testing.expectEqual(@as(f32, -20 * 2.5 * 0.5), out[0]);
     try std.testing.expectEqual(@as(f32, 4 * 2.5 * 0.5), out[4]);
     try std.testing.expectEqual(@as(f32, -4 * 2.5 * 0.5), out[7]);
+}
+
+test "OCP FP8 E4M3FN decode: zeros, subnormals, normals, max finite, NaNs, and refusals" {
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(fp8E4m3Decode(0x00))));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(fp8E4m3Decode(0x80))));
+    try std.testing.expectEqual(@as(f32, 0x1p-9), fp8E4m3Decode(0x01));
+    try std.testing.expectEqual(@as(f32, 7.0 * 0x1p-9), fp8E4m3Decode(0x07));
+    try std.testing.expectEqual(@as(f32, 0x1p-6), fp8E4m3Decode(0x08));
+    try std.testing.expectEqual(@as(f32, 1.0), fp8E4m3Decode(0x38));
+    try std.testing.expectEqual(@as(f32, -1.5), fp8E4m3Decode(0xbc));
+    try std.testing.expectEqual(@as(f32, 448.0), fp8E4m3Decode(0x7e));
+    try std.testing.expectEqual(@as(f32, -448.0), fp8E4m3Decode(0xfe));
+    try std.testing.expect(std.math.isNan(fp8E4m3Decode(0x7f)));
+    try std.testing.expect(std.math.isNan(fp8E4m3Decode(0xff)));
+    // Every finite E4M3FN value round-trips through F16 losslessly.
+    for (0..256) |i| {
+        const b: u8 = @intCast(i);
+        if ((b & 0x7f) == 0x7f) continue;
+        const f = fp8E4m3Decode(b);
+        try std.testing.expectEqual(f, @as(f32, @as(f16, @floatCast(f))));
+    }
+    var out: [3]f32 = undefined;
+    try fp8E4m3Row(&.{ 0x38, 0xfe, 0x01 }, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 1.0, -448.0, 0x1p-9 }, &out);
+    try std.testing.expectError(error.InvalidRowLength, fp8E4m3Row(&.{}, out[0..0]));
+    try std.testing.expectError(error.InvalidByteLength, fp8E4m3Row(&.{ 0x38, 0x38 }, &out));
 }

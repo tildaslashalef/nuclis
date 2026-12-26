@@ -27,11 +27,11 @@ const mid: Geometry = .{ .qh = 8, .kvh = 2, .hd = 256 };
 const widest: Geometry = .{ .qh = 8, .kvh = 1, .hd = 512 };
 const poison_rows = 64;
 
-fn cases() [46]Case {
-    var list: [46]Case = undefined;
+fn cases() [58]Case {
+    var list: [58]Case = undefined;
     var n: usize = 0;
     // Inkling 2's geometry: every body, precision, and window.
-    for ([_]Precision{ .f32, .f16, .q8_0 }) |precision| {
+    for ([_]Precision{ .f32, .f16, .q8_0, .fp8_e4m3 }) |precision| {
         for ([_]usize{ 0, 1024 }) |window| {
             const modes: Modes = .{ .prescaled = window != 0 };
             for ([_]Case{
@@ -47,7 +47,7 @@ fn cases() [46]Case {
     }
     // Every other biased split-pass instantiation: the general kernel (and
     // its wide one) at each precision, and the 256- and 512-wide head splits.
-    for ([_]Precision{ .f32, .f16, .q8_0 }) |precision| {
+    for ([_]Precision{ .f32, .f16, .q8_0, .fp8_e4m3 }) |precision| {
         for ([_]Case{
             .{ .g = general, .body = .decode, .precision = precision, .total = 300, .extent = 16 },
             .{ .g = wide, .body = .decode, .precision = precision, .window = 1024, .total = 1100 },
@@ -114,7 +114,11 @@ fn makeCache(alloc: std.mem.Allocator, b: *Backend, random: std.Random, case: Ca
     for (k32.floats()[0 .. case.total * kvw]) |*x| x.* = random.floatNorm(f32) * 0.5;
     for (v32.floats()[0 .. case.total * kvw]) |*x| x.* = random.floatNorm(f32) * 0.5;
     // A future row read by mistake moves the output far past any bound.
-    const poison: f32 = if (case.precision == .f32) 1e30 else 6e4;
+    const poison: f32 = switch (case.precision) {
+        .f32 => 1e30,
+        .f16, .q8_0 => 6e4,
+        .fp8_e4m3 => std.math.nan(f32),
+    };
     @memset(k32.floats()[case.total * kvw ..], poison);
     @memset(v32.floats()[case.total * kvw ..], poison);
     switch (case.precision) {
@@ -153,6 +157,33 @@ fn makeCache(alloc: std.mem.Allocator, b: *Backend, random: std.Random, case: Ca
                 c.owned[5] = vh;
                 try b.begin();
                 try b.unpackQ8(&.{ .{ .dst = kh, .src = c.keys, .count = n }, .{ .dst = vh, .src = c.values, .count = n } });
+                try b.commit();
+                halves(kh, c.ref_keys);
+                halves(vh, c.ref_values);
+                c.keys = kh;
+                c.values = vh;
+                c.precision = .f16;
+            }
+        },
+        .fp8_e4m3 => {
+            const bytes = Precision.fp8_e4m3.bytes(n);
+            c.keys = try b.create(bytes);
+            c.values = try b.create(bytes);
+            c.owned[2] = c.keys;
+            c.owned[3] = c.values;
+            try b.begin();
+            try b.packFp8(&.{ .{ .dst = c.keys, .src = k32, .count = n }, .{ .dst = c.values, .src = v32, .count = n } });
+            try b.commit();
+            if (case.body == .decode or case.body == .verify) {
+                try inference.quant.fp8E4m3Row(c.keys.host[0..bytes], c.ref_keys);
+                try inference.quant.fp8E4m3Row(c.values.host[0..bytes], c.ref_values);
+            } else {
+                const kh = try b.create(n * 2);
+                const vh = try b.create(n * 2);
+                c.owned[4] = kh;
+                c.owned[5] = vh;
+                try b.begin();
+                try b.unpackFp8(&.{ .{ .dst = kh, .src = c.keys, .count = n }, .{ .dst = vh, .src = c.values, .count = n } });
                 try b.commit();
                 halves(kh, c.ref_keys);
                 halves(vh, c.ref_values);

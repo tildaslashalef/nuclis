@@ -97,18 +97,66 @@ kernel void nu_unpack_q8_0(device half * dst0 [[buffer(0)]], device const nu_q8_
     if (i < p.count0) dst0[i] = half(float(src0[i / 32].d) * float(src0[i / 32].qs[i % 32]));
     else if (i - p.count0 < p.count1) { const uint e = i - p.count0; dst1[e] = half(float(src1[e / 32].d) * float(src1[e / 32].qs[e % 32])); }
 }
-// A cache row of F32, F16, or Q8_0 blocks: `nu_kv_row` finds the row
+// Plain unscaled OCP `float8_e4m3fn` (`fp8_e4m3` KV cache): pure `uint`
+// IEEE-754 RNE encode, bit-identical to `quant/encode.zig` `fp8E4m3Encode`,
+// and constant-table decode sharing `decode.fp8_e4m3_bits`.
+inline uchar nu_fp8_e4m3_encode(float x) {
+    const uint bits = as_type<uint>(x);
+    const uchar sign = uchar((bits >> 24) & 0x80u);
+    const uint u = bits & 0x7FFFFFFFu;
+    if (u > 0x7F800000u) return sign | 0x7Fu;
+    if (u >= 0x43E00000u) return sign | 0x7Eu;
+    if (u >= 0x3C800000u) {
+        const uint shifted = u - (120u << 23);
+        const uint code = (shifted + 0x7FFFFu + ((shifted >> 20) & 1u)) >> 20;
+        return sign | uchar(code);
+    }
+    if (u <= 0x3A800000u) return sign;
+    const uint exp = u >> 23;
+    const uint sig = 0x800000u | (u & 0x7FFFFFu);
+    const uint shift = 141u - exp;
+    const uint half_bit = 1u << (shift - 1u);
+    const uint lsb = (sig >> shift) & 1u;
+    const uint code = (sig + (half_bit - 1u) + lsb) >> shift;
+    return sign | uchar(code);
+}
+inline float nu_fp8_e4m3_decode(uchar b) {
+    const uint sign = uint(b & 0x80u) << 24;
+    const uint code = uint(b & 0x7Fu);
+    const uint normal = (code + 0x3C0u) << 20;
+    const uint sub = as_type<uint>(float(code) * (1.0f / 512.0f));
+    const uint mag = select(select(normal, sub, code < 8u), 0x7FC00000u, code == 0x7Fu);
+    return as_type<float>(sign | mag);
+}
+// Packs one or two F32 vectors to `fp8_e4m3` (the `PackParams` contract).
+kernel void nu_pack_fp8_e4m3(device uchar * dst0 [[buffer(0)]], device const float * src0 [[buffer(1)]],
+                             device uchar * dst1 [[buffer(2)]], device const float * src1 [[buffer(3)]],
+                             constant PackParams & p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.count0) dst0[i] = nu_fp8_e4m3_encode(src0[i]);
+    else if (i - p.count0 < p.count1) dst1[i - p.count0] = nu_fp8_e4m3_encode(src1[i - p.count0]);
+}
+// Expands one or two `fp8_e4m3` vectors to F16 (lossless: every finite
+// E4M3FN value is an exact F16 normal or signed zero) for chunk attention.
+kernel void nu_unpack_fp8_e4m3(device half * dst0 [[buffer(0)]], device const uchar * src0 [[buffer(1)]],
+                               device half * dst1 [[buffer(2)]], device const uchar * src1 [[buffer(3)]],
+                               constant PackParams & p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.count0) dst0[i] = half(nu_fp8_e4m3_decode(src0[i]));
+    else if (i - p.count0 < p.count1) dst1[i - p.count0] = half(nu_fp8_e4m3_decode(src1[i - p.count0]));
+}
+// A cache row of F32, F16, Q8_0, or FP8 E4M3FN: `nu_kv_row` finds the row
 // starting at element `offset` (a block boundary for Q8_0) once, outside
 // the per-channel loop. `nu_kv_channel` is the channel lane `lane` owns in
-// slot `i` of its CH: `lane + 32 i` for F32 and F16 (one element per
+// slot `i` of its CH: `lane + 32 i` for F32, F16, and FP8 (one element per
 // load), four consecutive channels per 128-wide stripe for Q8_0, so a lane
 // reads one 4-byte code word and one scale per stripe. `nu_kv_load` fills
 // a lane's CH slots (zero past `width`; CH a multiple of 4).
 inline device const float * nu_kv_row(device const float * p, ulong offset) { return p + offset; }
 inline device const half * nu_kv_row(device const half * p, ulong offset) { return p + offset; }
+inline device const uchar * nu_kv_row(device const uchar * p, ulong offset) { return p + offset; }
 inline device const nu_q8_0 * nu_kv_row(device const nu_q8_0 * p, ulong offset) { return p + offset / 32; }
 inline uint nu_kv_channel(device const float *, uint lane, uint i) { return lane + 32 * i; }
 inline uint nu_kv_channel(device const half *, uint lane, uint i) { return lane + 32 * i; }
+inline uint nu_kv_channel(device const uchar *, uint lane, uint i) { return lane + 32 * i; }
 inline uint nu_kv_channel(device const nu_q8_0 *, uint lane, uint i) { return 4 * lane + 128 * (i >> 2) + (i & 3); }
 template <uint CH>
 inline void nu_kv_load(device const float * row, uint lane, uint width, thread float * out) {
@@ -117,6 +165,10 @@ inline void nu_kv_load(device const float * row, uint lane, uint width, thread f
 template <uint CH>
 inline void nu_kv_load(device const half * row, uint lane, uint width, thread float * out) {
     for (uint i = 0; i < CH; ++i) { const uint c = lane + 32 * i; out[i] = c < width ? float(row[c]) : 0.0f; }
+}
+template <uint CH>
+inline void nu_kv_load(device const uchar * row, uint lane, uint width, thread float * out) {
+    for (uint i = 0; i < CH; ++i) { const uint c = lane + 32 * i; out[i] = c < width ? nu_fp8_e4m3_decode(row[c]) : 0.0f; }
 }
 template <uint CH>
 inline void nu_kv_load(device const nu_q8_0 * row, uint lane, uint width, thread float * out) {
@@ -290,7 +342,8 @@ kernel void nu_attention_decode_t(device const KV * keys [[buffer(0)]],
     template [[host_name("nu_attention_decode" NAME "_indexed")]] kernel void nu_attention_decode_t<KV, GROUP, CH, false, true>(device const KV *, device const KV *, NU_ATTN_DECODE_ARGS);
 NU_ATTN_DECODE("", float, 8, 8) NU_ATTN_DECODE("_h", half, 8, 8) NU_ATTN_DECODE("_w", float, 4, 16)
 NU_ATTN_DECODE("_wh", half, 4, 16) NU_ATTN_DECODE("_q8", nu_q8_0, 8, 8) NU_ATTN_DECODE("_wq8", nu_q8_0, 4, 16)
-NU_ATTN_DECODE_INDEXED("", float, 8, 8) NU_ATTN_DECODE_INDEXED("_h", half, 8, 8)
+NU_ATTN_DECODE("_fp8", uchar, 8, 8) NU_ATTN_DECODE("_wfp8", uchar, 4, 16)
+NU_ATTN_DECODE_INDEXED("", float, 8, 8) NU_ATTN_DECODE_INDEXED("_h", half, 8, 8) NU_ATTN_DECODE_INDEXED("_fp8", uchar, 8, 8)
 // The split pass for one head width known at compile time, 32 × CH for
 // keys and values alike (CH 4, 8, or 16): `nu_attention_decode_t`'s
 // contract and partial layout, built for occupancy, since registers and
@@ -313,6 +366,17 @@ template <uint CH>
 inline void nu_heads_load(device const half * row, uint lane, thread float * out) {
     device const packed_half4 * r = (device const packed_half4 *)(row + CH * lane);
     for (uint j = 0; j < CH / 4; ++j) { const float4 x = float4(half4(r[j])); out[4 * j] = x.x; out[4 * j + 1] = x.y; out[4 * j + 2] = x.z; out[4 * j + 3] = x.w; }
+}
+template <uint CH>
+inline void nu_heads_load(device const uchar * row, uint lane, thread float * out) {
+    device const packed_uchar4 * r = (device const packed_uchar4 *)(row + CH * lane);
+    for (uint j = 0; j < CH / 4; ++j) {
+        const uchar4 x = uchar4(r[j]);
+        out[4 * j] = nu_fp8_e4m3_decode(x.x);
+        out[4 * j + 1] = nu_fp8_e4m3_decode(x.y);
+        out[4 * j + 2] = nu_fp8_e4m3_decode(x.z);
+        out[4 * j + 3] = nu_fp8_e4m3_decode(x.w);
+    }
 }
 // One cache row for a SIMD group's GROUP heads: the dot, the online
 // softmax, and the accumulation, per head; `BIAS` adds `extra[h]` to head
@@ -628,10 +692,11 @@ kernel void nu_attention_heads_t(device const KV * keys [[buffer(0)]],
 NU_ATTN_HEADS("f32_128", float, 4, 4) NU_ATTN_HEADS("f32_256", float, 2, 8) NU_ATTN_HEADS("f32_512", float, 1, 16)
 NU_ATTN_HEADS("f16_128", half, 4, 4) NU_ATTN_HEADS("f16_256", half, 2, 8) NU_ATTN_HEADS("f16_512", half, 1, 16)
 NU_ATTN_HEADS("q8_128", nu_q8_0, 4, 4) NU_ATTN_HEADS("q8_256", nu_q8_0, 3, 8) NU_ATTN_HEADS("q8_512", nu_q8_0, 1, 16)
-NU_ATTN_HEADS("f32_128_g3", float, 3, 4) NU_ATTN_HEADS("f16_128_g3", half, 3, 4) NU_ATTN_HEADS("q8_128_g3", nu_q8_0, 3, 4)
-NU_ATTN_HEADS_REL("f32_128_g3", float, 3, 4) NU_ATTN_HEADS_REL("f16_128_g3", half, 3, 4) NU_ATTN_HEADS_REL("q8_128_g3", nu_q8_0, 3, 4)
-NU_ATTN_HEADS_REL("f32_128", float, 4, 4) NU_ATTN_HEADS_REL("f16_128", half, 4, 4) NU_ATTN_HEADS_REL("q8_128", nu_q8_0, 4, 4)
-NU_ATTN_HEADS_INDEXED("f32_256", float, 2, 8) NU_ATTN_HEADS_INDEXED("f16_256", half, 2, 8)
+NU_ATTN_HEADS("fp8_128", uchar, 4, 4) NU_ATTN_HEADS("fp8_256", uchar, 2, 8) NU_ATTN_HEADS("fp8_512", uchar, 1, 16)
+NU_ATTN_HEADS("f32_128_g3", float, 3, 4) NU_ATTN_HEADS("f16_128_g3", half, 3, 4) NU_ATTN_HEADS("q8_128_g3", nu_q8_0, 3, 4) NU_ATTN_HEADS("fp8_128_g3", uchar, 3, 4)
+NU_ATTN_HEADS_REL("f32_128_g3", float, 3, 4) NU_ATTN_HEADS_REL("f16_128_g3", half, 3, 4) NU_ATTN_HEADS_REL("q8_128_g3", nu_q8_0, 3, 4) NU_ATTN_HEADS_REL("fp8_128_g3", uchar, 3, 4)
+NU_ATTN_HEADS_REL("f32_128", float, 4, 4) NU_ATTN_HEADS_REL("f16_128", half, 4, 4) NU_ATTN_HEADS_REL("q8_128", nu_q8_0, 4, 4) NU_ATTN_HEADS_REL("fp8_128", uchar, 4, 4)
+NU_ATTN_HEADS_INDEXED("f32_256", float, 2, 8) NU_ATTN_HEADS_INDEXED("f16_256", half, 2, 8) NU_ATTN_HEADS_INDEXED("fp8_256", uchar, 2, 8)
 // One threadgroup per (row, query head), `tg_size` threads (128 for width<=128,
 // else 256) striding value channels: rescale every split's partial to the global
 // max, divide by the merged sum. `SINK` adds `exp(sinks[row][head])` to the sum;

@@ -61,7 +61,7 @@ pub fn explainParse(diag: *config.Diagnostic, err: anyerror, cursor: Cursor) voi
         error.UnknownRole => diag.set("'{s}' is not a companion role: mmproj, draft[=<variant>], codec, imatrix", .{value}),
         error.UnknownPromptProfile => diag.set("'{s}' is not a prompt profile", .{value}),
         error.UnsupportedBackend => diag.set("'{s}' is not a backend: cpu or metal", .{value}),
-        error.UnsupportedKvPrecision => diag.set("'{s}' is not a cache precision: f16 or f32", .{value}),
+        error.UnsupportedKvPrecision => diag.set("'{s}' is not a cache precision: f16, f32, q8_0, or fp8_e4m3", .{value}),
         error.ConflictingPromptSources => diag.set("give the prompt one way: --prompt, --prompt-file, or --prompt-tokens", .{}),
         error.MissingPrompt => diag.set("'nuclis {s}' needs a prompt: --prompt <text> or --prompt-file <path>", .{cmd}),
         error.MissingModelPath => diag.set("'--model' needs a name or a path", .{}),

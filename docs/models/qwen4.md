@@ -210,7 +210,8 @@ Speed and memory: [benchmarks.md](../benchmarks.md).
 
 - **No Q8_0 cache.** `Plan.init` refuses `--kv q8_0`
   (`UnsupportedConfiguration`): Q8_0 keys and values move this model far
-  more than F16 does. F32 and F16 are offered.
+  more than F16 does. F32, F16 (default), and FP8 E4M3FN (`--kv fp8_e4m3`)
+  are offered.
 - **Router near-ties.** The 8th and 9th router logits often sit within
   1e-3, so the half-operand tiles' rounding can swap an expert, and a
   verify row may choose another token than a step would. The generic F32

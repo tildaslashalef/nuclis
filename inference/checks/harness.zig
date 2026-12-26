@@ -14,9 +14,9 @@ const engine = inference.engine;
 const Allocator = std.mem.Allocator;
 
 const usage =
-    \\usage: verify-harness trace --model PATH --backend cpu|metal [--kv f32|f16|q8_0]
+    \\usage: verify-harness trace --model PATH --backend cpu|metal [--kv f32|f16|q8_0|fp8_e4m3]
     \\                            --prompt-tokens FILE|DIR --out-dir DIR [--capacity N]
-    \\       verify-harness perplexity --model PATH --backend cpu|metal [--kv f32|f16|q8_0]
+    \\       verify-harness perplexity --model PATH --backend cpu|metal [--kv f32|f16|q8_0|fp8_e4m3]
     \\                            --text PATH --reference JSON [--windows N] [--ctx-size N]
     \\                            [--max-delta F]
     \\       verify-harness generation MODEL [--metal] [--draft-model F] [--vision-check MMPROJ] ...
@@ -132,7 +132,7 @@ fn parseFlags(args: []const []const u8, allowed: []const []const u8, diag: *Diag
         } else if (std.mem.eql(u8, flag, "--backend")) {
             flags.backend = std.meta.stringToEnum(engine.Backend, text) orelse return diag.fail("--backend is cpu or metal");
         } else if (std.mem.eql(u8, flag, "--kv")) {
-            flags.kv = std.meta.stringToEnum(engine.KvPrecision, text) orelse return diag.fail("--kv is f32, f16, or q8_0");
+            flags.kv = std.meta.stringToEnum(engine.KvPrecision, text) orelse return diag.fail("--kv is f32, f16, q8_0, or fp8_e4m3");
         } else if (std.mem.eql(u8, flag, "--prompt-tokens")) {
             flags.prompt_tokens = text;
         } else if (std.mem.eql(u8, flag, "--out-dir")) {
