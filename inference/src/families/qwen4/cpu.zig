@@ -27,15 +27,43 @@ pub const Observer = @import("../../core/runtime/observer.zig").Observer;
 
 /// The session layout's index of the engram's state, after the 40 layers.
 pub const engram_slot = model.layers;
-/// The session layout's index of attention layer `il`'s index keys, after
-/// the engram's state; the prediction block's follow the text layers'.
+/// The session layout's index of attention layer `il`'s completed block keys
+/// (keys-only, `block_key_share` elements per token), after the engram's state;
+/// the prediction block's sits after the trunk's raw-key staging rings.
 pub fn indexSlot(il: usize) usize {
-    return engram_slot + 1 + il / 4;
+    return if (il == model.mtp_block) engram_slot + 1 + 2 * attention_layers else engram_slot + 1 + il / 4;
+}
+/// The session layout's index of attention layer `il`'s raw index-key staging
+/// ring (`raw_ring_rows` F32 rows for the trailing partial block and taped
+/// verify batches).
+pub fn ringSlot(il: usize) usize {
+    return if (il == model.mtp_block) indexSlot(model.mtp_block) + 1 else engram_slot + 1 + attention_layers + il / 4;
 }
 /// The session layout's index of attention layer `il`'s keys and values:
 /// the layer's own, or for the prediction block the last.
 pub fn cacheSlot(il: usize) usize {
-    return if (il == model.mtp_block) indexSlot(model.mtp_block) + 1 else il;
+    return if (il == model.mtp_block) ringSlot(model.mtp_block) + 1 else il;
+}
+/// Raw index rows kept per QSA layer in its recurrent staging ring: holds the
+/// trailing partial block (`<= compress_ratio - 1 = 3`) plus a full taped
+/// verify batch (`max_draft_proposals + 1 = 8`) without overwriting prior
+/// partial-block slots (`3 + 8 = 11 <= 16`, and `16 % compress_ratio == 0` so
+/// every completed block's 4 rows sit contiguously in the ring).
+pub const raw_ring_rows = 16;
+/// Maximum trailing raw rows written per forward (`max_draft_proposals + 1`):
+/// preserves the prior partial block during taped verify while always covering
+/// the trailing partial block (`< compress_ratio`) after any prefill chunk.
+pub const raw_ring_keep = model.max_draft_proposals + 1;
+/// Storage precision for completed sparse block keys given the KV precision:
+/// `.f32` stays F32 (exact CPU-restorable trace sessions), `.f16` stores F16,
+/// and `.fp8_e4m3` stores FP8 E4M3FN.
+pub fn indexPrecision(kv: session.Precision) session.Precision {
+    return switch (kv) {
+        .f32 => .f32,
+        .f16 => .f16,
+        .fp8_e4m3 => .fp8_e4m3,
+        .q8_0 => .f32,
+    };
 }
 /// Rows a sparse attention reads at most: the budget's blocks and a
 /// partial trailing block.
@@ -52,31 +80,39 @@ pub const engram_history = cpu.engram.history_rows * model.residual;
 pub const block_key_share = model.indexer_head_size / model.compress_ratio;
 comptime {
     std.debug.assert(model.indexer_head_size % model.compress_ratio == 0);
+    std.debug.assert(raw_ring_rows % model.compress_ratio == 0);
+    std.debug.assert(raw_ring_rows >= (model.compress_ratio - 1) + raw_ring_keep);
 }
 
 /// The session layouts: one per text layer (DeltaNet state or an F32 KV
 /// cache), the engram's conv history with its two prior token ids in the
-/// matrix slot, then each attention layer's raw index keys with its block
-/// keys in the value slots (`block_key_share`); no region is windowed.
-pub fn layouts() [model.layers + 1 + attention_layers]session.Layout {
-    var out: [model.layers + 1 + attention_layers]session.Layout = undefined;
+/// matrix slot, each attention layer's keys-only completed block keys
+/// (`block_key_share` elements per token), then each attention layer's fixed
+/// `raw_ring_rows` raw-key staging ring; no region is windowed.
+pub fn layouts() [model.layers + 1 + 2 * attention_layers]session.Layout {
+    var out: [model.layers + 1 + 2 * attention_layers]session.Layout = undefined;
     for (out[0..model.layers], 0..) |*layout, il| layout.* = if (model.isAttention(il))
         kv_layout
     else
         .{ .recurrent = .{ .history = (model.ssm_conv - 1) * model.qkv_width, .matrix = model.ssm_value_heads * model.ssm_state * model.ssm_state } };
     out[engram_slot] = .{ .recurrent = .{ .history = engram_history, .matrix = 2 } };
-    for (out[engram_slot + 1 ..]) |*layout| layout.* = index_layout;
+    for (out[engram_slot + 1 ..][0..attention_layers]) |*layout| layout.* = index_layout;
+    for (out[engram_slot + 1 + attention_layers ..]) |*layout| layout.* = ring_layout;
     return out;
 }
 const kv_layout: session.Layout = .{ .attention = .{ .key_row = model.kv_width, .value_row = model.kv_width } };
-const index_layout: session.Layout = .{ .attention = .{ .key_row = model.indexer_head_size, .value_row = block_key_share } };
+const index_layout: session.Layout = .{ .attention = .{ .key_row = block_key_share, .value_row = 0 } };
+const ring_layout: session.Layout = .{ .recurrent = .{ .history = raw_ring_rows * model.indexer_head_size, .matrix = 1 } };
 
-/// `layouts` with the prediction block's index keys and KV cache after them.
-pub fn draftLayouts() [model.layers + 1 + attention_layers + 2]session.Layout {
-    return layouts() ++ [2]session.Layout{ index_layout, kv_layout };
+/// `layouts` with the prediction block's index keys, raw staging ring, and KV
+/// cache after them.
+pub fn draftLayouts() [model.layers + 1 + 2 * attention_layers + 3]session.Layout {
+    return layouts() ++ [3]session.Layout{ index_layout, ring_layout, kv_layout };
 }
 comptime {
-    std.debug.assert(indexSlot(model.mtp_block) == model.layers + 1 + attention_layers);
+    std.debug.assert(indexSlot(model.mtp_block) == model.layers + 1 + 2 * attention_layers);
+    std.debug.assert(ringSlot(model.mtp_block) == indexSlot(model.mtp_block) + 1);
+    std.debug.assert(cacheSlot(model.mtp_block) == ringSlot(model.mtp_block) + 1);
 }
 
 /// The engram's prior ids as stored: `id + 1`, 0 for none, so a zeroed
@@ -466,11 +502,16 @@ pub const Runtime = struct {
         @memcpy(cache.keys.floats(position, 1), self.k);
         @memcpy(cache.values.floats(position, 1), self.v);
         const index = self.state.layers[indexSlot(il)].attention;
-        try self.mm(s.indexer.key, self.input, index.keys.floats(position, 1));
+        const ring = self.state.layers[ringSlot(il)].recurrent.history;
+        const iw = model.indexer_head_size;
+        try self.mm(s.indexer.key, self.input, ring[(position % raw_ring_rows) * iw ..][0..iw]);
         const complete = (position + 1) / model.compress_ratio;
         if ((position + 1) % model.compress_ratio == 0) {
             const first = position + 1 - model.compress_ratio;
-            try self.blockKey(il, complete - 1, self.state.ropeTriple(first), index.values.floats(first, model.compress_ratio));
+            const ring_first = first % raw_ring_rows;
+            const out_key = index.keys.floats(first, model.compress_ratio);
+            try self.blockKeyFromRaw(il, ring[ring_first * iw ..][0 .. model.compress_ratio * iw], self.state.ropeTriple(first), out_key);
+            try roundBlockKey(indexPrecision(self.cache_rounding), out_key);
         }
         var rows = position + 1;
         var keys = cache.keys.floats(0, rows);
@@ -510,15 +551,33 @@ pub const Runtime = struct {
         }
     }
 
+    fn roundBlockKey(precision: session.Precision, values: []f32) !void {
+        switch (precision) {
+            .f32, .q8_0 => {},
+            .f16 => for (values) |*x| {
+                x.* = @as(f16, @floatCast(x.*));
+            },
+            .fp8_e4m3 => for (values) |*x| {
+                x.* = quant_decode.fp8E4m3Decode(quant_encode.fp8E4m3Encode(x.*));
+            },
+        }
+    }
+
     /// Scores the `complete` blocks before row `position`, their stored
     /// keys, with the indexer's query and keeps the budget's best in
     /// `self.blocks`.
     fn selectBlocks(self: *Runtime, il: usize, position: usize, complete: usize) !void {
         try self.indexQuery(il, self.state.ropeTriple(position));
-        const block_keys = self.state.layers[indexSlot(il)].attention.values.floats(0, complete * model.compress_ratio);
+        const block_keys = self.storedBlockKeys(il, complete);
         const block_scores = self.block_scores[0..complete];
         try cpu.sparse.scores(self.index_query, model.indexer_heads, block_keys, block_scores);
         self.selected = try cpu.sparse.select(block_scores, self.blocks.len, self.blocks, self.block_order[0..complete]);
+    }
+
+    /// The `complete` finished block keys stored for layer `il` (`complete *
+    /// indexer_head_size` floats).
+    pub fn storedBlockKeys(self: *Runtime, il: usize, complete: usize) []f32 {
+        return self.state.layers[indexSlot(il)].attention.keys.floats(0, complete * model.compress_ratio);
     }
 
     /// Layer `il`'s index query heads for `self.input` at rotary `triple`,
@@ -535,14 +594,19 @@ pub const Runtime = struct {
         }
     }
 
-    /// Layer `il`'s key for block `b` from its stored raw keys: their mean,
-    /// normalized, rotated at `triple` (its first row's).
-    pub fn blockKey(self: *Runtime, il: usize, b: usize, triple: [3]usize, out: []f32) !void {
-        const index = self.state.layers[indexSlot(il)].attention.keys;
+    /// Layer `il`'s block key from `compress_ratio` raw key rows: their mean,
+    /// normalized, rotated at `triple` (the block's first row's).
+    pub fn blockKeyFromRaw(self: *Runtime, il: usize, raw_rows: []const f32, triple: [3]usize, out: []f32) !void {
         const c = self.constants[il].mixer.sparse_attention;
-        try cpu.sparse.pool(index.floats(b * model.compress_ratio, model.compress_ratio), model.compress_ratio, out);
+        try cpu.sparse.pool(raw_rows, model.compress_ratio, out);
         try norm(out, out, c.index_key_norm);
         try ropeAt(out, triple);
+    }
+
+    /// Projects `self.input` through layer `il`'s raw index key matrix into `out`.
+    pub fn rawIndexKey(self: *Runtime, il: usize, out: []f32) !void {
+        const s = self.binding.layerAt(il).mixer.sparse_attention;
+        try self.mm(s.indexer.key, self.input, out);
     }
 
     /// Copies the selected blocks' K and V rows, then the partial block
@@ -762,15 +826,19 @@ test "the session layout: DeltaNet state, KV every fourth layer, the engram last
     try std.testing.expectEqual(@as(usize, 2), all[engram_slot].recurrent.matrix);
     try std.testing.expectEqual(@as(usize, 32 * 128 * 128), all[0].recurrent.matrix);
     try std.testing.expectEqual(@as(usize, 3 * 8192), all[0].recurrent.history);
-    try std.testing.expectEqual(@as(usize, 51), all.len);
-    // The prediction block adds its index keys, then its KV cache.
+    try std.testing.expectEqual(@as(usize, 61), all.len);
+    // The prediction block adds its block keys, raw ring, then its KV cache.
     const drafted = draftLayouts();
-    try std.testing.expectEqual(@as(usize, 53), drafted.len);
-    try std.testing.expectEqual(@as(usize, 128), drafted[indexSlot(model.mtp_block)].attention.key_row);
+    try std.testing.expectEqual(@as(usize, 64), drafted.len);
+    try std.testing.expectEqual(@as(usize, 32), drafted[indexSlot(model.mtp_block)].attention.key_row);
+    try std.testing.expectEqual(@as(usize, 0), drafted[indexSlot(model.mtp_block)].attention.value_row);
+    try std.testing.expectEqual(@as(usize, raw_ring_rows * 128), drafted[ringSlot(model.mtp_block)].recurrent.history);
     try std.testing.expectEqual(@as(usize, 512), drafted[cacheSlot(model.mtp_block)].attention.key_row);
     try std.testing.expectEqual(@as(usize, 39), cacheSlot(39));
     for (0..model.layers) |il| if (model.isAttention(il)) {
         const index = all[indexSlot(il)].attention;
-        try std.testing.expect(index.key_row == 128 and index.value_row == 32 and index.window == null);
+        try std.testing.expect(index.key_row == 32 and index.value_row == 0 and index.window == null);
+        const ring = all[ringSlot(il)].recurrent;
+        try std.testing.expectEqual(@as(usize, raw_ring_rows * 128), ring.history);
     };
 }

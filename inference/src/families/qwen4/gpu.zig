@@ -359,8 +359,10 @@ pub const Plan = struct {
         if (chunk == 0 or chunk > 4096) return error.InvalidShape;
         const rows = capacity;
         var layouts = runtime.draftLayouts();
+        const idx_prec = runtime.indexPrecision(kv);
         for (0..model.blocks) |il| if (il == model.mtp_block or model.isAttention(il)) {
             layouts[runtime.cacheSlot(il)].attention.precision = kv;
+            layouts[runtime.indexSlot(il)].attention.precision = idx_prec;
         };
         const used = if (draft) layouts.len else runtime.indexSlot(model.mtp_block);
         var state = try session.Session.init(alloc, layouts[0..used], rows, checkpoint);
@@ -1264,14 +1266,35 @@ pub const Plan = struct {
         const precision = cache.keys.precision;
         try b.storeRows(&.{ .{ .dst = self.stateSlice(cache.keys.range(position, count)), .src = self.k, .count = count * kw }, .{ .dst = self.stateSlice(cache.values.range(position, count)), .src = self.v, .count = count * kw } }, precision);
         const index = self.state.layers[runtime.indexSlot(il)].attention;
+        const ring = self.stateFloats(self.state.layers[runtime.ringSlot(il)].recurrent.history);
         try self.mm(s.indexer.key, self.input, hidden, self.index_rows, index_width, count);
-        try b.copy(self.stateSlice(index.keys.range(position, count)), self.index_rows, count * index_width);
         const total = position + count;
-        // Every completed block's key, dense rows or not: a later row's
-        // selection reads them (`runtime.block_key_share`).
+        // Pool completed blocks BEFORE updating the ring so a long chunk cannot
+        // wrap over the prior partial block's ring slots.
         const before = position / ratio;
         const after = total / ratio;
-        if (after > before) try b.sparseBlockKeys(self.stateSlice(index.keys.range(0, after * ratio)), k.index_key_norm, self.rope_table, self.stateSlice(index.values.range(0, after * ratio)), index_width, ratio, before, after - before, index_width, index_width, model.rope_dimensions, model.rms_epsilon);
+        if (after > before) {
+            try b.sparseBlockKeysCompact(
+                ring,
+                self.index_rows,
+                k.index_key_norm,
+                self.rope_table,
+                self.stateSlice(index.keys.range(0, after * ratio)),
+                index_width,
+                ratio,
+                before,
+                after - before,
+                position,
+                count,
+                runtime.raw_ring_rows,
+                index_width,
+                index_width,
+                model.rope_dimensions,
+                model.rms_epsilon,
+                index.keys.precision,
+            );
+        }
+        try b.sparseRingWrite(self.index_rows, ring, index_width, position, count, runtime.raw_ring_rows, runtime.raw_ring_keep, index_width);
         if (cache_only) return;
         const sparse = after > budget;
         if (sparse) try self.sparseIndex(s, k, il, position, count);
@@ -1343,8 +1366,8 @@ pub const Plan = struct {
             const rows = @min(self.score_rows, count - first);
             const at = position + first;
             const blocks = (at + rows) / ratio;
-            const block_keys = self.stateSlice(index.values.range(0, blocks * ratio));
-            try b.sparseScores(self.index_query.slice(first * index_query_width * 4, rows * index_query_width * 4), block_keys, self.block_scores, heads, index_width, rows, blocks, index_query_width, index_width, self.max_blocks, scale);
+            const block_keys = self.stateSlice(index.keys.range(0, blocks * ratio));
+            try b.sparseScoresPrecision(self.index_query.slice(first * index_query_width * 4, rows * index_query_width * 4), block_keys, self.block_scores, heads, index_width, rows, blocks, index_query_width, index_width, self.max_blocks, scale, index.keys.precision);
             try b.sparseSelect(self.block_scores, self.lists.slice(first * budget * 4, rows * budget * 4), at, rows, ratio, budget, self.max_blocks, budget);
         }
     }

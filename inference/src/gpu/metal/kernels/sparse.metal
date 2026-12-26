@@ -4,27 +4,58 @@
 // ops/sparse.zig; the references are `cpu.sparse` and the CPU runtime's
 // `blockKey` (docs/models/qwen4.md § Forward pass).
 
+// Copies `keep` consecutive raw index rows from `src[src_first ..]` into
+// `ring[(dst_first + t) % ring_rows]` (one SIMD group per row).
+struct SparseRingParams { uint width, src_first, dst_first, ring_rows, raw_stride; };
+kernel void nu_sparse_ring_write(device const float * src [[buffer(0)]],
+                                 device float * ring [[buffer(1)]],
+                                 constant SparseRingParams & p [[buffer(7)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    const uint dst_slot = (p.dst_first + group) % p.ring_rows;
+    device const float * s = src + ulong(p.src_first + group) * p.raw_stride;
+    device float * d = ring + ulong(dst_slot) * p.width;
+    for (uint i = lane; i < p.width; i += 32u) d[i] = s[i];
+}
+
 // Block keys `first .. first + count`: the F32 mean of each block's `ratio`
 // raw rows (summed in row order, as `cpu.sparse.pool`), RMS-normalized and
 // scaled by `weight`, then its leading `dims` channels rotated split-half at
-// the block's first row (`table` as `ropeTable`). One SIMD group per block;
-// `width` is at most 1,024.
-struct SparseKeysParams { uint width, ratio, first, raw_stride, out_stride, dims; float eps; };
-kernel void nu_sparse_block_keys(device const float * raw [[buffer(0)]],
-                                 device const float * weight [[buffer(1)]],
-                                 device const float2 * table [[buffer(2)]],
-                                 device float * out [[buffer(3)]],
-                                 constant SparseKeysParams & p [[buffer(7)]],
-                                 uint group [[threadgroup_position_in_grid]],
-                                 uint lane [[thread_index_in_simdgroup]]) {
+// the block's first row (`table` as `ropeTable`), stored as `OUT` (`float`,
+// `half`, or `uchar` OCP FP8 E4M3FN). When `ring_rows > 0`, rows `< position`
+// come from `ring[row % ring_rows]` and rows `>= position` from
+// `raw[row - position]`; when `ring_rows == 0`, all rows come from `raw[row]`.
+// One SIMD group per block; `width` is at most 1,024.
+struct SparseKeysParams { uint width, ratio, first, raw_stride, out_stride, dims, position, ring_rows; float eps; };
+inline void nu_sparse_store_val(float v, device float * dst) { *dst = v; }
+inline void nu_sparse_store_val(float v, device half * dst) { *dst = half(v); }
+inline void nu_sparse_store_val(float v, device uchar * dst) { *dst = nu_fp8_e4m3_encode(v); }
+
+template <typename OUT>
+kernel void nu_sparse_block_keys_t(device const float * raw [[buffer(0)]],
+                                   device const float * weight [[buffer(1)]],
+                                   device const float2 * table [[buffer(2)]],
+                                   device OUT * out [[buffer(3)]],
+                                   device const float * ring [[buffer(4)]],
+                                   constant SparseKeysParams & p [[buffer(7)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float x[1024];
     const uint b = p.first + group;
-    device const float * r = raw + ulong(b) * p.ratio * p.raw_stride;
-    device float * y = out + ulong(b) * p.out_stride;
+    const uint row0 = b * p.ratio;
+    device OUT * y = out + ulong(b) * p.out_stride;
     float sum = 0.0f;
     for (uint i = lane; i < p.width; i += 32u) {
         float s = 0.0f;
-        for (uint k = 0; k < p.ratio; ++k) s += r[ulong(k) * p.raw_stride + i];
+        for (uint k = 0; k < p.ratio; ++k) {
+            const uint row = row0 + k;
+            if (p.ring_rows != 0u && row < p.position) {
+                s += ring[ulong(row % p.ring_rows) * p.width + i];
+            } else {
+                const uint src_row = p.ring_rows != 0u ? (row - p.position) : row;
+                s += raw[ulong(src_row) * p.raw_stride + i];
+            }
+        }
         s = s / float(p.ratio);
         x[i] = s;
         sum = fma(s, s, sum);
@@ -38,25 +69,31 @@ kernel void nu_sparse_block_keys(device const float * raw [[buffer(0)]],
         float v = x[i];
         if (i < half_dims) v = x[i] * cs[i].x - x[i + half_dims] * cs[i].y;
         else if (i < p.dims) v = x[i - half_dims] * cs[i - half_dims].y + x[i] * cs[i - half_dims].x;
-        y[i] = v;
+        nu_sparse_store_val(v, y + i);
     }
 }
+#define NU_SPARSE_KEYS_ARGS device const float *, device const float *, device const float2 *
+template [[host_name("nu_sparse_block_keys")]] kernel void nu_sparse_block_keys_t<float>(NU_SPARSE_KEYS_ARGS, device float *, device const float *, constant SparseKeysParams &, uint, uint);
+template [[host_name("nu_sparse_block_keys_h")]] kernel void nu_sparse_block_keys_t<half>(NU_SPARSE_KEYS_ARGS, device half *, device const float *, constant SparseKeysParams &, uint, uint);
+template [[host_name("nu_sparse_block_keys_fp8")]] kernel void nu_sparse_block_keys_t<uchar>(NU_SPARSE_KEYS_ARGS, device uchar *, device const float *, constant SparseKeysParams &, uint, uint);
+
+inline float nu_sparse_load_key(device const float * p, uint i) { return p[i]; }
+inline float nu_sparse_load_key(device const half * p, uint i) { return float(p[i]); }
+inline float nu_sparse_load_key(device const uchar * p, uint i) { return nu_fp8_e4m3_decode(p[i]); }
 
 // Block scores: out[row][b] = scale · Σ_h max(0, q[row][h] · k[b]) for
 // `rows` query rows of `heads` heads (`[row][q_stride]`, head h at h ·
-// width) against `blocks` keys (`[b][k_stride]`), as `cpu.sparse.scores`
-// but in F32 (its F64 sum rounds once, so a near-tie may order
-// differently). A threadgroup multiplies 32 query-head rows by 32 keys in
-// 8×8 F32 MMA tiles, operands staged 64 channels at a time; `heads`
-// divides 32 and `width` is a multiple of 8.
+// width) against `blocks` keys (`[b][k_stride]`, stored as F32, F16, or
+// OCP FP8 E4M3FN), as `cpu.sparse.scores` but in F32.
 struct SparseScoresParams { uint heads, width, rows, blocks, q_stride, k_stride, out_stride; float scale; };
-kernel void nu_sparse_scores(device const float * queries [[buffer(0)]],
-                             device const float * keys [[buffer(1)]],
-                             device float * out [[buffer(2)]],
-                             constant SparseScoresParams & p [[buffer(7)]],
-                             uint2 group [[threadgroup_position_in_grid]],
-                             uint tid [[thread_index_in_threadgroup]],
-                             uint sg [[simdgroup_index_in_threadgroup]]) {
+template <typename K>
+kernel void nu_sparse_scores_t(device const float * queries [[buffer(0)]],
+                               device const K * keys [[buffer(1)]],
+                               device float * out [[buffer(2)]],
+                               constant SparseScoresParams & p [[buffer(7)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float4 smem[1024u];
     threadgroup float * qs = (threadgroup float *)smem; // [32][64]
     threadgroup float * kt = qs + 32u * 64u;            // [64][32]
@@ -66,7 +103,7 @@ kernel void nu_sparse_scores(device const float * queries [[buffer(0)]],
     const bool q_ok = qrow < p.rows;
     const bool k_ok = block0 + r < p.blocks;
     device const float * qsrc = queries + ulong(q_ok ? qrow : 0u) * p.q_stride + ulong(qhead) * p.width;
-    device const float * ksrc = keys + ulong(k_ok ? block0 + r : 0u) * p.k_stride;
+    device const K * ksrc = keys + ulong(k_ok ? block0 + r : 0u) * p.k_stride;
     const uint sub_row = (sg & 1u) * 16u, sub_key = (sg >> 1) * 16u;
     simdgroup_float8x8 acc[2][2];
     for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
@@ -76,7 +113,7 @@ kernel void nu_sparse_scores(device const float * queries [[buffer(0)]],
             const uint d = seg * 16u + c;
             const bool d_ok = d < dn;
             qs[r * 64u + d] = q_ok && d_ok ? qsrc[d0 + d] : 0.0f;
-            kt[d * 32u + r] = k_ok && d_ok ? ksrc[d0 + d] : 0.0f;
+            kt[d * 32u + r] = k_ok && d_ok ? nu_sparse_load_key(ksrc, d0 + d) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint k8 = 0; k8 < dn; k8 += 8u) {
@@ -101,6 +138,9 @@ kernel void nu_sparse_scores(device const float * queries [[buffer(0)]],
         out[ulong(row) * p.out_stride + b] = total * p.scale;
     }
 }
+template [[host_name("nu_sparse_scores")]] kernel void nu_sparse_scores_t<float>(device const float *, device const float *, device float *, constant SparseScoresParams &, uint2, uint, uint);
+template [[host_name("nu_sparse_scores_h")]] kernel void nu_sparse_scores_t<half>(device const float *, device const half *, device float *, constant SparseScoresParams &, uint2, uint, uint);
+template [[host_name("nu_sparse_scores_fp8")]] kernel void nu_sparse_scores_t<uchar>(device const float *, device const uchar *, device float *, constant SparseScoresParams &, uint2, uint, uint);
 
 // A score as an unsigned key in the same order: -0 as +0, NaN lowest.
 inline uint nu_order_key(float x) {

@@ -436,6 +436,11 @@ const shipped = enum(u32) {
     attention_heads_fp8_128_g3_rel,
     attention_heads_fp8_128_rel,
     attention_heads_fp8_256_indexed,
+    sparse_ring_write,
+    sparse_block_keys_h,
+    sparse_block_keys_fp8,
+    sparse_scores_h,
+    sparse_scores_fp8,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

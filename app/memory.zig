@@ -3,10 +3,10 @@
 //! shards (family-agnostic: a family that keeps a shard off-GPU still has all
 //! shards summed here); the cache is, per token, the output widths of each
 //! block's own K and V projections, stored at the engine's cache precisions
-//! (`inference.session.Precision`). A sparse attention's indexer keys
-//! (`indexer.k_proj`) stay F32 at every precision, each row also holding
-//! `1 / ratio` of its completed block's pooled key, the block's entry of
-//! `attention.compress_ratios`. A block without its own K/V (shared KV)
+//! A sparse attention's indexer keeps only its completed pooled block keys
+//! (`1 / ratio` of `indexer.k_proj` per token, the block's entry of
+//! `attention.compress_ratios`), stored at F16 beside an F16 cache and F32
+//! beside a Q8_0 cache (the 16-row raw partial-block ring is constant). A block without its own K/V (shared KV)
 //! adds nothing; a recurrent block's state is constant per sequence and is not
 //! counted. A declared sliding window is not applied (which blocks slide is
 //! the adapter's knowledge), so the cache is an upper bound whenever one is
@@ -90,11 +90,11 @@ pub fn estimate(arena: std.mem.Allocator, inv: compare.Inventory, weights: u64, 
         if (b.recurrent) recurrent += 1;
         if (b.k == 0 and b.index == 0) continue;
         cache_blocks += 1;
-        const index = b.index + blockKeyShare(b.index, if (block < ratios.len) ratios[block] else 0);
+        const share = blockKeyShare(b.index, if (block < ratios.len) ratios[block] else 0);
+        const index = if (share != 0) share else b.index;
         values += b.k + b.v + index;
-        const exact = Precision.f32.bytes(@intCast(index));
-        per_token_f16 += Precision.f16.bytes(@intCast(b.k)) + Precision.f16.bytes(@intCast(b.v)) + exact;
-        per_token_q8 += Precision.q8_0.bytes(@intCast(b.k)) + Precision.q8_0.bytes(@intCast(b.v)) + exact;
+        per_token_f16 += Precision.f16.bytes(@intCast(b.k)) + Precision.f16.bytes(@intCast(b.v)) + Precision.f16.bytes(@intCast(index));
+        per_token_q8 += Precision.q8_0.bytes(@intCast(b.k)) + Precision.q8_0.bytes(@intCast(b.v)) + Precision.f32.bytes(@intCast(index));
     }
     const rows = try arena.alloc(Row, contexts.items.len);
     for (contexts.items, rows) |n, *r| {
@@ -213,15 +213,15 @@ test "the cache counts blocks with their own K and V, at the engine's precisions
     const a = arena_state.allocator();
     const models = inference.chat.test_inventory;
     // Qwen4: 10 attention blocks and the MTP block hold K/V, 512 values each
-    // at the cache's precision, and the sparse attention's 128-value index
-    // key with a quarter of its block's pooled key (ratio 4), both F32: the
-    // session's `qwen4` layouts. The 30 recurrent blocks hold constant state.
+    // at the cache's precision, and the sparse attention's compact block-key
+    // share (128 / 4 = 32 values/token, F16 beside F16 and F32 beside Q8_0).
+    // The 30 recurrent blocks and 16-row raw index rings hold constant state.
     const qwen = try estimate(a, try fixture(a, models.qwen4), 1000, "4096,max", null);
     try testing.expectEqual(@as(u32, 11), qwen.cache_blocks);
     try testing.expectEqual(@as(u32, 30), qwen.recurrent_blocks);
-    try testing.expectEqual(@as(u64, 11 * (2 * 512 + 128 + 32)), qwen.values_per_token);
-    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 * 2 + (128 + 32) * 4)), qwen.rows[0].cache_f16);
-    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 / 32 * 34 + (128 + 32) * 4)), qwen.rows[0].cache_q8_0);
+    try testing.expectEqual(@as(u64, 11 * (2 * 512 + 32)), qwen.values_per_token);
+    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 * 2 + 32 * 2)), qwen.rows[0].cache_f16);
+    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 / 32 * 34 + 32 * 4)), qwen.rows[0].cache_q8_0);
     try testing.expectEqual(qwen.rows[0].cache_f16 + 1000, qwen.rows[0].total_f16);
     try testing.expectEqual(@as(u64, 1048576), qwen.rows[1].context);
     try testing.expect(qwen.rows[0].cache_q8_0 < qwen.rows[0].cache_f16);

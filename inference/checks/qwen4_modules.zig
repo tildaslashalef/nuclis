@@ -383,12 +383,7 @@ fn checkSparse(ctx: Context) !void {
     report("attention output at the probes", out, attn_out);
     report("dense causal attention at 500", out[0..w], dense);
 
-    const keys = try gpa.alloc(f32, blocks * kw);
-    defer gpa.free(keys);
-    for (0..blocks) |b| {
-        const first = b * qwen4.compress_ratio;
-        try runtime.blockKey(il, b, .{ first, first, first }, keys[b * kw ..][0..kw]);
-    }
+    const keys = runtime.storedBlockKeys(il, blocks);
     const expected_keys = try f.tensor(gpa, "block_keys");
     defer gpa.free(expected_keys);
     report("block keys (750, pooled, normed, rotated)", keys, expected_keys);
@@ -438,12 +433,14 @@ fn checkSparse(ctx: Context) !void {
             return t;
         }
     }.at;
+    var mraw: [16 * qwen4.indexer_head_size]f32 = undefined;
     for (0..n) |r| {
         @memcpy(runtime.input, input[r * w ..][0..w]);
         try runtime.indexQuery(il, triple(thw, r));
         @memcpy(mq[r * runtime.index_query.len ..][0..runtime.index_query.len], runtime.index_query);
+        try runtime.rawIndexKey(il, mraw[r * kw ..][0..kw]);
     }
-    for (0..n / qwen4.compress_ratio) |b| try runtime.blockKey(il, b, triple(thw, b * qwen4.compress_ratio), mkeys[b * kw ..][0..kw]);
+    for (0..n / qwen4.compress_ratio) |b| try runtime.blockKeyFromRaw(il, mraw[b * qwen4.compress_ratio * kw ..][0 .. qwen4.compress_ratio * kw], triple(thw, b * qwen4.compress_ratio), mkeys[b * kw ..][0..kw]);
     const expected_mq = try f.tensor(gpa, "mrope_q");
     defer gpa.free(expected_mq);
     const expected_mkeys = try f.tensor(gpa, "mrope_block_keys");

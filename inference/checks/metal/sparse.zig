@@ -95,6 +95,114 @@ fn checkBlockKeys(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: 
     return expectNear("block keys", out.floats(), want, 2e-5);
 }
 
+/// Compact block keys from a 16-row ring + chunk (starting mid-block across
+/// ring wraparound) and compact block scores at F32, F16, and FP8 E4M3FN,
+/// verified against `cpu.sparse.pool` + norm + RoPE + precision rounding and
+/// `cpu.sparse.scores` over the rounded block keys.
+fn checkCompactIndex(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Geometry) !f64 {
+    const w = g.index_width;
+    const ring_rows: usize = 16;
+    const total_rows: usize = 135; // 33 complete blocks + 3 trailing
+    const blocks = total_rows / ratio;
+    const raw = try alloc.alloc(f32, total_rows * w);
+    defer alloc.free(raw);
+    fill(random, raw, 2);
+    const weight = try alloc.alloc(f32, w);
+    defer alloc.free(weight);
+    for (weight) |*x| x.* = 0.5 + random.float(f32);
+    const weight_buf = try upload(b, weight);
+    defer b.release(weight_buf) catch {};
+    const table = try b.create(total_rows * (g.dims / 2) * 8);
+    defer b.release(table) catch {};
+    try Backend.ropeTable(table, total_rows, g.dims, rope_base, null);
+    const ring = try b.create(ring_rows * w * 4);
+    defer b.release(ring) catch {};
+    const chunk_buf = try b.create(64 * w * 4);
+    defer b.release(chunk_buf) catch {};
+
+    // Compute exact F32 reference block keys on CPU.
+    const want_f32 = try alloc.alloc(f32, blocks * w);
+    defer alloc.free(want_f32);
+    for (0..blocks) |k| {
+        const key = want_f32[k * w ..][0..w];
+        try cpu.sparse.pool(raw[k * ratio * w ..][0 .. ratio * w], ratio, key);
+        try cpu.rmsNorm(key, key, eps);
+        for (key, weight) |*x, s| x.* *= s;
+        try cpu.rope.apply(key, key, .{ .dimensions = g.dims, .base = rope_base, .position = @intCast(k * ratio) });
+    }
+
+    const q_rows: usize = 7;
+    const qw = g.index_heads * w;
+    const queries = try alloc.alloc(f32, q_rows * qw);
+    defer alloc.free(queries);
+    fill(random, queries, 1);
+    const q_buf = try upload(b, queries);
+    defer b.release(q_buf) catch {};
+    const scores_buf = try b.create(q_rows * blocks * 4);
+    defer b.release(scores_buf) catch {};
+    const want_scores = try alloc.alloc(f32, blocks);
+    defer alloc.free(want_scores);
+    const rounded_keys = try alloc.alloc(f32, blocks * w);
+    defer alloc.free(rounded_keys);
+
+    // Feed rows in uneven chunks that start and end mid-block and wrap ring_rows.
+    const chunks = [_]usize{ 1, 2, 1, 3, 25, 1, 1, 5, 64, 32 };
+    var worst: f64 = 0;
+    for ([_]inference.session.Precision{ .f32, .f16, .fp8_e4m3 }) |prec| {
+        @memset(ring.floats(), std.math.nan(f32));
+        const out_buf = try b.create(blocks * prec.bytes(w));
+        defer b.release(out_buf) catch {};
+        var pos: usize = 0;
+        for (chunks) |cnt| {
+            @memcpy(chunk_buf.floats()[0 .. cnt * w], raw[pos * w ..][0 .. cnt * w]);
+            const before = pos / ratio;
+            const after = (pos + cnt) / ratio;
+            try b.begin();
+            if (after > before) {
+                try b.sparseBlockKeysCompact(ring, chunk_buf, weight_buf, table, out_buf, w, ratio, before, after - before, pos, cnt, ring_rows, w, w, g.dims, eps, prec);
+            }
+            try b.sparseRingWrite(chunk_buf, ring, w, pos, cnt, ring_rows, 8, w);
+            try b.commit();
+            pos += cnt;
+        }
+        std.debug.assert(pos == total_rows);
+
+        // Decode GPU block keys on CPU to check exact match + score oracle.
+        switch (prec) {
+            .f32 => {
+                worst = @max(worst, try expectNear("compact block keys f32", out_buf.floats()[0 .. blocks * w], want_f32, 2e-5));
+                @memcpy(rounded_keys, out_buf.floats()[0 .. blocks * w]);
+            },
+            .f16 => {
+                const hs = @as([*]const f16, @ptrCast(@alignCast(out_buf.host)))[0 .. blocks * w];
+                for (hs, rounded_keys, want_f32) |h, *r, wf| {
+                    r.* = h;
+                    const want_h: f32 = @as(f16, @floatCast(wf));
+                    if (@abs(r.* - want_h) > @max(@as(f32, 2e-3), @abs(want_h) * 2e-3)) return error.MetalMismatch;
+                }
+            },
+            .fp8_e4m3 => {
+                try inference.quant.fp8E4m3Row(out_buf.host[0 .. blocks * w], rounded_keys);
+                for (rounded_keys, want_f32) |r, wf| {
+                    const want_f8 = inference.quant.fp8E4m3Decode(inference.quant_encode.fp8E4m3Encode(wf));
+                    if (@abs(r - want_f8) > @max(@as(f32, 0.25), @abs(want_f8) * 0.15)) return error.MetalMismatch;
+                }
+            },
+            .q8_0 => unreachable,
+        }
+
+        const scale = 1 / @sqrt(@as(f32, @floatFromInt(w)));
+        try b.begin();
+        try b.sparseScoresPrecision(q_buf, out_buf, scores_buf, g.index_heads, w, q_rows, blocks, qw, w, blocks, scale, prec);
+        try b.commit();
+        for (0..q_rows) |r| {
+            try cpu.sparse.scores(queries[r * qw ..][0..qw], g.index_heads, rounded_keys, want_scores);
+            worst = @max(worst, try expectNear("compact block scores", scores_buf.floats()[r * blocks ..][0..blocks], want_scores, 1e-5));
+        }
+    }
+    return worst;
+}
+
 /// `rows` query rows against `blocks` keys vs `cpu.sparse.scores`.
 fn checkScores(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Geometry, rows: usize, blocks: usize) !f64 {
     const qw = g.index_heads * g.index_width;
@@ -346,6 +454,8 @@ pub fn check(alloc: std.mem.Allocator, b: *Backend) !void {
         keys = @max(keys, try checkBlockKeys(alloc, b, random, g, 700, 661));
     }
     keys = @max(keys, try checkBlockKeys(alloc, b, random, qwen4, 16384, 16000));
+    keys = @max(keys, try checkCompactIndex(alloc, b, random, qwen4));
+    keys = @max(keys, try checkCompactIndex(alloc, b, random, tiny));
     var scores: f64 = 0;
     for ([_]struct { g: Geometry, rows: usize, blocks: usize }{ .{ .g = qwen4, .rows = 1, .blocks = 662 }, .{ .g = qwen4, .rows = 37, .blocks = 700 }, .{ .g = qwen4, .rows = 1, .blocks = 16384 }, .{ .g = tiny, .rows = 9, .blocks = 23 } }) |case|
         scores = @max(scores, try checkScores(alloc, b, random, case.g, case.rows, case.blocks));
