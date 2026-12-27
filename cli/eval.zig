@@ -21,6 +21,8 @@ pub const Options = struct {
     /// The LoRA adapters to open the model with, resolved to files
     /// (`lora.zig`); borrowed.
     loras: []const inference.lora.Spec = &.{},
+    /// Directory for ephemeral SSD-paged KV files (`<root>/cache/kv`); borrowed.
+    kv_cache_dir: ?[]const u8 = null,
     file: ?[]const u8 = null,
     /// Tokens per window; the reference's when one is given, else `default_ctx`.
     ctx: ?usize = null,
@@ -366,7 +368,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         return error.ReferenceMismatch;
     };
 
-    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, ctx, settings.kv_precision, settings.forced_profile, .none, .{ .loras = options.loras, .kv_paging = settings.kv_paging });
+    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, ctx, settings.kv_precision, settings.forced_profile, .none, .{ .loras = options.loras, .kv_paging = settings.kv_paging, .kv_cache_dir = options.kv_cache_dir });
     defer eng.deinit();
     interrupt.install();
     // The reference tokenizes without parsing special markers. The merge

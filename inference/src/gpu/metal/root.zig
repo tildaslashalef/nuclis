@@ -42,6 +42,12 @@ extern fn nu_metal_gpu_seconds(*anyopaque) f64;
 extern fn nu_metal_profile_enable(*anyopaque, u32, [*]u8, usize) c_int;
 extern fn nu_metal_profile_read(*anyopaque, [*]f64, u32) u32;
 extern fn nu_metal_capture_next(*anyopaque, [*:0]const u8, [*]u8, usize) c_int;
+extern fn nu_metal_event_create(*anyopaque, *u32) c_int;
+extern fn nu_metal_event_destroy(*anyopaque, u32) c_int;
+extern fn nu_metal_encode_signal_event(*anyopaque, u32, u64) c_int;
+extern fn nu_metal_encode_wait_event(*anyopaque, u32, u64) c_int;
+extern fn nu_metal_event_signal_cpu(*anyopaque, u32, u64) c_int;
+extern fn nu_metal_event_wait_cpu(*anyopaque, u32, u64, u64) c_int;
 
 const kernels = @import("kernels.zig");
 const source = kernels.source;
@@ -59,6 +65,8 @@ const Shape = profile_mod.Shape;
 /// A GPU-visible byte range. `slice` derives sub-ranges without new bindings.
 /// The init-local buffer recorder a plan's `init` releases on failure.
 pub const Created = @import("created.zig").Created;
+/// Opaque handle to a Metal shared event (`MTLSharedEvent`) for GPU<->CPU sync.
+pub const Event = struct { id: u32 };
 pub const Buffer = struct {
     id: u32,
     offset: usize,
@@ -278,6 +286,48 @@ pub const Backend = struct {
         self.recording = false;
         _ = nu_metal_discard(self.handle);
         if (self.profile) |*p| p.pending.clearRetainingCapacity();
+    }
+
+    /// Creates a shared GPU<->CPU synchronization event (initial value 0).
+    pub fn eventCreate(self: *Backend) !Event {
+        if (!enabled) return error.MetalNotEnabled;
+        var id: u32 = undefined;
+        if (nu_metal_event_create(self.handle, &id) != 0) return error.MetalExecutionFailed;
+        return .{ .id = id };
+    }
+    /// Destroys a shared event created by `eventCreate`, waking any waiter.
+    pub fn eventDestroy(self: *Backend, event: Event) void {
+        if (!enabled) return;
+        _ = nu_metal_event_destroy(self.handle, event.id);
+    }
+    /// Records a GPU signal of `event` to `value` on the open command buffer.
+    /// Ends the current compute encoder; the next dispatch re-opens it lazily.
+    pub fn encodeSignalEvent(self: *Backend, event: Event, value: u64) !void {
+        if (!enabled) return error.MetalNotEnabled;
+        if (!self.recording) return error.MetalNotRecording;
+        if (nu_metal_encode_signal_event(self.handle, event.id, value) != 0) return error.MetalExecutionFailed;
+    }
+    /// Records a GPU wait on `event` reaching `value` on the open command buffer.
+    /// Ends the current compute encoder; the next dispatch re-opens it lazily.
+    pub fn encodeWaitEvent(self: *Backend, event: Event, value: u64) !void {
+        if (!enabled) return error.MetalNotEnabled;
+        if (!self.recording) return error.MetalNotRecording;
+        if (nu_metal_encode_wait_event(self.handle, event.id, value) != 0) return error.MetalExecutionFailed;
+    }
+    /// Signals `event` to `value` from the CPU (thread-safe).
+    pub fn eventSignalCpu(self: *Backend, event: Event, value: u64) !void {
+        if (!enabled) return error.MetalNotEnabled;
+        if (nu_metal_event_signal_cpu(self.handle, event.id, value) != 0) return error.MetalExecutionFailed;
+    }
+    /// Waits on the CPU until `event` reaches `value`. Returns `true` when
+    /// signaled, `false` if `timeout_ms > 0` expired, or an error if destroyed.
+    pub fn eventWaitCpu(self: *Backend, event: Event, value: u64, timeout_ms: u64) !bool {
+        if (!enabled) return error.MetalNotEnabled;
+        return switch (nu_metal_event_wait_cpu(self.handle, event.id, value, timeout_ms)) {
+            0 => true,
+            2 => false,
+            else => error.MetalExecutionFailed,
+        };
     }
 
     fn tickTrampoline(context: ?*anyopaque) callconv(.c) void {

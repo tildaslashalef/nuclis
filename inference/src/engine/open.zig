@@ -42,14 +42,14 @@ fn chunkFor(comptime Family: type, binding: Family.Binding) usize {
 /// Builds one family's executor for the backend. Heap-allocates the Metal
 /// backend so the plan's pointer stays valid when the Engine value is
 /// returned by value; its diagnostic text is logged on failure.
-fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, view: inference.weights.View, binding: Family.Binding, backend: Backend, capacity: usize, kv: KvPrecision, want_draft: bool, kv_paging: KvPaging) !Executor(Family) {
+fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, view: inference.weights.View, binding: Family.Binding, backend: Backend, capacity: usize, kv: KvPrecision, want_draft: bool, kv_paging: KvPaging, kv_cache_dir: ?[]const u8) !Executor(Family) {
     // A checkpoint region is sized only when a caller needs to undo a verify
     // batch, which is exactly when a drafter is loaded.
     return switch (backend) {
         .cpu => blk: {
             var runtime = if (kv_paging.isEnabled())
                 if (comptime @hasDecl(Family.Runtime, "initPaged"))
-                    try Family.Runtime.initPaged(alloc, io, view, binding, capacity, kv, want_draft, want_draft, kv_paging, null)
+                    try Family.Runtime.initPaged(alloc, io, view, binding, capacity, kv, want_draft, want_draft, kv_paging, null, kv_cache_dir)
                 else
                     return error.UnsupportedConfiguration
             else
@@ -78,7 +78,7 @@ fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, vie
             if (view.lora) |set| try gpu.attachLora(set);
             var plan = if (kv_paging.isEnabled())
                 if (comptime @hasDecl(Family.Plan, "initPaged"))
-                    try Family.Plan.initPaged(alloc, io, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft, kv_paging, null)
+                    try Family.Plan.initPaged(alloc, io, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft, kv_paging, null, kv_cache_dir)
                 else
                     return error.UnsupportedConfiguration
             else
@@ -150,6 +150,9 @@ pub const Engine = struct {
     pub const OpenOptions = struct {
         loras: []const inference.lora.Spec = &.{},
         kv_paging: KvPaging = .{},
+        /// Directory for ephemeral SSD-paged KV backing files (typically
+        /// `$NUCLIS_HOME/cache/kv`); falls back to `/tmp` when null.
+        kv_cache_dir: ?[]const u8 = null,
     };
 
     /// Opens the artifact, selects its adapter and binds it, loads the
@@ -264,7 +267,7 @@ pub const Engine = struct {
                     .file => true,
                     .preferred => model_file.embeddedBlock(Family, &binding) or attached,
                 };
-                break :blk .{ .exec = @unionInit(Executors, @tagName(a), try openExecutor(Family, alloc, io, mapped.view(), binding, backend, capacity, kv, want_draft, kv_paging)) };
+                break :blk .{ .exec = @unionInit(Executors, @tagName(a), try openExecutor(Family, alloc, io, mapped.view(), binding, backend, capacity, kv, want_draft, kv_paging, options.kv_cache_dir)) };
             },
         };
         errdefer model_file.deinitModel(&model, alloc);
@@ -618,7 +621,7 @@ test "kv_paging mode off is a no-op across families; enabled modes refuse unsupp
     const mem: KvPaging = .{ .mode = .memory };
     const ssd: KvPaging = .{ .mode = .ssd };
     try validateKvPaging(.qwen4exp, mem);
-    try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(.qwen4exp, ssd));
+    try validateKvPaging(.qwen4exp, ssd);
     for (std.enums.values(models.Adapter)) |adapter| {
         if (adapter == .qwen4exp) continue;
         try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(adapter, mem));

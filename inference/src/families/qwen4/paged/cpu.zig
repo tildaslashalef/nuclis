@@ -79,8 +79,9 @@ pub const State = struct {
         capacity: usize,
         precision: session.Precision,
         override_slots: ?usize,
+        cache_dir: ?[]const u8,
     ) !*State {
-        if (cfg.mode != .memory) return error.UnsupportedConfiguration;
+        if (cfg.mode != .memory and cfg.mode != .ssd) return error.UnsupportedConfiguration;
         try cfg.validate();
         const pb = try pageBytes(precision);
         const max_blocks = capacity / ratio;
@@ -90,8 +91,11 @@ pub const State = struct {
         const self = try alloc.create(State);
         errdefer alloc.destroy(self);
 
-        const mem_store = try store_mod.MemoryStore.init(alloc, paged_layers, max_blocks, pb);
-        const store = mem_store.store();
+        const store = switch (cfg.mode) {
+            .memory => (try store_mod.MemoryStore.init(alloc, paged_layers, max_blocks, pb)).store(),
+            .ssd => (try store_mod.SsdStore.init(alloc, io, cache_dir, paged_layers, max_blocks, pb)).store(),
+            .off => unreachable,
+        };
         errdefer store.deinit();
 
         var overlay: ?index_overlay.Overlay = if (cfg.index_overlay) |path|
@@ -203,6 +207,8 @@ pub const State = struct {
     pub fn totalStats(self: *const State) pool_mod.Stats {
         var total: pool_mod.Stats = .{};
         for (&self.layers) |*l| total.add(l.pool.stats);
+        total.bytes_read = self.store.bytesRead();
+        total.bytes_written = self.store.bytesWritten();
         return total;
     }
 

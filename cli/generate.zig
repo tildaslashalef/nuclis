@@ -19,6 +19,8 @@ pub const Options = struct {
     /// The LoRA adapters to open the model with, resolved to files
     /// (`lora.zig`); borrowed.
     loras: []const inference.lora.Spec = &.{},
+    /// Directory for ephemeral SSD-paged KV files (`<root>/cache/kv`); borrowed.
+    kv_cache_dir: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
     prompt_file: ?[]const u8 = null,
     /// A JSON array of token ids fed untokenized (a reference run's exact
@@ -360,7 +362,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
     const draft_path = try settings.draftPath(alloc, model_path);
     defer if (draft_path) |path| alloc.free(path);
     const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, .{ .loras = options.loras, .kv_paging = settings.kv_paging });
+    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, .{ .loras = options.loras, .kv_paging = settings.kv_paging, .kv_cache_dir = options.kv_cache_dir });
     defer eng.deinit();
     // The configuration resolved the profile from the catalogue name (a
     // bare path takes the first profile); the file's own template decides.

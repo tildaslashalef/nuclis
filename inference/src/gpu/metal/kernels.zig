@@ -454,6 +454,9 @@ const shipped = enum(u32) {
     attention_paged,
     attention_paged_h,
     attention_paged_fp8,
+    attention_paged_256,
+    attention_paged_256_h,
+    attention_paged_256_fp8,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

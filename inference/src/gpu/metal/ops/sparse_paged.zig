@@ -107,29 +107,30 @@ pub const PagedTailPromoteParams = extern struct {
     tail_rows: u32,
     kv_width: u32,
     ratio: u32,
-    dst_slot: u32,
+    block_id: u32,
     page_elems: u32,
 };
 
 /// Copies `tail_rows` already-packed rows from `tail_page` into
-/// `pool_pages[dst_slot]` before completing a partial block.
+/// `pool_pages[slot_table[block_id]]` before completing a partial block.
 pub fn pagedTailPromote(
     self: *Backend,
     tail_page: Buffer,
     pool_pages: Buffer,
+    slot_table: Buffer,
     tail_rows: usize,
     kv_width: usize,
     ratio: usize,
-    dst_slot: usize,
+    block_id: usize,
     precision: Precision,
 ) !void {
     const elem = try elemBytes(precision);
     if (tail_rows == 0 or tail_rows >= ratio or kv_width == 0 or ratio == 0) return error.InvalidShape;
     const page_elems = try mulChecked(try mulChecked(2, ratio), kv_width);
     const page_bytes = try mulChecked(page_elems, elem);
-    const dst_slots = std.math.add(usize, dst_slot, 1) catch return error.InvalidShape;
-    if (tail_page.offset % elem != 0 or pool_pages.offset % elem != 0) return error.InvalidShape;
-    if (tail_page.len < page_bytes or pool_pages.len < try mulChecked(dst_slots, page_bytes)) return error.InvalidShape;
+    const needed_blocks = std.math.add(usize, block_id, 1) catch return error.InvalidShape;
+    if (tail_page.offset % elem != 0 or pool_pages.offset % elem != 0 or slot_table.offset % 4 != 0) return error.InvalidShape;
+    if (tail_page.len < page_bytes or pool_pages.len < page_bytes or slot_table.len < try mulChecked(needed_blocks, 4)) return error.InvalidShape;
     const kernel: Kernel = switch (precision) {
         .f32 => .paged_tail_promote,
         .f16 => .paged_tail_promote_h,
@@ -141,10 +142,10 @@ pub fn pagedTailPromote(
         .tail_rows = try u32Exact(tail_rows),
         .kv_width = try u32Exact(kv_width),
         .ratio = try u32Exact(ratio),
-        .dst_slot = try u32Exact(dst_slot),
+        .block_id = try u32Exact(block_id),
         .page_elems = try u32Exact(page_elems),
     };
-    try self.dispatch(kernel, &.{ tail_page, pool_pages }, p, try u32Exact(@divCeil(n, 256)), 256, .{});
+    try self.dispatch(kernel, &.{ tail_page, pool_pages, slot_table }, p, try u32Exact(@divCeil(n, 256)), 256, .{});
 }
 
 pub const PagedKvWriteParams = extern struct {
@@ -270,19 +271,12 @@ pub fn attentionPaged(
         const seen = @min(comp, s.budget) * s.block_size + (n - comp * s.block_size);
         visible = @max(visible, seen);
     }
-    const splits = chooseSplits(visible, s.kv_heads);
+    const g = s.query_heads / s.kv_heads;
+    const use_256 = (s.head_size == 256 and g <= 8);
+    const splits = chooseSplits(visible, s.kv_heads, use_256);
     const partial_bytes = try mulChecked(try mulChecked(try mulChecked(s.count, s.query_heads), splits), try mulChecked(2 + s.head_size, 4));
     if (partials.len < partial_bytes) return error.InvalidShape;
 
-    const g = s.query_heads / s.kv_heads;
-    const head_groups = @divCeil(g, 8);
-    const groups = try u32Exact(try mulChecked(try mulChecked(try mulChecked(s.count, splits), head_groups), s.kv_heads));
-    const kernel: Kernel = switch (s.precision) {
-        .f32 => .attention_paged,
-        .f16 => .attention_paged_h,
-        .fp8_e4m3 => .attention_paged_fp8,
-        .q8_0 => unreachable,
-    };
     const p: AttentionPagedParams = .{
         .query_heads = try u32Exact(s.query_heads),
         .kv_heads = try u32Exact(s.kv_heads),
@@ -299,7 +293,29 @@ pub fn attentionPaged(
         .page_elems = try u32Exact(page_elems),
     };
     const bytes: u64 = @as(u64, s.count) * @as(u64, visible) * @as(u64, elem) * 2 * @as(u64, kw);
-    try self.dispatch(kernel, &.{ pool_pages, tail_page, queries, partials, lists, slot_table }, p, groups, 128, .{ .bytes = bytes });
+    if (use_256) {
+        const hg_count = @divCeil(g, 2);
+        const rl_count: usize = if (hg_count * 2 * 32 <= 256) 2 else 1;
+        const threads = try u32Exact(hg_count * rl_count * 32);
+        const groups = try u32Exact(try mulChecked(try mulChecked(s.count, splits), s.kv_heads));
+        const kernel: Kernel = switch (s.precision) {
+            .f32 => .attention_paged_256,
+            .f16 => .attention_paged_256_h,
+            .fp8_e4m3 => .attention_paged_256_fp8,
+            .q8_0 => unreachable,
+        };
+        try self.dispatch(kernel, &.{ pool_pages, tail_page, queries, partials, lists, slot_table }, p, groups, threads, .{ .bytes = bytes });
+    } else {
+        const head_groups = @divCeil(g, 8);
+        const groups = try u32Exact(try mulChecked(try mulChecked(try mulChecked(s.count, splits), head_groups), s.kv_heads));
+        const kernel: Kernel = switch (s.precision) {
+            .f32 => .attention_paged,
+            .f16 => .attention_paged_h,
+            .fp8_e4m3 => .attention_paged_fp8,
+            .q8_0 => unreachable,
+        };
+        try self.dispatch(kernel, &.{ pool_pages, tail_page, queries, partials, lists, slot_table }, p, groups, 128, .{ .bytes = bytes });
+    }
 
     // Reuse `nu_attention_merge` unchanged (reads query_heads, value_width,
     // splits, rows, out_stride from `AttentionDecodeParams`).
@@ -330,10 +346,10 @@ pub fn attentionPaged(
     try self.dispatch(.attention_merge, &.{ partials, output }, mp, try u32Exact(try mulChecked(s.count, s.query_heads)), merge_threads, .{});
 }
 
-fn chooseSplits(visible: usize, kv_heads: usize) usize {
+fn chooseSplits(visible: usize, kv_heads: usize, high_occ: bool) usize {
     const max_splits = attention_ops.decode_splits_max;
     if (visible < 128) return 1;
-    const target_groups: usize = 32;
+    const target_groups: usize = if (high_occ) 64 else 32;
     const by_heads = @divCeil(target_groups, @max(kv_heads, 1));
     const by_rows = @divCeil(visible, 64);
     return @max(1, @min(max_splits, @min(by_heads, by_rows)));

@@ -99,7 +99,9 @@ pub const Language = struct {
         if (self.budget) |b| try b.canFit(io, bytes, self.name);
         self.close(io);
         if (self.budget) |b| try b.reserve(io, bytes, null);
-        self.open = try completer_mod.Open.initWithLoras(self.gpa, io, path, settings, specs);
+        const kv_cache_dir: ?[]u8 = if (self.root) |r| try paths.kvCachePath(self.gpa, r) else null;
+        defer if (kv_cache_dir) |d| self.gpa.free(d);
+        self.open = try completer_mod.Open.initWithOptions(self.gpa, io, path, settings, specs, kv_cache_dir);
         const open = &self.open.?; // checked: assigned on the line above
         const profile = open.profile();
         const effort = profile.nearestEffort(settings.think);

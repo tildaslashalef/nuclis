@@ -46,6 +46,12 @@ pub fn prefixCachePath(alloc: Allocator, root_dir: []const u8) ![]u8 {
     return std.fs.path.join(alloc, &.{ root_dir, "cache", "prefix" });
 }
 
+/// `<root>/cache/kv`, ephemeral SSD-paged KV backing files (`SsdStore`).
+/// Not created here. Caller-owned storage.
+pub fn kvCachePath(alloc: Allocator, root_dir: []const u8) ![]u8 {
+    return std.fs.path.join(alloc, &.{ root_dir, "cache", "kv" });
+}
+
 /// `<root>/cache/memory.json`, what each model counted against `nuclis
 /// serve`'s budget once open (`api/memory.zig`). Caller-owned storage.
 pub fn memoryRecordPath(alloc: Allocator, root_dir: []const u8) ![]u8 {

@@ -2748,10 +2748,12 @@ fn switchModel(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, path:
     try ui.draw();
     // Encoded attachments belong to the projector being unloaded.
     ui.ahead.reset();
+    const kv_cache_dir: ?[]u8 = if (ui.root_dir) |r| try paths.kvCachePath(alloc, r) else null;
+    defer if (kv_cache_dir) |d| alloc.free(d);
     open.deinit(alloc);
-    open.* = Open.initWithLoras(alloc, ui.io, path, settings, next_loras) catch |err| {
+    open.* = Open.initWithOptions(alloc, ui.io, path, settings, next_loras, kv_cache_dir) catch |err| {
         // Fall back rather than lose the session over a failed open.
-        open.* = Open.initWithLoras(alloc, ui.io, previous_path, previous_settings, ui.loras) catch |again| {
+        open.* = Open.initWithOptions(alloc, ui.io, previous_path, previous_settings, ui.loras, kv_cache_dir) catch |again| {
             ui.quit = true;
             return again;
         };
@@ -2808,7 +2810,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     var sampler = try inference.sampling.Sampler.init(seed orelse 0, settings.samplingOptions());
     try out.writeAll("Loading model…\n");
     try out.flush();
-    var open = try Open.initWithLoras(alloc, io, model_path, settings, loras);
+    const kv_cache_dir: ?[]u8 = if (root_dir) |r| try paths.kvCachePath(alloc, r) else null;
+    defer if (kv_cache_dir) |d| alloc.free(d);
+    var open = try Open.initWithOptions(alloc, io, model_path, settings, loras, kv_cache_dir);
     defer open.deinit(alloc);
 
     // The prompt editor, seeded from `~/.nuclis/agent/history.jsonl` when

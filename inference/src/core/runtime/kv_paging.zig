@@ -59,6 +59,10 @@ pub const Stats = struct {
     hits: u64 = 0,
     misses: u64 = 0,
     evictions: u64 = 0,
+    bytes_read: u64 = 0,
+    bytes_written: u64 = 0,
+    /// Cumulative host-side prefetch resolution + cold-store fetch time (ns).
+    io_ns: u64 = 0,
 
     pub fn hitRate(self: Stats) f64 {
         const total = self.hits + self.misses;
@@ -77,6 +81,9 @@ pub const Stats = struct {
         self.hits += other.hits;
         self.misses += other.misses;
         self.evictions += other.evictions;
+        self.bytes_read += other.bytes_read;
+        self.bytes_written += other.bytes_written;
+        self.io_ns += other.io_ns;
     }
 };
 

@@ -105,23 +105,26 @@ template [[host_name("nu_sparse_scores_cached_h")]] kernel void nu_sparse_scores
 template [[host_name("nu_sparse_scores_cached_fp8")]] kernel void nu_sparse_scores_cached_t<uchar>(device const float *, device const uchar *, device float *, device const uint *, constant SparseScoresCachedParams &, uint2, uint, uint);
 
 // Copies the `tail_rows` already-packed K and V rows from `tail_page` into
-// `pool_pages[dst_slot]` before a step/chunk completes that block.
-struct PagedTailPromoteParams { uint tail_rows, kv_width, ratio, dst_slot, page_elems; };
+// `pool_pages[slot_table[block_id]]` before a step/chunk completes that block.
+struct PagedTailPromoteParams { uint tail_rows, kv_width, ratio, block_id, page_elems; };
 template <typename KV>
 kernel void nu_paged_tail_promote_t(device const KV * tail_page [[buffer(0)]],
                                     device KV * pool_pages [[buffer(1)]],
+                                    device const uint * slot_table [[buffer(2)]],
                                     constant PagedTailPromoteParams & p [[buffer(7)]],
                                     uint gid [[thread_position_in_grid]]) {
     const uint n = p.tail_rows * p.kv_width;
     if (gid >= n) return;
-    const ulong slot_base = ulong(p.dst_slot) * p.page_elems;
+    const uint slot = slot_table[p.block_id];
+    if (slot == 0xffffffffu) return;
+    const ulong slot_base = ulong(slot) * p.page_elems;
     const ulong v_off = ulong(p.ratio) * p.kv_width;
     pool_pages[slot_base + gid] = tail_page[gid];
     pool_pages[slot_base + v_off + gid] = tail_page[v_off + gid];
 }
-template [[host_name("nu_paged_tail_promote")]] kernel void nu_paged_tail_promote_t<float>(device const float *, device float *, constant PagedTailPromoteParams &, uint);
-template [[host_name("nu_paged_tail_promote_h")]] kernel void nu_paged_tail_promote_t<half>(device const half *, device half *, constant PagedTailPromoteParams &, uint);
-template [[host_name("nu_paged_tail_promote_fp8")]] kernel void nu_paged_tail_promote_t<uchar>(device const uchar *, device uchar *, constant PagedTailPromoteParams &, uint);
+template [[host_name("nu_paged_tail_promote")]] kernel void nu_paged_tail_promote_t<float>(device const float *, device float *, device const uint *, constant PagedTailPromoteParams &, uint);
+template [[host_name("nu_paged_tail_promote_h")]] kernel void nu_paged_tail_promote_t<half>(device const half *, device half *, device const uint *, constant PagedTailPromoteParams &, uint);
+template [[host_name("nu_paged_tail_promote_fp8")]] kernel void nu_paged_tail_promote_t<uchar>(device const uchar *, device uchar *, device const uint *, constant PagedTailPromoteParams &, uint);
 
 // Packs `count` F32 K/V rows (`position .. position + count`) into the paged
 // pool (`slot_table[b]` for blocks `< complete_after`) or `tail_page` (for
@@ -144,9 +147,14 @@ kernel void nu_paged_kv_write_t(device const float * k_src [[buffer(0)]],
     const ulong src_off = ulong(row) * p.kv_width;
     const ulong k_in_page = ulong(in_blk) * p.kv_width;
     const ulong v_in_page = ulong(p.ratio + in_blk) * p.kv_width;
-    device KV * dst = (b < p.complete_after)
-        ? (pool_pages + ulong(slot_table[b]) * p.page_elems)
-        : tail_page;
+    device KV * dst;
+    if (b < p.complete_after) {
+        const uint slot = slot_table[b];
+        if (slot == 0xffffffffu) return;
+        dst = pool_pages + ulong(slot) * p.page_elems;
+    } else {
+        dst = tail_page;
+    }
     for (uint i = tid; i < p.kv_width; i += threads) {
         nu_paged_encode_kv(k_src[src_off + i], dst + k_in_page + i);
         nu_paged_encode_kv(v_src[src_off + i], dst + v_in_page + i);
@@ -218,12 +226,18 @@ kernel void nu_attention_paged_t(device const KV * pool_pages [[buffer(0)]],
         if (t < chosen_rows) {
             const uint logical_b = (complete <= p.budget) ? (t / p.block_size) : list[t / p.block_size];
             in_blk = t % p.block_size;
-            page = pool_pages + ulong(slot_table[logical_b]) * p.page_elems;
+            const uint slot = slot_table[logical_b];
+            if (slot == 0xffffffffu) continue;
+            page = pool_pages + ulong(slot) * p.page_elems;
         } else {
             in_blk = t - chosen_rows;
-            page = (complete < p.complete_total)
-                ? (pool_pages + ulong(slot_table[complete]) * p.page_elems)
-                : tail_page;
+            if (complete < p.complete_total) {
+                const uint slot = slot_table[complete];
+                if (slot == 0xffffffffu) continue;
+                page = pool_pages + ulong(slot) * p.page_elems;
+            } else {
+                page = tail_page;
+            }
         }
         const ulong k_off = ulong(in_blk) * kv_row + head_off;
         const ulong v_off = v_block_off + k_off;
@@ -283,3 +297,154 @@ kernel void nu_attention_paged_t(device const KV * pool_pages [[buffer(0)]],
 template [[host_name("nu_attention_paged")]] kernel void nu_attention_paged_t<float, 8u, 8u>(device const float *, device const float *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint);
 template [[host_name("nu_attention_paged_h")]] kernel void nu_attention_paged_t<half, 8u, 8u>(device const half *, device const half *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint);
 template [[host_name("nu_attention_paged_fp8")]] kernel void nu_attention_paged_t<uchar, 8u, 8u>(device const uchar *, device const uchar *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint);
+
+// Vectorized 8-channel contiguous loads for `head_size == 256` (`lane * 8 .. +8`).
+inline void nu_paged_load8(device const float * row, uint lane, thread float * out) {
+    device const packed_float4 * r = (device const packed_float4 *)(row + 8u * lane);
+    const float4 a = float4(r[0]), b = float4(r[1]);
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+    out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+}
+inline void nu_paged_load8(device const half * row, uint lane, thread float * out) {
+    device const packed_half4 * r = (device const packed_half4 *)(row + 8u * lane);
+    const float4 a = float4(half4(r[0])), b = float4(half4(r[1]));
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+    out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+}
+inline void nu_paged_load8(device const uchar * row, uint lane, thread float * out) {
+    device const packed_uchar4 * r = (device const packed_uchar4 *)(row + 8u * lane);
+    const uchar4 a = uchar4(r[0]), b = uchar4(r[1]);
+    out[0] = nu_fp8_e4m3_decode(a.x); out[1] = nu_fp8_e4m3_decode(a.y);
+    out[2] = nu_fp8_e4m3_decode(a.z); out[3] = nu_fp8_e4m3_decode(a.w);
+    out[4] = nu_fp8_e4m3_decode(b.x); out[5] = nu_fp8_e4m3_decode(b.y);
+    out[6] = nu_fp8_e4m3_decode(b.z); out[7] = nu_fp8_e4m3_decode(b.w);
+}
+
+// High-occupancy head-split paged attention for `head_size == 256` (Qwen4):
+// each SIMD group holds GROUP=2 query heads (cut register footprint ~3x vs
+// GROUP=8), and HG head groups share each K/V row from L1 while RL=2 row lanes
+// reduce via threadgroup memory.
+template <typename KV, uint GROUP>
+kernel void nu_attention_paged_256_t(device const KV * pool_pages [[buffer(0)]],
+                                     device const KV * tail_page [[buffer(1)]],
+                                     device const float * queries [[buffer(2)]],
+                                     device float * partials [[buffer(3)]],
+                                     device const uint * lists [[buffer(4)]],
+                                     device const uint * slot_table [[buffer(5)]],
+                                     constant AttentionPagedParams & p [[buffer(7)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sgs [[simdgroups_per_threadgroup]]) {
+    threadgroup float stage_acc[8u * 256u];
+    threadgroup float stage_m[8u];
+    threadgroup float stage_l[8u];
+    const uint g = p.query_heads / p.kv_heads;
+    const uint hg_count = (g + GROUP - 1u) / GROUP;
+    const uint rl_count = sgs / hg_count;
+    const uint hg = sg % hg_count;
+    const uint rl = sg / hg_count;
+    const uint kv = group % p.kv_heads, rest = group / p.kv_heads;
+    const uint split = rest % p.splits, row = rest / p.splits;
+    const uint h0 = hg * GROUP, hn = min(GROUP, g - h0);
+    const uint per = (p.visible + p.splits - 1u) / p.splits;
+    const uint n = p.position + row + 1u;
+    const uint complete = n / p.block_size;
+    const uint chosen_blocks = min(complete, p.budget);
+    const uint chosen_rows = chosen_blocks * p.block_size;
+    const uint seen = chosen_rows + (n - complete * p.block_size);
+    const uint start = split * per, end = min(seen, start + per);
+    device const uint * list = lists + ulong(row) * p.budget;
+    queries += ulong(row) * p.q_stride;
+
+    float q[GROUP][8];
+    for (uint h = 0; h < GROUP; ++h) {
+        if (h < hn) {
+            device const float * qp = queries + ulong(kv * g + h0 + h) * 256u + lane * 8u;
+            for (uint i = 0; i < 8u; ++i) q[h][i] = qp[i] * p.scale;
+        } else {
+            for (uint i = 0; i < 8u; ++i) q[h][i] = 0.0f;
+        }
+    }
+    float m[GROUP], l[GROUP], acc[GROUP][8];
+    for (uint h = 0; h < GROUP; ++h) {
+        m[h] = -INFINITY;
+        l[h] = 0.0f;
+        for (uint i = 0; i < 8u; ++i) acc[h][i] = 0.0f;
+    }
+    const ulong kv_row = ulong(p.kv_heads) * 256u;
+    const ulong v_block_off = ulong(p.block_size) * kv_row;
+    const ulong head_off = ulong(kv) * 256u;
+
+    for (uint t = start + rl; t < end; t += rl_count) {
+        device const KV * page;
+        uint in_blk;
+        if (t < chosen_rows) {
+            const uint logical_b = (complete <= p.budget) ? (t / p.block_size) : list[t / p.block_size];
+            in_blk = t % p.block_size;
+            const uint slot = slot_table[logical_b];
+            if (slot == 0xffffffffu) continue;
+            page = pool_pages + ulong(slot) * p.page_elems;
+        } else {
+            in_blk = t - chosen_rows;
+            if (complete < p.complete_total) {
+                const uint slot = slot_table[complete];
+                if (slot == 0xffffffffu) continue;
+                page = pool_pages + ulong(slot) * p.page_elems;
+            } else {
+                page = tail_page;
+            }
+        }
+        const ulong k_off = ulong(in_blk) * kv_row + head_off;
+        float kr[8], vr[8];
+        nu_paged_load8(page + k_off, lane, kr);
+        nu_paged_load8(page + v_block_off + k_off, lane, vr);
+        for (uint h = 0; h < GROUP; ++h) {
+            float partial = 0.0f;
+            for (uint i = 0; i < 8u; ++i) partial = fma(q[h][i], kr[i], partial);
+            const float sc = simd_sum(partial);
+            const float m_new = max(m[h], sc);
+            const float alpha = exp(m[h] - m_new), pr = exp(sc - m_new);
+            l[h] = fma(l[h], alpha, pr);
+            m[h] = m_new;
+            for (uint i = 0; i < 8u; ++i) acc[h][i] = fma(acc[h][i], alpha, pr * vr[i]);
+        }
+    }
+    for (uint r = 1u; r < rl_count; ++r) {
+        if (rl == r) {
+            for (uint h = 0; h < GROUP; ++h) {
+                if (h >= hn) break;
+                const uint sh = h0 + h;
+                if (lane == 0u) { stage_m[sh] = m[h]; stage_l[sh] = l[h]; }
+                for (uint i = 0; i < 8u; ++i) stage_acc[sh * 256u + lane * 8u + i] = acc[h][i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (rl == 0u) {
+            for (uint h = 0; h < GROUP; ++h) {
+                if (h >= hn) break;
+                const uint sh = h0 + h;
+                const float mr = stage_m[sh];
+                if (mr != -INFINITY) {
+                    const float m_new = max(m[h], mr);
+                    const float a0 = exp(m[h] - m_new), ar = exp(mr - m_new);
+                    l[h] = l[h] * a0 + stage_l[sh] * ar;
+                    m[h] = m_new;
+                    for (uint i = 0; i < 8u; ++i) acc[h][i] = acc[h][i] * a0 + stage_acc[sh * 256u + lane * 8u + i] * ar;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (rl != 0u) return;
+    const uint stride = 2u + 256u;
+    for (uint h = 0; h < GROUP; ++h) {
+        if (h >= hn) break;
+        device float * out = partials + ((ulong(row) * p.query_heads + kv * g + h0 + h) * p.splits + split) * stride;
+        if (lane == 0u) { out[0] = m[h]; out[1] = l[h]; }
+        for (uint i = 0; i < 8u; ++i) out[2u + lane * 8u + i] = acc[h][i];
+    }
+}
+template [[host_name("nu_attention_paged_256")]] kernel void nu_attention_paged_256_t<float, 2u>(device const float *, device const float *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint, uint);
+template [[host_name("nu_attention_paged_256_h")]] kernel void nu_attention_paged_256_t<half, 2u>(device const half *, device const half *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint, uint);
+template [[host_name("nu_attention_paged_256_fp8")]] kernel void nu_attention_paged_256_t<uchar, 2u>(device const uchar *, device const uchar *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint, uint);

@@ -691,7 +691,7 @@ fn checkPagedAttention(alloc: std.mem.Allocator, b: *Backend, random: std.Random
     const scale = 1 / @sqrt(@as(f32, @floatFromInt(g.head_size)));
     try b.begin();
     if (init_tail > 0 and after > before) {
-        try b.pagedTailPromote(tail_buf, pool_buf, init_tail, kw, ratio, slot_table_host[before], precision);
+        try b.pagedTailPromote(tail_buf, pool_buf, slot_buf, init_tail, kw, ratio, before, precision);
     }
     try b.pagedKvWrite(k_new, v_new, pool_buf, tail_buf, slot_buf, position, count, kw, ratio, precision);
     try b.attentionPaged(pool_buf, tail_buf, q_buf, partials, out, lists_buf, slot_buf, .{

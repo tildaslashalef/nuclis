@@ -1,11 +1,13 @@
 //! Isolated Metal paged KV state for Qwen4 (`kv_paging.mode == .memory`
-//! and later `.ssd`).
+//! and `.ssd`).
 //!
 //! Owns the per-QSA-layer bounded GPU LRU page pools (`pool_buf`), trailing
 //! partial-block buffers (`tail_buf`), shared `slot_table` buffers read
 //! directly by `sparse_paged.metal`, previous-step index queries (`prev_q_buf`),
-//! and the cold backing `Store`. Default runs (`Plan.paged == null`) allocate
-//! none of this state and execute zero paged code.
+//! the `MTLSharedEvent` + persistent async overlap coordinator for zero-bubble
+//! L-3 -> L decode prefetching, and the cold backing `Store`. Default runs
+//! (`Plan.paged == null`) allocate none of this state and execute zero paged
+//! code.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("../model.zig");
@@ -46,9 +48,18 @@ pub const Layer = struct {
     pending_touch: bool = false,
 };
 
+/// One async L-3 -> L prefetch segment scheduled within a decode command buffer.
+const StepSegment = struct {
+    qsa_idx: usize = 0,
+    sig_val: u64 = 0,
+    wait_val: u64 = 0,
+    position: usize = 0,
+};
+
 /// Isolated GPU paged state owned by `qwen4/gpu.Plan` when `kv_paging` is enabled.
 pub const State = struct {
     alloc: Allocator,
+    io: std.Io,
     backend: *metal.Backend,
     cfg: config_mod.Config,
     precision: session.Precision,
@@ -56,6 +67,8 @@ pub const State = struct {
     max_blocks: usize,
     slot_count: usize,
     store: store_mod.Store,
+    event: metal.Event,
+    event_val: u64 = 0,
     has_overlay: bool = false,
     overlay_digest: [32]u8 = undefined,
     overlay_matrices: [paged_layers]cpu.Matrix = undefined,
@@ -65,7 +78,8 @@ pub const State = struct {
     early_input: Buffer,
     early_alpha: Buffer,
     early_q: Buffer,
-    pref_list: Buffer,
+    /// Per-layer L-3 prefetch block lists (`[paged_layers][budget] u32`).
+    pref_lists: Buffer,
     /// Per-layer selected block lists for decode-step LRU touches (`[paged_layers][budget] u32`).
     layer_lists: Buffer,
     /// Host scratch for miss batches and prefill sub-batch block deduplication.
@@ -73,6 +87,20 @@ pub const State = struct {
     sub_blocks: std.ArrayList(u32),
     block_seen: []u32,
     seen_gen: u32 = 1,
+    /// Async L-3 -> L coordinator state for single-CB decode overlap.
+    step_segments: [paged_layers]StepSegment = @splat(.{}),
+    step_wait_vals: [paged_layers]u64 = @splat(0),
+    step_count: usize = 0,
+    step_end_val: u64 = 0,
+    step_err: ?anyerror = null,
+    step_abort: std.atomic.Value(bool) = .init(false),
+    io_ns: u64 = 0,
+    coord_mutex: std.Io.Mutex = .init,
+    coord_cond: std.Io.Condition = .init,
+    coord_gen: u64 = 0,
+    coord_busy: bool = false,
+    coord_stop: bool = false,
+    coord_thread: ?std.Thread = null,
 
     pub fn init(
         alloc: Allocator,
@@ -82,8 +110,9 @@ pub const State = struct {
         capacity: usize,
         precision: session.Precision,
         override_slots: ?usize,
+        cache_dir: ?[]const u8,
     ) !*State {
-        if (cfg.mode != .memory) return error.UnsupportedConfiguration;
+        if (cfg.mode != .memory and cfg.mode != .ssd) return error.UnsupportedConfiguration;
         try cfg.validate();
         const pb = try paged_cpu.pageBytes(precision);
         const max_blocks = capacity / ratio;
@@ -93,9 +122,15 @@ pub const State = struct {
         const self = try alloc.create(State);
         errdefer alloc.destroy(self);
 
-        const mem_store = try store_mod.MemoryStore.init(alloc, paged_layers, max_blocks, pb);
-        const store = mem_store.store();
+        const store = switch (cfg.mode) {
+            .memory => (try store_mod.MemoryStore.init(alloc, paged_layers, max_blocks, pb)).store(),
+            .ssd => (try store_mod.SsdStore.init(alloc, io, cache_dir, paged_layers, max_blocks, pb)).store(),
+            .off => unreachable,
+        };
         errdefer store.deinit();
+
+        const event = try backend.eventCreate();
+        errdefer backend.eventDestroy(event);
 
         var created: metal.Created = .init(alloc, backend);
         defer created.deinit();
@@ -159,7 +194,7 @@ pub const State = struct {
         const early_input = try created.create(model.hidden * 4);
         const early_alpha = try created.create(model.streams * 4);
         const early_q = try created.create(index_query_width * 4);
-        const pref_list = try created.create(budget * 4);
+        const pref_lists = try created.create(paged_layers * budget * 4);
         const layer_lists = try created.create(paged_layers * budget * 4);
 
         const block_seen = try alloc.alloc(u32, @max(1, max_blocks));
@@ -167,6 +202,7 @@ pub const State = struct {
         @memset(block_seen, 0);
 
         self.alloc = alloc;
+        self.io = io;
         self.backend = backend;
         self.cfg = cfg;
         self.precision = precision;
@@ -174,6 +210,8 @@ pub const State = struct {
         self.max_blocks = max_blocks;
         self.slot_count = slots;
         self.store = store;
+        self.event = event;
+        self.event_val = 0;
         self.has_overlay = has_overlay;
         self.overlay_digest = overlay_digest;
         self.overlay_matrices = overlay_matrices;
@@ -181,23 +219,46 @@ pub const State = struct {
         self.early_input = early_input;
         self.early_alpha = early_alpha;
         self.early_q = early_q;
-        self.pref_list = pref_list;
+        self.pref_lists = pref_lists;
         self.layer_lists = layer_lists;
         self.fetches = .empty;
         self.sub_blocks = .empty;
         self.block_seen = block_seen;
         self.seen_gen = 1;
+        self.step_segments = @splat(.{});
+        self.step_wait_vals = @splat(0);
+        self.step_count = 0;
+        self.step_end_val = 0;
+        self.step_err = null;
+        self.step_abort = .init(false);
+        self.io_ns = 0;
+        self.coord_mutex = .init;
+        self.coord_cond = .init;
+        self.coord_gen = 0;
+        self.coord_busy = false;
+        self.coord_stop = false;
+        self.coord_thread = null;
         return self;
     }
 
     pub fn deinit(self: *State) void {
+        self.abortAsyncStep();
+        if (self.coord_thread) |t| {
+            self.coord_mutex.lockUncancelable(self.io);
+            self.coord_stop = true;
+            self.coord_cond.broadcast(self.io);
+            self.coord_mutex.unlock(self.io);
+            t.join();
+            self.coord_thread = null;
+        }
         const alloc = self.alloc;
         const b = self.backend;
+        b.eventDestroy(self.event);
         self.fetches.deinit(alloc);
         self.sub_blocks.deinit(alloc);
         alloc.free(self.block_seen);
         b.release(self.layer_lists) catch {};
-        b.release(self.pref_list) catch {};
+        b.release(self.pref_lists) catch {};
         b.release(self.early_q) catch {};
         b.release(self.early_alpha) catch {};
         b.release(self.early_input) catch {};
@@ -228,6 +289,7 @@ pub const State = struct {
     }
 
     pub fn reset(self: *State) void {
+        self.abortAsyncStep();
         self.store.reset();
         for (&self.layers) |*l| {
             l.pool.reset();
@@ -240,11 +302,12 @@ pub const State = struct {
         }
         self.fetches.clearRetainingCapacity();
         self.sub_blocks.clearRetainingCapacity();
+        self.io_ns = 0;
     }
 
     /// Total GPU-resident buffer bytes held by the paged pool and tables.
     pub fn gpuBytes(self: *const State) u64 {
-        var total: u64 = self.early_input.len + self.early_alpha.len + self.early_q.len + self.pref_list.len + self.layer_lists.len;
+        var total: u64 = self.early_input.len + self.early_alpha.len + self.early_q.len + self.pref_lists.len + self.layer_lists.len;
         for (&self.layers) |*l| {
             total += l.pool_buf.len + l.tail_buf.len + l.slot_table_buf.len + l.prev_q_buf.len;
         }
@@ -258,7 +321,15 @@ pub const State = struct {
     pub fn totalStats(self: *const State) pool_mod.Stats {
         var total: pool_mod.Stats = .{};
         for (&self.layers) |*l| total.add(l.pool.stats);
+        total.bytes_read = self.store.bytesRead();
+        total.bytes_written = self.store.bytesWritten();
+        total.io_ns = self.io_ns;
         return total;
+    }
+
+    /// Returns the slice of `pref_lists` for QSA layer `qsa_idx`.
+    pub fn prefListBuf(self: *const State, qsa_idx: usize) Buffer {
+        return self.pref_lists.slice(qsa_idx * budget * 4, budget * 4);
     }
 
     /// Returns the slice of `layer_lists` for QSA layer `qsa_idx`.
@@ -266,9 +337,10 @@ pub const State = struct {
         return self.layer_lists.slice(qsa_idx * budget * 4, budget * 4);
     }
 
-    /// Host view of `pref_list` (`[budget] u32`).
-    pub fn prefListHost(self: *const State) []const u32 {
-        return @as([*]const u32, @ptrCast(@alignCast(self.pref_list.host)))[0..budget];
+    /// Host view of QSA layer `qsa_idx`'s prefetch list (`[budget] u32`).
+    pub fn prefListHost(self: *const State, qsa_idx: usize) []const u32 {
+        const buf = self.prefListBuf(qsa_idx);
+        return @as([*]const u32, @ptrCast(@alignCast(buf.host)))[0..budget];
     }
 
     /// Host view of QSA layer `qsa_idx`'s selected list (`[budget] u32`).
@@ -277,7 +349,138 @@ pub const State = struct {
         return @as([*]const u32, @ptrCast(@alignCast(buf.host)))[0..budget];
     }
 
-    /// Host-side miss resolution after L-3 prefetch commit: pins resident hits,
+    /// Registers an L-3 -> L async prefetch segment for QSA layer `qsa_idx`
+    /// and returns the event value the GPU should signal after writing
+    /// `prefListBuf(qsa_idx)`.
+    pub fn queueAsyncSegment(self: *State, qsa_idx: usize, position: usize) u64 {
+        const sig_val = self.event_val + 1;
+        const wait_val = self.event_val + 2;
+        self.event_val += 2;
+        self.step_segments[self.step_count] = .{
+            .qsa_idx = qsa_idx,
+            .sig_val = sig_val,
+            .wait_val = wait_val,
+            .position = position,
+        };
+        self.step_count += 1;
+        self.step_wait_vals[qsa_idx] = wait_val;
+        self.step_end_val = wait_val;
+        return sig_val;
+    }
+
+    /// Event value layer L must wait on before reading `pool_buf`/`slot_table_buf`,
+    /// or null when layer L-3 did not schedule an async prefetch.
+    pub fn waitValFor(self: *const State, qsa_idx: usize) ?u64 {
+        const v = self.step_wait_vals[qsa_idx];
+        return if (v != 0) v else null;
+    }
+
+    /// Arms the persistent coordinator thread to service all queued segments
+    /// while the main thread blocks inside `Backend.commit()`.
+    pub fn launchAsyncStep(self: *State) !void {
+        if (self.step_count == 0) return;
+        if (self.coord_thread == null) {
+            self.coord_thread = try std.Thread.spawn(.{}, coordMain, .{self});
+        }
+        self.step_err = null;
+        self.step_abort.store(false, .release);
+        self.coord_mutex.lockUncancelable(self.io);
+        self.coord_busy = true;
+        self.coord_gen += 1;
+        self.coord_cond.signal(self.io);
+        self.coord_mutex.unlock(self.io);
+    }
+
+    /// Waits for the coordinator thread after `Backend.commit()` returns and
+    /// propagates any I/O or pool error captured during overlap.
+    pub fn waitAsyncStep(self: *State) !void {
+        self.waitAsyncIdle();
+        self.step_count = 0;
+        @memset(&self.step_wait_vals, 0);
+        if (self.step_err) |err| {
+            self.step_err = null;
+            return err;
+        }
+    }
+
+    /// Aborts and drains any active async step (error path, `reset`, `deinit`).
+    pub fn abortAsyncStep(self: *State) void {
+        self.step_abort.store(true, .release);
+        if (self.step_end_val > 0) {
+            self.backend.eventSignalCpu(self.event, self.step_end_val) catch {};
+        }
+        self.waitAsyncIdle();
+        self.step_count = 0;
+        @memset(&self.step_wait_vals, 0);
+        self.step_err = null;
+    }
+
+    fn waitAsyncIdle(self: *State) void {
+        if (self.coord_thread == null) return;
+        self.coord_mutex.lockUncancelable(self.io);
+        while (self.coord_busy) {
+            self.coord_cond.waitUncancelable(self.io, &self.coord_mutex);
+        }
+        self.coord_mutex.unlock(self.io);
+    }
+
+    fn coordMain(self: *State) void {
+        var seen_gen: u64 = 0;
+        while (true) {
+            self.coord_mutex.lockUncancelable(self.io);
+            while (self.coord_gen == seen_gen and !self.coord_stop) {
+                self.coord_cond.waitUncancelable(self.io, &self.coord_mutex);
+            }
+            if (self.coord_stop) {
+                self.coord_mutex.unlock(self.io);
+                return;
+            }
+            seen_gen = self.coord_gen;
+            const count = self.step_count;
+            const end_val = self.step_end_val;
+            self.coord_mutex.unlock(self.io);
+
+            for (self.step_segments[0..count]) |seg| {
+                const signaled = self.backend.eventWaitCpu(self.event, seg.sig_val, 30_000) catch |err| {
+                    if (!self.step_abort.load(.acquire)) {
+                        self.step_err = err;
+                        self.backend.eventSignalCpu(self.event, end_val) catch {};
+                    }
+                    break;
+                };
+                if (self.step_abort.load(.acquire)) break;
+                if (!signaled) {
+                    self.step_err = error.MetalExecutionFailed;
+                    self.backend.eventSignalCpu(self.event, end_val) catch {};
+                    break;
+                }
+                const t0 = std.Io.Clock.awake.now(self.io);
+                self.resolvePrefetchAndReserve(seg.qsa_idx, seg.position, true) catch |err| {
+                    self.step_err = err;
+                    // Unblock every subsequent GPU wait in this command buffer
+                    // so `commit()` returns instead of hanging.
+                    self.backend.eventSignalCpu(self.event, end_val) catch {};
+                    break;
+                };
+                const t1 = std.Io.Clock.awake.now(self.io);
+                if (t1.nanoseconds > t0.nanoseconds) {
+                    self.io_ns += @intCast(t1.nanoseconds - t0.nanoseconds);
+                }
+                if (self.step_abort.load(.acquire)) break;
+                self.backend.eventSignalCpu(self.event, seg.wait_val) catch |err| {
+                    self.step_err = err;
+                    break;
+                };
+            }
+
+            self.coord_mutex.lockUncancelable(self.io);
+            self.coord_busy = false;
+            self.coord_cond.broadcast(self.io);
+            self.coord_mutex.unlock(self.io);
+        }
+    }
+
+    /// Host-side miss resolution after L-3 prefetch signal: pins resident hits,
     /// allocates LRU slots for misses, reads cold blocks from `Store` directly
     /// into `pool_buf`, and (when `(position + 1) % ratio == 0`) also reserves
     /// a pinned slot for the block completing at layer L.
@@ -289,7 +492,7 @@ pub const State = struct {
     ) !void {
         const l = &self.layers[qsa_idx];
         if (did_prefetch) {
-            const pref = self.prefListHost();
+            const pref = self.prefListHost(qsa_idx);
             _ = try l.pool.prepareBatch(pref, &self.fetches, self.alloc, true);
             try self.store.readBlocks(qsa_idx, self.fetches.items, l.pool_buf.host[0..l.pool_buf.len], self.page_bytes);
         }
@@ -321,8 +524,9 @@ pub const State = struct {
         }
     }
 
-    /// Clears pending decode flags on a failed/discarded step.
+    /// Clears pending decode flags and unlaunched async segments on a discarded step.
     pub fn discardPending(self: *State) void {
+        self.abortAsyncStep();
         for (&self.layers) |*l| {
             l.pending_write = null;
             l.pending_touch = false;

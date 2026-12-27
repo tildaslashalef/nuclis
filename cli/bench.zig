@@ -61,6 +61,8 @@ pub const Options = struct {
     /// Print every Metal pipeline's compiled limits (`kernelStats`) instead
     /// of benchmarking; no model is loaded.
     kernel_stats: bool = false,
+    /// Directory for ephemeral SSD-paged KV files (`<root>/cache/kv`); borrowed.
+    kv_cache_dir: ?[]const u8 = null,
 };
 
 /// Compiles the Metal kernels and prints each pipeline's limits: a thread
@@ -273,6 +275,9 @@ pub const KvPagingReport = struct {
     hits: u64,
     misses: u64,
     evictions: u64,
+    bytes_read: u64,
+    bytes_written: u64,
+    io_milliseconds: f64,
     hit_rate: f64,
     misses_per_layer_step: f64,
 };
@@ -339,7 +344,7 @@ pub const Report = struct {
         try fields.append(arena, .{ .key = "Config", .value = try kit.text.clean(arena, self.config), .role = .id });
         try fields.append(arena, .{ .key = "Context", .value = try std.fmt.allocPrint(arena, "{f} · KV {s} · session {f}", .{ v.count(self.context, "token"), self.kv_precision, v.size(self.session_bytes) }) });
         if (self.kv_paging) |pg| {
-            try fields.append(arena, .{ .key = "Paging", .value = try std.fmt.allocPrint(arena, "{s} · pool {f} · {d:.1}% hit · {d:.1} misses/layer/step · {d} evictions", .{ pg.mode, v.size(pg.paged_bytes), pg.hit_rate * 100.0, pg.misses_per_layer_step, pg.evictions }) });
+            try fields.append(arena, .{ .key = "Paging", .value = try std.fmt.allocPrint(arena, "{s} · pool {f} · {d:.1}% hit · {d:.1} misses/layer/step · {d} evictions · read {f} · write {f} · io {d:.2} ms", .{ pg.mode, v.size(pg.paged_bytes), pg.hit_rate * 100.0, pg.misses_per_layer_step, pg.evictions, v.size(pg.bytes_read), v.size(pg.bytes_written), pg.io_milliseconds }) });
         }
         try fields.append(arena, .{ .key = "Output", .value = try std.fmt.allocPrint(arena, "budget of {f} · {s} · prompt from {s}", .{ v.count(self.max_tokens, "token"), self.sampling, self.prompt_source }) });
         try fields.append(arena, .{ .key = "Load", .value = try std.fmt.allocPrint(arena, "{f}", .{v.duration(self.load_milliseconds / 1000)}) });
@@ -665,7 +670,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
     const draft_path = try settings.draftPath(alloc, model_path);
     defer if (draft_path) |path| alloc.free(path);
     const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, .{ .loras = options.loras, .kv_paging = settings.kv_paging });
+    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, .{ .loras = options.loras, .kv_paging = settings.kv_paging, .kv_cache_dir = options.kv_cache_dir });
     defer eng.deinit();
     const speculate = eng.model.drafter() != null;
     var stop = settings.draft_stop;
@@ -946,6 +951,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
             .hits = ps.hits,
             .misses = ps.misses,
             .evictions = ps.evictions,
+            .bytes_read = ps.bytes_read,
+            .bytes_written = ps.bytes_written,
+            .io_milliseconds = @as(f64, @floatFromInt(ps.io_ns)) / 1e6,
             .hit_rate = ps.hitRate(),
             .misses_per_layer_step = ps.missesPerStep(),
         } else null,

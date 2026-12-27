@@ -101,13 +101,19 @@ pub const Open = struct {
     /// `init` with LoRA adapters over the base weights
     /// (`Engine.openWithOptions`); `loras` is borrowed for the call only.
     pub fn initWithLoras(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, settings: config.Resolved, loras: []const inference.lora.Spec) !Open {
+        return initWithOptions(alloc, io, model_path, settings, loras, null);
+    }
+
+    /// `init` with LoRA adapters and an optional SSD-paged KV cache directory
+    /// (`<root>/cache/kv`); both are borrowed for the call only.
+    pub fn initWithOptions(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, settings: config.Resolved, loras: []const inference.lora.Spec, kv_cache_dir: ?[]const u8) !Open {
         if (settings.ctx_size == 0 or settings.ctx_size > config.max_context or settings.max_tokens == 0 or settings.max_tokens > config.max_output_tokens) return error.InvalidGenerationBudget;
         const path = try alloc.dupe(u8, model_path);
         errdefer alloc.free(path);
         const draft_path = try settings.draftPath(alloc, path);
         errdefer if (draft_path) |d| alloc.free(d);
         const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-        var eng = try engine.Engine.openWithOptions(alloc, io, path, settings.backend, settings.ctx_size, settings.kv_precision, settings.forced_profile, draft, .{ .loras = loras, .kv_paging = settings.kv_paging });
+        var eng = try engine.Engine.openWithOptions(alloc, io, path, settings.backend, settings.ctx_size, settings.kv_precision, settings.forced_profile, draft, .{ .loras = loras, .kv_paging = settings.kv_paging, .kv_cache_dir = kv_cache_dir });
         errdefer eng.deinit();
         // The file's own profile from here on: the configuration guessed one
         // from the catalogue name without opening the file (`config show`).

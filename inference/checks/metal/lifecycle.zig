@@ -259,3 +259,103 @@ pub fn checkTick(alloc: std.mem.Allocator) !void {
     if (long_calls < 4) return error.TickDidNotFire;
     if (counter.calls != 0) return error.TickFiredOnShortWait;
 }
+
+/// Shared events (`MTLSharedEvent`): recording contract, GPU->CPU->GPU
+/// handoff inside a single command buffer with overlapped GPU compute between
+/// signal and wait, multi-round monotonic values, timeout, and clean destroy.
+pub fn checkEvents(alloc: std.mem.Allocator) !void {
+    var backend = try openBackend(alloc);
+    defer backend.deinit();
+    const b = &backend;
+
+    const ev = try b.eventCreate();
+    // Outside a command buffer, encodeSignalEvent and encodeWaitEvent fail.
+    if (b.encodeSignalEvent(ev, 1)) |_| return error.ExpectedNotRecording else |err| if (err != error.MetalNotRecording) return err;
+    if (b.encodeWaitEvent(ev, 1)) |_| return error.ExpectedNotRecording else |err| if (err != error.MetalNotRecording) return err;
+    // Unsignaled event times out cleanly on CPU wait.
+    if (try b.eventWaitCpu(ev, 1, 15)) return error.UnexpectedEventSignal;
+
+    const count = 256;
+    const x = try b.create(count * 4);
+    const y = try b.create(count * 4);
+    const z = try b.create(count * 4);
+    @memset(x.floats(), 1);
+    @memset(y.floats(), 2);
+    @memset(z.floats(), 5);
+
+    const WorkerCtx = struct {
+        b: *Backend,
+        ev: inference.metal.Event,
+        x: Buffer,
+        failed: bool = false,
+
+        fn run(ctx: *@This()) void {
+            // Round 1: wait for GPU signal 1, verify x == 3, rewrite x = 10, signal 2.
+            const ok1 = ctx.b.eventWaitCpu(ctx.ev, 1, 5000) catch {
+                ctx.failed = true;
+                ctx.b.eventSignalCpu(ctx.ev, 4) catch {};
+                return;
+            };
+            if (!ok1) {
+                ctx.failed = true;
+                ctx.b.eventSignalCpu(ctx.ev, 4) catch {};
+                return;
+            }
+            for (ctx.x.floats()) |v| if (v != 3) {
+                ctx.failed = true;
+            };
+            @memset(ctx.x.floats(), 10);
+            ctx.b.eventSignalCpu(ctx.ev, 2) catch {
+                ctx.failed = true;
+                return;
+            };
+
+            // Round 2: wait for GPU signal 3, verify x == 12, rewrite x = 20, signal 4.
+            const ok2 = ctx.b.eventWaitCpu(ctx.ev, 3, 5000) catch {
+                ctx.failed = true;
+                ctx.b.eventSignalCpu(ctx.ev, 4) catch {};
+                return;
+            };
+            if (!ok2) {
+                ctx.failed = true;
+                ctx.b.eventSignalCpu(ctx.ev, 4) catch {};
+                return;
+            }
+            for (ctx.x.floats()) |v| if (v != 12) {
+                ctx.failed = true;
+            };
+            @memset(ctx.x.floats(), 20);
+            ctx.b.eventSignalCpu(ctx.ev, 4) catch {
+                ctx.failed = true;
+            };
+        }
+    };
+
+    var ctx: WorkerCtx = .{ .b = b, .ev = ev, .x = x };
+    const worker = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx});
+
+    try b.begin();
+    // Segment 1: GPU computes x = 1 + 2 = 3, signals 1, runs independent work on z, waits 2, computes x = 10 + 2 = 12.
+    try b.add(x, y, count);
+    try b.encodeSignalEvent(ev, 1);
+    try b.add(z, y, count);
+    try b.encodeWaitEvent(ev, 2);
+    try b.add(x, y, count);
+    // Segment 2: GPU signals 3, runs more work on z, waits 4, computes x = 20 + 2 = 22.
+    try b.encodeSignalEvent(ev, 3);
+    try b.add(z, y, count);
+    try b.encodeWaitEvent(ev, 4);
+    try b.add(x, y, count);
+    try b.commit();
+    worker.join();
+
+    if (ctx.failed) return error.EventOrderMismatch;
+    for (x.floats()) |v| if (v != 22) return error.MetalMismatch;
+    for (z.floats()) |v| if (v != 9) return error.MetalMismatch;
+
+    // Destroyed event is refused cleanly and releases any pending listener.
+    b.eventDestroy(ev);
+    if (b.eventSignalCpu(ev, 5)) |_| return error.DestroyedEventAccepted else |err| if (err != error.MetalExecutionFailed) return err;
+    if (b.eventWaitCpu(ev, 5, 10)) |_| return error.DestroyedEventAccepted else |err| if (err != error.MetalExecutionFailed) return err;
+    std.debug.print("events: single-CB GPU->CPU->GPU x2 overlap verified, timeout & destroy clean\n", .{});
+}

@@ -12,13 +12,25 @@
 // dispatch, in recording order; Zig knows which kernel each index was.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 // Observed device limit for one counter sample buffer: 32768 bytes of 8-byte
 // timestamps. Two samples per dispatch, so 2048 dispatches per buffer.
 static const uint32_t samples_per_buffer = 4096;
+
+typedef struct {
+    id<MTLSharedEvent> event;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    uint32_t refs;
+    int destroyed;
+} NuEvent;
 
 typedef struct {
     id<MTLDevice> device;
@@ -33,10 +45,20 @@ typedef struct {
     uint32_t buffer_count;
     uint32_t buffer_cap;
     id<MTLCommandBuffer> command;
-    id<MTLComputeCommandEncoder> encoder; // nil while profiling: one encoder per dispatch
+    id<MTLComputeCommandEncoder> encoder; // nil while profiling or after an event op
+    int concurrent; // dispatch type of the current command buffer
+    int has_events; // current command buffer recorded at least one event op
     uint32_t last_pipeline; // cached pipeline id in `encoder`; UINT32_MAX when unset
     double gpu_seconds; // accumulated GPU busy time of completed command buffers
     uint32_t dispatches; // recorded in the current command buffer
+    // Shared events for GPU<->CPU synchronization (lazy listener allocation).
+    int events_mutex_init;
+    pthread_mutex_t events_mutex;
+    dispatch_queue_t event_queue;
+    MTLSharedEventListener * event_listener;
+    NuEvent ** events;
+    uint32_t event_count;
+    uint32_t event_cap;
     // Profiling state; `samples` is nil when profiling is off.
     NSMutableArray<id<MTLCounterSampleBuffer>> * samples;
     uint32_t sample_capacity; // dispatches that can be timed per command buffer
@@ -85,6 +107,44 @@ static int ensureBuffers(NuMetal * m) {
     return 0;
 }
 
+static int ensureEvents(NuMetal * m) {
+    if (m->event_count < m->event_cap) return 0;
+    uint32_t cap = m->event_cap ? m->event_cap * 2u : 16u;
+    if (cap <= m->event_cap) return 1;
+    NuEvent ** ev = realloc(m->events, (size_t)cap * sizeof(*ev));
+    if (!ev) return 1;
+    m->events = ev;
+    m->event_cap = cap;
+    return 0;
+}
+
+static void nu_event_release(NuEvent * e) {
+    pthread_mutex_lock(&e->mutex);
+    uint32_t rem = --e->refs;
+    pthread_mutex_unlock(&e->mutex);
+    if (rem == 0) {
+        [e->event release];
+        pthread_cond_destroy(&e->cond);
+        pthread_mutex_destroy(&e->mutex);
+        free(e);
+    }
+}
+
+static NuEvent * nu_event_acquire(NuMetal * m, uint32_t event_id) {
+    pthread_mutex_lock(&m->events_mutex);
+    NuEvent * e = (event_id < m->event_count) ? m->events[event_id] : NULL;
+    if (e) {
+        pthread_mutex_lock(&e->mutex);
+        if (e->destroyed) e = NULL;
+        else e->refs += 1;
+        pthread_mutex_unlock(&e->mutex);
+    }
+    pthread_mutex_unlock(&m->events_mutex);
+    return e;
+}
+
+int nu_metal_event_destroy(void * opaque, uint32_t event_id);
+
 // Ends and releases an open command buffer without committing it. An open
 // buffer is never committed (commit clears `command` first), and waiting on
 // an uncommitted buffer never returns, so dropping it is the only release.
@@ -93,6 +153,7 @@ static void discardCommand(NuMetal * m) {
     if (m->command) { [m->command release]; m->command = nil; }
     m->last_pipeline = UINT32_MAX;
     m->dispatches = 0;
+    m->has_events = 0;
     m->sampled = 0;
 }
 
@@ -101,6 +162,18 @@ void nu_metal_destroy(void * opaque) {
     NuMetal * m = opaque;
     discardCommand(m);
     if (m->capturing) [[MTLCaptureManager sharedCaptureManager] stopCapture];
+    if (m->events_mutex_init) {
+        for (uint32_t i = 0; i < m->event_count; ++i) {
+            if (m->events[i]) nu_metal_event_destroy(m, i);
+        }
+        if (m->event_queue) {
+            dispatch_sync(m->event_queue, ^{});
+            [m->event_listener release];
+            dispatch_release(m->event_queue);
+        }
+        free(m->events);
+        pthread_mutex_destroy(&m->events_mutex);
+    }
     [m->samples release]; free(m->durations);
     for (uint32_t i = 0; i < m->buffer_count; ++i) if (m->buffers[i]) [m->buffers[i] release];
     free(m->buffers); free(m->buffer_lengths);
@@ -115,6 +188,8 @@ void * nu_metal_create(const char * source, size_t length, char * error, size_t 
     @autoreleasepool {
         NuMetal * m = calloc(1, sizeof(*m));
         if (!m) { message(error, capacity, @"Host allocation failed"); return NULL; }
+        if (pthread_mutex_init(&m->events_mutex, NULL) != 0) { message(error, capacity, @"Host allocation failed"); free(m); return NULL; }
+        m->events_mutex_init = 1;
         m->last_pipeline = UINT32_MAX;
         m->device = MTLCreateSystemDefaultDevice();
         if (!m->device) { message(error, capacity, @"Metal device unavailable"); nu_metal_destroy(m); return NULL; }
@@ -236,6 +311,8 @@ int nu_metal_begin(void * opaque, int concurrent) {
         if (m->command || m->encoder) return 1;
         m->command = [[m->queue commandBuffer] retain];
         if (!m->command) return 1;
+        m->concurrent = concurrent;
+        m->has_events = 0;
         if (!m->samples) {
             m->encoder = [[m->command computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial] retain];
             if (!m->encoder) { [m->command release]; m->command = nil; return 1; }
@@ -278,7 +355,7 @@ int nu_metal_dispatch(void * opaque, uint32_t pipeline, const NuBinding * bindin
                       const void * constants, size_t constants_length,
                       uint32_t groups_x, uint32_t groups_y, uint32_t threads_x, uint32_t threads_y) {
     NuMetal * m = opaque;
-    if (!m->command || (!m->encoder && !m->samples)) return 1;
+    if (!m->command) return 1;
     if (pipeline >= m->pipeline_count || count > 7 || constants_length > 4096) return 1;
     if (groups_x == 0 || groups_y == 0 || threads_x == 0 || threads_y == 0) return 1;
     if (threads_x * threads_y > m->max_threads[pipeline]) return 1;
@@ -291,7 +368,14 @@ int nu_metal_dispatch(void * opaque, uint32_t pipeline, const NuBinding * bindin
         offs[i] = bindings[i].offset;
     }
     id<MTLComputePipelineState> state = m->pipelines[pipeline];
-    if (m->encoder) {
+    if (!m->samples) {
+        if (!m->encoder) {
+            @autoreleasepool {
+                m->encoder = [[m->command computeCommandEncoderWithDispatchType:m->concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial] retain];
+            }
+            if (!m->encoder) return 1;
+            m->last_pipeline = UINT32_MAX;
+        }
         id<MTLComputeCommandEncoder> encoder = m->encoder;
         if (pipeline != m->last_pipeline) {
             [encoder setComputePipelineState:state];
@@ -346,13 +430,16 @@ static const int64_t tick_interval_ns = 100 * 1000 * 1000;
 int nu_metal_commit(void * opaque, void (*tick)(void *), void * tick_context) {
     @autoreleasepool {
         NuMetal * m = opaque;
-        if (!m->command || (!m->encoder && !m->samples)) return 1;
+        if (!m->command) return 1;
         if (m->encoder) { [m->encoder endEncoding]; [m->encoder release]; m->encoder = nil; }
         id<MTLCommandBuffer> command = m->command;
         m->command = nil;
         m->resolved = 0;
+        int has_work = (m->dispatches != 0 || m->has_events != 0);
+        m->dispatches = 0;
+        m->has_events = 0;
         int status = 0;
-        if (m->dispatches) {
+        if (has_work) {
             if (tick) {
                 dispatch_semaphore_t done = dispatch_semaphore_create(0);
                 [command addCompletedHandler:^(id<MTLCommandBuffer> finished) { (void)finished; dispatch_semaphore_signal(done); }];
@@ -371,6 +458,202 @@ int nu_metal_commit(void * opaque, void (*tick)(void *), void * tick_context) {
             }
         }
         [command release];
+        return status;
+    }
+}
+
+// Creates a shared GPU<->CPU synchronization event (initial value 0).
+int nu_metal_event_create(void * opaque, uint32_t * out_id) {
+    @autoreleasepool {
+        NuMetal * m = opaque;
+        pthread_mutex_lock(&m->events_mutex);
+        if (!m->event_queue) {
+            m->event_queue = dispatch_queue_create("nu.metal.event", DISPATCH_QUEUE_SERIAL);
+            if (!m->event_queue) { pthread_mutex_unlock(&m->events_mutex); return 1; }
+            m->event_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:m->event_queue];
+            if (!m->event_listener) {
+                dispatch_release(m->event_queue); m->event_queue = NULL;
+                pthread_mutex_unlock(&m->events_mutex); return 1;
+            }
+        }
+        if (m->event_count >= UINT32_MAX || ensureEvents(m) != 0) {
+            pthread_mutex_unlock(&m->events_mutex); return 1;
+        }
+        id<MTLSharedEvent> ev = [m->device newSharedEvent];
+        if (!ev) { pthread_mutex_unlock(&m->events_mutex); return 1; }
+        NuEvent * e = calloc(1, sizeof(*e));
+        if (!e) { [ev release]; pthread_mutex_unlock(&m->events_mutex); return 1; }
+        if (pthread_mutex_init(&e->mutex, NULL) != 0) { [ev release]; free(e); pthread_mutex_unlock(&m->events_mutex); return 1; }
+        if (pthread_cond_init(&e->cond, NULL) != 0) { pthread_mutex_destroy(&e->mutex); [ev release]; free(e); pthread_mutex_unlock(&m->events_mutex); return 1; }
+        e->event = ev;
+        e->refs = 1;
+        uint32_t id = m->event_count++;
+        m->events[id] = e;
+        pthread_mutex_unlock(&m->events_mutex);
+        *out_id = id;
+        return 0;
+    }
+}
+
+// Releases a shared event, waking any CPU waiter or listener block cleanly.
+int nu_metal_event_destroy(void * opaque, uint32_t event_id) {
+    NuMetal * m = opaque;
+    pthread_mutex_lock(&m->events_mutex);
+    if (event_id >= m->event_count || !m->events[event_id]) {
+        pthread_mutex_unlock(&m->events_mutex);
+        return 1;
+    }
+    NuEvent * e = m->events[event_id];
+    m->events[event_id] = NULL;
+    pthread_mutex_unlock(&m->events_mutex);
+    pthread_mutex_lock(&e->mutex);
+    __atomic_store_n(&e->destroyed, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&e->cond);
+    pthread_mutex_unlock(&e->mutex);
+    // Satisfy any pending Metal listener notifications before dropping our ref.
+    e->event.signaledValue = UINT64_MAX;
+    nu_event_release(e);
+    return 0;
+}
+
+// Ends the active compute encoder (if any) and encodes a GPU signal on the
+// open command buffer. The next dispatch re-opens the encoder lazily.
+int nu_metal_encode_signal_event(void * opaque, uint32_t event_id, uint64_t value) {
+    @autoreleasepool {
+        NuMetal * m = opaque;
+        if (!m->command) return 1;
+        NuEvent * e = nu_event_acquire(m, event_id);
+        if (!e) return 1;
+        if (m->encoder) { [m->encoder endEncoding]; [m->encoder release]; m->encoder = nil; m->last_pipeline = UINT32_MAX; }
+        [m->command encodeSignalEvent:e->event value:value];
+        m->has_events = 1;
+        nu_event_release(e);
+        return 0;
+    }
+}
+
+// Ends the active compute encoder (if any) and encodes a GPU wait on the
+// open command buffer. The next dispatch re-opens the encoder lazily.
+int nu_metal_encode_wait_event(void * opaque, uint32_t event_id, uint64_t value) {
+    @autoreleasepool {
+        NuMetal * m = opaque;
+        if (!m->command) return 1;
+        NuEvent * e = nu_event_acquire(m, event_id);
+        if (!e) return 1;
+        if (m->encoder) { [m->encoder endEncoding]; [m->encoder release]; m->encoder = nil; m->last_pipeline = UINT32_MAX; }
+        [m->command encodeWaitForEvent:e->event value:value];
+        m->has_events = 1;
+        nu_event_release(e);
+        return 0;
+    }
+}
+
+// Signals a shared event from the CPU, unblocking any GPU wait or CPU waiter.
+int nu_metal_event_signal_cpu(void * opaque, uint32_t event_id, uint64_t value) {
+    NuMetal * m = opaque;
+    NuEvent * e = nu_event_acquire(m, event_id);
+    if (!e) return 1;
+    e->event.signaledValue = value;
+    pthread_mutex_lock(&e->mutex);
+    pthread_cond_broadcast(&e->cond);
+    pthread_mutex_unlock(&e->mutex);
+    nu_event_release(e);
+    return 0;
+}
+
+// Waits on the CPU until the event reaches `value`. Returns 0 on signal,
+// 2 on timeout (`timeout_ms > 0`), or 1 on invalid/destroyed event.
+// Uses a brief user-space poll (`sched_yield`) before registering a Metal
+// listener callback so sub-millisecond GPU->CPU handoffs avoid IOKit/GCD
+// wakeup jitter while longer waits sleep with zero CPU burn.
+int nu_metal_event_wait_cpu(void * opaque, uint32_t event_id, uint64_t value, uint64_t timeout_ms) {
+    @autoreleasepool {
+        NuMetal * m = opaque;
+        NuEvent * e = nu_event_acquire(m, event_id);
+        if (!e) return 1;
+        uint64_t cur = e->event.signaledValue;
+        if (__atomic_load_n(&e->destroyed, __ATOMIC_ACQUIRE)) {
+            nu_event_release(e);
+            return 1;
+        }
+        if (cur >= value) {
+            nu_event_release(e);
+            return 0;
+        }
+        // Brief user-space poll (up to 4 ms, bounded by timeout_ms) before
+        // falling back to asynchronous MTLSharedEventListener notification.
+        struct timespec now = {0, 0};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t start_ns = (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+        uint64_t spin_limit_ns = 4000000ULL;
+        if (timeout_ms > 0 && timeout_ms < 4u) spin_limit_ns = timeout_ms * 1000000ULL;
+        for (uint32_t iter = 0; ; ++iter) {
+            cur = e->event.signaledValue;
+            if (__atomic_load_n(&e->destroyed, __ATOMIC_ACQUIRE)) {
+                nu_event_release(e);
+                return 1;
+            }
+            if (cur >= value) {
+                nu_event_release(e);
+                return 0;
+            }
+            if ((iter & 31u) == 31u) {
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                uint64_t elapsed_ns = ((uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec) - start_ns;
+                if (elapsed_ns >= spin_limit_ns) break;
+            }
+            sched_yield();
+        }
+        if (timeout_ms > 0 && timeout_ms < 4u) {
+            cur = e->event.signaledValue;
+            int destroyed = __atomic_load_n(&e->destroyed, __ATOMIC_ACQUIRE);
+            nu_event_release(e);
+            if (destroyed) return 1;
+            return (cur >= value) ? 0 : 2;
+        }
+        pthread_mutex_lock(&e->mutex);
+        if (e->destroyed) {
+            pthread_mutex_unlock(&e->mutex);
+            nu_event_release(e);
+            return 1;
+        }
+        e->refs += 1;
+        pthread_mutex_unlock(&e->mutex);
+        [e->event notifyListener:m->event_listener atValue:value block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            pthread_mutex_lock(&e->mutex);
+            pthread_cond_broadcast(&e->cond);
+            pthread_mutex_unlock(&e->mutex);
+            nu_event_release(e);
+        }];
+        struct timespec deadline = {0, 0};
+        if (timeout_ms > 0) {
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            // Cap relative wait below ~100 years to prevent time_t overflow -> EINVAL.
+            uint64_t capped_ms = timeout_ms > 3153600000000ULL ? 3153600000000ULL : timeout_ms;
+            uint64_t add_ns = (capped_ms % 1000u) * 1000000u + (uint64_t)deadline.tv_nsec;
+            deadline.tv_sec += (time_t)(capped_ms / 1000u + add_ns / 1000000000u);
+            deadline.tv_nsec = (long)(add_ns % 1000000000u);
+        }
+        int status = 0;
+        pthread_mutex_lock(&e->mutex);
+        while (e->event.signaledValue < value && !e->destroyed) {
+            if (timeout_ms > 0) {
+                int rc = pthread_cond_timedwait(&e->cond, &e->mutex, &deadline);
+                if (rc == ETIMEDOUT) {
+                    status = (e->event.signaledValue >= value && !e->destroyed) ? 0 : 2;
+                    break;
+                } else if (rc != 0) {
+                    status = 1;
+                    break;
+                }
+            } else {
+                pthread_cond_wait(&e->cond, &e->mutex);
+            }
+        }
+        if (status == 0 && (e->destroyed || e->event.signaledValue < value)) status = 1;
+        pthread_mutex_unlock(&e->mutex);
+        nu_event_release(e);
         return status;
     }
 }

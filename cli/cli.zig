@@ -1040,14 +1040,19 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     else
         .init(alloc);
     defer loras.deinit();
+    const kv_cache_dir: ?[]u8 = if (opens_engine) (if (root) |r| try paths.kvCachePath(alloc, r) else null) else null;
+    defer if (kv_cache_dir) |d| alloc.free(d);
     var print_options = options.print;
     print_options.loras = loras.specs;
     var generation = options.generation;
     generation.loras = loras.specs;
+    generation.kv_cache_dir = kv_cache_dir;
     var benchmark = options.benchmark;
     benchmark.loras = loras.specs;
+    benchmark.kv_cache_dir = kv_cache_dir;
     var evaluation = options.evaluation;
     evaluation.loras = loras.specs;
+    evaluation.kv_cache_dir = kv_cache_dir;
     // The engine reports an architecture without an adapter as a typed
     // error; the reason (which ids the tree has) is added here, where the
     // diagnostic lives.

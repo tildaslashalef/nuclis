@@ -74,6 +74,7 @@ pub fn main(init: std.process.Init) !void {
     try matvec.checkDspark(alloc);
     try lifecycle.checkDiscard(alloc);
     try lifecycle.checkTick(alloc);
+    try lifecycle.checkEvents(alloc);
     try matvec.checkSegments(alloc);
     try matvec.checkGatherRows(alloc);
     try matvec.checkFixtureColumns(alloc);

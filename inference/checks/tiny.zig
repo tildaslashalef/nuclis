@@ -992,13 +992,13 @@ fn resetDraftRun(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
 /// - Metal paged stepped matches CPU paged stepped across F32/F16/FP8;
 /// - Metal paged multi-chunk prefill (with mid-block tail promotion and
 ///   pool-bounded sub-batches) matches unpaged CPU exact rounded prefill.
-fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision) !Run {
+fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision, mode: inference.kv_paging.Config.Mode, cache_dir: ?[]const u8) !Run {
     const family = inference.models.qwen4;
     const vocabulary = family.vocabulary;
     const length = 44; // 11 complete blocks > override_slots (8) > budget (4)
     var tokens: [length]u32 = undefined;
     for (&tokens, 0..) |*token, i| token.* = @intCast((i * 53 + 7) % vocabulary);
-    const kv_paging: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2 };
+    const kv_paging: inference.kv_paging.Config = .{ .mode = mode, .read_target = 2 };
     const override_slots: usize = 8;
 
     var mapped = try inference.weights.Mapped.open(gpa, io, path);
@@ -1016,9 +1016,9 @@ fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision) !Run {
     const exact_logits = try gpa.alloc(f32, vocabulary);
     defer gpa.free(exact_logits);
 
-    var cpu_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, kv, false, false, kv_paging, override_slots);
+    var cpu_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, kv, false, false, kv_paging, override_slots, cache_dir);
     defer cpu_rt.deinit();
-    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 24, kv, false, false, kv_paging, override_slots);
+    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 24, kv, false, false, kv_paging, override_slots, cache_dir);
     defer gpu_plan.deinit();
 
     var run: Run = .{};
@@ -1118,11 +1118,11 @@ fn pagedOverlayRun(gpa: Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const 
     const base_cfg: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2 };
     const ovl_cfg: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2, .index_overlay = overlay_path };
 
-    var base_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, false, false, base_cfg, override_slots);
+    var base_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, false, false, base_cfg, override_slots, null);
     defer base_rt.deinit();
-    var cpu_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, false, false, ovl_cfg, override_slots);
+    var cpu_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, false, false, ovl_cfg, override_slots, null);
     defer cpu_rt.deinit();
-    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 24, .f32, false, false, ovl_cfg, override_slots);
+    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 24, .f32, false, false, ovl_cfg, override_slots, null);
     defer gpu_plan.deinit();
 
     const cpu_digest = cpu_rt.indexOverlayDigest() orelse return error.MissingOverlayDigest;
@@ -1231,11 +1231,26 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 passed = passed and clean;
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "reset", reseeded.max_abs, reseeded.rel_rms, "", if (clean) "ok" else "OUT OF BOUNDS" });
                 for ([_]Precision{ .f32, .f16, .fp8_e4m3 }, [_]Deviation{ bounds.step, bounds.half, bounds.fp8 }, [_][]const u8{ "pg-f32", "pg-f16", "pg-fp8" }) |kv, bound, label| {
-                    const paged = try pagedRun(gpa, io, path, kv);
+                    const paged = try pagedRun(gpa, io, path, kv, .memory, null);
                     const pg_ok = paged.stepped.within(bound) and paged.chunked.within(bound) and paged.greedy_agrees;
                     passed = passed and pg_ok;
                     try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, label, paged.stepped.max_abs, paged.stepped.rel_rms, paged.chunked.max_abs, paged.chunked.rel_rms, if (pg_ok) "ok" else "OUT OF BOUNDS" });
                 }
+                // Verify `mode = ssd` (direct-I/O SsdStore + MTLSharedEvent async L-3 overlap)
+                // matches CPU reference across FP8 and leaves zero files in its cache dir.
+                const ssd_dir = try std.fs.path.join(gpa, &.{ prefix, "kv-ssd" });
+                defer gpa.free(ssd_dir);
+                const ssd_run = try pagedRun(gpa, io, path, .fp8_e4m3, .ssd, ssd_dir);
+                var ssd_leaked = false;
+                {
+                    var d = try dir.openDir(io, "kv-ssd", .{ .iterate = true });
+                    defer d.close(io);
+                    var it = d.iterate();
+                    if ((try it.next(io)) != null) ssd_leaked = true;
+                }
+                const ssd_ok = ssd_run.stepped.within(bounds.fp8) and ssd_run.chunked.within(bounds.fp8) and ssd_run.greedy_agrees and !ssd_leaked;
+                passed = passed and ssd_ok;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, "pg-ssd", ssd_run.stepped.max_abs, ssd_run.stepped.rel_rms, ssd_run.chunked.max_abs, ssd_run.chunked.rel_rms, if (ssd_ok) "ok" else "OUT OF BOUNDS" });
                 const ovl = try pagedOverlayRun(gpa, io, dir, prefix, path);
                 const ovl_ok = ovl.parity.stepped.within(bounds.step) and ovl.parity.greedy_agrees and ovl.moved.max_abs > 1e-4;
                 passed = passed and ovl_ok;

@@ -233,17 +233,17 @@ pub const Runtime = struct {
     /// `checkpoint` sizes the session's rewind region; `draft` adds the
     /// prediction block with its own caches.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, checkpoint: bool, draft: bool) !Runtime {
-        return initImpl(gpa, io, view, binding, capacity, .f32, checkpoint, draft, .{}, null);
+        return initImpl(gpa, io, view, binding, capacity, .f32, checkpoint, draft, .{}, null, null);
     }
 
     /// `init` with opt-in paged KV cache (`kv_paging.mode != .off`).
-    pub fn initPaged(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Runtime {
+    pub fn initPaged(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Runtime {
         if (!kv_paging.isEnabled()) return init(gpa, io, view, binding, capacity, checkpoint, draft);
         if (draft) return error.UnsupportedConfiguration;
-        return initImpl(gpa, io, view, binding, capacity, kv, checkpoint, draft, kv_paging, override_slots);
+        return initImpl(gpa, io, view, binding, capacity, kv, checkpoint, draft, kv_paging, override_slots, cache_dir);
     }
 
-    fn initImpl(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Runtime {
+    fn initImpl(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Runtime {
         if (draft and binding.draft == null) return error.NoDraftBlock;
         var all = draftLayouts();
         if (kv_paging.isEnabled()) {
@@ -254,7 +254,7 @@ pub const Runtime = struct {
         var state = try session.Session.init(gpa, all[0..if (draft) all.len else indexSlot(model.mtp_block)], capacity, checkpoint);
         errdefer state.deinit();
         const paged_state: ?*paged_cpu.State = if (kv_paging.isEnabled())
-            try paged_cpu.State.init(gpa, io, kv_paging, capacity, kv, override_slots)
+            try paged_cpu.State.init(gpa, io, kv_paging, capacity, kv, override_slots, cache_dir)
         else
             null;
         errdefer if (paged_state) |p| p.deinit();

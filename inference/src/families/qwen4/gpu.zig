@@ -359,17 +359,17 @@ pub const Plan = struct {
     /// by half their RMS (docs/models/qwen4.md § Metal). `draft` adds the
     /// prediction block, its caches, and the verify batch's rows and tape.
     pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
-        return initImpl(alloc, null, backend, view, binding, capacity, chunk, kv, checkpoint, draft, .{}, null);
+        return initImpl(alloc, null, backend, view, binding, capacity, chunk, kv, checkpoint, draft, .{}, null, null);
     }
 
     /// `init` with opt-in paged KV cache (`kv_paging.mode != .off`).
-    pub fn initPaged(alloc: std.mem.Allocator, io: std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Plan {
+    pub fn initPaged(alloc: std.mem.Allocator, io: std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Plan {
         if (!kv_paging.isEnabled()) return init(alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft);
         if (draft) return error.UnsupportedConfiguration;
-        return initImpl(alloc, io, backend, view, binding, capacity, chunk, kv, checkpoint, draft, kv_paging, override_slots);
+        return initImpl(alloc, io, backend, view, binding, capacity, chunk, kv, checkpoint, draft, kv_paging, override_slots, cache_dir);
     }
 
-    fn initImpl(alloc: std.mem.Allocator, io: ?std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Plan {
+    fn initImpl(alloc: std.mem.Allocator, io: ?std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Plan {
         if (draft and binding.draft == null) return error.NoDraftBlock;
         if (kv == .q8_0) return error.UnsupportedConfiguration;
         if (chunk == 0 or chunk > 4096) return error.InvalidShape;
@@ -441,7 +441,7 @@ pub const Plan = struct {
         self.verify_head = null;
         self.readout = try .init(&created, draft);
         const paged_state: ?*paged_gpu.State = if (kv_paging.isEnabled())
-            try paged_gpu.State.init(alloc, io orelse return error.UnsupportedConfiguration, backend, kv_paging, capacity, kv, override_slots)
+            try paged_gpu.State.init(alloc, io orelse return error.UnsupportedConfiguration, backend, kv_paging, capacity, kv, override_slots, cache_dir)
         else
             null;
         errdefer if (paged_state) |p| p.deinit();
@@ -786,8 +786,15 @@ pub const Plan = struct {
             try self.mm(self.binding.output, self.head, hidden, self.readout.logits, model.vocabulary, 1);
             try self.readout.select(b, greedy != null, topk, penalties);
         }
-        try b.commit();
-        if (batch == .decode) if (self.paged) |p| try p.finishDecodeStep();
+        if (batch == .decode) if (self.paged) |p| try p.launchAsyncStep();
+        b.commit() catch |err| {
+            if (batch == .decode) if (self.paged) |p| p.abortAsyncStep();
+            return err;
+        };
+        if (batch == .decode) if (self.paged) |p| {
+            try p.waitAsyncStep();
+            try p.finishDecodeStep();
+        };
         for (self.streams_rows.floats()[0 .. count * residual]) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
         try self.reportTap(observer, batch, count);
         try self.readout.readOutputs(logits, greedy, topk, penalties != null);
@@ -1184,9 +1191,10 @@ pub const Plan = struct {
         const embedding = try self.weight(self.binding.token_embedding);
         for (tokens, 0..) |token, t| if (images.row(t) == null) try b.embed(embedding.buffer, embedding.matrix, token, rowOf(self.x, t, hidden));
         try b.hyperExpand(self.streams_rows, self.x, streams, hidden, count, residual, hidden);
+        const async_overlap = (observer == null or observer.?.layer == null);
         for (0..model.layers) |il| {
             if (self.paged) |p| {
-                if (is_decode and il % 4 == 0) try self.pagedDecodePrefetch(p, il + 3, position);
+                if (is_decode and il % 4 == 0) try self.pagedDecodePrefetch(p, il + 3, position, async_overlap);
             }
             if (il == model.engram_layer) try self.engramBlock(count);
             try self.recordLayer(il, position, count, is_decode);
@@ -1404,8 +1412,10 @@ pub const Plan = struct {
     }
 
     /// L-3 early prefetch for QSA layer `target_il` during single-token paged
-    /// decode (`self.paged != null`).
-    fn pagedDecodePrefetch(self: *Plan, p: *paged_gpu.State, target_il: usize, position: usize) !void {
+    /// decode (`self.paged != null`). When `async_overlap` is true (all normal
+    /// decode runs), signals `p.event` and keeps recording GDN layers L-3..L-1
+    /// into the same command buffer for zero-bubble I/O overlap.
+    fn pagedDecodePrefetch(self: *Plan, p: *paged_gpu.State, target_il: usize, position: usize, async_overlap: bool) !void {
         const qsa_idx = target_il / 4;
         const existing_complete = position / ratio;
         if (existing_complete <= budget) {
@@ -1445,10 +1455,15 @@ pub const Plan = struct {
             false,
             index.keys.precision,
         );
-        try b.sparseSelect(self.block_scores, p.pref_list, existing_complete * ratio - 1, 1, ratio, budget, self.max_blocks, budget);
-        try b.commit();
-        try p.resolvePrefetchAndReserve(qsa_idx, position, true);
-        try b.begin();
+        try b.sparseSelect(self.block_scores, p.prefListBuf(qsa_idx), existing_complete * ratio - 1, 1, ratio, budget, self.max_blocks, budget);
+        if (async_overlap) {
+            const sig_val = p.queueAsyncSegment(qsa_idx, position);
+            try b.encodeSignalEvent(p.event, sig_val);
+        } else {
+            try b.commit();
+            try p.resolvePrefetchAndReserve(qsa_idx, position, true);
+            try b.begin();
+        }
     }
 
     /// Single-token paged sparse attention at QSA layer `il` (`self.paged != null`).
@@ -1472,8 +1487,15 @@ pub const Plan = struct {
         try b.rmsNormRope(self.qg, k.query_norm, self.rope_table, self.q, .{ .rows = heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
         try b.rmsNormRope(self.k, k.key_norm, self.rope_table, self.k, .{ .rows = kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
 
-        if (l.pending_write) |pw| {
-            try b.pagedTailPromote(l.tail_buf, l.pool_buf, ratio - 1, kw, ratio, pw.slot, p.precision);
+        // Wait for the async L-3 prefetch + slot_table update right before
+        // touching `pool_buf` / `slot_table_buf`, maximizing overlap with the
+        // 3 GDN layers and layer L's Q/K/V projections.
+        if (p.waitValFor(qsa_idx)) |wait_val| {
+            try b.encodeWaitEvent(p.event, wait_val);
+        }
+
+        if ((position + 1) % ratio == 0) {
+            try b.pagedTailPromote(l.tail_buf, l.pool_buf, l.slot_table_buf, ratio - 1, kw, ratio, position / ratio, p.precision);
         }
         try b.pagedKvWrite(self.k, self.v, l.pool_buf, l.tail_buf, l.slot_table_buf, position, 1, kw, ratio, p.precision);
 
@@ -1618,8 +1640,7 @@ pub const Plan = struct {
         try p.reservePrefillBlocks(qsa_idx, before, after);
         try b.begin();
         if (position % ratio != 0 and after > before) {
-            const first_slot = l.pool.slotOf(@intCast(before)) orelse return error.MissingBlock;
-            try b.pagedTailPromote(l.tail_buf, l.pool_buf, position % ratio, kw, ratio, first_slot, p.precision);
+            try b.pagedTailPromote(l.tail_buf, l.pool_buf, l.slot_table_buf, position % ratio, kw, ratio, before, p.precision);
         }
         try b.pagedKvWrite(self.k, self.v, l.pool_buf, l.tail_buf, l.slot_table_buf, position, count, kw, ratio, p.precision);
         try b.commit();
