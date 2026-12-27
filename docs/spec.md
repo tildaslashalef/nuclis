@@ -195,7 +195,7 @@ authentication). Environment variables are read only where listed:
   is a target draw. The switch and depth default to the entry's measured
   verdict ([engine/speculative-decoding.md](engine/speculative-decoding.md)).
 - **Context.** 65,536 tokens is the supported ceiling the gates cover; the
-  configuration accepts up to the build's ceiling (131,072, `-Dmax-context`)
+  configuration accepts up to the build's ceiling (524,288, `-Dmax-context`)
   with a notice past the supported one, and refuses past the file's own.
 - **Extension.** A new family costs its folder, profile, tests, fixtures,
   `verify.zon`, and any new mathematics (a `cpu/` function, a kernel with a
@@ -210,7 +210,7 @@ is a typed result or refusal, and truncation is always marked:
 <!-- gen:limits -->
 | Limit | Value | Declared in |
 | --- | --- | --- |
-| context ceiling (tokens) | 131,072 | inference/build.zig `default_max_context` |
+| context ceiling (tokens) | 524,288 | inference/build.zig `default_max_context` |
 | supported context (tokens) | 65,536 | inference/src/core/runtime/session.zig `supported_context` |
 | output budget (tokens) | 16,384 | app/config.zig `max_output_tokens` |
 | draft length | 15 | inference/src/engine/speculative.zig `max_draft_length` |

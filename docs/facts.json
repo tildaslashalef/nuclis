@@ -587,7 +587,7 @@
   "limits": [
     {
       "limit": "context ceiling (tokens)",
-      "value": 131072,
+      "value": 524288,
       "source": "inference/build.zig `default_max_context`"
     },
     {

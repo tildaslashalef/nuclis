@@ -11,7 +11,7 @@ pub const Model = inference.engine.Model;
 pub const Engine = inference.engine.Engine;
 
 /// Reads the prompt text from `--prompt` or `--prompt-file`. Inline prompts are
-/// limited to 64 KiB, files to 4 MiB; neither is ever truncated, and neither
+/// limited to 64 KiB, files to 16 MiB; neither is ever truncated, and neither
 /// may be empty. Caller owns the result.
 pub fn readPrompt(alloc: std.mem.Allocator, io: std.Io, inline_prompt: ?[]const u8, file_path: ?[]const u8) ![]u8 {
     if (inline_prompt != null and file_path != null) return error.ConflictingPromptSources;
@@ -25,7 +25,7 @@ pub fn readPrompt(alloc: std.mem.Allocator, io: std.Io, inline_prompt: ?[]const 
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.size == 0) return error.EmptyPrompt;
-    if (stat.size > 4 * 1024 * 1024) return error.LimitExceeded;
+    if (stat.size > 16 * 1024 * 1024) return error.LimitExceeded;
     const text = try alloc.alloc(u8, @intCast(stat.size));
     errdefer alloc.free(text);
     var buffer: [16 * 1024]u8 = undefined;
@@ -36,7 +36,7 @@ pub fn readPrompt(alloc: std.mem.Allocator, io: std.Io, inline_prompt: ?[]const 
 }
 
 /// Reads a prompt given as token IDs: a JSON array of integers below
-/// `vocabulary_size`, at most 4 MiB, at least one token. This is how a
+/// `vocabulary_size`, at most 16 MiB, at least one token. This is how a
 /// benchmark reproduces a reference run's exact input when that input was a
 /// token array rather than text (the reference harness concatenates token
 /// sequences, which the tokenizer would not always produce from the joined

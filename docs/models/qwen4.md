@@ -91,7 +91,7 @@ Every norm is `rms(x) · w` over the raw stored weight (the file stores the
 conv history and a 32 × 128 × 128 matrix; or an attention cache of 512-wide
 rows), the engram's 9 × 8,192 dilated history with its two prior ids
 (stored `id + 1`) at region 40, 10 keys-only completed block-key regions
-(32 slots per token at the cache's precision: F32, F16, or FP8 E4M3FN), and
+(32 slots per token: F32 for `f32`/`f16` caches, FP8 E4M3FN for `fp8_e4m3`), and
 10 fixed 16-row F32 raw-key staging rings for the trailing partial block
 and taped verify batches. A drafter adds block 40's block keys, staging
 ring, and cache (`draftLayouts`, 64). The session is hybrid: `truncate` and

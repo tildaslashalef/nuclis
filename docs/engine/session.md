@@ -49,7 +49,7 @@ Each family's CPU `Runtime` and Metal `Plan` own one `Session` (`state`);
   nothing to compact, rewind, or restore. `key_row = 0` is `InvalidShape`.
 - **Digest.** `layout_digest` hashes the layouts and the capacity; equal
   digests mean byte-compatible state, which every restore requires.
-- **Capacity.** `max_capacity` is 131,072 unless `zig build
+- **Capacity.** `max_capacity` is 524,288 unless `zig build
   -Dmax-context=<n>` sets another; `supported_context` (65,536) is the
   longest context the gates cover.
 

@@ -134,7 +134,7 @@ the output budget must fit the context:
 <!-- gen:limits -->
 | Limit | Value | Declared in |
 | --- | --- | --- |
-| context ceiling (tokens) | 131,072 | inference/build.zig `default_max_context` |
+| context ceiling (tokens) | 524,288 | inference/build.zig `default_max_context` |
 | supported context (tokens) | 65,536 | inference/src/core/runtime/session.zig `supported_context` |
 | output budget (tokens) | 16,384 | app/config.zig `max_output_tokens` |
 | draft length | 15 | inference/src/engine/speculative.zig `max_draft_length` |

@@ -102,9 +102,9 @@ pinned Unicode data (`THIRD_PARTY_NOTICES.md`); case comes from
 `case_table.zig` (UCD 17.0.0, `scripts/fixtures/tokenizer-case.py`). There is
 no normalization on the GGUF paths: every source byte survives.
 
-Encoding defaults bound input to 1 MiB, output to 1,048,576 ids, marker
+Encoding defaults bound input to 8 MiB, output to 1,048,576 ids, marker
 search to a 1 GiB comparison budget (a vectorized first-byte scan charged
-per 16-byte block), and BPE work to 64 MiB of pair lookups across the call.
+per 16-byte block), and BPE work to 128 MiB of pair lookups across the call.
 Work limits may refuse costly input below the byte and token limits.
 
 ### Literal spans

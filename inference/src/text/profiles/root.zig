@@ -86,8 +86,8 @@ pub const Message = struct {
 };
 pub const Limits = struct {
     messages: usize = 1024,
-    input_bytes: usize = 1024 * 1024,
-    output_bytes: usize = 2 * 1024 * 1024,
+    input_bytes: usize = 8 * 1024 * 1024,
+    output_bytes: usize = 16 * 1024 * 1024,
     /// Maximum tool definitions accepted by `render`.
     tools: usize = 64,
     /// Frame system, user, and tool content in the tokenizer's literal marks,

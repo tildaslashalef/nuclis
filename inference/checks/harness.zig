@@ -48,7 +48,7 @@ const usage =
 ;
 
 /// The largest token array read, as `nuclis generate --prompt-tokens` bounds it.
-pub const max_prompt_bytes = 4 * 1024 * 1024;
+pub const max_prompt_bytes = 16 * 1024 * 1024;
 /// The largest text read; a corpus is never truncated, a larger one refused.
 pub const max_text_bytes = 16 * 1024 * 1024;
 /// The largest reference file read.

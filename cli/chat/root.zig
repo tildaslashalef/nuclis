@@ -2646,7 +2646,7 @@ fn runOf(sampling: inference.sampling.Options, speculative: bool, draft_length: 
 
 /// The context windows Ctrl-W cycles and `/model` offers, up to the build's ceiling.
 const context_sizes = blk: {
-    const all = [_]usize{ 2048, 4096, 8192, 16384, 32768, 65536, 131072 };
+    const all = [_]usize{ 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288 };
     var n: usize = 0;
     for (all) |size| n += @intFromBool(size <= inference.max_capacity);
     break :blk all[0..n].*;

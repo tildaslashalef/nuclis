@@ -93,7 +93,7 @@ pub fn estimate(arena: std.mem.Allocator, inv: compare.Inventory, weights: u64, 
         const share = blockKeyShare(b.index, if (block < ratios.len) ratios[block] else 0);
         const index = if (share != 0) share else b.index;
         values += b.k + b.v + index;
-        per_token_f16 += Precision.f16.bytes(@intCast(b.k)) + Precision.f16.bytes(@intCast(b.v)) + Precision.f16.bytes(@intCast(index));
+        per_token_f16 += Precision.f16.bytes(@intCast(b.k)) + Precision.f16.bytes(@intCast(b.v)) + Precision.f32.bytes(@intCast(index));
         per_token_q8 += Precision.q8_0.bytes(@intCast(b.k)) + Precision.q8_0.bytes(@intCast(b.v)) + Precision.f32.bytes(@intCast(index));
     }
     const rows = try arena.alloc(Row, contexts.items.len);
@@ -214,13 +214,13 @@ test "the cache counts blocks with their own K and V, at the engine's precisions
     const models = inference.chat.test_inventory;
     // Qwen4: 10 attention blocks and the MTP block hold K/V, 512 values each
     // at the cache's precision, and the sparse attention's compact block-key
-    // share (128 / 4 = 32 values/token, F16 beside F16 and F32 beside Q8_0).
+    // share (128 / 4 = 32 values/token, F32 beside F16 and Q8_0).
     // The 30 recurrent blocks and 16-row raw index rings hold constant state.
     const qwen = try estimate(a, try fixture(a, models.qwen4), 1000, "4096,max", null);
     try testing.expectEqual(@as(u32, 11), qwen.cache_blocks);
     try testing.expectEqual(@as(u32, 30), qwen.recurrent_blocks);
     try testing.expectEqual(@as(u64, 11 * (2 * 512 + 32)), qwen.values_per_token);
-    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 * 2 + 32 * 2)), qwen.rows[0].cache_f16);
+    try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 * 2 + 32 * 4)), qwen.rows[0].cache_f16);
     try testing.expectEqual(@as(u64, 4096 * 11 * (2 * 512 / 32 * 34 + 32 * 4)), qwen.rows[0].cache_q8_0);
     try testing.expectEqual(qwen.rows[0].cache_f16 + 1000, qwen.rows[0].total_f16);
     try testing.expectEqual(@as(u64, 1048576), qwen.rows[1].context);

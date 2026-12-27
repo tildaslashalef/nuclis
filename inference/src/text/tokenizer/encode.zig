@@ -9,11 +9,11 @@ const bpe = @import("bpe.zig");
 pub const pre = @import("pre.zig");
 pub const o200k = @import("o200k.zig");
 pub const Limits = struct {
-    input_bytes: usize = 1024 * 1024,
+    input_bytes: usize = 8 * 1024 * 1024,
     output_tokens: usize = 1024 * 1024,
     /// Conservative byte-comparison budget for special-token partitioning.
     special_work: usize = 1024 * 1024 * 1024,
-    bpe_work: usize = 64 * 1024 * 1024,
+    bpe_work: usize = 128 * 1024 * 1024,
     piece: bpe.Limits = .{},
 };
 pub const Error = bpe.Error || error{ UnsupportedPreTokenizer, InvalidUtf8 };

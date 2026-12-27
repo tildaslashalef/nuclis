@@ -14,7 +14,7 @@ const std = @import("std");
 const alloc_check = @import("../../alloc_check.zig");
 
 /// The most token positions a session holds: the context ceiling every
-/// executor, the engine, and the configuration check against. 131,072
+/// executor, the engine, and the configuration check against. 524,288
 /// unless the build sets another (`-Dmax-context`).
 pub const max_capacity: usize = @import("build_options").max_context;
 /// The longest context the gates and the acceptance workload cover; a
@@ -1485,6 +1485,17 @@ test "a session past the byte limit is refused by name" {
         unexpected.deinit();
         return error.TestExpectedError;
     } else |err| try std.testing.expectEqual(error.SessionTooLarge, err);
+    // Eleven 512-wide F32 attention layers (Qwen4 QSA + MTP) at 524,288 are
+    // 22 GiB, past `max_bytes`, so F32 at 512K is still refused without
+    // allocating.
+    if (max_capacity >= 524288) {
+        const qwen_f32: [11]Layout = @splat(.{ .attention = .{ .key_row = 512, .value_row = 512, .precision = .f32 } });
+        if (Session.init(std.testing.allocator, &qwen_f32, 524288, false)) |ok| {
+            var unexpected = ok;
+            unexpected.deinit();
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.SessionTooLarge, err);
+    }
 }
 
 test "spans a session could have recorded are valid; others are not" {

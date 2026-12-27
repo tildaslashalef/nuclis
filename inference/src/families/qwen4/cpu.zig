@@ -55,12 +55,12 @@ pub const raw_ring_rows = 16;
 /// the trailing partial block (`< compress_ratio`) after any prefill chunk.
 pub const raw_ring_keep = model.max_draft_proposals + 1;
 /// Storage precision for completed sparse block keys given the KV precision:
-/// `.f32` stays F32 (exact CPU-restorable trace sessions), `.f16` stores F16,
-/// and `.fp8_e4m3` stores FP8 E4M3FN.
+/// `.f32` and `.f16` keep F32 block keys (exact default-gate parity at 64K
+/// while still dropping completed raw keys), and `.fp8_e4m3` stores FP8 E4M3FN.
 pub fn indexPrecision(kv: session.Precision) session.Precision {
     return switch (kv) {
         .f32 => .f32,
-        .f16 => .f16,
+        .f16 => .f32,
         .fp8_e4m3 => .fp8_e4m3,
         .q8_0 => .f32,
     };
