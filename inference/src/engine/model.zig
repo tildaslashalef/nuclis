@@ -389,6 +389,12 @@ pub fn Executor(comptime Family: type) type {
                 .metal => |*m| if (comptime @hasDecl(Family.Plan, "pagedStats")) m.plan.pagedStats() else null,
             };
         }
+        pub fn indexOverlayDigest(self: *const Self) ?[32]u8 {
+            return switch (self.*) {
+                .cpu => |*r| if (comptime @hasDecl(Family.Runtime, "indexOverlayDigest")) r.indexOverlayDigest() else null,
+                .metal => |*m| if (comptime @hasDecl(Family.Plan, "indexOverlayDigest")) m.plan.indexOverlayDigest() else null,
+            };
+        }
         /// Readies the plan for image spans of up to `rows` rows that must
         /// each be one chunk (a family whose plan declares `reserveRows`).
         pub fn reserveVisionRows(self: *Self, rows: usize) !void {
@@ -537,6 +543,11 @@ pub const Model = struct {
     pub fn pagedStats(self: *const Model) ?inference.kv_paging.Stats {
         return switch (self.exec) {
             inline else => |*e| e.pagedStats(),
+        };
+    }
+    pub fn indexOverlayDigest(self: *const Model) ?[32]u8 {
+        return switch (self.exec) {
+            inline else => |*e| e.indexOverlayDigest(),
         };
     }
     /// A caller-owned checkpoint of the committed state, the drafter's

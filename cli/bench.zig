@@ -747,7 +747,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         var key: prefix_cache.Key = undefined;
         var path: ?[]const u8 = null;
         if (dir) |d| {
-            key = .{ .model = try prefix_cache.modelDigestWithLora(io, model_path, if (speculate) draft_path else null, eng.loraDigest()), .tokens = prefix_cache.tokenDigest(prefix_tokens), .layout = eng.model.session().layout_digest };
+            key = .{ .model = try prefix_cache.modelDigestWithExtras(io, model_path, if (speculate) draft_path else null, eng.loraDigest(), eng.indexOverlayDigest()), .tokens = prefix_cache.tokenDigest(prefix_tokens), .layout = eng.model.session().layout_digest };
             var name: [64]u8 = undefined;
             path = try std.fmt.bufPrint(&prefix_path, "{s}/{s}", .{ options.prefix_cache.?, prefix_cache.fileName(&name, key) });
             prefix = prefix_cache.load(alloc, io, d, key) catch |err| switch (err) {

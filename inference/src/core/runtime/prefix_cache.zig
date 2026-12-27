@@ -88,6 +88,19 @@ pub fn modelDigest(io: std.Io, model_path: []const u8, draft_path: ?[]const u8) 
 /// others). A null digest yields exactly `modelDigest`, keeping existing
 /// unadapted caches valid.
 pub fn modelDigestWithLora(io: std.Io, model_path: []const u8, draft_path: ?[]const u8, lora_digest: ?[32]u8) !u64 {
+    return modelDigestWithExtras(io, model_path, draft_path, lora_digest, null);
+}
+
+/// `modelDigestWithLora` extended by an optional `kv_paging.index_overlay`
+/// digest so overlaid runs never collide with base prefixes (or a different
+/// overlay). Passing `null` yields the exact `modelDigestWithLora` hash.
+pub fn modelDigestWithExtras(
+    io: std.Io,
+    model_path: []const u8,
+    draft_path: ?[]const u8,
+    lora_digest: ?[32]u8,
+    index_overlay_digest: ?[32]u8,
+) !u64 {
     var hasher = std.hash.Wyhash.init(0);
     var head: [4096]u8 = undefined;
     const limits: gguf.Limits = .{};
@@ -117,6 +130,10 @@ pub fn modelDigestWithLora(io: std.Io, model_path: []const u8, draft_path: ?[]co
     }
     if (lora_digest) |d| {
         hasher.update("lora");
+        hasher.update(&d);
+    }
+    if (index_overlay_digest) |d| {
+        hasher.update("index_overlay");
         hasher.update(&d);
     }
     return hasher.final();
@@ -421,4 +438,12 @@ test "modelDigestWithLora keeps the unadapted digest and separates adapter sets"
     try std.testing.expect(one != plain);
     try std.testing.expect(two != plain);
     try std.testing.expect(one != two);
+
+    try std.testing.expectEqual(plain, try modelDigestWithExtras(io, p, null, null, null));
+    try std.testing.expectEqual(one, try modelDigestWithExtras(io, p, null, @as([32]u8, @splat(1)), null));
+    const ovl_a = try modelDigestWithExtras(io, p, null, null, @as([32]u8, @splat(3)));
+    const ovl_b = try modelDigestWithExtras(io, p, null, null, @as([32]u8, @splat(4)));
+    try std.testing.expect(ovl_a != plain);
+    try std.testing.expect(ovl_a != one);
+    try std.testing.expect(ovl_a != ovl_b);
 }

@@ -254,7 +254,7 @@ pub const Runtime = struct {
         var state = try session.Session.init(gpa, all[0..if (draft) all.len else indexSlot(model.mtp_block)], capacity, checkpoint);
         errdefer state.deinit();
         const paged_state: ?*paged_cpu.State = if (kv_paging.isEnabled())
-            try paged_cpu.State.init(gpa, kv_paging, capacity, kv, override_slots)
+            try paged_cpu.State.init(gpa, io, kv_paging, capacity, kv, override_slots)
         else
             null;
         errdefer if (paged_state) |p| p.deinit();
@@ -368,6 +368,10 @@ pub const Runtime = struct {
     pub fn pagedStats(self: *const Runtime) ?paged_pool.Stats {
         const p = self.paged orelse return null;
         return p.totalStats();
+    }
+    pub fn indexOverlayDigest(self: *const Runtime) ?[32]u8 {
+        const p = self.paged orelse return null;
+        return p.overlayDigest();
     }
 
     fn matrix(self: *Runtime, tensor: *const Tensor) !cpu.Matrix {
@@ -584,7 +588,8 @@ pub const Runtime = struct {
         const c = target_constants.mixer.sparse_attention;
         try cpu.hyper.read(self.io, try self.hyperWeights(target_layer.attention_hc, target_constants.attention_hc_norm), self.streams, model.rms_epsilon, p.early_input, p.early_alpha, self.hyper_scratch);
         const width = model.indexer_head_size;
-        try self.mm(s.indexer.query, p.early_input, self.index_query);
+        const q_mat = p.overlayMatrix(qsa_idx) orelse try self.matrix(s.indexer.query);
+        try cpu.matvec(self.io, q_mat, p.early_input, self.index_query, self.row);
         const triple = self.state.ropeTriple(position);
         for (0..model.indexer_heads) |h| {
             const q = self.index_query[h * width ..][0..width];
@@ -726,7 +731,11 @@ pub const Runtime = struct {
         const width = model.indexer_head_size;
         const s = self.binding.layerAt(il).mixer.sparse_attention;
         const c = self.constants[il].mixer.sparse_attention;
-        try self.mm(s.indexer.query, self.input, self.index_query);
+        const q_mat = if (il != model.mtp_block)
+            (if (self.paged) |p| p.overlayMatrix(il / 4) else null) orelse try self.matrix(s.indexer.query)
+        else
+            try self.matrix(s.indexer.query);
+        try cpu.matvec(self.io, q_mat, self.input, self.index_query, self.row);
         for (0..model.indexer_heads) |h| {
             const q = self.index_query[h * width ..][0..width];
             try norm(q, q, c.index_query_norm);

@@ -5,6 +5,7 @@
 pub const config = @import("config.zig");
 pub const store = @import("store.zig");
 pub const pool = @import("pool.zig");
+pub const index_overlay = @import("index_overlay.zig");
 pub const cpu = @import("cpu.zig");
 pub const gpu = @import("gpu.zig");
 pub const Config = config.Config;
@@ -15,6 +16,7 @@ test {
     _ = config;
     _ = store;
     _ = pool;
+    _ = index_overlay;
     _ = cpu;
     _ = gpu;
 }

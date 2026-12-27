@@ -2706,7 +2706,7 @@ fn bind(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, label: []con
     c.speculative = .{ .enabled = settings.speculative, .draft_length = settings.draft_length, .stop = settings.draft_stop, .max_position = settings.draft_max_depth };
     c.dropCache();
     if (c.disk) |*d| d.close();
-    c.disk = loop.cache.openDisk(ui.alloc, ui.io, ui.root_dir, settings.cache.disk_bytes, open.model_path, if (open.eng.model.drafter() != null) open.draft_path else null, open.eng.loraDigest(), @tagName(settings.backend));
+    c.disk = loop.cache.openDisk(ui.alloc, ui.io, ui.root_dir, settings.cache.disk_bytes, open.model_path, if (open.eng.model.drafter() != null) open.draft_path else null, open.eng.loraDigest(), open.eng.indexOverlayDigest(), @tagName(settings.backend));
     try sampler.setOptions(ui.profile.samplingOptions(ui.effort, ui.overrides));
 }
 

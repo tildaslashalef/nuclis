@@ -1018,7 +1018,7 @@ fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision) !Run {
 
     var cpu_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, kv, false, false, kv_paging, override_slots);
     defer cpu_rt.deinit();
-    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, &backend, mapped.view(), binding, capacity, 24, kv, false, false, kv_paging, override_slots);
+    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 24, kv, false, false, kv_paging, override_slots);
     defer gpu_plan.deinit();
 
     var run: Run = .{};
@@ -1053,6 +1053,101 @@ fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision) !Run {
     try expectFinite(gpu_logits);
     run.chunked = .of(gpu_logits, exact_logits);
     return run;
+}
+
+/// Qwen4's optional `kv_paging.index_overlay` safetensors loader on CPU and
+/// Metal: mounts distinct BF16 `indexer.q_proj` weights over both tiny QSA
+/// layers, verifies Metal paged stepped matches CPU paged stepped with
+/// identical overlay digests, and confirms the overlay shifts logits relative
+/// to the unoverlaid paged run.
+fn pagedOverlayRun(gpa: Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const u8, path: []const u8) !struct { parity: Run, moved: Deviation } {
+    const family = inference.models.qwen4;
+    const ovl_mod = inference.families.qwen4.paged.index_overlay;
+    const vocabulary = family.vocabulary;
+    const length = 44;
+    var tokens: [length]u32 = undefined;
+    for (&tokens, 0..) |*token, i| token.* = @intCast((i * 53 + 7) % vocabulary);
+    const override_slots: usize = 8;
+
+    // Synthesize distinct BF16 weights for every QSA layer (`L = 3, 7`).
+    var prng = std.Random.DefaultPrng.init(0x0b1a_5e3d);
+    const random = prng.random();
+    const shape = [_]u64{ ovl_mod.query_rows, ovl_mod.query_cols };
+    const tensor_bytes = ovl_mod.query_rows * ovl_mod.query_cols * 2;
+    var payloads: [ovl_mod.paged_layers][]u8 = undefined;
+    var alloc_count: usize = 0;
+    defer for (payloads[0..alloc_count]) |buf| gpa.free(buf);
+    var names: [ovl_mod.paged_layers][64]u8 = undefined;
+    var entries: [ovl_mod.paged_layers]ovl_mod.TestEntry = undefined;
+    for (0..ovl_mod.paged_layers) |g| {
+        const buf = try gpa.alloc(u8, tensor_bytes);
+        payloads[g] = buf;
+        alloc_count += 1;
+        var i: usize = 0;
+        while (i < tensor_bytes) : (i += 2) {
+            const val: f32 = random.floatNorm(f32) * 0.5;
+            const bits: u32 = @bitCast(val);
+            std.mem.writeInt(u16, buf[i..][0..2], @truncate(bits >> 16), .little);
+        }
+        entries[g] = .{
+            .name = std.fmt.bufPrint(&names[g], "model.layers.{d}.self_attn.indexer.q_proj.weight", .{g * 4 + 3}) catch unreachable,
+            .dtype = "BF16",
+            .shape = &shape,
+            .bytes = buf,
+        };
+    }
+    const img = try ovl_mod.buildTestImage(gpa, &entries);
+    defer gpa.free(img);
+    const overlay_path = try writeFile(gpa, io, dir, prefix, "qwen4-index.safetensors", img);
+    defer gpa.free(overlay_path);
+
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+    var diagnostic: [8192]u8 = @splat(0);
+    var backend = try inference.metal.Backend.init(gpa, &diagnostic);
+    defer backend.deinit();
+
+    const base_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(base_logits);
+    const cpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(cpu_logits);
+    const gpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(gpu_logits);
+
+    const base_cfg: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2 };
+    const ovl_cfg: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2, .index_overlay = overlay_path };
+
+    var base_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, false, false, base_cfg, override_slots);
+    defer base_rt.deinit();
+    var cpu_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, false, false, ovl_cfg, override_slots);
+    defer cpu_rt.deinit();
+    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 24, .f32, false, false, ovl_cfg, override_slots);
+    defer gpu_plan.deinit();
+
+    const cpu_digest = cpu_rt.indexOverlayDigest() orelse return error.MissingOverlayDigest;
+    const gpu_digest = gpu_plan.indexOverlayDigest() orelse return error.MissingOverlayDigest;
+    if (!std.mem.eql(u8, &cpu_digest, &gpu_digest) or base_rt.indexOverlayDigest() != null) return error.OverlayDigestMismatch;
+
+    var parity: Run = .{};
+    var moved: Deviation = .{};
+    for (tokens) |token| {
+        var greedy: u32 = undefined;
+        try base_rt.step(token, base_logits, null);
+        try cpu_rt.step(token, cpu_logits, null);
+        try gpu_plan.step(token, gpu_logits, &greedy, null, null, null);
+        try expectFinite(cpu_logits);
+        try expectFinite(gpu_logits);
+        parity.stepped = parity.stepped.merge(.of(gpu_logits, cpu_logits));
+        parity.greedy_agrees = parity.greedy_agrees and greedy == std.mem.indexOfMax(f32, cpu_logits);
+        moved = moved.merge(.of(cpu_logits, base_logits));
+    }
+    // Exercise multi-row prefill `sparseIndex` with the aligned overlay buffer too.
+    gpu_plan.reset();
+    try gpu_plan.prefill(tokens[0..19], null, null, null, null, null, null);
+    try gpu_plan.prefill(tokens[19..], gpu_logits, null, null, null, null, null);
+    try expectFinite(gpu_logits);
+    return .{ .parity = parity, .moved = moved };
 }
 
 /// A run of 64 bytes in the middle of `blk.0.ffn_up.weight` changed (of
@@ -1141,6 +1236,10 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                     passed = passed and pg_ok;
                     try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, label, paged.stepped.max_abs, paged.stepped.rel_rms, paged.chunked.max_abs, paged.chunked.rel_rms, if (pg_ok) "ok" else "OUT OF BOUNDS" });
                 }
+                const ovl = try pagedOverlayRun(gpa, io, dir, prefix, path);
+                const ovl_ok = ovl.parity.stepped.within(bounds.step) and ovl.parity.greedy_agrees and ovl.moved.max_abs > 1e-4;
+                passed = passed and ovl_ok;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, "pg-ovl", ovl.parity.stepped.max_abs, ovl.parity.stepped.rel_rms, ovl.moved.max_abs, ovl.moved.rel_rms, if (ovl_ok) "ok" else "OUT OF BOUNDS" });
             }
             try corruptBlock(gpa, bytes);
             const mutated = try writeFile(gpa, io, dir, prefix, "mutated.gguf", bytes);

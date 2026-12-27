@@ -78,7 +78,7 @@ fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, vie
             if (view.lora) |set| try gpu.attachLora(set);
             var plan = if (kv_paging.isEnabled())
                 if (comptime @hasDecl(Family.Plan, "initPaged"))
-                    try Family.Plan.initPaged(alloc, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft, kv_paging, null)
+                    try Family.Plan.initPaged(alloc, io, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft, kv_paging, null)
                 else
                     return error.UnsupportedConfiguration
             else
@@ -567,6 +567,12 @@ pub const Engine = struct {
     /// (`lora.Set.digest`); null without adapters.
     pub fn loraDigest(self: *const Engine) ?[32]u8 {
         return if (self.lora_set) |set| set.digest else null;
+    }
+
+    /// SHA-256 digest of the loaded `kv_paging.index_overlay` weights; null
+    /// when no index overlay is active.
+    pub fn indexOverlayDigest(self: *const Engine) ?[32]u8 {
+        return self.model.indexOverlayDigest();
     }
 
     pub fn gpuSeconds(self: *const Engine) ?f64 {

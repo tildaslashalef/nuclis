@@ -359,17 +359,17 @@ pub const Plan = struct {
     /// by half their RMS (docs/models/qwen4.md § Metal). `draft` adds the
     /// prediction block, its caches, and the verify batch's rows and tape.
     pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
-        return initImpl(alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft, .{}, null);
+        return initImpl(alloc, null, backend, view, binding, capacity, chunk, kv, checkpoint, draft, .{}, null);
     }
 
     /// `init` with opt-in paged KV cache (`kv_paging.mode != .off`).
-    pub fn initPaged(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Plan {
+    pub fn initPaged(alloc: std.mem.Allocator, io: std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Plan {
         if (!kv_paging.isEnabled()) return init(alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft);
         if (draft) return error.UnsupportedConfiguration;
-        return initImpl(alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft, kv_paging, override_slots);
+        return initImpl(alloc, io, backend, view, binding, capacity, chunk, kv, checkpoint, draft, kv_paging, override_slots);
     }
 
-    fn initImpl(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Plan {
+    fn initImpl(alloc: std.mem.Allocator, io: ?std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Plan {
         if (draft and binding.draft == null) return error.NoDraftBlock;
         if (kv == .q8_0) return error.UnsupportedConfiguration;
         if (chunk == 0 or chunk > 4096) return error.InvalidShape;
@@ -441,7 +441,7 @@ pub const Plan = struct {
         self.verify_head = null;
         self.readout = try .init(&created, draft);
         const paged_state: ?*paged_gpu.State = if (kv_paging.isEnabled())
-            try paged_gpu.State.init(alloc, backend, kv_paging, capacity, kv, override_slots)
+            try paged_gpu.State.init(alloc, io orelse return error.UnsupportedConfiguration, backend, kv_paging, capacity, kv, override_slots)
         else
             null;
         errdefer if (paged_state) |p| p.deinit();
@@ -544,6 +544,17 @@ pub const Plan = struct {
     }
     pub fn pagedStats(self: *const Plan) ?paged_pool.Stats {
         return if (self.paged) |p| p.totalStats() else null;
+    }
+    pub fn indexOverlayDigest(self: *const Plan) ?[32]u8 {
+        return if (self.paged) |p| p.overlayDigest() else null;
+    }
+    fn indexerQueryWeight(self: *Plan, il: usize, fallback: *const Tensor) !Weight {
+        if (il != model.mtp_block) {
+            if (self.paged) |p| if (p.overlayWeight(il / 4)) |ov| {
+                return .{ .buffer = ov.buffer, .matrix = ov.matrix };
+            };
+        }
+        return self.weight(fallback);
     }
 
     /// A small F32 tensor copied into its own device buffer once.
@@ -1408,7 +1419,7 @@ pub const Plan = struct {
         const ts = target_layer.mixer.sparse_attention;
         const tc = target_c.mixer.sparse_attention;
         try self.hyperRead(target_c.attention_hc, self.streams_rows, 1, p.early_alpha, p.early_input);
-        try self.mm(ts.indexer.query, p.early_input, hidden, p.early_q, index_query_width, 1);
+        try self.project(try self.indexerQueryWeight(target_il, ts.indexer.query), p.early_input, hidden, p.early_q, index_query_width, 1);
         const norm: metal.Backend.Norm = .{ .rows = model.indexer_heads, .width = index_width, .in_stride = index_width, .out_stride = index_width, .eps = model.rms_epsilon };
         try b.rmsNormRope(p.early_q, tc.index_query_norm, self.rope_table, p.early_q, norm, model.rope_dimensions, position, .split_half);
         if (l.has_prev_q) {
@@ -1498,7 +1509,7 @@ pub const Plan = struct {
         const layer_list = p.layerListBuf(qsa_idx);
         if (after > budget) {
             const norm: metal.Backend.Norm = .{ .rows = model.indexer_heads, .width = index_width, .in_stride = index_width, .out_stride = index_width, .eps = model.rms_epsilon };
-            try self.mm(s.indexer.query, self.input, hidden, l.prev_q_buf, index_query_width, 1);
+            try self.project(try self.indexerQueryWeight(il, s.indexer.query), self.input, hidden, l.prev_q_buf, index_query_width, 1);
             try b.rmsNormRope(l.prev_q_buf, k.index_query_norm, self.rope_table, l.prev_q_buf, norm, model.rope_dimensions, position, .split_half);
             l.has_prev_q = true;
             const block_keys = self.stateSlice(index.keys.range(0, after * ratio));
@@ -1660,7 +1671,7 @@ pub const Plan = struct {
         const b = self.backend;
         const heads = model.indexer_heads;
         const norm: metal.Backend.Norm = .{ .rows = count * heads, .width = index_width, .in_stride = index_width, .out_stride = index_width, .eps = model.rms_epsilon };
-        try self.mm(s.indexer.query, self.input, hidden, self.index_query, index_query_width, count);
+        try self.project(try self.indexerQueryWeight(il, s.indexer.query), self.input, hidden, self.index_query, index_query_width, count);
         if (count == 1) {
             try b.rmsNormRope(self.index_query, k.index_query_norm, self.rope_table, self.index_query, norm, model.rope_dimensions, position, .split_half);
         } else {

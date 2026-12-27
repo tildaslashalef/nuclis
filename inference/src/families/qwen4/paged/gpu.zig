@@ -10,10 +10,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("../model.zig");
 const metal = @import("../../../gpu/metal/root.zig");
+const cpu = @import("../../../cpu/root.zig");
 const session = @import("../../../core/runtime/session.zig");
 const config_mod = @import("config.zig");
 const store_mod = @import("store.zig");
 const pool_mod = @import("pool.zig");
+const index_overlay = @import("index_overlay.zig");
 const paged_cpu = @import("cpu.zig");
 
 const Buffer = metal.Buffer;
@@ -54,6 +56,10 @@ pub const State = struct {
     max_blocks: usize,
     slot_count: usize,
     store: store_mod.Store,
+    has_overlay: bool = false,
+    overlay_digest: [32]u8 = undefined,
+    overlay_matrices: [paged_layers]cpu.Matrix = undefined,
+    overlay_buffers: [paged_layers]Buffer = undefined,
     layers: [paged_layers]Layer,
     /// Scratch buffers for L-3 prefetch without clobbering layer L-3 activations.
     early_input: Buffer,
@@ -70,6 +76,7 @@ pub const State = struct {
 
     pub fn init(
         alloc: Allocator,
+        io: std.Io,
         backend: *metal.Backend,
         cfg: config_mod.Config,
         capacity: usize,
@@ -93,6 +100,33 @@ pub const State = struct {
         var created: metal.Created = .init(alloc, backend);
         defer created.deinit();
         errdefer created.releaseAll();
+
+        // Copy optional index_overlay tensors into page-aligned shared GPU
+        // buffers so Metal's specialized BF16/F16/F32 matvec/matmul kernels
+        // always see aligned offsets regardless of safetensors header length.
+        var has_overlay = false;
+        var overlay_digest: [32]u8 = undefined;
+        var overlay_matrices: [paged_layers]cpu.Matrix = undefined;
+        var overlay_buffers: [paged_layers]Buffer = undefined;
+        if (cfg.index_overlay) |path| {
+            var ovl = try index_overlay.Overlay.open(alloc, io, path);
+            defer ovl.deinit();
+            has_overlay = true;
+            overlay_digest = ovl.digest;
+            for (0..paged_layers) |g| {
+                const m = ovl.matrices[g];
+                const buf = try created.create(m.bytes.len);
+                @memcpy(buf.host[0..m.bytes.len], m.bytes);
+                overlay_buffers[g] = buf;
+                overlay_matrices[g] = .{
+                    .columns = m.columns,
+                    .rows = m.rows,
+                    .encoding = m.encoding,
+                    .bytes = buf.host[0..m.bytes.len],
+                    .lora = null,
+                };
+            }
+        }
 
         var init_layers: usize = 0;
         errdefer for (self.layers[0..init_layers]) |*l| l.pool.deinit();
@@ -140,6 +174,10 @@ pub const State = struct {
         self.max_blocks = max_blocks;
         self.slot_count = slots;
         self.store = store;
+        self.has_overlay = has_overlay;
+        self.overlay_digest = overlay_digest;
+        self.overlay_matrices = overlay_matrices;
+        self.overlay_buffers = overlay_buffers;
         self.early_input = early_input;
         self.early_alpha = early_alpha;
         self.early_q = early_q;
@@ -170,8 +208,23 @@ pub const State = struct {
             b.release(l.tail_buf) catch {};
             b.release(l.pool_buf) catch {};
         }
+        if (self.has_overlay) {
+            for (0..paged_layers) |g| b.release(self.overlay_buffers[g]) catch {};
+        }
         self.store.deinit();
         alloc.destroy(self);
+    }
+
+    pub const OverlayWeight = struct { buffer: Buffer, matrix: cpu.Matrix };
+
+    pub fn overlayWeight(self: *const State, qsa_idx: usize) ?OverlayWeight {
+        if (!self.has_overlay) return null;
+        std.debug.assert(qsa_idx < paged_layers);
+        return .{ .buffer = self.overlay_buffers[qsa_idx], .matrix = self.overlay_matrices[qsa_idx] };
+    }
+
+    pub fn overlayDigest(self: *const State) ?[32]u8 {
+        return if (self.has_overlay) self.overlay_digest else null;
     }
 
     pub fn reset(self: *State) void {
@@ -194,6 +247,9 @@ pub const State = struct {
         var total: u64 = self.early_input.len + self.early_alpha.len + self.early_q.len + self.pref_list.len + self.layer_lists.len;
         for (&self.layers) |*l| {
             total += l.pool_buf.len + l.tail_buf.len + l.slot_table_buf.len + l.prev_q_buf.len;
+        }
+        if (self.has_overlay) {
+            for (self.overlay_buffers) |buf| total += buf.len;
         }
         return total;
     }

@@ -14,6 +14,7 @@ const quant_decode = @import("../../../core/quant/decode.zig");
 const config_mod = @import("config.zig");
 const store_mod = @import("store.zig");
 const pool_mod = @import("pool.zig");
+const index_overlay = @import("index_overlay.zig");
 
 pub const paged_layers = config_mod.paged_layers;
 pub const ratio = model.compress_ratio;
@@ -60,6 +61,7 @@ pub const State = struct {
     max_blocks: usize,
     slot_count: usize,
     store: store_mod.Store,
+    overlay: ?index_overlay.Overlay = null,
     layers: [paged_layers]Layer,
     /// Scratch for L-3 prefetch query and scoring.
     early_input: []f32,
@@ -72,6 +74,7 @@ pub const State = struct {
 
     pub fn init(
         alloc: Allocator,
+        io: std.Io,
         cfg: config_mod.Config,
         capacity: usize,
         precision: session.Precision,
@@ -90,6 +93,12 @@ pub const State = struct {
         const mem_store = try store_mod.MemoryStore.init(alloc, paged_layers, max_blocks, pb);
         const store = mem_store.store();
         errdefer store.deinit();
+
+        var overlay: ?index_overlay.Overlay = if (cfg.index_overlay) |path|
+            try index_overlay.Overlay.open(alloc, io, path)
+        else
+            null;
+        errdefer if (overlay) |*o| o.deinit();
 
         var init_layers: usize = 0;
         errdefer for (self.layers[0..init_layers]) |*l| {
@@ -139,6 +148,7 @@ pub const State = struct {
         self.max_blocks = max_blocks;
         self.slot_count = slots;
         self.store = store;
+        self.overlay = overlay;
         self.early_input = early_input;
         self.early_alpha = early_alpha;
         self.early_q = early_q;
@@ -164,8 +174,17 @@ pub const State = struct {
             alloc.free(l.pool_pages);
             l.pool.deinit();
         }
+        if (self.overlay) |*o| o.deinit();
         self.store.deinit();
         alloc.destroy(self);
+    }
+
+    pub fn overlayMatrix(self: *const State, qsa_idx: usize) ?cpu.Matrix {
+        return if (self.overlay) |*o| o.matrix(qsa_idx) else null;
+    }
+
+    pub fn overlayDigest(self: *const State) ?[32]u8 {
+        return if (self.overlay) |*o| o.digest else null;
     }
 
     pub fn reset(self: *State) void {

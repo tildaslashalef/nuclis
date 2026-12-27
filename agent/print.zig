@@ -156,7 +156,7 @@ pub fn run(
         .observer = trace.observer(),
         .speculative = .{ .enabled = settings.speculative, .draft_length = settings.draft_length, .stop = settings.draft_stop, .max_position = settings.draft_max_depth },
         .cache = .{ .alloc = alloc, .budget = settings.cache.memory_bytes },
-        .disk = loop.cache.openDisk(alloc, io, root, settings.cache.disk_bytes, model_path, if (eng.model.drafter() != null) draft_path else null, eng.loraDigest(), @tagName(settings.backend)),
+        .disk = loop.cache.openDisk(alloc, io, root, settings.cache.disk_bytes, model_path, if (eng.model.drafter() != null) draft_path else null, eng.loraDigest(), eng.indexOverlayDigest(), @tagName(settings.backend)),
         .save_turns = options.session != null,
         .reserve = .{ .step = config.answer_reserve },
     };
