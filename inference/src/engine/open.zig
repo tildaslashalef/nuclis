@@ -42,15 +42,23 @@ fn chunkFor(comptime Family: type, binding: Family.Binding) usize {
 /// Builds one family's executor for the backend. Heap-allocates the Metal
 /// backend so the plan's pointer stays valid when the Engine value is
 /// returned by value; its diagnostic text is logged on failure.
-fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, view: inference.weights.View, binding: Family.Binding, backend: Backend, capacity: usize, kv: KvPrecision, want_draft: bool) !Executor(Family) {
+fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, view: inference.weights.View, binding: Family.Binding, backend: Backend, capacity: usize, kv: KvPrecision, want_draft: bool, kv_paging: KvPaging) !Executor(Family) {
     // A checkpoint region is sized only when a caller needs to undo a verify
     // batch, which is exactly when a drafter is loaded.
     return switch (backend) {
         .cpu => blk: {
-            var runtime = try Family.Runtime.init(alloc, io, view, binding, capacity, want_draft, want_draft);
+            var runtime = if (kv_paging.isEnabled())
+                if (comptime @hasDecl(Family.Runtime, "initPaged"))
+                    try Family.Runtime.initPaged(alloc, io, view, binding, capacity, kv, want_draft, want_draft, kv_paging, null)
+                else
+                    return error.UnsupportedConfiguration
+            else
+                try Family.Runtime.init(alloc, io, view, binding, capacity, want_draft, want_draft);
             // A runtime that can round its cache rows as a GPU cache of that
             // precision stores them does so on request; the others keep F32.
-            if (comptime @hasField(Family.Runtime, "cache_rounding")) runtime.cache_rounding = kv;
+            if (!kv_paging.isEnabled()) {
+                if (comptime @hasField(Family.Runtime, "cache_rounding")) runtime.cache_rounding = kv;
+            }
             break :blk .{ .cpu = runtime };
         },
         .metal => blk: {
@@ -68,7 +76,13 @@ fn openExecutor(comptime Family: type, alloc: std.mem.Allocator, io: std.Io, vie
             errdefer gpu.deinit();
             // The plan's encoders find the adapters by base address on the backend.
             if (view.lora) |set| try gpu.attachLora(set);
-            var plan = try Family.Plan.init(alloc, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft);
+            var plan = if (kv_paging.isEnabled())
+                if (comptime @hasDecl(Family.Plan, "initPaged"))
+                    try Family.Plan.initPaged(alloc, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft, kv_paging, null)
+                else
+                    return error.UnsupportedConfiguration
+            else
+                try Family.Plan.init(alloc, gpu, view, binding, capacity, @min(chunkFor(Family, binding), capacity), kv, want_draft, want_draft);
             // A plan with host-side helper tasks (Qwen4's engram readers) runs them on this Io.
             if (comptime @hasField(Family.Plan, "io")) plan.io = io else _ = &plan;
             break :blk .{ .metal = .{ .backend = gpu, .plan = plan } };
@@ -250,7 +264,7 @@ pub const Engine = struct {
                     .file => true,
                     .preferred => model_file.embeddedBlock(Family, &binding) or attached,
                 };
-                break :blk .{ .exec = @unionInit(Executors, @tagName(a), try openExecutor(Family, alloc, io, mapped.view(), binding, backend, capacity, kv, want_draft)) };
+                break :blk .{ .exec = @unionInit(Executors, @tagName(a), try openExecutor(Family, alloc, io, mapped.view(), binding, backend, capacity, kv, want_draft, kv_paging)) };
             },
         };
         errdefer model_file.deinitModel(&model, alloc);
@@ -560,14 +574,19 @@ pub const Engine = struct {
     }
 
     /// Resident bytes held by the open engine: shard 1 of the model weights
-    /// (never off-GPU shards), the active session, and any loaded draft
-    /// companion's shard 1.
+    /// (never off-GPU shards), the active session (including any paged pool),
+    /// and any loaded draft companion's shard 1.
     pub fn bytes(self: *const Engine) u64 {
-        var total: u64 = self.mapped.shardBytes(0) + self.model.session().bytes();
+        var total: u64 = self.mapped.shardBytes(0) + self.model.session().bytes() + self.model.pagedBytes();
         if (self.draft_mapped) |*m| {
             total += m.shardBytes(0);
         }
         return total;
+    }
+
+    /// Paging telemetry when paged KV is active, else null.
+    pub fn pagedStats(self: *const Engine) ?inference.kv_paging.Stats {
+        return self.model.pagedStats();
     }
 };
 
@@ -592,7 +611,10 @@ test "kv_paging mode off is a no-op across families; enabled modes refuse unsupp
     }
     const mem: KvPaging = .{ .mode = .memory };
     const ssd: KvPaging = .{ .mode = .ssd };
+    try validateKvPaging(.qwen4exp, mem);
+    try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(.qwen4exp, ssd));
     for (std.enums.values(models.Adapter)) |adapter| {
+        if (adapter == .qwen4exp) continue;
         try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(adapter, mem));
         try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(adapter, ssd));
     }

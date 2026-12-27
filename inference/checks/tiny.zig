@@ -986,6 +986,75 @@ fn resetDraftRun(gpa: Allocator, io: std.Io, path: []const u8) !Deviation {
     return .of(reset, fresh);
 }
 
+/// Qwen4's MFlashKV paged KV (`mode = .memory`, `override_slots = 8` on tiny's
+/// `budget = 4`, forcing real LRU evictions, misses, L-3 blended prefetch with
+/// adaptive bonus, `MemoryStore` fetches, and L in-VRAM reselection):
+/// - Metal paged stepped matches CPU paged stepped across F32/F16/FP8;
+/// - Metal paged multi-chunk prefill (with mid-block tail promotion and
+///   pool-bounded sub-batches) matches unpaged CPU exact rounded prefill.
+fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision) !Run {
+    const family = inference.models.qwen4;
+    const vocabulary = family.vocabulary;
+    const length = 44; // 11 complete blocks > override_slots (8) > budget (4)
+    var tokens: [length]u32 = undefined;
+    for (&tokens, 0..) |*token, i| token.* = @intCast((i * 53 + 7) % vocabulary);
+    const kv_paging: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2 };
+    const override_slots: usize = 8;
+
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+    var diagnostic: [8192]u8 = @splat(0);
+    var backend = try inference.metal.Backend.init(gpa, &diagnostic);
+    defer backend.deinit();
+    backend.generic_only = true;
+
+    const cpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(cpu_logits);
+    const gpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(gpu_logits);
+    const exact_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(exact_logits);
+
+    var cpu_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, kv, false, false, kv_paging, override_slots);
+    defer cpu_rt.deinit();
+    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, &backend, mapped.view(), binding, capacity, 24, kv, false, false, kv_paging, override_slots);
+    defer gpu_plan.deinit();
+
+    var run: Run = .{};
+    for (tokens) |token| {
+        var greedy: u32 = undefined;
+        try cpu_rt.step(token, cpu_logits, null);
+        try gpu_plan.step(token, gpu_logits, &greedy, null, null, null);
+        try expectFinite(cpu_logits);
+        try expectFinite(gpu_logits);
+        run.stepped = run.stepped.merge(.of(gpu_logits, cpu_logits));
+        run.greedy_agrees = run.greedy_agrees and greedy == std.mem.indexOfMax(f32, cpu_logits);
+    }
+    const cpu_stats = cpu_rt.pagedStats() orelse return error.MissingPagedStats;
+    const gpu_stats = gpu_plan.pagedStats() orelse return error.MissingPagedStats;
+    if (cpu_stats.evictions == 0 or gpu_stats.evictions == 0 or gpu_stats.misses == 0 or gpu_stats.hits == 0 or gpu_stats.decode_steps != cpu_stats.decode_steps) {
+        std.debug.print("paged tiny stats ({s}): cpu(steps={d}, hits={d}, misses={d}, evict={d}) gpu(steps={d}, hits={d}, misses={d}, evict={d})\n", .{
+            @tagName(kv),           cpu_stats.decode_steps, cpu_stats.hits,   cpu_stats.misses,    cpu_stats.evictions,
+            gpu_stats.decode_steps, gpu_stats.hits,         gpu_stats.misses, gpu_stats.evictions,
+        });
+        return error.PagedStatsMismatch;
+    }
+
+    // Exact paged prefill in two uneven mid-block chunks vs. unpaged CPU rounded oracle.
+    var exact_rt = try inference.models.qwen4_runtime.Runtime.init(gpa, io, mapped.view(), binding, capacity, false, false);
+    defer exact_rt.deinit();
+    exact_rt.cache_rounding = kv;
+    try exact_rt.prefill(&tokens, exact_logits, null, null);
+
+    gpu_plan.reset();
+    try gpu_plan.prefill(tokens[0..19], null, null, null, null, null, null);
+    try gpu_plan.prefill(tokens[19..], gpu_logits, null, null, null, null, null);
+    try expectFinite(gpu_logits);
+    run.chunked = .of(gpu_logits, exact_logits);
+    return run;
+}
+
 /// A run of 64 bytes in the middle of `blk.0.ffn_up.weight` changed (of
 /// `blk.0.attn_q.weight` in a family without one), a block or so of one
 /// early matrix: what a decoder wrong in a corner would do. The stepped
@@ -1066,6 +1135,12 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 const clean = reseeded.within(bounds.step);
                 passed = passed and clean;
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "reset", reseeded.max_abs, reseeded.rel_rms, "", if (clean) "ok" else "OUT OF BOUNDS" });
+                for ([_]Precision{ .f32, .f16, .fp8_e4m3 }, [_]Deviation{ bounds.step, bounds.half, bounds.fp8 }, [_][]const u8{ "pg-f32", "pg-f16", "pg-fp8" }) |kv, bound, label| {
+                    const paged = try pagedRun(gpa, io, path, kv);
+                    const pg_ok = paged.stepped.within(bound) and paged.chunked.within(bound) and paged.greedy_agrees;
+                    passed = passed and pg_ok;
+                    try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, label, paged.stepped.max_abs, paged.stepped.rel_rms, paged.chunked.max_abs, paged.chunked.rel_rms, if (pg_ok) "ok" else "OUT OF BOUNDS" });
+                }
             }
             try corruptBlock(gpa, bytes);
             const mutated = try writeFile(gpa, io, dir, prefix, "mutated.gguf", bytes);

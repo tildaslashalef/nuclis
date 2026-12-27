@@ -19,14 +19,14 @@ pub const paged_layers: usize = model.layers / 4;
 /// refused cleanly at `Engine.openWithOptions` with `UnsupportedConfiguration`.
 pub fn supportsMode(mode: Mode) bool {
     return switch (mode) {
-        .off => true,
-        .memory, .ssd => false,
+        .off, .memory => true,
+        .ssd => false,
     };
 }
 
 test "qwen4 paged config re-exports shared contract and gates unimplemented modes" {
     try std.testing.expect(supportsMode(.off));
-    try std.testing.expect(!supportsMode(.memory));
+    try std.testing.expect(supportsMode(.memory));
     try std.testing.expect(!supportsMode(.ssd));
     try std.testing.expectEqual(@as(usize, model.compress_ratio), block_tokens);
     try std.testing.expectEqual(@as(usize, model.layers / 4), paged_layers);

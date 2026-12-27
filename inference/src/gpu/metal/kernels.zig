@@ -28,7 +28,7 @@ const kernel_files = [_][]const u8{
     "kernels/encoders.metal",     "kernels/audio.metal",           "kernels/asr.metal",
     "kernels/tts.metal",          "kernels/depth.metal",           "kernels/cohere.metal",
     "kernels/cohere_heads.metal", "kernels/hyper.metal",           "kernels/sparse.metal",
-    "kernels/lora.metal",
+    "kernels/sparse_paged.metal", "kernels/lora.metal",
 };
 /// Benchmark-only kernels (the split-K matvecs, the fragment layout pin):
 /// joined after `kernel_files` and given the `bench_tags` only in the module
@@ -441,6 +441,19 @@ const shipped = enum(u32) {
     sparse_block_keys_fp8,
     sparse_scores_h,
     sparse_scores_fp8,
+    sparse_blend_query,
+    sparse_scores_cached,
+    sparse_scores_cached_h,
+    sparse_scores_cached_fp8,
+    paged_tail_promote,
+    paged_tail_promote_h,
+    paged_tail_promote_fp8,
+    paged_kv_write,
+    paged_kv_write_h,
+    paged_kv_write_fp8,
+    attention_paged,
+    attention_paged_h,
+    attention_paged_fp8,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

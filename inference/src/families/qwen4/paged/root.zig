@@ -3,10 +3,18 @@
 //! Only active when `engine.kv_paging.mode != .off`; default runs never
 //! allocate paged state or touch paged Metal kernels.
 pub const config = @import("config.zig");
+pub const store = @import("store.zig");
+pub const pool = @import("pool.zig");
+pub const cpu = @import("cpu.zig");
+pub const gpu = @import("gpu.zig");
 pub const Config = config.Config;
 pub const Mode = config.Mode;
 pub const supportsMode = config.supportsMode;
 
 test {
     _ = config;
+    _ = store;
+    _ = pool;
+    _ = cpu;
+    _ = gpu;
 }

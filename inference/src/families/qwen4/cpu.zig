@@ -20,6 +20,9 @@ const cpu = @import("../../cpu/root.zig");
 const quant_encode = @import("../../core/quant/encode.zig");
 const quant_decode = @import("../../core/quant/decode.zig");
 const Tensor = @import("../../core/formats/gguf.zig").Tensor;
+const paged_mod = @import("paged/root.zig");
+const paged_cpu = paged_mod.cpu;
+const paged_pool = paged_mod.pool;
 
 const draft_source = @import("../../core/runtime/draft.zig");
 
@@ -224,14 +227,37 @@ pub const Runtime = struct {
     /// a draft.
     draft_h: []f32,
     draft_pending_h: []f32,
+    /// Isolated paged KV state when `kv_paging.mode != .off`; null on default runs.
+    paged: ?*paged_cpu.State = null,
 
     /// `checkpoint` sizes the session's rewind region; `draft` adds the
     /// prediction block with its own caches.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, checkpoint: bool, draft: bool) !Runtime {
+        return initImpl(gpa, io, view, binding, capacity, .f32, checkpoint, draft, .{}, null);
+    }
+
+    /// `init` with opt-in paged KV cache (`kv_paging.mode != .off`).
+    pub fn initPaged(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Runtime {
+        if (!kv_paging.isEnabled()) return init(gpa, io, view, binding, capacity, checkpoint, draft);
+        if (draft) return error.UnsupportedConfiguration;
+        return initImpl(gpa, io, view, binding, capacity, kv, checkpoint, draft, kv_paging, override_slots);
+    }
+
+    fn initImpl(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize) !Runtime {
         if (draft and binding.draft == null) return error.NoDraftBlock;
-        const all = draftLayouts();
+        var all = draftLayouts();
+        if (kv_paging.isEnabled()) {
+            for (0..model.layers) |il| if (model.isAttention(il)) {
+                all[il] = .{ .recurrent = .{ .history = 1, .matrix = 1 } };
+            };
+        }
         var state = try session.Session.init(gpa, all[0..if (draft) all.len else indexSlot(model.mtp_block)], capacity, checkpoint);
         errdefer state.deinit();
+        const paged_state: ?*paged_cpu.State = if (kv_paging.isEnabled())
+            try paged_cpu.State.init(gpa, kv_paging, capacity, kv, override_slots)
+        else
+            null;
+        errdefer if (paged_state) |p| p.deinit();
         var storage: std.heap.ArenaAllocator = .init(gpa);
         errdefer storage.deinit();
         const a = storage.allocator();
@@ -264,9 +290,10 @@ pub const Runtime = struct {
         r.block_order = try a.alloc(u32, max_blocks);
         r.blocks = try a.alloc(u32, model.top_k / model.compress_ratio);
         r.selected = 0;
-        r.cache_rounding = .f32;
-        // Gathered rows exist only when a context can outgrow the budget.
-        const gathered: usize = if (capacity > max_selected_rows) max_selected_rows * model.kv_width else 0;
+        r.cache_rounding = if (paged_state != null) kv else .f32;
+        r.paged = paged_state;
+        // Gathered rows exist when a context can outgrow the budget or when paged.
+        const gathered: usize = if (capacity > max_selected_rows or paged_state != null) max_selected_rows * model.kv_width else 0;
         r.gathered_keys = try a.alloc(f32, gathered);
         r.gathered_values = try a.alloc(f32, gathered);
         r.delta_scratch = try a.alloc(f64, model.ssm_state * (model.ssm_state + 1));
@@ -324,13 +351,23 @@ pub const Runtime = struct {
         return r;
     }
     pub fn deinit(self: *Runtime) void {
+        if (self.paged) |p| p.deinit();
         self.state.deinit();
         self.storage.deinit();
         self.* = undefined;
     }
     pub fn reset(self: *Runtime) void {
+        if (self.paged) |p| p.reset();
         self.state.reset();
         @memset(self.draft_pending_h, 0);
+    }
+    pub fn pagedBytes(self: *const Runtime) u64 {
+        const p = self.paged orelse return 0;
+        return @as(u64, paged_cpu.paged_layers) * (@as(u64, p.slot_count) * p.page_bytes + p.page_bytes);
+    }
+    pub fn pagedStats(self: *const Runtime) ?paged_pool.Stats {
+        const p = self.paged orelse return null;
+        return p.totalStats();
     }
 
     fn matrix(self: *Runtime, tensor: *const Tensor) !cpu.Matrix {
@@ -378,6 +415,9 @@ pub const Runtime = struct {
         for (0..model.streams) |c| @memcpy(self.streams[c * model.hidden ..][0..model.hidden], self.input);
         const position = self.state.position;
         for (0..model.layers) |il| {
+            if (self.paged) |p| {
+                if (il % 4 == 0) try self.pagedPrefetch(p, il + 3, position);
+            }
             if (il == model.engram_layer) try self.engramBlock(token);
             try self.layerForward(il, position);
             for (self.streams) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
@@ -480,6 +520,7 @@ pub const Runtime = struct {
     /// row while the complete blocks fit the budget, else over the selected
     /// blocks and the trailing partial one.
     pub fn sparseAttention(self: *Runtime, il: usize, position: usize) !void {
+        if (self.paged) |p| if (il != model.mtp_block) return self.sparseAttentionPaged(p, il, position);
         const s = self.binding.layerAt(il).mixer.sparse_attention;
         const c = self.constants[il].mixer.sparse_attention;
         const hs = model.head_size;
@@ -525,6 +566,105 @@ pub const Runtime = struct {
         }
         const attended = self.mixed_out[0..model.query_width];
         try cpu.attention.apply(.{ .query_heads = model.heads, .kv_heads = model.kv_heads, .key_width = hs, .value_width = hs, .tokens = rows, .visible_tokens = rows, .scale = attention_scale, .queries = self.q, .keys = keys, .values = values }, attended, self.attention_scratch);
+        for (0..model.heads) |h| for (0..hs) |i| {
+            attended[h * hs + i] *= cpu.sigmoid(self.qg[h * 2 * hs + hs + i]);
+        };
+        try self.mm(s.output, attended, self.output);
+    }
+
+    /// L-3 early prefetch for QSA layer `target_il` (`target_il % 4 == 3`)
+    /// when paged KV is active.
+    fn pagedPrefetch(self: *Runtime, p: *paged_cpu.State, target_il: usize, position: usize) !void {
+        const existing_complete = position / model.compress_ratio;
+        if (existing_complete <= self.blocks.len) return;
+        const qsa_idx = target_il / 4;
+        const target_layer = self.binding.layerAt(target_il);
+        const target_constants = self.constants[target_il];
+        const s = target_layer.mixer.sparse_attention;
+        const c = target_constants.mixer.sparse_attention;
+        try cpu.hyper.read(self.io, try self.hyperWeights(target_layer.attention_hc, target_constants.attention_hc_norm), self.streams, model.rms_epsilon, p.early_input, p.early_alpha, self.hyper_scratch);
+        const width = model.indexer_head_size;
+        try self.mm(s.indexer.query, p.early_input, self.index_query);
+        const triple = self.state.ropeTriple(position);
+        for (0..model.indexer_heads) |h| {
+            const q = self.index_query[h * width ..][0..width];
+            try norm(q, q, c.index_query_norm);
+            try ropeAt(q, triple);
+        }
+        const block_keys = self.storedBlockKeys(target_il, existing_complete);
+        try p.prefetchLayer(qsa_idx, existing_complete, block_keys, self.index_query);
+    }
+
+    /// Isolated paged sparse attention at QSA layer `il` (`self.paged != null`).
+    fn sparseAttentionPaged(self: *Runtime, p: *paged_cpu.State, il: usize, position: usize) !void {
+        const qsa_idx = il / 4;
+        const s = self.binding.layerAt(il).mixer.sparse_attention;
+        const c = self.constants[il].mixer.sparse_attention;
+        const hs = model.head_size;
+        try self.mm(s.query_gate, self.input, self.qg);
+        try self.mm(s.key, self.input, self.k);
+        try self.mm(s.value, self.input, self.v);
+        for (0..model.heads) |h| {
+            const q = self.q[h * hs ..][0..hs];
+            try norm(self.qg[h * 2 * hs ..][0..hs], q, c.query_norm);
+            try self.ropeHead(q, position);
+        }
+        for (0..model.kv_heads) |h| {
+            const k = self.k[h * hs ..][0..hs];
+            try norm(k, k, c.key_norm);
+            try self.ropeHead(k, position);
+        }
+        const had_prefetch = (position / model.compress_ratio) > self.blocks.len;
+        try p.writeToken(qsa_idx, position, self.k, self.v, had_prefetch);
+
+        const index = self.state.layers[indexSlot(il)].attention;
+        const ring = self.state.layers[ringSlot(il)].recurrent.history;
+        const iw = model.indexer_head_size;
+        try self.mm(s.indexer.key, self.input, ring[(position % raw_ring_rows) * iw ..][0..iw]);
+        const complete = (position + 1) / model.compress_ratio;
+        if ((position + 1) % model.compress_ratio == 0) {
+            const first = position + 1 - model.compress_ratio;
+            const ring_first = first % raw_ring_rows;
+            const out_key = index.keys.floats(first, model.compress_ratio);
+            try self.blockKeyFromRaw(il, ring[ring_first * iw ..][0 .. model.compress_ratio * iw], self.state.ropeTriple(first), out_key);
+            try roundBlockKey(indexPrecision(p.precision), out_key);
+        }
+
+        self.selected = 0;
+        if (complete > self.blocks.len) {
+            try self.indexQuery(il, self.state.ropeTriple(position));
+            const block_keys = self.storedBlockKeys(il, complete);
+            self.selected = try p.reselectResident(
+                qsa_idx,
+                complete,
+                block_keys,
+                self.index_query,
+                self.block_scores,
+                self.block_order,
+                self.blocks,
+            );
+        }
+        const rows = try p.gatherAttentionRows(
+            qsa_idx,
+            position,
+            complete,
+            self.blocks[0..self.selected],
+            self.gathered_keys,
+            self.gathered_values,
+        );
+        const attended = self.mixed_out[0..model.query_width];
+        try cpu.attention.apply(.{
+            .query_heads = model.heads,
+            .kv_heads = model.kv_heads,
+            .key_width = hs,
+            .value_width = hs,
+            .tokens = rows,
+            .visible_tokens = rows,
+            .scale = attention_scale,
+            .queries = self.q,
+            .keys = self.gathered_keys[0 .. rows * model.kv_width],
+            .values = self.gathered_values[0 .. rows * model.kv_width],
+        }, attended, self.attention_scratch);
         for (0..model.heads) |h| for (0..hs) |i| {
             attended[h * hs + i] *= cpu.sigmoid(self.qg[h * 2 * hs + hs + i]);
         };

@@ -52,6 +52,34 @@ pub const Config = struct {
     }
 };
 
+/// Cumulative paged KV telemetry, aggregated across paged attention layers.
+pub const Stats = struct {
+    decode_steps: u64 = 0,
+    prefill_blocks: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+
+    pub fn hitRate(self: Stats) f64 {
+        const total = self.hits + self.misses;
+        if (total == 0) return 1.0;
+        return @as(f64, @floatFromInt(self.hits)) / @as(f64, @floatFromInt(total));
+    }
+
+    pub fn missesPerStep(self: Stats) f64 {
+        if (self.decode_steps == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.misses)) / @as(f64, @floatFromInt(self.decode_steps));
+    }
+
+    pub fn add(self: *Stats, other: Stats) void {
+        self.decode_steps += other.decode_steps;
+        self.prefill_blocks += other.prefill_blocks;
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.evictions += other.evictions;
+    }
+};
+
 test "default paged KV config is off and valid" {
     const cfg: Config = .{};
     try std.testing.expectEqual(Config.Mode.off, cfg.mode);

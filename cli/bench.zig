@@ -261,6 +261,22 @@ pub const PrefixReport = struct {
     milliseconds: f64,
 };
 
+/// Paged KV telemetry aggregated over the last measured run when
+/// `--kv-paging` is enabled; null when `mode == .off`.
+pub const KvPagingReport = struct {
+    mode: []const u8,
+    cache_mb: usize,
+    read_target: usize,
+    paged_bytes: u64,
+    decode_steps: u64,
+    prefill_blocks: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    hit_rate: f64,
+    misses_per_layer_step: f64,
+};
+
 pub const Report = struct {
     /// Pre-1.0: the shape evolves with the tree, so no bump for the
     /// speculative sample fields and means added alongside the rest.
@@ -307,6 +323,8 @@ pub const Report = struct {
     /// `--expert-counts`: the routing tallied over every run, warm-ups and
     /// the prefix's prefill included.
     experts: ?expert_counts.Summary = null,
+    /// `--kv-paging`: pool sizing and cache-hit telemetry from the last run.
+    kv_paging: ?KvPagingReport = null,
 
     pub fn render(self: Report, arena: std.mem.Allocator, out: *std.Io.Writer, json: bool, ui: kit.Ui) !void {
         if (json) {
@@ -320,6 +338,9 @@ pub const Report = struct {
         try fields.append(arena, .{ .key = "Model", .value = model, .role = .id });
         try fields.append(arena, .{ .key = "Config", .value = try kit.text.clean(arena, self.config), .role = .id });
         try fields.append(arena, .{ .key = "Context", .value = try std.fmt.allocPrint(arena, "{f} · KV {s} · session {f}", .{ v.count(self.context, "token"), self.kv_precision, v.size(self.session_bytes) }) });
+        if (self.kv_paging) |pg| {
+            try fields.append(arena, .{ .key = "Paging", .value = try std.fmt.allocPrint(arena, "{s} · pool {f} · {d:.1}% hit · {d:.1} misses/layer/step · {d} evictions", .{ pg.mode, v.size(pg.paged_bytes), pg.hit_rate * 100.0, pg.misses_per_layer_step, pg.evictions }) });
+        }
         try fields.append(arena, .{ .key = "Output", .value = try std.fmt.allocPrint(arena, "budget of {f} · {s} · prompt from {s}", .{ v.count(self.max_tokens, "token"), self.sampling, self.prompt_source }) });
         try fields.append(arena, .{ .key = "Load", .value = try std.fmt.allocPrint(arena, "{f}", .{v.duration(self.load_milliseconds / 1000)}) });
         if (self.prefix) |p| {
@@ -765,7 +786,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         .prompt_source = if (options.prompt_tokens != null) "tokens" else "text",
         .context = capacity,
         .kv_precision = @tagName(eng.kv_precision),
-        .session_bytes = eng.model.session().bytes(),
+        .session_bytes = eng.model.session().bytes() + eng.model.pagedBytes(),
         .max_tokens = limit,
         .sampling = sampling,
         .sampling_options = sampler.options,
@@ -892,7 +913,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         .prompt_source = if (options.prompt_tokens != null) "tokens" else "text",
         .context = capacity,
         .kv_precision = @tagName(eng.kv_precision),
-        .session_bytes = eng.model.session().bytes(),
+        .session_bytes = eng.model.session().bytes() + eng.model.pagedBytes(),
         .max_tokens = limit,
         .sampling = sampling,
         .sampling_options = sampler.options,
@@ -915,6 +936,19 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         .prefix = prefix_report,
         .profile = profile,
         .experts = if (counts) |c| c.summary() else null,
+        .kv_paging = if (eng.model.pagedStats()) |ps| .{
+            .mode = @tagName(settings.kv_paging.mode),
+            .cache_mb = settings.kv_paging.cache_mb,
+            .read_target = settings.kv_paging.read_target,
+            .paged_bytes = eng.model.pagedBytes(),
+            .decode_steps = ps.decode_steps,
+            .prefill_blocks = ps.prefill_blocks,
+            .hits = ps.hits,
+            .misses = ps.misses,
+            .evictions = ps.evictions,
+            .hit_rate = ps.hitRate(),
+            .misses_per_layer_step = ps.missesPerStep(),
+        } else null,
     };
     step.clear();
     try report.render(arena, writer, json, ui);

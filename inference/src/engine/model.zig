@@ -377,6 +377,18 @@ pub fn Executor(comptime Family: type) type {
                 .metal => |*m| m.backend,
             };
         }
+        pub fn pagedBytes(self: *const Self) u64 {
+            return switch (self.*) {
+                .cpu => |*r| if (comptime @hasDecl(Family.Runtime, "pagedBytes")) r.pagedBytes() else 0,
+                .metal => |*m| if (comptime @hasDecl(Family.Plan, "pagedBytes")) m.plan.pagedBytes() else 0,
+            };
+        }
+        pub fn pagedStats(self: *const Self) ?inference.kv_paging.Stats {
+            return switch (self.*) {
+                .cpu => |*r| if (comptime @hasDecl(Family.Runtime, "pagedStats")) r.pagedStats() else null,
+                .metal => |*m| if (comptime @hasDecl(Family.Plan, "pagedStats")) m.plan.pagedStats() else null,
+            };
+        }
         /// Readies the plan for image spans of up to `rows` rows that must
         /// each be one chunk (a family whose plan declares `reserveRows`).
         pub fn reserveVisionRows(self: *Self, rows: usize) !void {
@@ -517,12 +529,23 @@ pub const Model = struct {
             inline else => |*e| e.gpu(),
         };
     }
+    pub fn pagedBytes(self: *const Model) u64 {
+        return switch (self.exec) {
+            inline else => |*e| e.pagedBytes(),
+        };
+    }
+    pub fn pagedStats(self: *const Model) ?inference.kv_paging.Stats {
+        return switch (self.exec) {
+            inline else => |*e| e.pagedStats(),
+        };
+    }
     /// A caller-owned checkpoint of the committed state, the drafter's
     /// carried row included. Valid between steps: the synchronous GPU
     /// backend has waited for every command buffer, so the session memory is
     /// quiescent. A step that failed since the last reset is refused
     /// (`SessionNotReady`).
     pub fn snapshot(self: *Model, gpa: std.mem.Allocator) !inference.session.Snapshot {
+        if (self.pagedStats() != null) return error.UnsupportedConfiguration;
         try self.settle();
         var snap = try self.session().snapshot(gpa);
         errdefer snap.deinit();
@@ -534,6 +557,7 @@ pub const Model = struct {
     /// from its position. A mismatch is `SnapshotMismatch` and leaves the
     /// session untouched.
     pub fn restore(self: *Model, snap: *const inference.session.Snapshot) !void {
+        if (self.pagedStats() != null) return error.UnsupportedConfiguration;
         const carried: []f32 = if (self.drafter()) |d| d.carried() else &.{};
         if (carried.len != snap.carried.len) return error.SnapshotMismatch;
         try self.sessionMut().restore(snap);
@@ -549,6 +573,7 @@ pub const Model = struct {
     /// row at the current position (`Session.saveRecurrent`): a hybrid
     /// model's way back to this point while its attention rows stand.
     pub fn saveRecurrent(self: *Model, gpa: std.mem.Allocator) !inference.session.Recurrent {
+        if (self.pagedStats() != null) return error.UnsupportedConfiguration;
         try self.settle();
         var copy = try self.sessionMut().saveRecurrent(gpa);
         errdefer copy.deinit();
@@ -558,6 +583,7 @@ pub const Model = struct {
     /// Returns to a `saveRecurrent` copy; refusals leave the model as it was
     /// (`Session.restoreRecurrent`).
     pub fn restoreRecurrent(self: *Model, copy: *const inference.session.Recurrent) !void {
+        if (self.pagedStats() != null) return error.UnsupportedConfiguration;
         const carried: []f32 = if (self.drafter()) |d| d.carried() else &.{};
         if (carried.len != copy.carried.len) return error.SnapshotMismatch;
         try self.sessionMut().restoreRecurrent(copy);

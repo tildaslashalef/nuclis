@@ -445,6 +445,310 @@ fn checkIndexed(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Ge
     return worst;
 }
 
+/// `nu_sparse_blend_query`: linear blend of two F32 query vectors.
+fn checkBlendQuery(alloc: std.mem.Allocator, b: *Backend, random: std.Random, count: usize, alpha: f32) !f64 {
+    const a_host = try alloc.alloc(f32, count);
+    defer alloc.free(a_host);
+    const b_host = try alloc.alloc(f32, count);
+    defer alloc.free(b_host);
+    fill(random, a_host, 1);
+    fill(random, b_host, 1);
+    const a_buf = try upload(b, a_host);
+    defer b.release(a_buf) catch {};
+    const b_buf = try upload(b, b_host);
+    defer b.release(b_buf) catch {};
+    const out = try b.create(count * 4);
+    defer b.release(out) catch {};
+    try b.begin();
+    try b.sparseBlendQuery(a_buf, b_buf, out, count, alpha);
+    try b.commit();
+    const want = try alloc.alloc(f32, count);
+    defer alloc.free(want);
+    for (want, a_host, b_host) |*w, x, y| w.* = alpha * x + (1.0 - alpha) * y;
+    return expectNear("sparse blend query", out.floats()[0..count], want, 1e-6);
+}
+
+/// `nu_sparse_scores_cached_{f32,h,fp8}`: additive bonus for resident blocks
+/// (`resident_only = false`) and `-inf` masking for non-resident blocks
+/// (`resident_only = true`) across F32, F16, and FP8 E4M3FN block keys.
+fn checkScoresCached(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Geometry, rows: usize, blocks: usize) !f64 {
+    const qw = g.index_heads * g.index_width;
+    const queries = try alloc.alloc(f32, rows * qw);
+    defer alloc.free(queries);
+    fill(random, queries, 1);
+    const raw_keys = try alloc.alloc(f32, blocks * g.index_width);
+    defer alloc.free(raw_keys);
+    fill(random, raw_keys, 1);
+    const slots = try alloc.alloc(u32, blocks);
+    defer alloc.free(slots);
+    for (slots, 0..) |*s, idx| s.* = if (random.boolean()) @intCast(idx) else std.math.maxInt(u32);
+
+    const q_buf = try upload(b, queries);
+    defer b.release(q_buf) catch {};
+    const slot_buf = try uploadWords(b, slots);
+    defer b.release(slot_buf) catch {};
+    const stride = blocks + 5;
+    const out = try b.create(rows * stride * 4);
+    defer b.release(out) catch {};
+    const rounded_keys = try alloc.alloc(f32, blocks * g.index_width);
+    defer alloc.free(rounded_keys);
+    const want = try alloc.alloc(f32, blocks);
+    defer alloc.free(want);
+    const scale = 1 / @sqrt(@as(f32, @floatFromInt(g.index_width)));
+
+    var worst: f64 = 0;
+    for ([_]inference.session.Precision{ .f32, .f16, .fp8_e4m3 }) |prec| {
+        const k_buf = try b.create(blocks * prec.bytes(g.index_width));
+        defer b.release(k_buf) catch {};
+        switch (prec) {
+            .f32 => {
+                @memcpy(k_buf.floats()[0 .. blocks * g.index_width], raw_keys);
+                @memcpy(rounded_keys, raw_keys);
+            },
+            .f16 => {
+                const hs = @as([*]f16, @ptrCast(@alignCast(k_buf.host)))[0 .. blocks * g.index_width];
+                for (hs, rounded_keys, raw_keys) |*h, *r, x| {
+                    h.* = @floatCast(x);
+                    r.* = h.*;
+                }
+            },
+            .fp8_e4m3 => {
+                try inference.quant_encode.fp8E4m3Row(raw_keys, k_buf.host[0 .. blocks * g.index_width]);
+                try inference.quant.fp8E4m3Row(k_buf.host[0 .. blocks * g.index_width], rounded_keys);
+            },
+            .q8_0 => unreachable,
+        }
+        for ([_]bool{ false, true }) |resident_only| {
+            const bonus: f32 = if (resident_only) 0.0 else 1.75;
+            @memset(out.floats(), std.math.nan(f32));
+            try b.begin();
+            try b.sparseScoresCached(q_buf, k_buf, out, slot_buf, g.index_heads, g.index_width, rows, blocks, qw, g.index_width, stride, scale, bonus, resident_only, prec);
+            try b.commit();
+            for (0..rows) |r| {
+                try cpu.sparse.scores(queries[r * qw ..][0..qw], g.index_heads, rounded_keys, want);
+                const got = out.floats()[r * stride ..][0..blocks];
+                for (got, want, slots, 0..) |gv, wv, slot, blk| {
+                    const resident = slot != std.math.maxInt(u32);
+                    if (resident_only and !resident) {
+                        if (gv != -std.math.inf(f32)) {
+                            std.debug.print("cached scores resident_only: row {d} block {d} got {d}, want -inf\n", .{ r, blk, gv });
+                            return error.MetalMismatch;
+                        }
+                    } else {
+                        const expected = wv + if (!resident_only and resident) bonus else @as(f32, 0.0);
+                        const d = @abs(@as(f64, gv) - expected) / @max(1, @abs(@as(f64, expected)));
+                        worst = @max(worst, d);
+                        if (!(d <= 1e-5)) {
+                            std.debug.print("cached scores ({s}, resident_only={}): row {d} block {d} got {d}, want {d}\n", .{ @tagName(prec), resident_only, r, blk, gv, expected });
+                            return error.MetalMismatch;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return worst;
+}
+
+/// Encodes one F32 row into a packed paged KV page at `row_in_page` (`0..ratio-1`
+/// for K, `ratio..2*ratio-1` for V).
+fn packPagedRow(prec: inference.session.Precision, src: []const f32, page: []u8, row_in_page: usize, kw: usize) void {
+    switch (prec) {
+        .f32 => @memcpy(std.mem.bytesAsSlice(f32, page)[row_in_page * kw ..][0..kw], src[0..kw]),
+        .f16 => {
+            const dst = std.mem.bytesAsSlice(f16, page)[row_in_page * kw ..][0..kw];
+            for (dst, src[0..kw]) |*d, x| d.* = @floatCast(x);
+        },
+        .fp8_e4m3 => {
+            const dst = page[row_in_page * kw ..][0..kw];
+            for (dst, src[0..kw]) |*d, x| d.* = inference.quant_encode.fp8E4m3Encode(x);
+        },
+        .q8_0 => unreachable,
+    }
+}
+
+/// `nu_paged_tail_promote`, `nu_paged_kv_write`, and `nu_attention_paged` +
+/// `nu_attention_merge` over a shuffled physical `slot_table`, compared against
+/// `cpu.attention.apply` over the rounded operands for both single-row decode
+/// and mid-block multi-row prefill chunks.
+fn checkPagedAttention(alloc: std.mem.Allocator, b: *Backend, random: std.Random, g: Geometry, position: usize, count: usize, precision: inference.session.Precision) !f64 {
+    const total = position + count;
+    const before = position / ratio;
+    const after = total / ratio;
+    const kw = g.kv_heads * g.head_size;
+    const qw = g.heads * g.head_size;
+    const elem: usize = switch (precision) {
+        .f32 => 4,
+        .f16 => 2,
+        .fp8_e4m3 => 1,
+        .q8_0 => unreachable,
+    };
+    const page_bytes = 2 * ratio * kw * elem;
+
+    const keys32 = try alloc.alloc(f32, total * kw);
+    defer alloc.free(keys32);
+    const values32 = try alloc.alloc(f32, total * kw);
+    defer alloc.free(values32);
+    fill(random, keys32, 0.5);
+    fill(random, values32, 0.5);
+    switch (precision) {
+        .f32 => {},
+        .f16 => for ([_][]f32{ keys32, values32 }) |xs| for (xs) |*x| {
+            x.* = @as(f16, @floatCast(x.*));
+        },
+        .fp8_e4m3 => for ([_][]f32{ keys32, values32 }) |xs| for (xs) |*x| {
+            x.* = inference.quant.fp8E4m3Decode(inference.quant_encode.fp8E4m3Encode(x.*));
+        },
+        .q8_0 => unreachable,
+    }
+
+    const lists_host = try randomLists(alloc, random, g.budget, position, count);
+    defer alloc.free(lists_host);
+
+    // Map every block needed by any row or written by the chunk into shuffled physical slots.
+    const max_blocks = @max(1, after + 1);
+    const slot_table_host = try alloc.alloc(u32, max_blocks);
+    defer alloc.free(slot_table_host);
+    @memset(slot_table_host, std.math.maxInt(u32));
+    var needed: std.ArrayList(u32) = .empty;
+    defer needed.deinit(alloc);
+    for (before..after) |blk| {
+        if (slot_table_host[blk] == std.math.maxInt(u32)) {
+            slot_table_host[blk] = 0;
+            try needed.append(alloc, @intCast(blk));
+        }
+    }
+    for (0..count) |r| {
+        const n = position + r + 1;
+        const comp = n / ratio;
+        if (comp <= g.budget) {
+            for (0..comp) |blk| if (slot_table_host[blk] == std.math.maxInt(u32)) {
+                slot_table_host[blk] = 0;
+                try needed.append(alloc, @intCast(blk));
+            };
+        } else {
+            for (lists_host[r * g.budget ..][0..g.budget]) |blk| if (slot_table_host[blk] == std.math.maxInt(u32)) {
+                slot_table_host[blk] = 0;
+                try needed.append(alloc, blk);
+            };
+        }
+        if (n % ratio != 0 and comp < after and slot_table_host[comp] == std.math.maxInt(u32)) {
+            slot_table_host[comp] = 0;
+            try needed.append(alloc, @intCast(comp));
+        }
+    }
+    // Shuffle physical slot assignments across `needed.items.len + 3` slots (leaving gaps).
+    const slot_count = @max(1, needed.items.len + 3);
+    const perm = try alloc.alloc(u32, slot_count);
+    defer alloc.free(perm);
+    for (perm, 0..) |*p, i| p.* = @intCast(i);
+    random.shuffle(u32, perm);
+    for (needed.items, 0..) |blk, i| slot_table_host[blk] = perm[i];
+
+    const pool_buf = try b.create(slot_count * page_bytes);
+    defer b.release(pool_buf) catch {};
+    @memset(pool_buf.host[0..pool_buf.len], 0x7f); // poison unused slots
+    const tail_buf = try b.create(page_bytes);
+    defer b.release(tail_buf) catch {};
+    @memset(tail_buf.host[0..tail_buf.len], 0x7f);
+
+    // Pre-populate already-complete blocks `< before` and pre-existing partial tail rows.
+    for (needed.items) |blk| {
+        if (blk >= before) continue;
+        const page = pool_buf.host[@as(usize, slot_table_host[blk]) * page_bytes ..][0..page_bytes];
+        for (0..ratio) |in_blk| {
+            const row = @as(usize, blk) * ratio + in_blk;
+            packPagedRow(precision, keys32[row * kw ..][0..kw], page, in_blk, kw);
+            packPagedRow(precision, values32[row * kw ..][0..kw], page, ratio + in_blk, kw);
+        }
+    }
+    const init_tail = position % ratio;
+    for (0..init_tail) |in_blk| {
+        const row = before * ratio + in_blk;
+        packPagedRow(precision, keys32[row * kw ..][0..kw], tail_buf.host[0..page_bytes], in_blk, kw);
+        packPagedRow(precision, values32[row * kw ..][0..kw], tail_buf.host[0..page_bytes], ratio + in_blk, kw);
+    }
+
+    const k_new = try upload(b, keys32[position * kw ..][0 .. count * kw]);
+    defer b.release(k_new) catch {};
+    const v_new = try upload(b, values32[position * kw ..][0 .. count * kw]);
+    defer b.release(v_new) catch {};
+    const queries = try alloc.alloc(f32, count * qw);
+    defer alloc.free(queries);
+    fill(random, queries, 0.5);
+    const q_buf = try upload(b, queries);
+    defer b.release(q_buf) catch {};
+    const lists_buf = try uploadWords(b, lists_host);
+    defer b.release(lists_buf) catch {};
+    const slot_buf = try uploadWords(b, slot_table_host);
+    defer b.release(slot_buf) catch {};
+    const partials = try b.create(Backend.attentionVerifyPartials(count, g.heads, g.head_size) * 4);
+    defer b.release(partials) catch {};
+    const out = try b.create(count * qw * 4);
+    defer b.release(out) catch {};
+    @memset(out.floats(), std.math.nan(f32));
+
+    const scale = 1 / @sqrt(@as(f32, @floatFromInt(g.head_size)));
+    try b.begin();
+    if (init_tail > 0 and after > before) {
+        try b.pagedTailPromote(tail_buf, pool_buf, init_tail, kw, ratio, slot_table_host[before], precision);
+    }
+    try b.pagedKvWrite(k_new, v_new, pool_buf, tail_buf, slot_buf, position, count, kw, ratio, precision);
+    try b.attentionPaged(pool_buf, tail_buf, q_buf, partials, out, lists_buf, slot_buf, .{
+        .query_heads = g.heads,
+        .kv_heads = g.kv_heads,
+        .head_size = g.head_size,
+        .position = position,
+        .count = count,
+        .q_stride = qw,
+        .out_stride = qw,
+        .scale = scale,
+        .block_size = ratio,
+        .budget = g.budget,
+        .complete_total = after,
+        .precision = precision,
+    });
+    try b.commit();
+
+    const most = g.budget * ratio + ratio;
+    const rows = try alloc.alloc(u32, @max(total, most));
+    defer alloc.free(rows);
+    const gathered_keys = try alloc.alloc(f32, rows.len * kw);
+    defer alloc.free(gathered_keys);
+    const gathered_values = try alloc.alloc(f32, rows.len * kw);
+    defer alloc.free(gathered_values);
+    const scratch = try alloc.alloc(f64, rows.len);
+    defer alloc.free(scratch);
+    const want = try alloc.alloc(f32, qw);
+    defer alloc.free(want);
+    var worst: f64 = 0;
+    for (0..count) |r| {
+        const chosen = selectedRows(rows, lists_host[r * g.budget ..][0..g.budget], g.budget, position + r + 1);
+        for (chosen, 0..) |row, i| {
+            @memcpy(gathered_keys[i * kw ..][0..kw], keys32[row * kw ..][0..kw]);
+            @memcpy(gathered_values[i * kw ..][0..kw], values32[row * kw ..][0..kw]);
+        }
+        const n = chosen.len;
+        try cpu.attention.apply(.{
+            .query_heads = g.heads,
+            .kv_heads = g.kv_heads,
+            .key_width = g.head_size,
+            .value_width = g.head_size,
+            .tokens = n,
+            .visible_tokens = n,
+            .scale = scale,
+            .queries = queries[r * qw ..][0..qw],
+            .keys = gathered_keys[0 .. n * kw],
+            .values = gathered_values[0 .. n * kw],
+        }, want, scratch[0..n]);
+        worst = @max(worst, expectNear("paged attention", out.floats()[r * qw ..][0..qw], want, 1e-5) catch |err| {
+            std.debug.print("  paged heads {d}, precision {s}, position {d}, count {d}, row {d}\n", .{ g.heads, @tagName(precision), position, count, r });
+            return err;
+        });
+    }
+    return worst;
+}
+
 pub fn check(alloc: std.mem.Allocator, b: *Backend) !void {
     var prng = std.Random.DefaultPrng.init(0x5ba7);
     const random = prng.random();
@@ -481,5 +785,30 @@ pub fn check(alloc: std.mem.Allocator, b: *Backend) !void {
             chunk = @max(chunk, try checkIndexed(alloc, b, random, tiny, 10, 37, precision, true));
         }
     }
-    std.debug.print("sparse attention vs cpu.sparse and the gathered CPU attention, Qwen4 (indexer 4 × 128, 512 blocks; 16 / 2 × 256) and tiny (2 × 32, 4 blocks; 4 / 1 × 64) geometry: block keys within {e:.3}, scores {e:.3}, selection exact with ties, indexed verify (1-16 rows, F32/F16/FP8) {e:.3}, masked materialized chunk and its mask {e:.3}\n", .{ keys, scores, verify, chunk });
+    // Paged MFlashKV kernels (`sparse_paged.metal`): blend, cached scores, and paged attention.
+    var paged_blend: f64 = 0;
+    paged_blend = @max(paged_blend, try checkBlendQuery(alloc, b, random, 512, 0.5));
+    paged_blend = @max(paged_blend, try checkBlendQuery(alloc, b, random, 64, 0.3));
+    var paged_scores: f64 = 0;
+    paged_scores = @max(paged_scores, try checkScoresCached(alloc, b, random, qwen4, 1, 662));
+    paged_scores = @max(paged_scores, try checkScoresCached(alloc, b, random, qwen4, 5, 700));
+    paged_scores = @max(paged_scores, try checkScoresCached(alloc, b, random, tiny, 3, 23));
+    var paged_attn: f64 = 0;
+    for ([_]inference.session.Precision{ .f32, .f16, .fp8_e4m3 }) |precision| {
+        for ([_]struct { position: usize, count: usize }{
+            .{ .position = 2647, .count = 1 }, // decode completing a block (tail promote)
+            .{ .position = 2649, .count = 1 }, // decode mid-block (reads tail_page)
+            .{ .position = 2045, .count = 7 }, // chunk starting & ending mid-block, crossing budget
+            .{ .position = 2641, .count = 11 }, // chunk starting mid-block, ending on exact block boundary
+        }) |case|
+            paged_attn = @max(paged_attn, try checkPagedAttention(alloc, b, random, qwen4, case.position, case.count, precision));
+        for ([_]struct { position: usize, count: usize }{
+            .{ .position = 15, .count = 1 },
+            .{ .position = 19, .count = 1 },
+            .{ .position = 14, .count = 10 }, // ends on boundary 24, earlier rows have partial tail
+            .{ .position = 25, .count = 13 },
+        }) |case|
+            paged_attn = @max(paged_attn, try checkPagedAttention(alloc, b, random, tiny, case.position, case.count, precision));
+    }
+    std.debug.print("sparse attention vs cpu.sparse and the gathered CPU attention, Qwen4 (indexer 4 × 128, 512 blocks; 16 / 2 × 256) and tiny (2 × 32, 4 blocks; 4 / 1 × 64) geometry: block keys within {e:.3}, scores {e:.3}, selection exact with ties, indexed verify (1-16 rows, F32/F16/FP8) {e:.3}, masked materialized chunk and its mask {e:.3}; paged kernels: blend {e:.3}, cached scores {e:.3}, paged attention {e:.3}\n", .{ keys, scores, verify, chunk, paged_blend, paged_scores, paged_attn });
 }
