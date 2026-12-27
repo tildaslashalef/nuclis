@@ -222,6 +222,7 @@ pub const family = struct {
     pub const Runtime = @import("model.zig").Runtime;
     pub const Plan = @import("model.zig").Plan;
     pub const attachDraft = @import("model.zig").attachDraft;
+    pub const paged = @import("paged/root.zig");
 };
 
 /// `attachDraft` adds the companion's mismatch, the typed error `Engine.open`

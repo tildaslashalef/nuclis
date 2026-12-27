@@ -92,7 +92,7 @@ pub fn run(
     const draft_path = try settings.draftPath(alloc, model_path);
     defer if (draft_path) |path| alloc.free(path);
     const draft: inference.engine.DraftRequest = if (settings.speculative) .{ .preferred = draft_path } else .none;
-    var eng = try engine.Engine.openWithLoras(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, options.loras);
+    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, capacity, settings.kv_precision, settings.forced_profile, draft, .{ .loras = options.loras, .kv_paging = settings.kv_paging });
     defer eng.deinit();
     const profile = eng.profile orelse return error.UnsupportedPromptTemplate;
     const sampling = profile.samplingOptions(settings.think, settings.sampling);

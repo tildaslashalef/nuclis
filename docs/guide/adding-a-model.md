@@ -60,6 +60,7 @@ A chat family's folder, after Gemma 4:
 | `gpu.zig` | the Metal plan |
 | `profile.zig` | the prompt profile |
 | `draft.zig` | a drafter, when the family has one |
+| `paged/` | opt-in paged KV cache (`config.zig`, `root.zig`, executor), when applicable |
 | `vision.zig`, `audio.zig` (and their `_gpu`) | projectors, when it sees or hears |
 | `verify.zon` | the family's gates |
 | `fixtures/` | the inventory, profile fixtures, projector inventories |
@@ -196,6 +197,25 @@ edit the entry in `app/catalog.zig`, run `make gen`, pull, and run the
 family's gates (`make verify NAME='<family>-*'`). A trace gate that moves
 is a new file, not a regression: re-pin the trace from the CPU
 reference, record why in the commit, and re-measure its speed records.
+
+## Paged KV cache
+
+Long-context chat families with global or sparse attention layers can
+opt into the shared paged KV configuration contract
+(`inference/src/core/runtime/kv_paging.zig`, exposed as
+`engine.kv_paging.*`, `models.<name>.kv_paging.*`, and `--kv-paging`):
+
+- Keep all family paging code isolated under
+  `inference/src/families/<name>/paged/` (`config.zig`, `root.zig`, and
+  the family's paged CPU/GPU modules). Re-export `kv_paging.Config` and
+  expose `pub fn supportsMode(mode: Config.Mode) bool`, then declare
+  `pub const paged = @import("paged/root.zig");` on the family's
+  `model.zig` `family` struct. `kinds/chat.zig` checks the hook at
+  compile time and `engine/open.zig` refuses unsupported modes with
+  `UnsupportedConfiguration`.
+- Leave `mode == .off` strictly untouched: zero paged allocations, zero
+  event overhead, and unchanged default gates. Pair every paged Metal
+  path with a paged CPU reference verified in `make check-gpu`.
 
 ## Draft sources
 

@@ -297,6 +297,9 @@ pub const Language = struct {
 /// What a language model's count depends on beside its code: its file and
 /// the settings that size its caches (`memory.Measured.basis`).
 pub fn basis(settings: config.Resolved, file_bytes: u64) u64 {
+    if (settings.kv_paging.isEnabled()) {
+        return memory.basis(&.{ file_bytes, settings.cache.memory_bytes, settings.ctx_size, @backingInt(settings.kv_precision), @intFromBool(settings.speculative), @backingInt(settings.kv_paging.mode), settings.kv_paging.cache_mb });
+    }
     return memory.basis(&.{ file_bytes, settings.cache.memory_bytes, settings.ctx_size, @backingInt(settings.kv_precision), @intFromBool(settings.speculative) });
 }
 

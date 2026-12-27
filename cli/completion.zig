@@ -126,6 +126,10 @@ const image_max_tokens: Flag = .{ .name = "--image-max-tokens", .value = .{ .cho
 const backend: Flag = .{ .name = "--backend", .value = .{ .choice = names(engine.Backend) }, .summary = "where the model runs" };
 const ctx_size: Flag = .{ .name = "--ctx-size", .value = .number, .summary = "context window in tokens" };
 const kv: Flag = .{ .name = "--kv", .value = .{ .choice = names(config.KvPrecision) }, .summary = "attention cache precision" };
+const kv_paging: Flag = .{ .name = "--kv-paging", .value = .{ .choice = names(config.KvPaging.Mode) }, .summary = "paged KV cache mode" };
+const kv_cache_mb: Flag = .{ .name = "--kv-cache-mb", .value = .number, .summary = "paged KV pool budget in MiB" };
+const kv_read_target: Flag = .{ .name = "--kv-read-target", .value = .number, .summary = "paged KV target misses per layer/step" };
+const kv_index_overlay: Flag = .{ .name = "--kv-index-overlay", .value = .file, .summary = "optional indexer query overlay (.safetensors)" };
 const prompt_profile: Flag = .{ .name = "--prompt-profile", .value = .{ .choice = names(inference.profiles.Profile) }, .summary = "force a prompt profile" };
 const lora_flag: Flag = .{ .name = "--lora", .value = .lora, .repeat = true, .summary = "LoRA path, name under ~/.nuclis/loras, or Hub URL (optional :scale)" };
 
@@ -147,6 +151,10 @@ const engine_flags = [_]Flag{
     backend,
     ctx_size,
     kv,
+    kv_paging,
+    kv_cache_mb,
+    kv_read_target,
+    kv_index_overlay,
     .{ .name = "--max-tokens", .value = .number, .summary = "output budget" },
     .{ .name = "--speculative", .value = .{ .choice = &.{ "on", "off" } }, .summary = "verify drafts from the draft source" },
     .{ .name = "--draft", .value = .{ .choice = draft_variants }, .summary = "an index model's draft variant" },
@@ -238,6 +246,10 @@ pub const commands = [_]Command{
         model_flag,
         backend,
         kv,
+        kv_paging,
+        kv_cache_mb,
+        kv_read_target,
+        kv_index_overlay,
         prompt_profile,
         lora_flag,
         json,
@@ -1094,7 +1106,7 @@ test "every flag in the table is one the parser takes for that command" {
         if (std.mem.eql(u8, f.name, "--catalogue") or std.mem.eql(u8, f.name, "--full-catalogue")) _ = args.pop();
         if (std.mem.eql(u8, f.name, "--extra")) args.items[args.items.len - 1] = "--catalogue";
         try args.append(a, f.name);
-        if (f.value != .none) try args.append(a, sample(f.value));
+        if (f.value != .none) try args.append(a, if (std.mem.eql(u8, f.name, "--kv-cache-mb")) "64" else sample(f.value));
         // What the command needs besides the flag under test.
         const sources = [_][]const u8{ "--prompt", "--prompt-file", "--prompt-tokens" };
         if (contains(&.{ "generate", "bench", "tokenize" }, command.name) and !contains(&sources, f.name) and !std.mem.eql(u8, f.name, "--kernel-stats")) try args.appendSlice(a, &.{ "--prompt", "x" });

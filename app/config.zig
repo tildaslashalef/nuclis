@@ -26,6 +26,7 @@ const Allocator = std.mem.Allocator;
 pub const ThemeName = themes.Name;
 pub const Backend = inference.engine.Backend;
 pub const KvPrecision = inference.engine.KvPrecision;
+pub const KvPaging = inference.engine.KvPaging;
 pub const Effort = inference.profiles.Effort;
 pub const Overrides = inference.sampling.Overrides;
 pub const Profile = catalog.Profile;
@@ -267,6 +268,9 @@ pub const Config = struct {
         /// Attention cache precision on the GPU; the CPU reference keeps
         /// F32 unless `--kv` asks a runtime that can round to (Inkling 2).
         kv_precision: KvPrecision = .f16,
+        /// Opt-in paged KV cache for Qwen4 (`off` by default: zero overhead
+        /// and exact existing contiguous KV path).
+        kv_paging: KvPaging = .{},
     };
     pub const Generation = struct {
         /// One completion's output, an agent step's included: room for a
@@ -419,11 +423,21 @@ pub const ModelEntry = struct {
     /// the file's template digest.
     profile: ?Profile = null,
     ctx_size: ?usize = null,
+    /// Per-model paged KV overrides; `null` fields inherit `engine.kv_paging.*`.
+    kv_paging: KvPagingOverrides = .{},
     /// The LoRA adapters the model opens with (`Loras`); a `--lora` flag
     /// replaces the whole list.
     loras: ?Loras = null,
     generation: Generation = .{},
     agent: Agent = .{},
+
+    pub const KvPagingOverrides = struct {
+        mode: ?KvPaging.Mode = null,
+        cache_mb: ?usize = null,
+        read_target: ?usize = null,
+        index_overlay: ?[]const u8 = null,
+        layer_grouped_prefill: ?bool = null,
+    };
 
     pub const Generation = struct {
         max_tokens: ?usize = null,
@@ -525,7 +539,7 @@ fn leafCount(comptime T: type) usize {
 pub fn leafIndex(comptime T: type, comptime path: []const u8) usize {
     // The walk over every field's name comparison grows with the key count;
     // the default 1,000-branch quota ran out at the fourteenth key.
-    @setEvalBranchQuota(4000);
+    @setEvalBranchQuota(8000);
     const dot = std.mem.indexOfScalar(u8, path, '.');
     const head = if (dot) |d| path[0..d] else path;
     var offset: usize = 0;
@@ -823,6 +837,13 @@ fn validateRange(value: usize, path: []const u8, max: usize, diag: *Diagnostic) 
     }
 }
 
+fn validateBounds(value: usize, path: []const u8, min: usize, max: usize, diag: *Diagnostic) !void {
+    if (value < min or value > max) {
+        diag.set("{s} must be {d}..{d} (found {d})", .{ path, min, max, value });
+        return error.InvalidConfigValue;
+    }
+}
+
 /// Each sampling option is checked alone through `Sampler.init` so the
 /// message names the key and the rule stays in the sampler.
 fn validateSampling(overrides: Overrides, path: []const u8, diag: *Diagnostic) !void {
@@ -844,6 +865,8 @@ fn validateSampling(overrides: Overrides, path: []const u8, diag: *Diagnostic) !
 /// catalogue name may only restate the catalogue's location.
 fn validate(cfg: *const Config, diag: *Diagnostic) !void {
     try validateRange(cfg.engine.ctx_size, "engine.ctx_size", max_context, diag);
+    try validateBounds(cfg.engine.kv_paging.cache_mb, "engine.kv_paging.cache_mb", KvPaging.min_cache_mb, KvPaging.max_cache_mb, diag);
+    try validateBounds(cfg.engine.kv_paging.read_target, "engine.kv_paging.read_target", KvPaging.min_read_target, KvPaging.max_read_target, diag);
     try validateRange(cfg.generation.max_tokens, "generation.max_tokens", max_output_tokens, diag);
     try validateRange(cfg.generation.draft_length, "generation.draft_length", max_draft_length, diag);
     if (cfg.generation.draft_max_depth) |n| try validateDepth(n, "generation.draft_max_depth", diag);
@@ -894,6 +917,8 @@ fn validate(cfg: *const Config, diag: *Diagnostic) !void {
         };
         var key_buffer: [max_path_bytes]u8 = undefined;
         if (e.ctx_size) |n| try validateRange(n, std.fmt.bufPrint(&key_buffer, "{s}.ctx_size", .{prefix}) catch unreachable, max_context, diag);
+        if (e.kv_paging.cache_mb) |n| try validateBounds(n, std.fmt.bufPrint(&key_buffer, "{s}.kv_paging.cache_mb", .{prefix}) catch unreachable, KvPaging.min_cache_mb, KvPaging.max_cache_mb, diag);
+        if (e.kv_paging.read_target) |n| try validateBounds(n, std.fmt.bufPrint(&key_buffer, "{s}.kv_paging.read_target", .{prefix}) catch unreachable, KvPaging.min_read_target, KvPaging.max_read_target, diag);
         if (e.generation.max_tokens) |n| try validateRange(n, std.fmt.bufPrint(&key_buffer, "{s}.generation.max_tokens", .{prefix}) catch unreachable, max_output_tokens, diag);
         if (e.generation.draft_length) |n| try validateRange(n, std.fmt.bufPrint(&key_buffer, "{s}.generation.draft_length", .{prefix}) catch unreachable, max_draft_length, diag);
         if (e.generation.draft_max_depth) |n| try validateDepth(n, std.fmt.bufPrint(&key_buffer, "{s}.generation.draft_max_depth", .{prefix}) catch unreachable, diag);
@@ -929,6 +954,10 @@ pub const Flags = struct {
     backend: ?Backend = null,
     ctx_size: ?usize = null,
     kv: ?KvPrecision = null,
+    kv_paging: ?KvPaging.Mode = null,
+    kv_cache_mb: ?usize = null,
+    kv_read_target: ?usize = null,
+    kv_index_overlay: ?[]const u8 = null,
     max_tokens: ?usize = null,
     think: ?Effort = null,
     speculative: ?bool = null,
@@ -969,6 +998,7 @@ pub const Resolved = struct {
     backend: Backend,
     ctx_size: usize,
     kv_precision: KvPrecision,
+    kv_paging: KvPaging = .{},
     max_tokens: usize,
     think: Effort,
     /// Speculative decoding on this run, and the drafts proposed per step.
@@ -1136,8 +1166,8 @@ fn stated(loaded: *const Loaded, comptime path: []const u8, value: anytype) ?@Ty
 /// command. The entry is the registry's for `model` (`--model`, else
 /// `engine.model`); the catalogue layer is the artifact's measured defaults
 /// (its drafter's verdict, the agent's effort and reasoning cap). `bench`
-/// reads only the `engine` section and the entry's `ctx_size`: its budget
-/// and sampling are command-line only.
+/// reads only the `engine` section and the entry's `ctx_size` and
+/// `kv_paging.*`: its budget and sampling are command-line only.
 pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command: Command) Resolved {
     const cfg = loaded.config;
     const name = model orelse cfg.engine.model;
@@ -1173,6 +1203,13 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         // The configured precision is the GPU cache's; the CPU reference
         // rounds its rows only when the command line asks.
         .kv_precision = flags.kv orelse if ((flags.backend orelse cfg.engine.backend) == .cpu) .f32 else cfg.engine.kv_precision,
+        .kv_paging = .{
+            .mode = flags.kv_paging orelse e.kv_paging.mode orelse cfg.engine.kv_paging.mode,
+            .cache_mb = flags.kv_cache_mb orelse e.kv_paging.cache_mb orelse cfg.engine.kv_paging.cache_mb,
+            .read_target = flags.kv_read_target orelse e.kv_paging.read_target orelse cfg.engine.kv_paging.read_target,
+            .index_overlay = flags.kv_index_overlay orelse e.kv_paging.index_overlay orelse cfg.engine.kv_paging.index_overlay,
+            .layer_grouped_prefill = e.kv_paging.layer_grouped_prefill orelse cfg.engine.kv_paging.layer_grouped_prefill,
+        },
         .max_tokens = flags.max_tokens orelse if (bench) bench_max_tokens else e.generation.max_tokens orelse cfg.generation.max_tokens,
         .think = switch (command) {
             .generate => flags.think orelse e.generation.think orelse cfg.generation.think,
@@ -1205,6 +1242,11 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
     if (flags.ctx_size != null) o[comptime leafIndex(Config, "engine.ctx_size")] = .flag else if (e.ctx_size != null) o[comptime leafIndex(Config, "engine.ctx_size")] = .model;
     // The CPU's F32 is its own default: the configured precision is the GPU's.
     if (flags.kv != null) o[comptime leafIndex(Config, "engine.kv_precision")] = .flag else if (r.backend == .cpu) o[comptime leafIndex(Config, "engine.kv_precision")] = .default;
+    if (flags.kv_paging != null) o[comptime leafIndex(Config, "engine.kv_paging.mode")] = .flag else if (e.kv_paging.mode != null) o[comptime leafIndex(Config, "engine.kv_paging.mode")] = .model;
+    if (flags.kv_cache_mb != null) o[comptime leafIndex(Config, "engine.kv_paging.cache_mb")] = .flag else if (e.kv_paging.cache_mb != null) o[comptime leafIndex(Config, "engine.kv_paging.cache_mb")] = .model;
+    if (flags.kv_read_target != null) o[comptime leafIndex(Config, "engine.kv_paging.read_target")] = .flag else if (e.kv_paging.read_target != null) o[comptime leafIndex(Config, "engine.kv_paging.read_target")] = .model;
+    if (flags.kv_index_overlay != null) o[comptime leafIndex(Config, "engine.kv_paging.index_overlay")] = .flag else if (e.kv_paging.index_overlay != null) o[comptime leafIndex(Config, "engine.kv_paging.index_overlay")] = .model;
+    if (e.kv_paging.layer_grouped_prefill != null) o[comptime leafIndex(Config, "engine.kv_paging.layer_grouped_prefill")] = .model;
     const budget = comptime leafIndex(Config, "generation.max_tokens");
     if (flags.max_tokens != null) o[budget] = .flag else if (bench) o[budget] = .default else if (e.generation.max_tokens != null) o[budget] = .model;
     // The entry's efforts are not command-specific, the flag is.
@@ -1387,7 +1429,7 @@ pub const entry_keys = keyInfos(ModelEntry, "");
 
 fn keyInfos(comptime T: type, comptime prefix: []const u8) []const KeyInfo {
     const list = comptime blk: {
-        @setEvalBranchQuota(20_000);
+        @setEvalBranchQuota(40_000);
         var list: []const KeyInfo = &.{};
         for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, Field| {
             if (Field == Models or std.mem.eql(u8, field_name, "schema_version")) continue;
@@ -1681,7 +1723,7 @@ pub const Effective = struct {
     /// a path.
     model_kind: enum { registry, catalogue, path },
     profile: Profile,
-    engine: struct { model: []const u8, backend: Backend, ctx_size: usize, kv_precision: KvPrecision },
+    engine: struct { model: []const u8, backend: Backend, ctx_size: usize, kv_precision: KvPrecision, kv_paging: KvPaging },
     /// `draft_max_depth` is the resolved cap, 0 when drafting has none.
     generation: struct { max_tokens: usize, think: Effort, speculative: bool, draft_length: usize, draft_max_depth: usize, image_max_tokens: ImageMaxTokens, sampling: inference.sampling.Options },
     agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, thinking_budget: usize, max_steps: usize, web: bool },
@@ -1703,7 +1745,7 @@ pub const Effective = struct {
         return .{
             .model_kind = if (gen.entry != null) .registry else if (catalog.find(gen.model) != null) .catalogue else .path,
             .profile = gen.profile,
-            .engine = .{ .model = gen.model, .backend = gen.backend, .ctx_size = gen.ctx_size, .kv_precision = gen.kv_precision },
+            .engine = .{ .model = gen.model, .backend = gen.backend, .ctx_size = gen.ctx_size, .kv_precision = gen.kv_precision, .kv_paging = gen.kv_paging },
             .generation = .{ .max_tokens = gen.max_tokens, .think = gen.think, .speculative = gen.speculative, .draft_length = gen.draft_length, .draft_max_depth = gen.draft_max_depth orelse 0, .image_max_tokens = gen.image_max_tokens, .sampling = gen.samplingOptions() },
             .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .web = loaded.config.agent.web },
             .decide = loaded.config.decide,
@@ -2729,4 +2771,108 @@ test "the registry is written in name order: every edit" {
     const want = [_][]const u8{ "alpha", "beta", "qwen4-35b-a3b", "zeta" };
     try std.testing.expectEqual(want.len, loaded.config.models.entries.len);
     for (want, loaded.config.models.entries) |name, named| try std.testing.expectEqualStrings(name, named.name);
+}
+
+test "kv_paging defaults to off, validates bounds, resolves across layers, and round-trips sparse" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var empty: Loaded = .{ .arena = .init(alloc) };
+    defer empty.deinit();
+    const base = resolve(&empty, null, .{}, .generate);
+    try std.testing.expectEqual(KvPaging.Mode.off, base.kv_paging.mode);
+    try std.testing.expect(!base.kv_paging.isEnabled());
+    try std.testing.expectEqual(KvPaging.default_cache_mb, base.kv_paging.cache_mb);
+    try std.testing.expectEqual(KvPaging.default_read_target, base.kv_paging.read_target);
+    try std.testing.expect(base.kv_paging.index_overlay == null);
+    try std.testing.expect(base.kv_paging.layer_grouped_prefill);
+    try std.testing.expectEqual(.default, base.source("engine.kv_paging.mode"));
+
+    var loaded = try fromText(alloc,
+        \\{ "schema_version": 1,
+        \\  "engine": { "kv_paging": { "mode": "memory", "cache_mb": 512, "read_target": 16, "layer_grouped_prefill": false } },
+        \\  "models": { "qwen4-35b-a3b": { "kv_paging": { "mode": "ssd", "cache_mb": 2048, "index_overlay": "/tmp/qwen4-index.safetensors" } } } }
+    , "kv.json", &diag);
+    defer loaded.deinit();
+
+    // Global file layer applies to other models.
+    const other = resolve(&loaded, "gemma-4-e4b-qat", .{}, .generate);
+    try std.testing.expectEqual(KvPaging.Mode.memory, other.kv_paging.mode);
+    try std.testing.expectEqual(@as(usize, 512), other.kv_paging.cache_mb);
+    try std.testing.expectEqual(@as(usize, 16), other.kv_paging.read_target);
+    try std.testing.expect(other.kv_paging.index_overlay == null);
+    try std.testing.expect(!other.kv_paging.layer_grouped_prefill);
+    try std.testing.expectEqual(.file, other.source("engine.kv_paging.mode"));
+    try std.testing.expectEqual(.file, other.source("engine.kv_paging.cache_mb"));
+    try std.testing.expectEqual(.file, other.source("engine.kv_paging.read_target"));
+    try std.testing.expectEqual(.default, other.source("engine.kv_paging.index_overlay"));
+    try std.testing.expectEqual(.file, other.source("engine.kv_paging.layer_grouped_prefill"));
+
+    // Model override layer wins over file for qwen4-35b-a3b.
+    const model_r = resolve(&loaded, "qwen4-35b-a3b", .{}, .generate);
+    try std.testing.expectEqual(KvPaging.Mode.ssd, model_r.kv_paging.mode);
+    try std.testing.expectEqual(@as(usize, 2048), model_r.kv_paging.cache_mb);
+    try std.testing.expectEqual(@as(usize, 16), model_r.kv_paging.read_target);
+    try std.testing.expectEqualStrings("/tmp/qwen4-index.safetensors", model_r.kv_paging.index_overlay.?);
+    try std.testing.expectEqual(.model, model_r.source("engine.kv_paging.mode"));
+    try std.testing.expectEqual(.model, model_r.source("engine.kv_paging.cache_mb"));
+    try std.testing.expectEqual(.file, model_r.source("engine.kv_paging.read_target"));
+    try std.testing.expectEqual(.model, model_r.source("engine.kv_paging.index_overlay"));
+
+    // CLI flag layer wins over model and file.
+    const flag_r = resolve(&loaded, "qwen4-35b-a3b", .{
+        .kv_paging = .off,
+        .kv_cache_mb = 256,
+        .kv_read_target = 32,
+        .kv_index_overlay = "/opt/overlay.safetensors",
+    }, .bench);
+    try std.testing.expectEqual(KvPaging.Mode.off, flag_r.kv_paging.mode);
+    try std.testing.expectEqual(@as(usize, 256), flag_r.kv_paging.cache_mb);
+    try std.testing.expectEqual(@as(usize, 32), flag_r.kv_paging.read_target);
+    try std.testing.expectEqualStrings("/opt/overlay.safetensors", flag_r.kv_paging.index_overlay.?);
+    try std.testing.expectEqual(.flag, flag_r.source("engine.kv_paging.mode"));
+    try std.testing.expectEqual(.flag, flag_r.source("engine.kv_paging.cache_mb"));
+    try std.testing.expectEqual(.flag, flag_r.source("engine.kv_paging.read_target"));
+    try std.testing.expectEqual(.flag, flag_r.source("engine.kv_paging.index_overlay"));
+
+    // Sparse round-trip preserves stated keys only and omits unstated keys.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeSparse(&out.writer, loaded.config, &loaded.origin);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"kv_paging\"") != null);
+    var again = try fromText(alloc, out.written(), "kv.json", &diag);
+    defer again.deinit();
+    try std.testing.expectEqualSlices(Source, loaded.origin[1..], again.origin[1..]);
+    try std.testing.expectEqual(loaded.config.engine.kv_paging.mode, again.config.engine.kv_paging.mode);
+    try std.testing.expectEqual(loaded.config.engine.kv_paging.cache_mb, again.config.engine.kv_paging.cache_mb);
+    try std.testing.expectEqualStrings("/tmp/qwen4-index.safetensors", again.config.models.find("qwen4-35b-a3b").?.kv_paging.index_overlay.?);
+
+    // `config set` works on both global and model-scoped kv_paging keys.
+    var edit = try set(alloc, null, "c.json", "engine.kv_paging.mode", "memory", &diag);
+    defer edit.deinit(alloc);
+    var reloaded = try fromText(alloc, edit.text, "c.json", &diag);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(KvPaging.Mode.memory, reloaded.config.engine.kv_paging.mode);
+    var edit_model = try set(alloc, edit.text, "c.json", "models.qwen4-35b-a3b.kv_paging.cache_mb", "512", &diag);
+    defer edit_model.deinit(alloc);
+    var reloaded_model = try fromText(alloc, edit_model.text, "c.json", &diag);
+    defer reloaded_model.deinit();
+    try std.testing.expectEqual(@as(?usize, 512), reloaded_model.config.models.find("qwen4-35b-a3b").?.kv_paging.cache_mb);
+
+    // Invalid values are refused with the dotted key name.
+    const refused = [_]struct { text: []const u8, err: anyerror, needle: []const u8 }{
+        .{ .text = "{ \"engine\": { \"kv_paging\": { \"mode\": \"nvme\" } } }", .err = error.InvalidConfigValue, .needle = "engine.kv_paging.mode must be one of off|memory|ssd" },
+        .{ .text = "{ \"engine\": { \"kv_paging\": { \"cache_mb\": 32 } } }", .err = error.InvalidConfigValue, .needle = "engine.kv_paging.cache_mb must be 64..16384" },
+        .{ .text = "{ \"engine\": { \"kv_paging\": { \"cache_mb\": 32768 } } }", .err = error.InvalidConfigValue, .needle = "engine.kv_paging.cache_mb must be 64..16384" },
+        .{ .text = "{ \"engine\": { \"kv_paging\": { \"read_target\": 0 } } }", .err = error.InvalidConfigValue, .needle = "engine.kv_paging.read_target must be 1..512" },
+        .{ .text = "{ \"engine\": { \"kv_paging\": { \"read_target\": 513 } } }", .err = error.InvalidConfigValue, .needle = "engine.kv_paging.read_target must be 1..512" },
+        .{ .text = "{ \"engine\": { \"kv_paging\": { \"index_overlay\": \"\" } } }", .err = error.InvalidConfigValue, .needle = "engine.kv_paging.index_overlay must not be empty" },
+        .{ .text = "{ \"engine\": { \"kv_paging\": { \"unknown\": 1 } } }", .err = error.UnknownConfigKey, .needle = "unknown key engine.kv_paging.unknown" },
+        .{ .text = "{ \"models\": { \"qwen4-35b-a3b\": { \"kv_paging\": { \"cache_mb\": 16 } } } }", .err = error.InvalidConfigValue, .needle = "models.qwen4-35b-a3b.kv_paging.cache_mb must be 64..16384" },
+        .{ .text = "{ \"models\": { \"qwen4-35b-a3b\": { \"kv_paging\": { \"read_target\": 0 } } } }", .err = error.InvalidConfigValue, .needle = "models.qwen4-35b-a3b.kv_paging.read_target must be 1..512" },
+    };
+    for (refused) |case| {
+        var d: Diagnostic = .{};
+        try std.testing.expectError(case.err, fromText(alloc, case.text, "bad.json", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), case.needle) != null);
+    }
 }

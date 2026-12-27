@@ -366,7 +366,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
         return error.ReferenceMismatch;
     };
 
-    var eng = try engine.Engine.openWithLoras(alloc, io, model_path, settings.backend, ctx, settings.kv_precision, settings.forced_profile, .none, options.loras);
+    var eng = try engine.Engine.openWithOptions(alloc, io, model_path, settings.backend, ctx, settings.kv_precision, settings.forced_profile, .none, .{ .loras = options.loras, .kv_paging = settings.kv_paging });
     defer eng.deinit();
     interrupt.install();
     // The reference tokenizes without parsing special markers. The merge

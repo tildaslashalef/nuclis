@@ -24,6 +24,7 @@ pub const Observer = inference.observer.Observer;
 pub const Backend = model.Backend;
 pub const DraftRequest = model.DraftRequest;
 pub const KvPrecision = model.KvPrecision;
+pub const KvPaging = model.KvPaging;
 pub const VerifyOutput = model.VerifyOutput;
 pub const Executor = model.Executor;
 pub const Executors = model.Executors;
@@ -36,6 +37,7 @@ pub const Speculative = speculative.Speculative;
 
 pub const prefill_chunk = open.prefill_chunk;
 pub const max_stop_tokens = open.max_stop_tokens;
+pub const OpenOptions = open.Engine.OpenOptions;
 pub const Engine = open.Engine;
 
 pub const Vision = media.Vision;

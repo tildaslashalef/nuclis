@@ -319,15 +319,17 @@ fn engineOptions(p: *Page) !void {
     try more(p, "engine.model of the config file (inkling-2-mini)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--ctx-size <n>", "context window in tokens, 1.." ++ max_ctx ++ "; default 65536");
-    try row(p, "--kv f16|f32|q8_0|fp8_e4m3", "attention cache precision on the GPU; default f16 (CPU rounds if supported)");
+    try row(p, "--kv <p>", "f16, f32, q8_0, fp8_e4m3; default f16 (GPU/CPU)");
+    try row(p, "--kv-paging <mode>", "off, memory, or ssd; default off");
+    try row(p, "--kv-cache-mb <n>", "paged KV pool MiB, 64..16384; default 1024");
+    try row(p, "--kv-read-target <n>", "paged KV miss target, 1..512; default 24");
+    try row(p, "--kv-index-overlay <p>", "optional indexer query overlay (.safetensors)");
     try row(p, "--max-tokens <n>", "output budget, 1..16384; default 8192 (bench: 32)");
     try row(p, "--speculative on|off", "verify drafts; default the model's verdict, else off");
     try row(p, "--draft <variant>", "a drafter of an index model (inkling: dspark)");
-    try row(p, "--draft-length <n>", "drafts per verify batch, 1..15, capped by the");
-    try more(p, "draft source; default the model entry's, else 4");
+    try row(p, "--draft-length <n>", "drafts per verify batch, 1..15; default entry/4");
     try row(p, "--draft-max-depth <n>", "depth drafting stops at; 0 never; default measured");
-    try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e,");
-    try more(p, "or inkling2 on an unpinned template");
+    try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e, or inkling2");
     try loraOption(p);
     try row(p, "--seed <n>", "sampler seed; default 0");
 }
@@ -587,6 +589,10 @@ fn eval(p: *Page) !void {
     try more(p, "engine.model of the config file (inkling-2-mini)");
     try row(p, "--backend cpu|metal", default_backend);
     try row(p, "--kv f16|f32|q8_0|fp8_e4m3", "attention cache precision on the GPU; default f16 (CPU rounds if supported)");
+    try row(p, "--kv-paging <mode>", "off, memory, or ssd; default off");
+    try row(p, "--kv-cache-mb <n>", "paged KV pool MiB, 64..16384; default 1024");
+    try row(p, "--kv-read-target <n>", "paged KV miss target, 1..512; default 24");
+    try row(p, "--kv-index-overlay <p>", "optional indexer query overlay (.safetensors)");
     try row(p, "--prompt-profile <p>", "force qwen4, gemma4, gemma4_e,");
     try more(p, "or inkling2 (its BOS)");
     try loraOption(p);
@@ -1136,8 +1142,8 @@ fn config(p: *Page) !void {
 
     try heading(p, "Keys:");
     try configKeys(p);
-    try row(p, "models.<name>.*", "overrides for one model: ctx_size, profile, loras");
-    try more(p, "([{\"path\", \"scale\"}], or \"a.gguf:0.5,b\"),");
+    try row(p, "models.<name>.*", "overrides for one model: ctx_size, kv_paging.*,");
+    try more(p, "profile, loras ([{\"path\", \"scale\"}], or \"a.gguf:0.5,b\"),");
     try more(p, "generation.*, agent.*; generation.draft picks a");
     try more(p, "catalogue model's draft variant (inkling-2-mini:");
     try more(p, "dspark). A name outside the catalogue also needs path,");
@@ -1260,7 +1266,10 @@ test "every page is self-contained, has the standard sections, and fits 80 colum
                 return error.TestUnexpectedResult;
             }
         }
-        try testing.expect(count > 8 and count <= 96);
+        if (count <= 8 or count > 96) {
+            std.debug.print("the {s} page has {d} lines (limit 96)\n", .{ name, count });
+            return error.TestUnexpectedResult;
+        }
         try testing.expect(std.mem.endsWith(u8, text, "\n\n"));
     }
 }

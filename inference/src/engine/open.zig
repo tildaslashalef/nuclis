@@ -14,6 +14,7 @@ const model_file = @import("model.zig");
 const Backend = model_file.Backend;
 const DraftRequest = model_file.DraftRequest;
 const KvPrecision = model_file.KvPrecision;
+const KvPaging = model_file.KvPaging;
 const Executor = model_file.Executor;
 const Executors = model_file.Executors;
 const Model = model_file.Model;
@@ -109,6 +110,10 @@ pub const Engine = struct {
     /// The attention cache precision the session was built with: the
     /// request on the GPU plan, always `f32` on the CPU reference.
     kv_precision: KvPrecision,
+    /// Paged KV cache settings in effect (`.off` by default). Any
+    /// `index_overlay` path passed in `OpenOptions` is consumed during `open`
+    /// and never retained here, so `Engine` holds no borrowed path pointers.
+    kv_paging: KvPaging = .{},
     /// Speculative-step scratch, allocated exactly when a drafter is loaded.
     spec: ?SpeculativeScratch,
     /// The companion draft file's mapping, owned here so the drafter's tensor
@@ -127,6 +132,12 @@ pub const Engine = struct {
     /// without adapters. Freed after the model and before the mapping.
     lora_set: ?*inference.lora.Set = null,
 
+    /// Optional load-time modifiers for `openWithOptions`.
+    pub const OpenOptions = struct {
+        loras: []const inference.lora.Spec = &.{},
+        kv_paging: KvPaging = .{},
+    };
+
     /// Opens the artifact, selects its adapter and binds it, loads the
     /// vocabulary, and prepares a session of `capacity` tokens with an
     /// attention cache of `kv` precision (GPU only; the CPU reference stays
@@ -134,7 +145,7 @@ pub const Engine = struct {
     /// `models.known` names the ones the tree has. `forced` selects the
     /// prompt profile regardless of the file's template digest.
     pub fn open(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, backend: Backend, capacity: usize, kv: KvPrecision, forced: ?profiles.Profile, draft: DraftRequest) !Engine {
-        return openWithLoras(alloc, io, model_path, backend, capacity, kv, forced, draft, &.{});
+        return openWithOptions(alloc, io, model_path, backend, capacity, kv, forced, draft, .{});
     }
 
     /// `open` with LoRA adapters applied over the base weights, in the
@@ -142,13 +153,26 @@ pub const Engine = struct {
     /// through the mapping's views, the Metal plan through the backend.
     /// An adapter that does not fit the file is refused with its typed error.
     pub fn openWithLoras(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, backend: Backend, capacity: usize, kv: KvPrecision, forced: ?profiles.Profile, draft: DraftRequest, loras: []const inference.lora.Spec) !Engine {
+        return openWithOptions(alloc, io, model_path, backend, capacity, kv, forced, draft, .{ .loras = loras });
+    }
+
+    /// `open` with optional LoRA adapters and isolated KV paging settings.
+    /// When `options.kv_paging.mode == .off` (the default), takes the exact
+    /// contiguous KV cache path untouched.
+    pub fn openWithOptions(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, backend: Backend, capacity: usize, kv: KvPrecision, forced: ?profiles.Profile, draft: DraftRequest, options: OpenOptions) !Engine {
         const started = std.Io.Clock.awake.now(io);
         if (capacity == 0 or capacity > inference.max_capacity) return error.InvalidGenerationBudget;
+        const loras = options.loras;
+        const kv_paging = options.kv_paging;
+        if (kv_paging.isEnabled()) {
+            kv_paging.validate() catch return error.UnsupportedConfiguration;
+        }
         var mapped = try inference.weights.Mapped.open(alloc, io, model_path);
         errdefer mapped.deinit(io);
         var draft_mapped: ?inference.weights.Mapped = null;
         errdefer if (draft_mapped) |*m| m.deinit(io);
         const adapter = try models.select(mapped.document.string("general.architecture") orelse "");
+        try validateKvPaging(adapter, kv_paging);
         // A window past what the file was trained for is refused, not run.
         if (model_file.declaredContext(&mapped.document)) |declared| if (capacity > declared) return error.ContextBeyondModel;
         var lora_set: ?*inference.lora.Set = null;
@@ -257,6 +281,13 @@ pub const Engine = struct {
             .stop_ids = stop_ids,
             .stop_count = stop_count,
             .kv_precision = model.kvPrecision(kv),
+            .kv_paging = .{
+                .mode = kv_paging.mode,
+                .cache_mb = kv_paging.cache_mb,
+                .read_target = kv_paging.read_target,
+                .index_overlay = null,
+                .layer_grouped_prefill = kv_paging.layer_grouped_prefill,
+            },
             .spec = spec,
             .draft_mapped = draft_mapped,
             .name = mapped.document.string("general.name") orelse "unnamed model",
@@ -539,3 +570,32 @@ pub const Engine = struct {
         return total;
     }
 };
+
+/// Enforces that paged KV modes only target families whose isolated `paged`
+/// hook supports the requested mode; `mode == .off` is always a no-op.
+fn validateKvPaging(adapter: models.Adapter, kv_paging: KvPaging) error{UnsupportedConfiguration}!void {
+    if (!kv_paging.isEnabled()) return;
+    kv_paging.validate() catch return error.UnsupportedConfiguration;
+    const ok = switch (adapter) {
+        inline else => |a| blk: {
+            const Family = models.registry.family(a);
+            break :blk if (comptime @hasDecl(Family, "paged")) Family.paged.supportsMode(kv_paging.mode) else false;
+        },
+    };
+    if (!ok) return error.UnsupportedConfiguration;
+}
+
+test "kv_paging mode off is a no-op across families; enabled modes refuse unsupported configs" {
+    const off: KvPaging = .{};
+    for (std.enums.values(models.Adapter)) |adapter| {
+        try validateKvPaging(adapter, off);
+    }
+    const mem: KvPaging = .{ .mode = .memory };
+    const ssd: KvPaging = .{ .mode = .ssd };
+    for (std.enums.values(models.Adapter)) |adapter| {
+        try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(adapter, mem));
+        try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(adapter, ssd));
+    }
+    const invalid: KvPaging = .{ .mode = .memory, .cache_mb = 0 };
+    try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(.qwen4exp, invalid));
+}

@@ -76,6 +76,9 @@ pub fn vocabularyCount(doc: *const inference.gguf.Document) ?u64 {
 /// (`cache_rounding`, for the lossy caches' checks); `Engine.kv_precision`
 /// reports what the session actually uses.
 pub const KvPrecision = inference.session.Precision;
+/// Shared paged KV cache settings (no-op when `mode == .off`; families opt in
+/// through their `paged` hook).
+pub const KvPaging = inference.kv_paging.Config;
 
 /// What one `verify` batch computes per row: the full logits (`rows`,
 /// `tokens.len × vocabulary`) or the device partial top-k readback (`topk`,

@@ -11,6 +11,7 @@ pub const draft_gpu = @import("draft_gpu.zig");
 pub const profile = @import("profile.zig");
 pub const vision = @import("vision.zig");
 pub const vision_gpu = @import("vision_gpu.zig");
+pub const paged = @import("paged/root.zig");
 
 test {
     _ = model;
@@ -22,4 +23,5 @@ test {
     _ = profile;
     _ = vision;
     _ = vision_gpu;
+    _ = paged;
 }

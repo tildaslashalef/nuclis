@@ -32,6 +32,7 @@ pub const lora = core.lora;
 pub const sampling = text.sampling;
 pub const speculative = text.speculative;
 pub const session = core.session;
+pub const kv_paging = core.kv_paging;
 /// The most tokens a session holds: every context size is checked against it.
 pub const max_capacity = session.max_capacity;
 pub const supported_context = session.supported_context;

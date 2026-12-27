@@ -6,10 +6,12 @@ pub const model = @import("model.zig");
 pub const cpu = @import("cpu.zig");
 pub const gpu = @import("gpu.zig");
 pub const profile = @import("profile.zig");
+pub const paged = @import("paged/root.zig");
 
 test {
     _ = model;
     _ = cpu;
     _ = gpu;
     _ = profile;
+    _ = paged;
 }

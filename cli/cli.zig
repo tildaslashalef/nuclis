@@ -112,7 +112,7 @@ pub const Options = struct {
 
 /// The flags `generate`, `bench`, `agent`, and `tokenize` read with a value;
 /// which command accepts which is decided where the value is read.
-const value_flags = [_][]const u8{ "--accept", "--audio", "--backend", "--capture", "--ctx-size", "--draft", "--draft-length", "--draft-max-depth", "--draft-p-min", "--draft-chain-min", "--image", "--image-max-tokens", "--kv", "--logits", "--lora", "--max-tokens", "--min-p", "--prefix-cache", "--presence-penalty", "--prompt", "--prompt-file", "--prompt-profile", "--prompt-tokens", "--repeat", "--repetition-penalty", "--seed", "--speculative", "--temperature", "--think", "--thinking-budget", "--max-steps", "--top-k", "--top-p", "--trace-dir", "--verify-rows", "--warmup" };
+const value_flags = [_][]const u8{ "--accept", "--audio", "--backend", "--capture", "--ctx-size", "--draft", "--draft-length", "--draft-max-depth", "--draft-p-min", "--draft-chain-min", "--image", "--image-max-tokens", "--kv", "--kv-cache-mb", "--kv-index-overlay", "--kv-paging", "--kv-read-target", "--logits", "--lora", "--max-tokens", "--min-p", "--prefix-cache", "--presence-penalty", "--prompt", "--prompt-file", "--prompt-profile", "--prompt-tokens", "--repeat", "--repetition-penalty", "--seed", "--speculative", "--temperature", "--think", "--thinking-budget", "--max-steps", "--top-k", "--top-p", "--trace-dir", "--verify-rows", "--warmup" };
 
 fn isValueFlag(flag: []const u8) bool {
     for (value_flags) |known| if (std.mem.eql(u8, flag, known)) return true;
@@ -397,6 +397,23 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             } else if (std.mem.eql(u8, flag, "--kv")) {
                 if (f.kv != null) return error.DuplicateOption;
                 f.kv = std.meta.stringToEnum(config.KvPrecision, value) orelse return error.UnsupportedKvPrecision;
+            } else if (std.mem.eql(u8, flag, "--kv-paging")) {
+                if (f.kv_paging != null) return error.DuplicateOption;
+                f.kv_paging = std.meta.stringToEnum(config.KvPaging.Mode, value) orelse return error.UnsupportedKvPagingMode;
+            } else if (std.mem.eql(u8, flag, "--kv-cache-mb")) {
+                if (f.kv_cache_mb != null) return error.DuplicateOption;
+                const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                if (n < config.KvPaging.min_cache_mb or n > config.KvPaging.max_cache_mb) return error.InvalidNumber;
+                f.kv_cache_mb = n;
+            } else if (std.mem.eql(u8, flag, "--kv-read-target")) {
+                if (f.kv_read_target != null) return error.DuplicateOption;
+                const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                if (n < config.KvPaging.min_read_target or n > config.KvPaging.max_read_target) return error.InvalidNumber;
+                f.kv_read_target = n;
+            } else if (std.mem.eql(u8, flag, "--kv-index-overlay")) {
+                if (f.kv_index_overlay != null) return error.DuplicateOption;
+                if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.MissingOptionValue;
+                f.kv_index_overlay = value;
             } else if (std.mem.eql(u8, flag, "--prompt-profile")) {
                 if (f.prompt_profile != null) return error.DuplicateOption;
                 f.prompt_profile = std.meta.stringToEnum(inference.profiles.Profile, value) orelse return error.UnknownPromptProfile;
@@ -469,6 +486,23 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             } else if (std.mem.eql(u8, flag, "--kv")) {
                 if (f.kv != null) return error.DuplicateOption;
                 f.kv = std.meta.stringToEnum(config.KvPrecision, value) orelse return error.UnsupportedKvPrecision;
+            } else if (std.mem.eql(u8, flag, "--kv-paging")) {
+                if (f.kv_paging != null) return error.DuplicateOption;
+                f.kv_paging = std.meta.stringToEnum(config.KvPaging.Mode, value) orelse return error.UnsupportedKvPagingMode;
+            } else if (std.mem.eql(u8, flag, "--kv-cache-mb")) {
+                if (f.kv_cache_mb != null) return error.DuplicateOption;
+                const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                if (n < config.KvPaging.min_cache_mb or n > config.KvPaging.max_cache_mb) return error.InvalidNumber;
+                f.kv_cache_mb = n;
+            } else if (std.mem.eql(u8, flag, "--kv-read-target")) {
+                if (f.kv_read_target != null) return error.DuplicateOption;
+                const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                if (n < config.KvPaging.min_read_target or n > config.KvPaging.max_read_target) return error.InvalidNumber;
+                f.kv_read_target = n;
+            } else if (std.mem.eql(u8, flag, "--kv-index-overlay")) {
+                if (f.kv_index_overlay != null) return error.DuplicateOption;
+                if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.MissingOptionValue;
+                f.kv_index_overlay = value;
             } else if (command == .bench and std.mem.eql(u8, flag, "--repeat")) {
                 if (b.repeat != null) return error.DuplicateOption;
                 b.repeat = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
@@ -1973,6 +2007,17 @@ test "generation parses bounds and rejects duplicate or malformed options" {
     try std.testing.expect(options.flags.kv == null);
     try std.testing.expectError(error.UnsupportedKvPrecision, parseArgs(&.{ "agent", "--kv", "f64" }));
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "--kv", "f16", "--kv", "f32" }));
+    const paged = try parseArgs(&.{ "generate", "--prompt", "a", "--kv-paging", "memory", "--kv-cache-mb", "512", "--kv-read-target", "32", "--kv-index-overlay", "/tmp/idx.safetensors" });
+    try std.testing.expectEqual(config.KvPaging.Mode.memory, paged.flags.kv_paging.?);
+    try std.testing.expectEqual(@as(usize, 512), paged.flags.kv_cache_mb.?);
+    try std.testing.expectEqual(@as(usize, 32), paged.flags.kv_read_target.?);
+    try std.testing.expectEqualStrings("/tmp/idx.safetensors", paged.flags.kv_index_overlay.?);
+    try std.testing.expectEqual(config.KvPaging.Mode.ssd, (try parseArgs(&.{ "bench", "--prompt", "a", "--kv-paging", "ssd" })).flags.kv_paging.?);
+    try std.testing.expectEqual(config.KvPaging.Mode.memory, (try parseArgs(&.{ "eval", "--file", "w.txt", "--kv-paging", "memory", "--kv-cache-mb", "256" })).flags.kv_paging.?);
+    try std.testing.expectError(error.UnsupportedKvPagingMode, parseArgs(&.{ "agent", "--kv-paging", "nvme" }));
+    try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "generate", "--prompt", "a", "--kv-cache-mb", "16" }));
+    try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "generate", "--prompt", "a", "--kv-read-target", "0" }));
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "--kv-paging", "off", "--kv-paging", "memory" }));
     try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "generate", "--prompt", "a", "--max-tokens", "-1" }));
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "generate", "--prompt" }));
 }

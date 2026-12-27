@@ -85,8 +85,8 @@ itself are not set directly; set a key inside a model entry instead.
 ## One model's settings
 
 `models.<name>` overrides settings for one model, above the file's
-top-level values and below flags. An entry holds `ctx_size`, `profile`,
-`loras`, `generation.*`, and `agent.*`:
+top-level values and below flags. An entry holds `ctx_size`,
+`kv_paging.*`, `profile`, `loras`, `generation.*`, and `agent.*`:
 
 ```sh
 nuclis config set models.inkling-2-mini.ctx_size 16384
@@ -190,7 +190,8 @@ The keys, from the binary's own help:
 
 <!-- gen:config-keys -->
 ```text
-engine.*         model, backend, ctx_size, kv_precision
+engine.*         model, backend, ctx_size, kv_precision, kv_paging.{mode,
+                 cache_mb, read_target, index_overlay, layer_grouped_prefill}
 generation.*     max_tokens, think, speculative, draft_length,
                  draft_max_depth, image_max_tokens, sampling.{temperature,
                  top_k, top_p, min_p, presence_penalty, repetition_penalty}
@@ -204,12 +205,12 @@ serve.*          host, port, log, request_log, timeout, memory_bytes, web,
                  pin, transcription_bytes
 web.*            url
 cache.*          memory_bytes, disk_bytes
-models.<name>.*  Overrides for one model: ctx_size, profile, loras ([{"path",
-                 "scale"}], or "a.gguf:0.5,b"), generation.*, agent.*;
-                 generation.draft picks a catalogue model's draft variant
-                 (inkling-2-mini: dspark). A name outside the catalogue also
-                 needs path, or repo + file (+ revision, mmproj, draft), which
-                 model pull --register writes.
+models.<name>.*  Overrides for one model: ctx_size, kv_paging.*, profile,
+                 loras ([{"path", "scale"}], or "a.gguf:0.5,b"), generation.*,
+                 agent.*; generation.draft picks a catalogue model's draft
+                 variant (inkling-2-mini: dspark). A name outside the
+                 catalogue also needs path, or repo + file (+ revision,
+                 mmproj, draft), which model pull --register writes.
 A null sampling key takes the profile's value. agent.instructions is auto
 (AGENTS.md then CLAUDE.md), off, or a path.
 ```
@@ -227,7 +228,14 @@ is the computed budget.
     "model": "qwen4-35b-a3b",
     "backend": "metal",
     "ctx_size": 65536,
-    "kv_precision": "f16"
+    "kv_precision": "f16",
+    "kv_paging": {
+      "mode": "off",
+      "cache_mb": 1024,
+      "read_target": 24,
+      "index_overlay": null,
+      "layer_grouped_prefill": true
+    }
   },
   "generation": {
     "max_tokens": 8192,

@@ -184,6 +184,7 @@ pub const family = struct {
     pub const Binding = @import("model.zig").Binding;
     pub const bind = @import("model.zig").bind;
     pub const embedded_draft = true;
+    pub const paged = @import("paged/root.zig");
     pub const Runtime = @import("cpu.zig").Runtime;
     pub const Plan = @import("gpu.zig").Plan;
 };

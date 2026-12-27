@@ -11,6 +11,7 @@ pub const safetensors = @import("formats/safetensors.zig");
 pub const weights = @import("runtime/weights.zig");
 pub const lora = @import("runtime/lora.zig");
 pub const session = @import("runtime/session.zig");
+pub const kv_paging = @import("runtime/kv_paging.zig");
 pub const prefix_cache = @import("runtime/prefix_cache.zig");
 pub const draft = @import("runtime/draft.zig");
 pub const observer = @import("runtime/observer.zig");
@@ -24,6 +25,7 @@ test {
     _ = weights;
     _ = lora;
     _ = session;
+    _ = kv_paging;
     _ = prefix_cache;
     _ = draft;
     _ = observer;

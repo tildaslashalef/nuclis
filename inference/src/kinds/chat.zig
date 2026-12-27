@@ -26,9 +26,12 @@
 //! - `bindDraft(...)` with `draft_architecture`: a companion whose
 //!   `general.architecture` must equal it, bound into `Binding.draft`;
 //! - `Runtime.cache_rounding` (a field) and `Plan.preferredChunk(binding,
-//!   default) usize`: the KV rounding the engine sets and the prefill chunk.
+//!   default) usize`: the KV rounding the engine sets and the prefill chunk;
+//! - `paged`: isolated paged-KV namespace (`families/<name>/paged/root.zig`)
+//!   exposing `supportsMode(kv_paging.Config.Mode) bool`.
 const std = @import("std");
 const gguf = @import("../core/formats/gguf.zig");
+const kv_paging = @import("../core/runtime/kv_paging.zig");
 
 /// What `bind` may report. Shared so `validate` has one typed error set
 /// whatever the family; each adapter narrows what it actually returns.
@@ -106,6 +109,11 @@ fn checkFamily(comptime Family: type) void {
     }
     if (@hasDecl(Family.Plan, "preferredChunk") and @typeInfo(@TypeOf(Family.Plan.preferredChunk)) != .@"fn") {
         @compileError("adapter family " ++ family_name ++ ": `Plan.preferredChunk` must be a function");
+    }
+    if (@hasDecl(Family, "paged")) {
+        if (!@hasDecl(Family.paged, "supportsMode") or @TypeOf(Family.paged.supportsMode) != fn (kv_paging.Config.Mode) bool) {
+            @compileError("adapter family " ++ family_name ++ ": `paged` must declare `pub fn supportsMode(kv_paging.Config.Mode) bool`");
+        }
     }
 }
 
@@ -229,6 +237,11 @@ const StubGamma = struct {
         }
     };
     pub const embedded_draft = true;
+    pub const paged = struct {
+        pub fn supportsMode(mode: kv_paging.Config.Mode) bool {
+            return mode == .memory;
+        }
+    };
     pub fn executableEncoding(id: u32) bool {
         return id == 0;
     }
