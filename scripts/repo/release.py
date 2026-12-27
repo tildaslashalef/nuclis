@@ -3,7 +3,7 @@
 
     release.py draft                 what landed since the last tag, for the highlights
     release.py tag X.Y.Z             the annotated tag on main, pushed, packaged, and published
-    release.py package X.Y.Z         build and package an existing tag into dist/ (--publish uploads to GitHub)
+    release.py package X.Y.Z         build and package an existing tag into dist/ (--publish uploads it, or finishes an upload)
     release.py notes vX.Y.Z          the release notes' list of changes
 
 Milestones merge by rebase, one commit per unit, so what a release holds is
@@ -13,22 +13,34 @@ The highlights are a file, `.zig-cache/highlights-vX.Y.Z.txt`: the agent
 writes it from `draft`'s output, the user reads it, and `tag` makes it the
 annotated tag's message on `main`, packages macOS Metal + Linux x86-64 +
 source tarballs and `SHA256SUMS` into `dist/` from a clean tag worktree, and
-publishes them to GitHub Releases via `gh`. Every step checks before it
-changes anything. Standard library; `git`, `zig`, `tar`, and `gh` do the work.
+publishes them on the Forgejo repository, then downloads them and compares.
+Every step checks before it changes anything.
+
+The forge is this clone's own setting, never a tracked one: `git config
+forgejo.url` (https://git.example.com) and `git config forgejo.repo`
+(OWNER/REPO). `forgejo-cli` holds the token and makes the two kinds of write;
+every read is made without a token, as anyone downloading makes it.
+
+When publishing stops halfway, `package X.Y.Z --publish` finishes it: `dist/`
+is used again while it holds this tag's files (a rebuilt archive has other
+bytes), and what is already uploaded is compared before anything is added.
+Standard library; `git`, `zig`, `tar`, `curl`, and `forgejo-cli` do the work.
 """
 
 import argparse
 import hashlib
+import json
 import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 # The checkout the script sits in; `--root` names another, for a copy run from
-# outside it (release.yml runs its own revision's script against the tag's).
+# outside it.
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 TITLE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?(?P<breaking>!)?: ")
@@ -143,7 +155,7 @@ zig build -Doptimize=ReleaseSafe
 
 Every number in this repository was measured on one machine — an M4 Pro with
 48 GiB — and nothing has been run on other hardware. Full records are in
-[docs/benchmarks.md](https://github.com/tildaslashalef/nuclis/blob/main/docs/benchmarks.md).
+`docs/benchmarks.md`, in the repository and in the source archive.
 """
 
 
@@ -172,6 +184,24 @@ def compose_notes(highlights, changes, footer=RELEASE_FOOTER):
 
 def is_prerelease(version):
     return "-" in version
+
+
+def dist_holds(dist, tag_name, tag_sha):
+    """Whether `dist` holds the files packaged for this very tag, unchanged."""
+    marker, sums = dist / "TAG", dist / "SHA256SUMS"
+    tarballs = [dist / name for name in asset_names(tag_name) if name.endswith(".tar.gz")]
+    if not all(path.is_file() for path in (marker, sums, dist / "notes.md", *tarballs)):
+        return False
+    return marker.read_text().strip() == tag_sha and sums.read_text() == format_sha256sums(tarballs)
+
+
+def forge_tag_sha(refs, tag_name):
+    """The object a tag names in Forgejo's answer to `git/refs/tags/TAG`, which
+    lists every tag that starts with that name; None when it is not there."""
+    for ref in refs if isinstance(refs, list) else [refs]:
+        if ref.get("ref") == f"refs/tags/{tag_name}":
+            return ref["object"]["sha"]
+    return None
 
 
 # ---- the repository ------------------------------------------------------------
@@ -247,28 +277,99 @@ def notes(args):
     print(notes_text(args.tag))
 
 
+# ---- the forge -------------------------------------------------------------------
+
+
+def forge():
+    """(address, OWNER/REPO) of the Forgejo repository, from this clone's git config."""
+    url = run("git", "config", "forgejo.url", check=False).rstrip("/")
+    slug = run("git", "config", "forgejo.repo", check=False)
+    if not url or not slug:
+        refuse("git config forgejo.url and forgejo.repo do not name the Forgejo repository")
+    return url, slug
+
+
+def read(url):
+    """(HTTP status, body) of a GET without a token."""
+    with tempfile.TemporaryDirectory() as work:
+        body = pathlib.Path(work) / "body"
+        status = run("curl", "-sSL", "-o", str(body), "-w", "%{http_code}", url)
+        return int(status), body.read_bytes() if body.is_file() else b""
+
+
+def check_forge():
+    """Refuses unless anyone can read the repository and `origin` is that repository:
+    the tag goes to one and the release to the other."""
+    url, slug = forge()
+    if shutil.which("forgejo-cli") is None:
+        refuse("forgejo-cli is not on PATH")
+    status, body = read(f"{url}/api/v1/repos/{slug}")
+    if status != 200:
+        refuse(f"{url} answered {status} for {slug}: can it be read without signing in?")
+    repo = json.loads(body)
+    origin = run("git", "remote", "get-url", "origin")
+    if origin not in (repo.get("ssh_url"), repo.get("clone_url")):
+        refuse(f"origin ({origin}) is not {url}/{slug}")
+
+
+def check_forge_tag(tag_name):
+    """Refuses unless the forge has this very tag; creating a release for a
+    missing one would make a tag there."""
+    url, slug = forge()
+    status, body = read(f"{url}/api/v1/repos/{slug}/git/refs/tags/{tag_name}")
+    sha = forge_tag_sha(json.loads(body), tag_name) if status == 200 else None
+    if sha != run("git", "rev-parse", f"refs/tags/{tag_name}"):
+        refuse(f"{tag_name} at {url}/{slug} is not the tag here (is it pushed?)")
+
+
+def published_files(tag_name):
+    """The names of the release's files; None when there is no release."""
+    url, slug = forge()
+    status, body = read(f"{url}/api/v1/repos/{slug}/releases/tags/{tag_name}")
+    if status == 404:
+        return None
+    if status != 200:
+        refuse(f"{url} answered {status} for the release {tag_name}")
+    return [asset["name"] for asset in json.loads(body)["assets"]]
+
+
+def compare_published(tag_name, path):
+    url, slug = forge()
+    status, body = read(f"{url}/{slug}/releases/download/{tag_name}/{path.name}")
+    if status != 200:
+        refuse(f"{url} answered {status} for {path.name}")
+    if body != path.read_bytes():
+        refuse(f"{path.name} on the forge is not the one in dist/; release the next version")
+
+
 def package_release(version, publish=False):
     if parse_version(version) is None:
         refuse(f"{version} is not X.Y.Z")
     tag_name = f"v{version}"
     if run("git", "cat-file", "-t", tag_name, check=False) != "tag":
         refuse(f"{tag_name} is not an annotated tag")
-    highlights = run("git", "tag", "-l", "--format=%(contents)", tag_name)
+    # Subject and body, not `contents`: that has a signed tag's signature too.
+    highlights = run("git", "tag", "-l", "--format=%(contents:subject)%0a%0a%(contents:body)", tag_name)
     if not highlights.strip():
         refuse(f"{tag_name} has an empty tag message")
 
     if publish:
-        if not run("git", "ls-remote", "--tags", "origin", f"refs/tags/{tag_name}"):
-            refuse(f"{tag_name} is not pushed to origin")
-        state = subprocess.run(
-            ["gh", "release", "view", tag_name, "--json", "isDraft", "--jq", ".isDraft"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if state.returncode == 0 and state.stdout.strip() == "false":
-            refuse(f"GitHub release {tag_name} is already published")
+        check_forge()
+        check_forge_tag(tag_name)
 
+    dist = ROOT / "dist"
+    tag_sha = run("git", "rev-parse", f"refs/tags/{tag_name}")
+    if dist_holds(dist, tag_name, tag_sha):
+        print(f"release: dist/ holds {tag_name} already (remove it to build again)", flush=True)
+    else:
+        build_dist(version, tag_name, highlights, dist)
+        (dist / "TAG").write_text(tag_sha + "\n")
+
+    if publish:
+        publish_release(version, tag_name, dist)
+
+
+def build_dist(version, tag_name, highlights, dist):
     worktree = ROOT / ".worktrees" / f"release-{tag_name}"
     if worktree.exists():
         run("git", "worktree", "remove", "--force", str(worktree))
@@ -299,7 +400,6 @@ def package_release(version, publish=False):
         if expected.encode() not in linux_bin.read_bytes():
             refuse(f"Linux binary does not carry {expected!r}")
 
-        dist = ROOT / "dist"
         if dist.exists():
             shutil.rmtree(dist)
         dist.mkdir(parents=True)
@@ -337,41 +437,28 @@ def package_release(version, publish=False):
     finally:
         run("git", "worktree", "remove", "--force", str(worktree), check=False)
 
-    if publish:
-        publish_release(version, tag_name, ROOT / "dist")
-
 
 def publish_release(version, tag_name, dist):
-    kind = "--prerelease" if is_prerelease(version) else "--latest"
-    assets = [str(dist / name) for name in asset_names(tag_name)]
-    notes_path = str(dist / "notes.md")
-    exists = (
-        subprocess.run(["gh", "release", "view", tag_name], cwd=ROOT, capture_output=True, text=True).returncode == 0
-    )
-    if exists:
-        run("gh", "release", "upload", tag_name, "--clobber", *assets)
-        run("gh", "release", "edit", tag_name, "--title", f"nuclis {tag_name}", "--notes-file", notes_path)
-    else:
-        run(
-            "gh",
-            "release",
-            "create",
-            tag_name,
-            "--draft",
-            "--verify-tag",
-            "--title",
-            f"nuclis {tag_name}",
-            "--notes-file",
-            notes_path,
-            kind,
-            *assets,
-        )
-    count = run("gh", "release", "view", tag_name, "--json", "assets", "--jq", ".assets | length")
-    if count != str(len(assets)):
-        refuse(f"draft release {tag_name} has {count} assets, want {len(assets)}")
-    run("gh", "release", "edit", tag_name, "--draft=false", kind)
-    url = run("gh", "release", "view", tag_name, "--json", "url", "--jq", ".url")
-    print(f"release: published {tag_name}: {url}", flush=True)
+    print(f"release: publishing; if it stops, finish with `release.py package {version} --publish`", flush=True)
+    url, slug = forge()
+    # forgejo-cli prefers the variable to the git config: the writes go where the reads do.
+    env = os.environ | {"FORGEJO_URL": url}
+    assets = [dist / name for name in asset_names(tag_name)]
+    present = published_files(tag_name)
+    if present is None:
+        title = ["--name", f"nuclis {tag_name}", "--body-file", str(dist / "notes.md")]
+        kind = ["--prerelease"] if is_prerelease(version) else []
+        run("forgejo-cli", "release", "create", tag_name, "--repo", slug, *title, *kind, env=env)
+        present = []
+    for path in assets:
+        if path.name in present:
+            compare_published(tag_name, path)
+    for path in assets:
+        if path.name not in present:
+            run("forgejo-cli", "release", "upload", tag_name, str(path), "--repo", slug, env=env)
+    for path in assets:
+        compare_published(tag_name, path)
+    print(f"release: published {tag_name}: {url}/{slug}/releases/tag/{tag_name}", flush=True)
 
 
 def package(args):
@@ -399,6 +486,8 @@ def tag(args):
         refuse(f"no highlights in {path.relative_to(ROOT)}")
     if run("git", "tag", "-l", f"v{version}") or run("git", "ls-remote", "--tags", "origin", f"refs/tags/v{version}"):
         refuse(f"v{version} exists")
+    if not args.no_publish:
+        check_forge()
     run("git", "tag", "-a", f"v{version}", "-F", str(path))
     run("git", "push", "origin", f"v{version}")
     package_release(version, publish=not args.no_publish)
@@ -457,6 +546,31 @@ class SelfTest(unittest.TestCase):
             compose_notes("Hi.\n", "## Changes\n- a", "---\nfoot"), "Hi.\n\n## Changes\n- a\n\n---\nfoot\n"
         )
 
+    def test_dist_holds_only_this_tags_files(self):
+        with tempfile.TemporaryDirectory() as work:
+            dist = pathlib.Path(work)
+            tarballs = [dist / name for name in asset_names("v1.0.0") if name.endswith(".tar.gz")]
+            for path in tarballs:
+                path.write_bytes(path.name.encode())
+            (dist / "SHA256SUMS").write_text(format_sha256sums(tarballs))
+            (dist / "notes.md").write_text("notes\n")
+            self.assertFalse(dist_holds(dist, "v1.0.0", "abc"))
+            (dist / "TAG").write_text("abc\n")
+            self.assertTrue(dist_holds(dist, "v1.0.0", "abc"))
+            self.assertFalse(dist_holds(dist, "v1.0.0", "def"))
+            self.assertFalse(dist_holds(dist, "v1.0.1", "abc"))
+            tarballs[0].write_bytes(b"damaged")
+            self.assertFalse(dist_holds(dist, "v1.0.0", "abc"))
+
+    def test_forge_tag_sha(self):
+        refs = [
+            {"ref": "refs/tags/v1.0.0-rc1", "object": {"sha": "a"}},
+            {"ref": "refs/tags/v1.0.0", "object": {"sha": "b"}},
+        ]
+        self.assertEqual(forge_tag_sha(refs, "v1.0.0"), "b")
+        self.assertEqual(forge_tag_sha(refs[1], "v1.0.0"), "b")
+        self.assertIsNone(forge_tag_sha(refs[:1], "v1.0.0"))
+
 
 def main():
     if "--self-test" in sys.argv:
@@ -470,11 +584,11 @@ def main():
     d.set_defaults(fn=draft)
     t = sub.add_parser("tag", help="create & push the annotated tag on main, package dist/, and publish")
     t.add_argument("version")
-    t.add_argument("--no-publish", action="store_true", help="package dist/ locally without uploading to GitHub")
+    t.add_argument("--no-publish", action="store_true", help="push the tag and package dist/, but upload nothing")
     t.set_defaults(fn=tag)
     p = sub.add_parser("package", help="build & package an existing tag into dist/ (and optionally publish)")
     p.add_argument("version")
-    p.add_argument("--publish", action="store_true", help="upload dist/ and release notes to GitHub Releases via gh")
+    p.add_argument("--publish", action="store_true", help="publish dist/, or finish publishing it")
     p.set_defaults(fn=package)
     n = sub.add_parser("notes", help="the release notes' list of changes, from the previous tag to TAG")
     n.add_argument("tag")

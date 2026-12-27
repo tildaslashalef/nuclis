@@ -69,7 +69,7 @@ each family is one folder under `inference/src/families/`
 | `make trace` | a Metal System Trace of one run; `MODE=capture` for a `.gputrace` |
 | `make gen` | rewrite `app/catalog.json`, `docs/facts.json`, and every generated block |
 | `make release-draft` | what landed since the last tag and the suggested version |
-| `make release` | tag `V=X.Y.Z`, build & package `dist/`, and publish to GitHub Releases |
+| `make release` | tag `V=X.Y.Z`, build & package `dist/`, and publish on the Forgejo repository |
 | `make clean` | remove `zig-out/` |
 | `make distclean` | also remove `.zig-cache/`, the downloaded corpora included |
 
@@ -252,13 +252,16 @@ Releases are built, packaged, and published from this machine, from `main`
 | Gather | `make release-draft` | the commits since the last tag with the first paragraph of each record, the suggested version, and where the highlights go |
 | Write | by hand | two to four sentences in `.zig-cache/highlights-vX.Y.Z.txt` for someone who uses nuclis: what changed for them, measured numbers only |
 | Check | `make check`, `make check-gpu`, `make build-linux`, `make verify-all` | the release's checks; the gates may be skipped when no engine code changed |
-| Release | `make release V=X.Y.Z` | creates and pushes the annotated tag on a clean `main` matching `origin/main`, builds macOS Metal and Linux x86-64 `ReleaseSafe` binaries in a clean tag worktree, packages tarballs + source archive + `SHA256SUMS` + `notes.md` into `dist/`, and publishes the GitHub Release via `gh` (`ARGS=--no-publish` skips upload) |
-| Repackage | `python3 scripts/repo/release.py package X.Y.Z --publish` | rebuilds `dist/` from an existing annotated tag and uploads it to GitHub Releases |
+| Release | `make release V=X.Y.Z` | creates and pushes the annotated tag on a clean `main` matching `origin/main`, builds macOS Metal and Linux x86-64 `ReleaseSafe` binaries in a clean tag worktree, packages tarballs + source archive + `SHA256SUMS` + `notes.md` into `dist/`, publishes them on the Forgejo repository, and compares what a download gives (`ARGS=--no-publish` skips the upload) |
+| Finish | `python3 scripts/repo/release.py package X.Y.Z --publish` | after a release that stopped halfway: uses `dist/` again while it holds this tag's files, compares what is already uploaded, and adds what is missing |
 
 Each step refuses before changing anything when its conditions fail: a
 dirty tree, a version not above the last, a tag that exists, no
-highlights, a version-string mismatch in either binary, or an already
-published GitHub release (`scripts/repo/release.py`).
+highlights, a version-string mismatch in either binary, an `origin` that is
+not the repository the clone's git config names (`forgejo.url`,
+`forgejo.repo`), one that cannot be read without signing in, or a published
+file that differs from `dist/` (`scripts/repo/release.py`). `forgejo-cli`
+holds the token. The files of versions up to v1.1.0 are on GitHub.
 
 ## Third-party material
 

@@ -22,20 +22,19 @@ per subject (`guide/`, `models/`, `engine/`, `app/`).
 
 ## The session protocol
 
-This is the protocol of the v1.0.0 refactor, on the branch `v1`. Work
-arrives as **units**, grouped into **milestones**: one unit is one commit on
-`v1`, however many tasks it holds. No tracker and no pull request is part
-of it: a tracker `AGENTS.local.md` names is not this work's queue.
+Work arrives as **units**, grouped into **milestones**, in the maintainer's
+tracker. `AGENTS.local.md`, when it exists, says where the tracker is and
+how to use it: read it first. Without it, the user's request is the work.
+Tracked text never names the tracker's address.
 
 | Where | Holds |
 | --- | --- |
-| `~/Downloads/nuclis-v1-refactor-plan.md` | the queue: the milestones and their units, in order, each with its design, and the decisions behind them |
-| `~/Downloads/nuclis-v1-handoff.md` | the hand-off: what was delivered, what remains, the next unit |
+| the milestone | the goal, the gates that say it is done, and its branch |
+| the unit's issue | the design, when the unit is done, and its gate commands; its comments hold the hand-off: what was delivered, what was measured, what remains |
 | the unit's commit | the record, as its body: what changed and why, the evidence, what remains |
 
-**A fresh session reads the plan and the hand-off first.** Summarize the
-hand-off and the next unit, then continue that unit; do not replan. Where
-the plan and an older document disagree, the plan wins.
+**A fresh session reads the milestone and the unit in progress first.**
+Summarize where it stands, then continue that unit; do not replan.
 
 **A unit's design is written for whoever implements it next**, which may
 be another model: files, functions, numbers, and gate commands, not intent.
@@ -43,9 +42,10 @@ Refer to code and documents by name and heading, never by line number. A
 unit whose design waits on facts reads them first and rewrites its design
 at that level before any code.
 
-**Each unit has its own worktree** under `.worktrees/`, on its own branch
-from `v1`, and becomes one commit on `v1` once reviewed. Worktrees share the
-main checkout's global Zig cache, speed-loop base, kernel baseline, and
+**One unit is one commit** on its milestone's branch, however many tasks it
+holds. Units that run side by side each have a worktree under `.worktrees/`,
+on their own branch from the milestone's. Worktrees share the main
+checkout's global Zig cache, speed-loop base, kernel baseline, and
 downloads (`.zig-cache/` and `.reference/` there); `zig-out` and the rest of
 `.zig-cache` are each worktree's own.
 
@@ -55,20 +55,19 @@ invalidate each other's timings and can exhaust the 48 GB.
 
 **Finishing a unit**: the checks pass, here and for Linux (`make
 build-linux`); the unit is one commit with a Conventional Commit subject,
-the record as its body, and no attribution trailer; the hand-off names the
-next unit. A session that ends early leaves the hand-off saying what was
-delivered and what remains.
+the record as its body, and no attribution trailer. A session that ends
+early leaves a comment on the issue saying what was delivered and what
+remains.
 
 **Nothing lands silently.** A side fix found inside a unit, and work the
 user asks for during a session, belong to that unit's commit and its
 record.
 
-**`docs/` holds the v1.0.0 documentation**, rewritten by milestone 9, and
-`make check` holds it to the code: the generated blocks against
+**`make check` holds `docs/` to the code**: the generated blocks against
 `docs/facts.json` and the manifests, and every link, kind, name, and budget
 through `scripts/repo/docs-check.py`. A unit that changes what a document
 states updates that document in the same commit. Where a document
-contradicts the code on `v1`, the code is right, and the document is fixed.
+contradicts the code, the code is right, and the document is fixed.
 
 **External references are temporary.** A checkout read as the definition of
 a format goes under `.zig-cache/ref/`; nothing is copied from it into the
@@ -79,8 +78,7 @@ with a note of what to keep: the unit, the changed files, the gate
 commands, and measured numbers not yet recorded. Never let
 auto-compaction fire mid-measurement. Keep tool output out of the context
 (pipe builds and benchmarks through `grep`/`tail`, read documents by
-section) and write measurements into the hand-off as soon as they are
-taken.
+section) and write measurements down as soon as they are taken.
 
 ## Working mode
 
@@ -97,8 +95,7 @@ and its role in the inference stack, building on earlier explanations. The
 agent writes complete code; there is no lesson or exercise workflow.
 
 Use [docs/spec.md](docs/spec.md) to control scope. Distinguish accepted
-decisions, proposed targets, and measured results. On `v1` the plan decides
-scope where the two differ.
+decisions, proposed targets, and measured results.
 
 ## Repository architecture
 
@@ -113,8 +110,8 @@ scope where the two differ.
   | `agent/` | the headless agent: loop, tools, sessions, events, diff | `app`, `inference` |
   | `server/` | `nuclis serve`: transport, scheduling, services | `app`, `inference`, `term` |
   | `cli/` | the executable: argument parsing, commands, the chat surface | everything above |
-  | `verify/` | the gate runner (`nuclis-gates`, now `tools/gates/`) | none |
-  | `bench/` | the benchmark driver and its records | set when it arrives |
+  | `verify/` | the gate runner (`nuclis-verify`) | none |
+  | `bench/` | the benchmark driver (`nuclis-bench`) and its records | none |
   | `fixtures/` | small, attributable test fixtures | — |
   | `scripts/` | the remaining tooling by purpose: `gate/`, `bench/`, `repo/`, `app/`, `fixtures/`, `lib/` | — |
   | `docs/` | the documents | — |
@@ -126,11 +123,9 @@ scope where the two differ.
   `term/` or `server/`; `server/` never imports `agent/` or `cli/`; only
   `cli/` imports everything. Above `inference/`, packages reach it through
   its public root, never a family's internals (`make check` refuses one).
-- During the refactor `src/` empties into `term/`, `app/`, `agent/`,
-  `server/`, and `cli/`; until it is gone, `src/main.zig` is the executable's
-  root and stands in for `cli/`. Build only from the root, so the root's
-  `.zig-cache` and `zig-out` are the only ones. Each package is its own test
-  compilation unit in `zig build test` and `zig build check`.
+- `cli/main.zig` is the executable's root. Build only from the repository's
+  root, so its `.zig-cache` and `zig-out` are the only ones. Each package is
+  its own test compilation unit in `zig build test` and `zig build check`.
 - Root `build.zig` and `build.zig.zon` compose `inference/` and
   `huggingface/` through path dependencies (their own `build.zig` stays,
   read by `scripts/repo/docs-gen.py`). Do not add fictitious dependencies
@@ -138,8 +133,9 @@ scope where the two differ.
 - Executable `main.zig` files only parse arguments and dispatch.
 - Keep application utilities in the lowest application package that needs
   them until reuse justifies moving them to `inference/`.
-- `site/` is the engine.nuclis.dev website: static files, no build, and out
-  of the v1 refactor's scope.
+- `site/` is the engine.nuclis.dev website: static files, no build. It is
+  public and shows the last public release, on GitHub (v1.1.0): its links
+  and its latest-release lookup stay there.
 
 ## Engineering rules
 
@@ -212,8 +208,7 @@ The agent in `nuclis agent` is a bounded playground loop, not a platform.
 2. Format with `make fmt` (Zig and Python); `make check` holds both
    formats and lints the Python.
 3. Exercise the happy path with the freshly built `./zig-out/bin/nuclis`,
-   never an installed copy. A change to the chat surface (`src/tui/`,
-   `src/agent/root.zig`, and where they move) is exercised through the
+   never an installed copy. A change to the chat surface (`cli/chat/`) is exercised through the
    screenshot harness, `make shot ARGS='<steps>'`, and the record cites the
    captures ([docs/guide/development.md](docs/guide/development.md)).
    `make trace` (`MODE=capture` for a `.gputrace`) looks inside a GPU run.
@@ -271,9 +266,9 @@ Semantic Versioning; tags never move. The Zig toolchain is its own axis, and
 a Zig upgrade is its own unit
 ([docs/guide/development.md](docs/guide/development.md)).
 
-There is no CI. Branches are built, verified, and merged into `main`
-locally, and releases are built, packaged, and published from this machine
-once `main` is pushed.
+There is no CI. Releases are built, packaged, and published on the Forgejo
+repository from this machine, once `main` is pushed. The files of versions
+up to v1.1.0 are on GitHub, where nothing is pushed any more.
 
 When the user says "release", an agent:
 
@@ -294,16 +289,21 @@ user's word for that release, after `main` matches `origin/main`:
    Silicon Metal and Linux x86-64 CPU `ReleaseSafe` binaries, verifies both
    carry `nuclis X.Y.Z`, and packages rooted tarballs, the source archive,
    `SHA256SUMS`, and composed `notes.md` into gitignored `dist/`;
-3. uploads the four assets (`nuclis-vX.Y.Z-aarch64-macos.tar.gz`,
-   `nuclis-vX.Y.Z-x86_64-linux.tar.gz`, `nuclis-vX.Y.Z-src.tar.gz`,
-   `SHA256SUMS`) and publishes the GitHub Release via `gh` (pass
-   `ARGS=--no-publish` to package `dist/` locally without uploading, or run
-   `python3 scripts/repo/release.py package X.Y.Z [--publish]` to package
-   and upload an existing tag).
+3. creates the release on the Forgejo repository and uploads the four assets
+   (`nuclis-vX.Y.Z-aarch64-macos.tar.gz`, `nuclis-vX.Y.Z-x86_64-linux.tar.gz`,
+   `nuclis-vX.Y.Z-src.tar.gz`, `SHA256SUMS`), then downloads each without a
+   token and compares it.
+
+If it stops after the tag is pushed, `python3 scripts/repo/release.py package
+X.Y.Z --publish` finishes it: keep `dist/`, because a rebuilt archive has
+other bytes. A published file is never replaced; a mistake is fixed in the
+next version. `ARGS=--no-publish` pushes the tag and packages without
+uploading. The repository's address is in `git config forgejo.url` and
+`forgejo.repo`, never in a tracked file, and `forgejo-cli` makes the writes.
 
 ## Repository hygiene
 
-### Commits and pull requests
+### Commits and landing
 
 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/#specification):
 `type(optional-scope): short description`, with `feat`, `fix`, `docs`,
@@ -315,7 +315,7 @@ is named by what it does, never by an invented identifier.
 The record has three sections, each a short paragraph or list:
 
 - **What and why:** what changed, for whom, and why now; the documents it
-  changed, or what milestone 9 must say.
+  changed.
 - **Evidence:** the checks and gates run locally, with their result lines;
   measured numbers with their method; the screenshots cited for the chat
   surface.
@@ -326,10 +326,15 @@ Commit each coherent, verified step while a unit is in progress; when it is
 finished, fold the steps into the unit's one commit. Inspect the staged
 diff and run the applicable checks before committing.
 
-**Authorized without asking:** commits on `v1` and on a unit's worktree
-branch. **Ask first, every time:** pushing any branch. **Never:** a push to
-`main`, force-pushing a branch others may have fetched, rewriting `main`'s
-history, or opening issues or pull requests on GitHub.
+`origin` is the Forgejo repository. It takes no pull requests: work happens on
+local branches, which are not pushed. To land a branch: rebase it onto
+`origin/main`, pass its gates on the rebased tip, fast-forward `main` to it
+(`git merge --ff-only`), push `main`, and delete the branch. `main` stays
+linear, without merge commits.
+
+**Authorized without asking:** commits on local branches. **Ask first, every
+time:** merging into `main`, pushing it, a tag, a release. **Never:** a force
+push, rewriting `main`'s history, or pushing to GitHub.
 
 ### Code comments
 
