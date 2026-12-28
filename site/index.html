@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nuclis: a local inference engine for Apple Silicon, right first, then fast</title>
-  <meta name="description" content="nuclis runs open-weight models locally on Apple Silicon: a Zig and Metal inference engine with Inkling 2 Mini, Qwen4 35B-A3B, Gemma 4 E4B, speech, and a coding agent.">
+  <meta name="description" content="nuclis runs open-weight models locally on Apple Silicon: a Zig and Metal engine up to 512K context with Qwen4 35B-A3B, Inkling 2 Mini, Gemma 4 E4B, speech, and a coding agent.">
   <link rel="canonical" href="https://engine.nuclis.dev/">
-  <meta name="theme-color" content="#F7FAFA">
-  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#F7FAFA" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0A1416" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="nuclis">
@@ -65,7 +66,7 @@
   <symbol id="i-log" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M9 6.5h10M9 12h10M9 17.5h10M5 6.5h.01M5 12h.01M5 17.5h.01"/></symbol>
   <symbol id="i-dice" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.8"/><g fill="currentColor"><circle cx="8.5" cy="8.5" r="1.4"/><circle cx="15.5" cy="15.5" r="1.4"/><circle cx="12" cy="12" r="1.4"/></g></symbol>
   <symbol id="mark" viewBox="0 0 512 512">
-    <g fill="#087F8C">
+    <g class="mark-band">
       <path d="M84 148 Q84 141 91 136 L172 84 Q178 80 184 80 H203 Q210 80 216 86 L324 184 Q329 189 329 195 V257 Q329 265 323 259 L264 201 Q257 194 250 201 L242 209 Q238 213 234 209 L181 161 Q168 148 168 164 V426 Q168 439 157 431 L91 383 Q84 378 84 371 Z"/>
       <path d="M345 88 Q345 75 356 84 L421 130 Q428 135 428 144 V365 Q428 372 421 377 L339 430 Q333 434 326 434 H305 Q298 434 292 428 L187 331 Q183 327 183 322 V251 Q183 242 190 249 L249 303 Q256 309 263 303 L269 297 Q273 293 278 299 L333 350 Q345 362 345 350 Z"/>
     </g>
@@ -229,6 +230,42 @@
         <p class="chart-note">Qwen4 35B-A3B's drafter is a block of its own file: 62.29 tokens a second at a 512-token prompt, 58.02 at 65,407. Inkling 2 Mini's DSpark drafter, now on by default, landed 90% of its guesses writing a Bun web app's files: 9,093 tokens at 46.40 a second. On greedy code it reaches 60.30 tok/s (1.34&times;).</p>
       </div>
     </div>
+  </div>
+</section>
+
+<section class="sec" id="long-context">
+  <div class="wrap">
+    <h2>512K on 48 GB, without swapping.</h2>
+    <p class="sec-lede">Default runs keep an exact <code>f16</code> cache in RAM untouched. Past 64K, two opt-in layers stretch one 48 GB M4 Pro to 512K: unscaled <code>--kv fp8_e4m3</code> proven against the CPU reference and paired with Qwen4's compact sparse index for exact in-RAM context, or <code>--kv-paging ssd</code> to cap the GPU pool and overlap direct <code>F_NOCACHE</code> NVMe reads behind DeltaNet and sliding MoE layers.</p>
+
+    <div class="chart-card">
+      <div class="chart-head">
+        <h3>64K to 512K on one 48 GB machine</h3>
+        <div class="chart-controls">
+          <div class="seg" role="group" aria-label="Model">
+            <button type="button" data-lc-model="qwen4" aria-pressed="true">Qwen4 35B-A3B</button>
+            <button type="button" data-lc-model="inkling2" aria-pressed="false">Inkling 2 Mini</button>
+          </div>
+          <div class="seg" role="group" aria-label="Metric">
+            <button type="button" data-lc-metric="memory" aria-pressed="true">Session memory (GiB)</button>
+            <button type="button" data-lc-metric="decode" aria-pressed="false">Decode speed (tok/s)</button>
+          </div>
+        </div>
+      </div>
+      <div class="legend" id="long-legend">
+        <span><i class="dot dot-fp8"></i>fp8_e4m3 RAM</span>
+        <span><i class="dot dot-n"></i>fp8_e4m3 + ssd</span>
+      </div>
+      <div class="chart" id="chart-long"></div>
+      <p class="chart-note"><code>ReleaseSafe</code> on an M4 Pro 48 GB, temperature 0, <code>--think off</code>; 40%-depth needle retrieval passes at every length shown with 0 leaked cache files. At 16K WikiText-2 on Inkling 2 Mini (8,191 scored tokens past the 8,192-token Quest budget), SSD-paged FP8 (128 MiB pool) measures 4.1837 PPL vs 4.1866 exact dense FP8 (&minus;0.0029 / &minus;0.07%). On the NVMe drive (10 GiB file), 8-thread <code>F_NOCACHE</code> <code>pread</code> reads 24 &times; 4 KiB in 0.306 ms p50 (0.391 ms p99), inside Qwen4's 1.65 ms 3-DeltaNet overlap window; steady-state 64K Qwen4 decode on <code>bench</code> runs at 45.73 tok/s vs 33.41 drafting off (1.37&times;, 96.9% hit). <a class="icon-link" href="https://github.com/tildaslashalef/nuclis/blob/main/docs/guide/long-context.md">Long-context guide<svg><use href="#i-out"/></svg></a></p>
+    </div>
+
+    <pre class="snip"><code><span class="c"># 512K exact FP8 in RAM (Qwen4 35B-A3B: 5.80 GiB session, 36.32 tok/s decode)</span>
+<span class="c">$</span> nuclis generate --model qwen4-35b-a3b --ctx-size 524288 --kv fp8_e4m3 --prompt-file long-prompt.txt
+
+<span class="c"># 512K SSD-paged FP8 (1.80 GiB session on Qwen4, 2.35 GiB on Inkling 2 Mini)</span>
+<span class="c">$</span> nuclis generate --model qwen4-35b-a3b --ctx-size 524288 --kv fp8_e4m3 --kv-paging ssd --kv-cache-mb 1024 --prompt-file long-prompt.txt
+<span class="c">$</span> nuclis generate --model inkling-2-mini --ctx-size 524288 --kv fp8_e4m3 --kv-paging ssd --kv-cache-mb 1024 --prompt-file long-prompt.txt</code></pre>
   </div>
 </section>
 
@@ -434,7 +471,22 @@ cd nuclis &amp;&amp; make build
     { "model": "Inkling 2 Mini", "decode": { "512": 44.95, "4096": 43.07, "16384": 40.08, "32639": 36.77, "65407": 31.76 }, "prefill": { "512": 442.57, "4096": 459.41, "16384": 427.71, "32639": 372.12, "65407": 298.90 } },
     { "model": "Qwen4 35B-A3B", "decode": { "512": 48.26, "4096": 46.35, "16384": 45.85, "32639": 45.31, "65407": 44.93 }, "prefill": { "512": 603.79, "4096": 625.48, "16384": 571.96, "32639": 563.77, "65407": 509.39 } },
     { "model": "Gemma 4 E4B QAT", "decode": { "512": 52.88, "4096": 51.53, "16384": 47.18, "32639": 41.94, "65407": 32.65 }, "prefill": { "512": 549.30, "4096": 507.42, "16384": 456.65, "32639": 402.99, "65407": 308.18 } }
-  ]
+  ],
+  "longContext": {
+    "qwen4": [
+      { "ctx": "64K", "ssd_prompt": "59,383", "fp8_ram_gib": 0.83, "fp8_decode": 53.56, "ssd_pool_mib": 256, "ssd_ram_gib": 0.46, "ssd_peak_rss_gib": 7.71, "ssd_pp": 430.2, "ssd_decode": 47.99, "ssd_hit_pct": 95.3, "bench_decode": 45.73, "bench_ratio": "1.37", "bench_hit_pct": 96.9, "needle": "PASS" },
+      { "ctx": "128K", "ssd_prompt": "118,738", "fp8_ram_gib": 1.54, "fp8_decode": 44.05, "ssd_pool_mib": 1024, "ssd_ram_gib": 1.29, "ssd_peak_rss_gib": 10.89, "ssd_pp": 387.1, "ssd_decode": 40.78, "ssd_hit_pct": 95.0, "needle": "PASS" },
+      { "ctx": "256K", "ssd_prompt": "232,534", "fp8_ram_gib": 2.96, "fp8_decode": 43.97, "ssd_pool_mib": 1024, "ssd_ram_gib": 1.46, "ssd_peak_rss_gib": 12.11, "ssd_pp": 392.0, "ssd_decode": 34.34, "ssd_hit_pct": 95.6, "needle": "PASS" },
+      { "ctx": "512K", "ssd_prompt": "467,168", "fp8_ram_gib": 5.80, "fp8_decode": 36.32, "ssd_pool_mib": 1024, "ssd_ram_gib": 1.80, "ssd_peak_rss_gib": 13.45, "ssd_pp": 358.8, "ssd_decode": 21.34, "ssd_decode_note": "cold decode", "ssd_hit_pct": 95.6, "needle": "PASS" }
+    ],
+    "inkling2": [
+      { "ctx": "32K", "ssd_prompt": "28,313", "ssd_pool_mib": 256, "ssd_ram_gib": 1.27, "ssd_peak_rss_gib": 4.23, "ssd_pp": 267.6, "ssd_decode": 40.94, "ssd_hit_pct": 97.2, "note": "DSpark on, 75.2% acceptance", "needle": "PASS" },
+      { "ctx": "64K", "ssd_prompt": "62,034", "ssd_pool_mib": 256, "ssd_ram_gib": 1.12, "ssd_peak_rss_gib": 1.89, "ssd_pp": 233.1, "ssd_decode": 31.51, "ssd_hit_pct": 96.9, "needle": "PASS" },
+      { "ctx": "128K", "ssd_prompt": "123,811", "ssd_pool_mib": 1024, "ssd_ram_gib": 1.95, "ssd_peak_rss_gib": 2.72, "ssd_pp": 261.8, "ssd_decode": 30.04, "ssd_hit_pct": 98.8, "note": "256-block budget", "needle": "PASS" },
+      { "ctx": "256K", "ssd_prompt": "245,077", "ssd_pool_mib": 1024, "ssd_ram_gib": 2.10, "ssd_peak_rss_gib": 2.89, "ssd_pp": 189.2, "ssd_decode": 33.34, "ssd_hit_pct": 98.2, "needle": "PASS" },
+      { "ctx": "512K", "ssd_prompt": "491,207", "ssd_pool_mib": 1024, "ssd_ram_gib": 2.35, "ssd_peak_rss_gib": 3.15, "ssd_pp": 165.1, "ssd_decode": 30.17, "ssd_hit_pct": 97.6, "needle": "PASS" }
+    ]
+  }
 }
 </script>
 <div class="tip" id="tip" role="status" aria-live="polite" hidden></div>

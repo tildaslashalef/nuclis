@@ -81,6 +81,7 @@ the named block; every other document links there.
 | --- | --- |
 | [getting-started.md](guide/getting-started.md) | build, install, fetch models, the commands |
 | [configuration.md](guide/configuration.md) | the sparse settings file, precedence, per-model overrides |
+| [long-context.md](guide/long-context.md) | 64K–512K context with `--kv fp8_e4m3` and SSD-paged KV (`--kv-paging ssd`) |
 | [api.md](guide/api.md) | `nuclis serve`: running the server, conventions, errors, chat completions, decisions, embeddings, speech, voices, transcription, models, health, request log |
 | [development.md](guide/development.md) | toolchain, layout, make targets, fuzzing, the screenshot harness, releases |
 | [verification.md](guide/verification.md) | the own-reference chain, the gates, traces, fixtures |

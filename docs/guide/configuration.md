@@ -168,6 +168,9 @@ nuclis config set models.qwen4-35b-a3b.kv_paging.mode ssd
 nuclis config set models.qwen4-35b-a3b.kv_paging.cache_mb 1024
 ```
 
+See [long-context.md](long-context.md) for mode selection, pool sizing,
+and 64K–512K measurements on 48 GB unified memory.
+
 ## The agent
 
 `agent.think` sets the reasoning effort (`off`, `low`, `medium`,

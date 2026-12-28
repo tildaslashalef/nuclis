@@ -118,12 +118,33 @@ entry pins its repository, commit, and SHA-256, so `nuclis model pull
 and other quantizations of these families. `nuclis model inspect` judges a
 Hub file from its headers before the download.
 
+## Long context
+
+Default runs keep an exact `f16` KV cache in RAM. Past 64K on a 48 GB
+Apple Silicon Mac, two opt-in layers push context to 512K without
+swapping: `--kv fp8_e4m3` halves KV memory across every chat family
+(5.80 GiB session RAM at 512K on Qwen4 35B-A3B, 36.3 tok/s with its
+drafter), and `--kv-paging ssd` holds a bounded GPU LRU pool backed by
+ephemeral direct-I/O NVMe files (1.80 GiB session RAM and 21.3 tok/s cold
+decode at 512K on Qwen4 with MTP drafting; 2.35 GiB and 30.2 tok/s at
+512K on Inkling 2 Mini, 16K WikiText-2 perplexity within 0.003 of dense
+FP8; both pass 40%-depth needle retrieval from 64K to 512K).
+
+```sh
+./zig-out/bin/nuclis generate --model qwen4-35b-a3b --ctx-size 524288 --kv fp8_e4m3 --prompt-file prompt.txt
+./zig-out/bin/nuclis generate --model qwen4-35b-a3b --ctx-size 524288 --kv fp8_e4m3 --kv-paging ssd --prompt-file prompt.txt
+./zig-out/bin/nuclis generate --model inkling-2-mini --ctx-size 524288 --kv fp8_e4m3 --kv-paging ssd --prompt-file prompt.txt
+```
+
+See [docs/guide/long-context.md](docs/guide/long-context.md) for the
+full 64K–512K measurements, pool sizing, and configuration keys.
+
 ## Documentation
 
 [docs/README.md](docs/README.md) lists every document: the guides
-(getting started, configuration, the API, development, verification,
-adding a model, benchmarking), the model cards, and the engine and
-application references. [docs/architecture.md](docs/architecture.md) is
+(getting started, configuration, long context, the API, development,
+verification, adding a model, benchmarking), the model cards, and the
+engine and application references. [docs/architecture.md](docs/architecture.md) is
 the map of the packages and how a token moves through them.
 
 ## Verification and benchmarking

@@ -338,7 +338,7 @@
         const link = el("rect", { x: 0, y: y - 1, width: 1, height: 2, class: "link" }, svg);
         const dots = kinds.map((k) => {
           const g = el("g", {}, svg);
-          el("circle", { r: 7, cx: 0, cy: 0, fill: k.fill, "fill-opacity": k.op ?? 1, stroke: k.stroke ?? "#fff", "stroke-width": k.sw ?? 2 }, g);
+          el("circle", { r: 7, cx: 0, cy: 0, fill: k.fill, "fill-opacity": k.op ?? 1, stroke: k.stroke ?? "var(--surface)", "stroke-width": k.sw ?? 2 }, g);
           return g;
         });
         const ratio = el("text", { x: Wd, y: y + 5, "text-anchor": "end", class: "ratio" }, svg);
@@ -360,18 +360,30 @@
       }
       data.forEach((vals, i) => {
         const m = marks[i];
-        const missing = vals.some((v) => v == null);
-        m.link.style.opacity = missing ? 0 : "";
-        m.dots.forEach((d) => { d.style.opacity = missing ? 0 : ""; });
-        if (missing) {
+        const present = vals.filter((v) => v != null);
+        if (!present.length) {
+          m.link.style.opacity = 0;
+          m.dots.forEach((d) => { d.style.opacity = 0; });
           m.ratio.textContent = "not measured";
           m.ratio.classList.remove("lose");
           m.hit.onmousemove = null;
           return;
         }
-        vals.forEach((v, j) => move(m.dots[j], x(v), m.y));
-        const a = x(Math.min(...vals)), b = x(Math.max(...vals));
-        m.link.style.transform = `translateX(${a}px) scaleX(${Math.max(b - a, 1)})`;
+        vals.forEach((v, j) => {
+          if (v == null) {
+            m.dots[j].style.opacity = 0;
+          } else {
+            m.dots[j].style.opacity = "";
+            move(m.dots[j], x(v), m.y);
+          }
+        });
+        if (present.length >= 2) {
+          const a = x(Math.min(...present)), b = x(Math.max(...present));
+          m.link.style.opacity = "";
+          m.link.style.transform = `translateX(${a}px) scaleX(${Math.max(b - a, 1)})`;
+        } else {
+          m.link.style.opacity = 0;
+        }
         const [txt, win] = fmtRatio(vals, i);
         m.ratio.textContent = txt;
         m.ratio.classList.toggle("lose", !win);
@@ -382,11 +394,13 @@
 
     build();
     let w = host.clientWidth;
-    new ResizeObserver(() => {
+    const ro = new ResizeObserver(() => {
       if (Math.abs(host.clientWidth - w) < 8) return;
       w = host.clientWidth;
       build(); update(...last); styleMoves(host);
-    }).observe(host);
+    });
+    ro.observe(host);
+    update.destroy = () => ro.disconnect();
     return update;
   }
 
@@ -414,7 +428,7 @@
   const specHost = $("#chart-spec");
   const specUpdate = dumbbell(specHost, {
     rows: specNames, ratioHead: "on ÷ off",
-    kinds: [{ fill: "#fff", stroke: "var(--slate)", sw: 2 }, { fill: "var(--chart-n)" }],
+    kinds: [{ fill: "var(--surface)", stroke: "var(--slate)", sw: 2 }, { fill: "var(--chart-n)" }],
   });
   let sctx = "512";
   const drawSpec = () => specUpdate(spec[sctx],
@@ -426,6 +440,157 @@
     b.parentElement.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
     sctx = b.dataset.sctx; drawSpec();
   }));
+
+  // long context (64K-512K) on 48 GB
+  const longHost = $("#chart-long");
+  const longLegend = $("#long-legend");
+  if (longHost && bench.longContext) {
+    const lc = bench.longContext;
+    let lcModel = "qwen4";
+    let lcMetric = "memory";
+    let longUpdate = null;
+
+    const dotRing = (stroke, sw = 2) => ({ fill: "var(--surface)", stroke, sw });
+    const dotSolid = { fill: "var(--chart-n)" };
+
+    const drawLong = () => {
+      longUpdate?.destroy();
+      const rows = lc[lcModel];
+      if (lcModel === "qwen4" && lcMetric === "memory") {
+        longLegend.innerHTML =
+          `<span><i class="dot dot-fp8"></i>fp8_e4m3 RAM</span>` +
+          `<span><i class="dot dot-n"></i>fp8_e4m3 + ssd</span>`;
+        longUpdate = dumbbell(longHost, {
+          rows: rows.map((r) => r.ctx),
+          ratioHead: "ssd session",
+          kinds: [dotRing("var(--chart-n)", 2.5), dotSolid],
+        });
+        longUpdate(
+          rows.map((r) => [r.fp8_ram_gib, r.ssd_ram_gib]),
+          (_, i) => {
+            const r = rows[i];
+            return `<b>Qwen4 35B-A3B, ${r.ctx}</b> (${r.ssd_prompt} prompt tok)<br>` +
+              `fp8_e4m3 RAM: ${r.fp8_ram_gib.toFixed(2)} GiB<br>` +
+              `fp8_e4m3 + ssd (${r.ssd_pool_mib} MiB): ${r.ssd_ram_gib.toFixed(2)} GiB` +
+              ` (${r.ssd_peak_rss_gib.toFixed(2)} GiB peak RSS)<br>` +
+              `needle: ${r.needle}`;
+          },
+          (_, i) => [`${rows[i].ssd_ram_gib.toFixed(2)} GiB`, true],
+        );
+      } else if (lcModel === "qwen4" && lcMetric === "decode") {
+        longLegend.innerHTML =
+          `<span><i class="dot dot-fp8"></i>fp8_e4m3 RAM</span>` +
+          `<span><i class="dot dot-n"></i>fp8_e4m3 + ssd (512K cold)</span>`;
+        longUpdate = dumbbell(longHost, {
+          rows: rows.map((r) => r.ctx),
+          ratioHead: "ssd hit",
+          kinds: [dotRing("var(--chart-n)", 2.5), dotSolid],
+        });
+        longUpdate(
+          rows.map((r) => [r.fp8_decode, r.ssd_decode]),
+          (_, i) => {
+            const r = rows[i];
+            return `<b>Qwen4 35B-A3B, ${r.ctx}</b> (${r.ssd_prompt} prompt tok)<br>` +
+              `fp8_e4m3 RAM: ${r.fp8_decode.toFixed(2)} tok/s decode<br>` +
+              `fp8_e4m3 + ssd (${r.ssd_pool_mib} MiB): ${r.ssd_decode.toFixed(2)} tok/s` +
+              `${r.ssd_decode_note ? ` (${r.ssd_decode_note})` : ""}, ${r.ssd_pp.toFixed(1)} tok/s pp, ${r.ssd_hit_pct.toFixed(1)}% hit` +
+              `${r.bench_decode != null ? `<br>bench: ${r.bench_decode.toFixed(2)} tok/s (${r.bench_ratio}× vs off, ${r.bench_hit_pct.toFixed(1)}% hit)` : ""}<br>` +
+              `needle: ${r.needle}`;
+          },
+          (_, i) => [`${rows[i].ssd_hit_pct.toFixed(1)}%`, true],
+        );
+      } else if (lcModel === "inkling2" && lcMetric === "memory") {
+        longLegend.innerHTML =
+          `<span><i class="dot dot-n"></i>fp8_e4m3 + ssd session</span>` +
+          `<span><i class="dot dot-off"></i>peak RSS</span>`;
+        longUpdate = dumbbell(longHost, {
+          rows: rows.map((r) => r.ctx),
+          ratioHead: "ssd session",
+          kinds: [dotSolid, dotRing("var(--slate)", 2)],
+        });
+        longUpdate(
+          rows.map((r) => [r.ssd_ram_gib, r.ssd_peak_rss_gib]),
+          (_, i) => {
+            const r = rows[i];
+            return `<b>Inkling 2 Mini, ${r.ctx}</b> (${r.ssd_prompt} prompt tok${r.note ? `, ${r.note}` : ""})<br>` +
+              `pool: ${r.ssd_pool_mib} MiB<br>` +
+              `session: ${r.ssd_ram_gib.toFixed(2)} GiB<br>` +
+              `peak RSS: ${r.ssd_peak_rss_gib.toFixed(2)} GiB<br>` +
+              `needle: ${r.needle}`;
+          },
+          (_, i) => [`${rows[i].ssd_ram_gib.toFixed(2)} GiB`, true],
+        );
+      } else {
+        longLegend.innerHTML = `<span><i class="dot dot-n"></i>fp8_e4m3 + ssd</span>`;
+        longUpdate = dumbbell(longHost, {
+          rows: rows.map((r) => r.ctx),
+          ratioHead: "ssd hit",
+          kinds: [dotSolid],
+        });
+        longUpdate(
+          rows.map((r) => [r.ssd_decode]),
+          (_, i) => {
+            const r = rows[i];
+            return `<b>Inkling 2 Mini, ${r.ctx}</b> (${r.ssd_prompt} prompt tok${r.note ? `, ${r.note}` : ""})<br>` +
+              `decode: ${r.ssd_decode.toFixed(2)} tok/s<br>` +
+              `prefill: ${r.ssd_pp.toFixed(1)} tok/s<br>` +
+              `hit: ${r.ssd_hit_pct.toFixed(1)}% · needle: ${r.needle}`;
+          },
+          (_, i) => [`${rows[i].ssd_hit_pct.toFixed(1)}%`, true],
+        );
+      }
+      styleMoves(longHost);
+    };
+
+    drawLong();
+    document.querySelectorAll("[data-lc-model]").forEach((b) => b.addEventListener("click", () => {
+      b.parentElement.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      lcModel = b.dataset.lcModel;
+      drawLong();
+    }));
+    document.querySelectorAll("[data-lc-metric]").forEach((b) => b.addEventListener("click", () => {
+      b.parentElement.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      lcMetric = b.dataset.lcMetric;
+      drawLong();
+    }));
+
+    const renderTbl = (caption, head, rows) =>
+      `<table><caption>${caption}</caption><thead><tr>${head.map((h) => `<th scope="col">${h}</th>`).join("")}</tr></thead><tbody>${
+        rows.map((r) => `<tr>${r.map((c, i) => (i ? `<td>${c}</td>` : `<th scope="row">${c}</th>`)).join("")}</tr>`).join("")}</tbody></table>`;
+    const qHead = ["Context", "Prompt tok", "fp8 RAM", "fp8 dec", "ssd pool", "ssd RAM", "Peak RSS", "ssd pp", "ssd dec", "Hit", "Needle"];
+    const qRows = lc.qwen4.map((r) => [
+      r.ctx,
+      r.ssd_prompt,
+      `${r.fp8_ram_gib.toFixed(2)} GiB`,
+      r.fp8_decode.toFixed(2),
+      `${r.ssd_pool_mib} MiB`,
+      `${r.ssd_ram_gib.toFixed(2)} GiB`,
+      `${r.ssd_peak_rss_gib.toFixed(2)} GiB`,
+      r.ssd_pp.toFixed(1),
+      `${r.ssd_decode.toFixed(2)}${r.ssd_decode_note ? ` (${r.ssd_decode_note})` : ""}`,
+      `${r.ssd_hit_pct.toFixed(1)}%`,
+      r.needle,
+    ]);
+    const iHead = ["Context", "Prompt tok", "Pool", "Session", "Peak RSS", "Prefill", "Decode", "Hit", "Needle"];
+    const iRows = lc.inkling2.map((r) => [
+      r.note ? `${r.ctx} (${r.note})` : r.ctx,
+      r.ssd_prompt,
+      `${r.ssd_pool_mib} MiB`,
+      `${r.ssd_ram_gib.toFixed(2)} GiB`,
+      `${r.ssd_peak_rss_gib.toFixed(2)} GiB`,
+      r.ssd_pp.toFixed(1),
+      r.ssd_decode.toFixed(2),
+      `${r.ssd_hit_pct.toFixed(1)}%`,
+      r.needle,
+    ]);
+    const details = document.createElement("details");
+    details.className = "chart-table";
+    details.innerHTML = `<summary>Show the numbers: Qwen4 35B-A3B and Inkling 2 Mini up to 512K</summary><div class="table-scroll">${
+      renderTbl("Qwen4 35B-A3B (UD-Q4_K_XL, MTP drafter on)", qHead, qRows) +
+      renderTbl("Inkling 2 Mini (UD-Q4_K_XL, --kv fp8_e4m3 --kv-paging ssd, 8,192-tok Quest budget)", iHead, iRows)
+    }</div>`;
+    longHost.after(details);
+  }
 
   // A table view of both charts for screen readers and anyone who wants the digits.
   const table = (host, caption, head, rows) => {
