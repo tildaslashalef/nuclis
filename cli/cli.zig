@@ -385,7 +385,7 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
                 // The window, not the configuration's context: an evaluation
                 // is comparable from its command line alone.
                 if (e.ctx != null) return error.DuplicateOption;
-                e.ctx = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                e.ctx = config.parseTokenCount(value) orelse return error.InvalidNumber;
             } else if (std.mem.eql(u8, flag, "--chunks")) {
                 if (e.chunks != null) return error.DuplicateOption;
                 const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
@@ -479,10 +479,10 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
                 g.prompt_tokens = value;
             } else if (std.mem.eql(u8, flag, "--max-tokens")) {
                 if (f.max_tokens != null) return error.DuplicateOption;
-                f.max_tokens = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                f.max_tokens = config.parseTokenCount(value) orelse return error.InvalidNumber;
             } else if (std.mem.eql(u8, flag, "--ctx-size")) {
                 if (f.ctx_size != null) return error.DuplicateOption;
-                f.ctx_size = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                f.ctx_size = config.parseTokenCount(value) orelse return error.InvalidNumber;
             } else if (std.mem.eql(u8, flag, "--kv")) {
                 if (f.kv != null) return error.DuplicateOption;
                 f.kv = std.meta.stringToEnum(config.KvPrecision, value) orelse return error.UnsupportedKvPrecision;
@@ -529,12 +529,12 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
                 f.draft_length = n;
             } else if (std.mem.eql(u8, flag, "--draft-max-depth")) {
                 if (f.draft_max_depth != null) return error.DuplicateOption;
-                const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                const n = config.parseTokenCount(value) orelse return error.InvalidNumber;
                 if (n > config.max_context) return error.InvalidNumber;
                 f.draft_max_depth = n;
             } else if (command == .agent and std.mem.eql(u8, flag, "--thinking-budget")) {
                 if (f.thinking_budget != null) return error.DuplicateOption;
-                const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidNumber;
+                const n = config.parseTokenCount(value) orelse return error.InvalidNumber;
                 if (n > config.max_output_tokens) return error.InvalidNumber;
                 f.thinking_budget = n;
             } else if (command == .agent and std.mem.eql(u8, flag, "--max-steps")) {
@@ -2004,6 +2004,9 @@ test "generation parses bounds and rejects duplicate or malformed options" {
     const options = try parseArgs(&.{ "generate", "--prompt", "Hi", "--max-tokens", "2", "--ctx-size", "16", "--raw" });
     try std.testing.expectEqual(@as(usize, 2), options.flags.max_tokens.?);
     try std.testing.expectEqual(@as(usize, 16), options.flags.ctx_size.?);
+    try std.testing.expectEqual(@as(usize, 262144), (try parseArgs(&.{ "generate", "--prompt", "Hi", "--ctx-size", "256k" })).flags.ctx_size.?);
+    try std.testing.expectEqual(@as(usize, 8192), (try parseArgs(&.{ "agent", "--max-tokens", "8k", "--thinking-budget", "4k", "--draft-max-depth", "32k" })).flags.max_tokens.?);
+    try std.testing.expectEqual(@as(usize, 32768), (try parseArgs(&.{ "eval", "--file", "wiki.raw", "--ctx-size", "32k" })).evaluation.ctx.?);
     try std.testing.expect(options.generation.raw);
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "generate", "--prompt", "a", "--prompt", "b" }));
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "generate", "--prompt", "a", "--backend", "cpu", "--backend", "metal" }));

@@ -681,10 +681,12 @@ pub const Completer = struct {
         try self.seen.appendSlice(self.alloc, text);
         self.seen_effort = self.effort;
         self.primed_len = text.len;
-        var snap = try self.eng.model.snapshot(self.alloc);
-        // A failed save costs the next process a prefill, nothing more.
-        if (!layer_observer) if (self.disk) |*d| d.save(self.alloc, disk_key, &snap) catch {};
-        self.keep(snap);
+        if (self.eng.model.pagedStats() == null) {
+            var snap = try self.eng.model.snapshot(self.alloc);
+            // A failed save costs the next process a prefill, nothing more.
+            if (!layer_observer) if (self.disk) |*d| d.save(self.alloc, disk_key, &snap) catch {};
+            self.keep(snap);
+        }
         return .{ .tokens = tokens.len };
     }
 
@@ -753,7 +755,7 @@ pub const Completer = struct {
     /// back to the prompt's end, the last point the next render shares.
     fn checkpoint(context: *anyopaque) Checkpoint {
         const self: *Completer = @ptrCast(@alignCast(context));
-        if (self.seen.items.len == 0) return .none;
+        if (self.seen.items.len == 0 or self.eng.model.pagedStats() != null) return .none;
         // The next render cannot continue past the prompt's end: go back
         // there first, so the state kept is one it can use. An output cut
         // at its budget may not render as generated either (a call it was

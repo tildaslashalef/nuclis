@@ -146,10 +146,23 @@ the final 512-block (8,192-token) budget.*
 - **Supported precisions:** `kv_paging` accepts `fp8_e4m3`, `f16`, and
   `f32`, and refuses `q8_0`. Use `--kv fp8_e4m3` for SSD paging so page
   reads stay compact (`4 KiB` on Qwen4, `32 KiB` on Inkling 2).
-- **Saved prefixes:** `nuclis cache` and `nuclis bench --prefix-cache`
-  snapshot contiguous unpaged sessions (`kv_paging.mode = off`). Paged
-  sessions use ephemeral NVMe files under `$NUCLIS_HOME/cache/kv/` that
-  vanish when the session closes.
+- **Saved prefixes and multi-turn sessions (trade-off by design):**
+  `nuclis cache`, `nuclis agent --resume`, `nuclis serve` prefix reuse,
+  and `nuclis bench --prefix-cache` snapshot contiguous unpaged
+  `Session.memory` (`kv_paging.mode = off`). When `kv_paging` is enabled,
+  global attention KV pages live outside `Session.memory` in a bounded
+  GPU LRU pool backed by ephemeral, immediately-unlinked NVMe files under
+  `$NUCLIS_HOME/cache/kv/`, so snapshots and recurrent marks are disabled
+  by design. Within a single live conversation in `nuclis agent` or
+  `nuclis serve`, subsequent turns that extend the prompt continue
+  directly in the live paged session without re-prefilling; however,
+  restarting (`--resume`), interleaving multiple conversations in
+  `nuclis serve`, or rewinding after a turn rewrite falls back to
+  re-prefilling from token 0. When your weights and KV fit in RAM (for
+  example Qwen4 35B-A3B at 256K in 2.96 GiB), prefer `--kv fp8_e4m3` with
+  `kv_paging.mode = off` so instant prefix snapshots stay enabled; use
+  `--kv-paging ssd` when you need the hard RAM ceiling (512K, pinned
+  multi-model `nuclis serve`, or tighter-RAM machines).
 - **Temporary NVMe space:** A full 512K SSD-paged prompt writes up to
   5.0 GiB of FP8 KV pages on Qwen4 (`4.72 GiB` measured at 495K prompt
   tokens) and up to 8.0 GiB on Inkling 2 (`7.50 GiB` at 491K) plus

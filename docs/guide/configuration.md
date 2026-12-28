@@ -77,10 +77,15 @@ nuclis config set generation.sampling.temperature null
 
 The key is a dotted name. The value is read as JSON when it parses as
 JSON and as a string otherwise, so `0.7`, `true`, and `["a"]` are typed and
-`gemma-4-e4b-qat` needs no quotes. `null` clears a key: the next layer
-down takes over, and a section left empty is removed. A refused value
-leaves the file as it was. `schema_version` and the `models` section
-itself are not set directly; set a key inside a model entry instead.
+`gemma-4-e4b-qat` needs no quotes. Token counts (`ctx_size`, `max_tokens`,
+`thinking_budget`, `draft_max_depth`, and the matching CLI flags) also
+accept binary `k`/`m` shorthands (`32k`, `64k`, `128k`, `256k`, `512k`),
+and byte-limit keys (`cache.*_bytes`, `serve.*_bytes`) accept `k`/`m`/`g`
+shorthands (`256m`, `4g`, `8g`), stored as canonical integers in
+`nuclis.json`. `null` clears a key: the next layer down takes over, and a
+section left empty is removed. A refused value leaves the file as it was.
+`schema_version` and the `models` section itself are not set directly; set
+a key inside a model entry instead.
 
 ## One model's settings
 

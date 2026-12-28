@@ -43,6 +43,99 @@ pub const max_context = inference.max_capacity;
 /// The longest context the gates measure; a longer one runs, with a notice.
 pub const supported_context = inference.supported_context;
 
+/// Parses a token count: plain base-10 digits or a binary `k`/`m` suffix
+/// (case-insensitive: `32k` = 32,768, `256k` = 262,144, `1m` = 1,048,576).
+pub fn parseTokenCount(text: []const u8) ?usize {
+    if (text.len == 0) return null;
+    const last = text[text.len - 1];
+    const mult: usize, const digits: []const u8 = switch (last) {
+        'k', 'K' => .{ 1024, text[0 .. text.len - 1] },
+        'm', 'M' => .{ 1024 * 1024, text[0 .. text.len - 1] },
+        else => .{ 1, text },
+    };
+    if (digits.len == 0) return null;
+    for (digits) |d| if (!std.ascii.isDigit(d)) return null;
+    const base = std.fmt.parseInt(usize, digits, 10) catch return null;
+    return std.math.mul(usize, base, mult) catch null;
+}
+
+/// Parses a byte size: plain base-10 bytes or a binary `k`/`m`/`g` suffix
+/// (`k`/`kb`/`kib`, `m`/`mb`/`mib`, `g`/`gb`/`gib`, case-insensitive).
+pub fn parseByteSize(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    var cut: usize = 0;
+    while (cut < text.len and std.ascii.isDigit(text[cut])) : (cut += 1) {}
+    if (cut == 0) return null;
+    const digits = text[0..cut];
+    const suffix = text[cut..];
+    const shift: u6 = if (suffix.len == 0)
+        0
+    else if (std.ascii.eqlIgnoreCase(suffix, "k") or std.ascii.eqlIgnoreCase(suffix, "kb") or std.ascii.eqlIgnoreCase(suffix, "kib"))
+        10
+    else if (std.ascii.eqlIgnoreCase(suffix, "m") or std.ascii.eqlIgnoreCase(suffix, "mb") or std.ascii.eqlIgnoreCase(suffix, "mib"))
+        20
+    else if (std.ascii.eqlIgnoreCase(suffix, "g") or std.ascii.eqlIgnoreCase(suffix, "gb") or std.ascii.eqlIgnoreCase(suffix, "gib"))
+        30
+    else
+        return null;
+    const base = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return std.math.mul(u64, base, @as(u64, 1) << shift) catch null;
+}
+
+fn leafFieldPath(key: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, key, "models.")) {
+        const rest = key["models.".len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return key;
+        return rest[dot + 1 ..];
+    }
+    return key;
+}
+
+fn parseConfigShorthand(key: []const u8, value: []const u8) ?i64 {
+    const leaf = leafFieldPath(key);
+    if (std.mem.eql(u8, leaf, "engine.ctx_size") or
+        std.mem.eql(u8, leaf, "ctx_size") or
+        std.mem.eql(u8, leaf, "generation.max_tokens") or
+        std.mem.eql(u8, leaf, "generation.draft_max_depth") or
+        std.mem.eql(u8, leaf, "agent.thinking_budget"))
+    {
+        const n = parseTokenCount(value) orelse return null;
+        return std.math.cast(i64, n);
+    }
+    if (std.mem.eql(u8, leaf, "cache.memory_bytes") or
+        std.mem.eql(u8, leaf, "cache.disk_bytes") or
+        std.mem.eql(u8, leaf, "serve.memory_bytes") or
+        std.mem.eql(u8, leaf, "serve.transcription_bytes"))
+    {
+        const n = parseByteSize(value) orelse return null;
+        return std.math.cast(i64, n);
+    }
+    return null;
+}
+
+test "token count and byte size shorthands parse cleanly and reject garbage" {
+    try std.testing.expectEqual(@as(?usize, 32768), parseTokenCount("32k"));
+    try std.testing.expectEqual(@as(?usize, 65536), parseTokenCount("64K"));
+    try std.testing.expectEqual(@as(?usize, 131072), parseTokenCount("128k"));
+    try std.testing.expectEqual(@as(?usize, 262144), parseTokenCount("256k"));
+    try std.testing.expectEqual(@as(?usize, 524288), parseTokenCount("512k"));
+    try std.testing.expectEqual(@as(?usize, 1048576), parseTokenCount("1m"));
+    try std.testing.expectEqual(@as(?usize, 4096), parseTokenCount("4096"));
+    try std.testing.expectEqual(@as(?usize, null), parseTokenCount(""));
+    try std.testing.expectEqual(@as(?usize, null), parseTokenCount("k"));
+    try std.testing.expectEqual(@as(?usize, null), parseTokenCount("-32k"));
+    try std.testing.expectEqual(@as(?usize, null), parseTokenCount("32kb"));
+
+    try std.testing.expectEqual(@as(?u64, 0), parseByteSize("0"));
+    try std.testing.expectEqual(@as(?u64, 256 << 20), parseByteSize("256m"));
+    try std.testing.expectEqual(@as(?u64, 256 << 20), parseByteSize("256MiB"));
+    try std.testing.expectEqual(@as(?u64, 4 << 30), parseByteSize("4g"));
+    try std.testing.expectEqual(@as(?u64, 8 << 30), parseByteSize("8GB"));
+    try std.testing.expectEqual(@as(?u64, null), parseByteSize(""));
+    try std.testing.expectEqual(@as(?u64, null), parseByteSize("4t"));
+    try std.testing.expectEqual(@as(?u64, null), parseByteSize("g"));
+}
+
 /// The once-a-session notice for a window past `supported_context`, or null.
 pub fn pastSupported(buf: []u8, ctx_size: usize) ?[]const u8 {
     if (ctx_size <= supported_context) return null;
@@ -1501,7 +1594,10 @@ pub fn set(gpa: Allocator, current: ?[]const u8, path: []const u8, key: []const 
     var loaded = try openText(gpa, current, path, diag);
     defer loaded.deinit();
     const arena = loaded.arena.allocator();
-    const literal: std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, arena, value, .{}) catch .{ .string = try arena.dupe(u8, value) };
+    const literal: std.json.Value = if (parseConfigShorthand(key, value)) |n|
+        .{ .integer = n }
+    else
+        std.json.parseFromSliceLeaky(std.json.Value, arena, value, .{}) catch .{ .string = try arena.dupe(u8, value) };
     var previous: ?[]u8 = null;
     errdefer if (previous) |p| gpa.free(p);
     if (std.mem.startsWith(u8, key, "models.")) {
@@ -2411,6 +2507,20 @@ test "set writes only what was set, validates it, and reports the previous value
     defer think.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, think.text, "\"think\": \"medium\"") != null);
     try std.testing.expect(think.previous == null);
+    // Shorthand values (`32k`..`512k`, `4g`, `256m`) write canonical JSON integers.
+    var ctx_short = try set(alloc, null, "t.json", "engine.ctx_size", "256k", &diag);
+    defer ctx_short.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_short.text, "\"ctx_size\": 262144") != null);
+    var entry_short = try set(alloc, ctx_short.text, "t.json", "models.inkling-2-mini.ctx_size", "512k", &diag);
+    defer entry_short.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, entry_short.text, "\"ctx_size\": 524288") != null);
+    var cache_short = try set(alloc, entry_short.text, "t.json", "cache.memory_bytes", "4g", &diag);
+    defer cache_short.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, cache_short.text, "\"memory_bytes\": 4294967296") != null);
+    var cleared_model_ctx = try set(alloc, cache_short.text, "t.json", "models.inkling-2-mini.ctx_size", "null", &diag);
+    defer cleared_model_ctx.deinit(alloc);
+    try std.testing.expectEqualStrings("524288", cleared_model_ctx.previous.?);
+
     // A catalogue name's overrides need no entry first; clearing the last
     // one removes the entry.
     var catalogue = try set(alloc, null, "t.json", "models.qwen4-35b-a3b.ctx_size", "16384", &diag);

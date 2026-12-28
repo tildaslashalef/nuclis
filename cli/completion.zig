@@ -34,6 +34,8 @@ pub const Value = union(enum) {
     file,
     dir,
     choice: []const []const u8,
+    /// Fixed choices with short per-value descriptions.
+    described: []const Candidate,
     /// A registry entry, a catalogue name, or a path.
     model,
     /// A model of any kind `serve` opens: decision, chat, or embedding.
@@ -115,22 +117,120 @@ fn names(comptime E: type) []const []const u8 {
     return list;
 }
 
+const think_choices = [_]Candidate{
+    .{ .text = "off", .description = "No reasoning tokens" },
+    .{ .text = "low", .description = "Brief reasoning (agent default)" },
+    .{ .text = "medium", .description = "Balanced reasoning" },
+    .{ .text = "high", .description = "Deep reasoning" },
+    .{ .text = "xhigh", .description = "Maximum reasoning effort" },
+};
+const backend_choices = [_]Candidate{
+    .{ .text = "metal", .description = "Apple Silicon GPU (default on macOS)" },
+    .{ .text = "cpu", .description = "Zig CPU reference executor" },
+};
+const ctx_size_choices = [_]Candidate{
+    .{ .text = "32k", .description = "32,768 tokens" },
+    .{ .text = "64k", .description = "65,536 tokens (default)" },
+    .{ .text = "128k", .description = "131,072 tokens" },
+    .{ .text = "256k", .description = "262,144 tokens" },
+    .{ .text = "512k", .description = "524,288 tokens (max)" },
+};
+const kv_precision_choices = [_]Candidate{
+    .{ .text = "f16", .description = "16-bit half precision (default)" },
+    .{ .text = "fp8_e4m3", .description = "8-bit FP8, halves KV RAM for long context" },
+    .{ .text = "q8_0", .description = "8-bit block-quantized (Inkling 2, Gemma 4)" },
+    .{ .text = "f32", .description = "32-bit full precision (reference)" },
+};
+const kv_paging_mode_choices = [_]Candidate{
+    .{ .text = "off", .description = "Contiguous KV in RAM, snapshots enabled (default)" },
+    .{ .text = "ssd", .description = "Bounded GPU pool + NVMe paging (Qwen4, Inkling 2)" },
+    .{ .text = "memory", .description = "Bounded GPU pool + in-RAM backing store" },
+};
+const kv_cache_mb_choices = [_]Candidate{
+    .{ .text = "256", .description = "256 MiB pool (good for 32K-64K)" },
+    .{ .text = "512", .description = "512 MiB pool" },
+    .{ .text = "1024", .description = "1 GiB pool (default, 128K-512K)" },
+    .{ .text = "2048", .description = "2 GiB pool" },
+    .{ .text = "4096", .description = "4 GiB pool" },
+};
+const kv_read_target_choices = [_]Candidate{
+    .{ .text = "16", .description = "16 misses/layer/step (stricter residency)" },
+    .{ .text = "24", .description = "24 misses/layer/step (default)" },
+    .{ .text = "32", .description = "32 misses/layer/step" },
+    .{ .text = "48", .description = "48 misses/layer/step" },
+    .{ .text = "64", .description = "64 misses/layer/step" },
+};
+const max_tokens_choices = [_]Candidate{
+    .{ .text = "1k", .description = "1,024 tokens" },
+    .{ .text = "2k", .description = "2,048 tokens" },
+    .{ .text = "4k", .description = "4,096 tokens" },
+    .{ .text = "8k", .description = "8,192 tokens (default)" },
+    .{ .text = "16k", .description = "16,384 tokens (max)" },
+};
+const thinking_budget_choices = [_]Candidate{
+    .{ .text = "0", .description = "Uncapped reasoning tokens" },
+    .{ .text = "1k", .description = "1,024 reasoning tokens" },
+    .{ .text = "2k", .description = "2,048 reasoning tokens (default)" },
+    .{ .text = "4k", .description = "4,096 reasoning tokens" },
+    .{ .text = "8k", .description = "8,192 reasoning tokens" },
+    .{ .text = "16k", .description = "16,384 reasoning tokens (max)" },
+};
+const max_steps_choices = [_]Candidate{
+    .{ .text = "8", .description = "8 model steps per turn" },
+    .{ .text = "16", .description = "16 model steps per turn" },
+    .{ .text = "32", .description = "32 model steps per turn (default)" },
+    .{ .text = "64", .description = "64 model steps per turn" },
+    .{ .text = "128", .description = "128 model steps per turn (max)" },
+};
+const draft_length_choices = [_]Candidate{
+    .{ .text = "2", .description = "2 draft tokens per verify step (Qwen4 default)" },
+    .{ .text = "3", .description = "3 draft tokens per verify step (Inkling 2 default)" },
+    .{ .text = "4", .description = "4 draft tokens per verify step (default)" },
+    .{ .text = "6", .description = "6 draft tokens per verify step" },
+    .{ .text = "7", .description = "7 draft tokens per verify step (max)" },
+};
+const draft_max_depth_choices = [_]Candidate{
+    .{ .text = "0", .description = "Never stop drafting by depth" },
+    .{ .text = "32k", .description = "Stop drafting past 32,768 tokens" },
+    .{ .text = "64k", .description = "Stop drafting past 65,536 tokens" },
+    .{ .text = "128k", .description = "Stop drafting past 131,072 tokens" },
+    .{ .text = "256k", .description = "Stop drafting past 262,144 tokens" },
+};
+const image_max_tokens_choices = [_]Candidate{
+    .{ .text = "auto", .description = "Projector maximum (default)" },
+    .{ .text = "256", .description = "At most 256 visual tokens per image" },
+    .{ .text = "512", .description = "At most 512 visual tokens per image" },
+    .{ .text = "1024", .description = "At most 1,024 visual tokens per image" },
+    .{ .text = "2048", .description = "At most 2,048 visual tokens per image" },
+    .{ .text = "4096", .description = "At most 4,096 visual tokens per image (max)" },
+};
+const speculative_flag_choices = [_]Candidate{
+    .{ .text = "on", .description = "Enable speculative decoding" },
+    .{ .text = "off", .description = "Disable speculative decoding" },
+};
+const profile_choices = [_]Candidate{
+    .{ .text = "qwen4", .description = "Qwen4 chat and tool-call template" },
+    .{ .text = "gemma4", .description = "Gemma 4 chat template" },
+    .{ .text = "gemma4_e", .description = "Gemma 4 E-series multimodal template" },
+    .{ .text = "inkling2", .description = "Inkling 2 segment and effort template" },
+};
+
 const json: Flag = .{ .name = "--json", .summary = "machine-readable output" };
 const model_flag: Flag = .{ .name = "--model", .value = .model, .summary = "registry entry, catalogue name, or path" };
 const prompt: Flag = .{ .name = "--prompt", .value = .text, .summary = "the prompt text" };
 const prompt_file: Flag = .{ .name = "--prompt-file", .value = .file, .summary = "the prompt, read from a file" };
 const prompt_tokens: Flag = .{ .name = "--prompt-tokens", .value = .text, .summary = "a JSON array of token ids" };
 const raw: Flag = .{ .name = "--raw", .summary = "skip the chat template" };
-const think: Flag = .{ .name = "--think", .value = .{ .choice = names(inference.profiles.Effort) }, .summary = "reasoning effort" };
-const image_max_tokens: Flag = .{ .name = "--image-max-tokens", .value = .{ .choice = &.{"auto"} }, .summary = "most tokens one image becomes" };
-const backend: Flag = .{ .name = "--backend", .value = .{ .choice = names(engine.Backend) }, .summary = "where the model runs" };
-const ctx_size: Flag = .{ .name = "--ctx-size", .value = .number, .summary = "context window in tokens" };
-const kv: Flag = .{ .name = "--kv", .value = .{ .choice = names(config.KvPrecision) }, .summary = "attention cache precision" };
-const kv_paging: Flag = .{ .name = "--kv-paging", .value = .{ .choice = names(config.KvPaging.Mode) }, .summary = "paged KV cache mode" };
-const kv_cache_mb: Flag = .{ .name = "--kv-cache-mb", .value = .number, .summary = "paged KV pool budget in MiB" };
-const kv_read_target: Flag = .{ .name = "--kv-read-target", .value = .number, .summary = "paged KV target misses per layer/step" };
+const think: Flag = .{ .name = "--think", .value = .{ .described = &think_choices }, .summary = "reasoning effort" };
+const image_max_tokens: Flag = .{ .name = "--image-max-tokens", .value = .{ .described = &image_max_tokens_choices }, .summary = "most tokens one image becomes" };
+const backend: Flag = .{ .name = "--backend", .value = .{ .described = &backend_choices }, .summary = "where the model runs" };
+const ctx_size: Flag = .{ .name = "--ctx-size", .value = .{ .described = &ctx_size_choices }, .summary = "context window in tokens (e.g. 64k, 256k, 512k)" };
+const kv: Flag = .{ .name = "--kv", .value = .{ .described = &kv_precision_choices }, .summary = "attention cache precision" };
+const kv_paging: Flag = .{ .name = "--kv-paging", .value = .{ .described = &kv_paging_mode_choices }, .summary = "paged KV cache mode" };
+const kv_cache_mb: Flag = .{ .name = "--kv-cache-mb", .value = .{ .described = &kv_cache_mb_choices }, .summary = "paged KV pool budget in MiB" };
+const kv_read_target: Flag = .{ .name = "--kv-read-target", .value = .{ .described = &kv_read_target_choices }, .summary = "paged KV target misses per layer/step" };
 const kv_index_overlay: Flag = .{ .name = "--kv-index-overlay", .value = .file, .summary = "optional indexer query overlay (.safetensors)" };
-const prompt_profile: Flag = .{ .name = "--prompt-profile", .value = .{ .choice = names(inference.profiles.Profile) }, .summary = "force a prompt profile" };
+const prompt_profile: Flag = .{ .name = "--prompt-profile", .value = .{ .described = &profile_choices }, .summary = "force a prompt profile" };
 const lora_flag: Flag = .{ .name = "--lora", .value = .lora, .repeat = true, .summary = "LoRA path, name under ~/.nuclis/loras, or Hub URL (optional :scale)" };
 
 /// Every draft variant the index names, once each.
@@ -155,11 +255,11 @@ const engine_flags = [_]Flag{
     kv_cache_mb,
     kv_read_target,
     kv_index_overlay,
-    .{ .name = "--max-tokens", .value = .number, .summary = "output budget" },
-    .{ .name = "--speculative", .value = .{ .choice = &.{ "on", "off" } }, .summary = "verify drafts from the draft source" },
+    .{ .name = "--max-tokens", .value = .{ .described = &max_tokens_choices }, .summary = "output budget" },
+    .{ .name = "--speculative", .value = .{ .described = &speculative_flag_choices }, .summary = "verify drafts from the draft source" },
     .{ .name = "--draft", .value = .{ .choice = draft_variants }, .summary = "an index model's draft variant" },
-    .{ .name = "--draft-length", .value = .number, .summary = "drafts per verify batch" },
-    .{ .name = "--draft-max-depth", .value = .number, .summary = "context depth drafting stops at; 0 never" },
+    .{ .name = "--draft-length", .value = .{ .described = &draft_length_choices }, .summary = "drafts per verify batch" },
+    .{ .name = "--draft-max-depth", .value = .{ .described = &draft_max_depth_choices }, .summary = "context depth drafting stops at; 0 never" },
     prompt_profile,
     lora_flag,
     .{ .name = "--seed", .value = .number, .summary = "sampler seed" },
@@ -183,8 +283,8 @@ pub const commands = [_]Command{
             .{ .name = "--continue", .short = "-c", .summary = "continue the newest session with its model and settings" },
             .{ .name = "--system-prompt", .value = .file, .summary = "replace the built system prompt" },
             think,
-            .{ .name = "--thinking-budget", .value = .number, .summary = "most reasoning tokens per step" },
-            .{ .name = "--max-steps", .value = .number, .summary = "most model steps per turn" },
+            .{ .name = "--thinking-budget", .value = .{ .described = &thinking_budget_choices }, .summary = "most reasoning tokens per step" },
+            .{ .name = "--max-steps", .value = .{ .described = &max_steps_choices }, .summary = "most model steps per turn" },
             image_max_tokens,
         } ++ engine_flags) },
         .{ .name = "ls", .summary = "this workspace's saved sessions", .flags = &.{json} },
@@ -513,6 +613,7 @@ pub fn candidates(arena: Allocator, target: Target, current: []const u8, state: 
             .file => return .file,
             .dir => return .dir,
             .choice => |choices| for (choices) |c| try list.append(arena, .{ .text = c }),
+            .described => |choices| try list.appendSlice(arena, choices),
             .model, .repo => {
                 // A path is the shell's to complete; `owner/repo` has no
                 // local list to offer.
@@ -549,16 +650,39 @@ pub fn candidates(arena: Allocator, target: Target, current: []const u8, state: 
             },
             .saved_voice => try list.appendSlice(arena, state.voices),
             .config_key => {
-                for (config.global_keys) |k| try list.append(arena, .{ .text = k.path });
+                for (config.global_keys) |k| try list.append(arena, .{ .text = k.path, .description = keyDescription(k.path) });
                 if (std.mem.startsWith(u8, current, "models.")) {
-                    for (state.registry) |name| for (config.entry_keys) |k| {
-                        try list.append(arena, .{ .text = try arena.print("models.{s}.{s}", .{ name, k.path }) });
-                    };
-                } else if (state.registry.len > 0) try list.append(arena, .{ .text = "models.", .description = "a registry entry's key" });
+                    const after = current["models.".len..];
+                    if (std.mem.indexOfScalar(u8, after, '.')) |dot| {
+                        const name = after[0..dot];
+                        for (config.entry_keys) |k| {
+                            try list.append(arena, .{
+                                .text = try arena.print("models.{s}.{s}", .{ name, k.path }),
+                                .description = keyDescription(k.path),
+                            });
+                        }
+                    } else {
+                        for (state.registry) |name| {
+                            try list.append(arena, .{
+                                .text = try arena.print("models.{s}.", .{name}),
+                                .description = "Per-model overrides for registry entry",
+                            });
+                        }
+                        for (&catalog.artifacts) |*e| {
+                            if (contains(state.registry, e.name)) continue;
+                            try list.append(arena, .{
+                                .text = try arena.print("models.{s}.", .{e.name}),
+                                .description = try arena.print("Per-model overrides ({s})", .{servedKind(e.kind)}),
+                            });
+                        }
+                    }
+                } else {
+                    try list.append(arena, .{ .text = "models.", .description = "Per-model overrides (models.<name>.<key>)" });
+                }
             },
             .config_value => {
-                if (std.mem.eql(u8, v.key, "engine.model")) try list.appendSlice(arena, state.models);
-                for (valueChoices(v.key)) |c| try list.append(arena, .{ .text = c });
+                if (configValueNeedsFile(v.key, current)) return .file;
+                try appendConfigValueCandidates(arena, &list, v.key, state);
             },
             .roles => {
                 // Complete the item after the last comma, keeping the ones
@@ -603,6 +727,321 @@ fn listed(typed: []const u8, role: []const u8) bool {
 
 fn isPathLike(word: []const u8) bool {
     return std.mem.indexOfScalar(u8, word, '/') != null or std.mem.startsWith(u8, word, ".") or std.mem.startsWith(u8, word, "~");
+}
+
+/// Short meaningful description for every `config set` key (global or `models.<name>.`).
+fn keyDescription(path: []const u8) []const u8 {
+    const table = [_]struct { key: []const u8, desc: []const u8 }{
+        // Engine
+        .{ .key = "engine.model", .desc = "Default chat model" },
+        .{ .key = "engine.backend", .desc = "Compute backend (metal or cpu)" },
+        .{ .key = "engine.ctx_size", .desc = "Context window in tokens (e.g. 64k, 256k, 512k)" },
+        .{ .key = "engine.kv_precision", .desc = "Attention KV cache precision (f16, fp8_e4m3, q8_0, f32)" },
+        .{ .key = "engine.kv_paging.mode", .desc = "Paged KV mode (off, ssd, memory)" },
+        .{ .key = "engine.kv_paging.cache_mb", .desc = "Paged KV GPU LRU pool size in MiB" },
+        .{ .key = "engine.kv_paging.read_target", .desc = "Target NVMe misses per layer per step" },
+        .{ .key = "engine.kv_paging.index_overlay", .desc = "Optional Qwen4 indexer overlay (.safetensors)" },
+        .{ .key = "engine.kv_paging.layer_grouped_prefill", .desc = "Stream long prompts one layer group at a time" },
+        // Generation
+        .{ .key = "generation.max_tokens", .desc = "Maximum output tokens per completion" },
+        .{ .key = "generation.think", .desc = "Default reasoning effort for generate" },
+        .{ .key = "generation.speculative", .desc = "Speculative decoding with the model's drafter" },
+        .{ .key = "generation.draft", .desc = "Catalogue model draft variant (e.g. dspark)" },
+        .{ .key = "generation.draft_length", .desc = "Draft tokens proposed per verify step" },
+        .{ .key = "generation.draft_max_depth", .desc = "Context depth where drafting stops (0 never)" },
+        .{ .key = "generation.image_max_tokens", .desc = "Maximum visual tokens per image (auto or count)" },
+        .{ .key = "generation.sampling.temperature", .desc = "Sampling temperature (0 is greedy)" },
+        .{ .key = "generation.sampling.top_k", .desc = "Keep top-K token candidates (0 disables)" },
+        .{ .key = "generation.sampling.top_p", .desc = "Nucleus probability mass cutoff" },
+        .{ .key = "generation.sampling.min_p", .desc = "Minimum token probability relative to top logit" },
+        .{ .key = "generation.sampling.presence_penalty", .desc = "Flat penalty on tokens already seen" },
+        .{ .key = "generation.sampling.repetition_penalty", .desc = "Multiplicative penalty on repeated tokens" },
+        // Agent
+        .{ .key = "agent.think", .desc = "Default reasoning effort for nuclis agent" },
+        .{ .key = "agent.fold_thinking", .desc = "Fold reasoning blocks after each answer" },
+        .{ .key = "agent.theme", .desc = "Terminal color palette" },
+        .{ .key = "agent.instructions", .desc = "Project instructions file (auto, off, or path)" },
+        .{ .key = "agent.thinking_budget", .desc = "Max reasoning tokens at low effort (0 uncapped)" },
+        .{ .key = "agent.max_steps", .desc = "Max tool/model steps per agent turn" },
+        .{ .key = "agent.web", .desc = "Enable opt-in web tools via web.url" },
+        // Per-kind model defaults
+        .{ .key = "decide.model", .desc = "Default decision model for nuclis decide" },
+        .{ .key = "embed.model", .desc = "Default embedding model for nuclis embed" },
+        .{ .key = "speech.model", .desc = "Default speech model for nuclis speak" },
+        .{ .key = "speech.voice", .desc = "Default speaker or saved voice for speech" },
+        .{ .key = "transcribe.model", .desc = "Default transcription model for nuclis transcribe" },
+        // Server
+        .{ .key = "serve.host", .desc = "Address nuclis serve binds to" },
+        .{ .key = "serve.port", .desc = "TCP port nuclis serve listens on" },
+        .{ .key = "serve.log", .desc = "Print one request summary line per call" },
+        .{ .key = "serve.request_log", .desc = "Write daily JSONL request logs under logs/" },
+        .{ .key = "serve.timeout", .desc = "Seconds a request may wait for the GPU" },
+        .{ .key = "serve.memory_bytes", .desc = "Memory budget for open models (e.g. 24g, null auto)" },
+        .{ .key = "serve.web", .desc = "Allow hosted web tools on nuclis serve" },
+        .{ .key = "serve.pin", .desc = "Models kept open permanently in nuclis serve" },
+        .{ .key = "serve.transcription_bytes", .desc = "Max audio upload size for /v1/audio/transcriptions" },
+        // Web & cache
+        .{ .key = "web.url", .desc = "HTTPS search gateway URL for opt-in web tools" },
+        .{ .key = "cache.memory_bytes", .desc = "In-memory prefix cache budget (e.g. 4g, 0 off)" },
+        .{ .key = "cache.disk_bytes", .desc = "On-disk prefix cache budget (e.g. 8g, 0 off)" },
+        // Per-model entry keys
+        .{ .key = "kind", .desc = "Model kind (generation, decision, embedding, speech, transcription)" },
+        .{ .key = "path", .desc = "Local model file or checkpoint directory path" },
+        .{ .key = "repo", .desc = "Hugging Face repository (owner/repo)" },
+        .{ .key = "file", .desc = "Main model filename in repo" },
+        .{ .key = "revision", .desc = "Pinned Hub commit, tag, or branch" },
+        .{ .key = "mmproj", .desc = "Companion vision/audio projector filename or path" },
+        .{ .key = "draft", .desc = "Companion draft model filename or path" },
+        .{ .key = "profile", .desc = "Force prompt profile for this model" },
+        .{ .key = "ctx_size", .desc = "Context window override in tokens (e.g. 64k, 256k, 512k)" },
+        .{ .key = "kv_paging.mode", .desc = "Paged KV mode override (off, ssd, memory)" },
+        .{ .key = "kv_paging.cache_mb", .desc = "Paged KV GPU LRU pool size override in MiB" },
+        .{ .key = "kv_paging.read_target", .desc = "Paged KV target misses per layer per step" },
+        .{ .key = "kv_paging.index_overlay", .desc = "Optional Qwen4 indexer overlay (.safetensors)" },
+        .{ .key = "kv_paging.layer_grouped_prefill", .desc = "Stream long prompts one layer group at a time" },
+        .{ .key = "loras", .desc = "Default LoRA adapters (path[:scale],...)" },
+    };
+    for (table) |row| if (std.mem.eql(u8, row.key, path)) return row.desc;
+    return "";
+}
+
+fn configLeaf(key: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, key, "models.")) {
+        const rest = key["models.".len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return "";
+        return rest[dot + 1 ..];
+    }
+    return key;
+}
+
+fn configModelKind(key: []const u8) ?catalog.ModelKind {
+    if (std.mem.eql(u8, key, "engine.model")) return .generation;
+    if (std.mem.eql(u8, key, "decide.model")) return .decision;
+    if (std.mem.eql(u8, key, "embed.model")) return .embedding;
+    if (std.mem.eql(u8, key, "speech.model")) return .speech;
+    if (std.mem.eql(u8, key, "transcribe.model")) return .transcription;
+    return null;
+}
+
+fn configValueNeedsFile(key: []const u8, current: []const u8) bool {
+    const leaf = configLeaf(key);
+    const is_file_key = std.mem.eql(u8, leaf, "engine.kv_paging.index_overlay") or
+        std.mem.eql(u8, leaf, "kv_paging.index_overlay") or
+        std.mem.eql(u8, leaf, "path") or
+        std.mem.eql(u8, leaf, "mmproj") or
+        std.mem.eql(u8, leaf, "draft");
+    if (!is_file_key) return false;
+    return !std.mem.startsWith(u8, "null", current) or current.len == 0;
+}
+
+fn keyAcceptsNull(key: []const u8) bool {
+    if (std.mem.startsWith(u8, key, "models.")) return true;
+    return contains(valueChoices(key), "null");
+}
+
+fn appendWithOptionalReset(arena: Allocator, list: *std.ArrayList(Candidate), key: []const u8, choices: []const Candidate) !void {
+    try list.appendSlice(arena, choices);
+    if (!keyAcceptsNull(key)) return;
+    for (choices) |c| if (std.mem.eql(u8, c.text, "null")) return;
+    try list.append(arena, .{ .text = "null", .description = "Clear override and use default" });
+}
+
+fn appendConfigValueCandidates(arena: Allocator, list: *std.ArrayList(Candidate), key: []const u8, state: State) !void {
+    const leaf = configLeaf(key);
+    if (configModelKind(key) != null) {
+        try list.appendSlice(arena, state.models);
+        if (keyAcceptsNull(key)) try list.append(arena, .{ .text = "null", .description = "Reset to catalogue default" });
+        return;
+    }
+    if (std.mem.eql(u8, key, "speech.voice")) {
+        for (catalog.artifacts) |e| for (e.traits.speakers) |speaker| {
+            const seen = for (list.items) |c| {
+                if (std.mem.eql(u8, c.text, speaker)) break true;
+            } else false;
+            if (!seen) try list.append(arena, .{ .text = speaker, .description = "CustomVoice speaker" });
+        };
+        try list.appendSlice(arena, state.voices);
+        return;
+    }
+    if (std.mem.eql(u8, key, "serve.pin")) {
+        try list.appendSlice(arena, state.served);
+        return;
+    }
+    if (std.mem.eql(u8, leaf, "loras")) {
+        try list.appendSlice(arena, state.loras);
+        try list.append(arena, .{ .text = "null", .description = "Clear LoRA adapters" });
+        return;
+    }
+    if (std.mem.eql(u8, leaf, "generation.draft")) {
+        for (draft_variants) |v| try list.append(arena, .{ .text = v, .description = "Catalogue draft variant" });
+        try list.append(arena, .{ .text = "null", .description = "Use model's default draft source" });
+        return;
+    }
+    if (std.mem.eql(u8, leaf, "engine.ctx_size") or std.mem.eql(u8, leaf, "ctx_size"))
+        return appendWithOptionalReset(arena, list, key, &ctx_size_choices);
+    if (std.mem.eql(u8, leaf, "engine.kv_precision"))
+        return appendWithOptionalReset(arena, list, key, &kv_precision_choices);
+    if (std.mem.eql(u8, leaf, "engine.kv_paging.mode") or std.mem.eql(u8, leaf, "kv_paging.mode"))
+        return appendWithOptionalReset(arena, list, key, &kv_paging_mode_choices);
+    if (std.mem.eql(u8, leaf, "engine.kv_paging.cache_mb") or std.mem.eql(u8, leaf, "kv_paging.cache_mb"))
+        return appendWithOptionalReset(arena, list, key, &kv_cache_mb_choices);
+    if (std.mem.eql(u8, leaf, "engine.kv_paging.read_target") or std.mem.eql(u8, leaf, "kv_paging.read_target"))
+        return appendWithOptionalReset(arena, list, key, &kv_read_target_choices);
+    if (std.mem.eql(u8, leaf, "engine.backend"))
+        return appendWithOptionalReset(arena, list, key, &backend_choices);
+    if (std.mem.eql(u8, leaf, "generation.think") or std.mem.eql(u8, leaf, "agent.think"))
+        return appendWithOptionalReset(arena, list, key, &think_choices);
+    if (std.mem.eql(u8, leaf, "generation.max_tokens"))
+        return appendWithOptionalReset(arena, list, key, &max_tokens_choices);
+    if (std.mem.eql(u8, leaf, "agent.thinking_budget"))
+        return appendWithOptionalReset(arena, list, key, &thinking_budget_choices);
+    if (std.mem.eql(u8, leaf, "agent.max_steps"))
+        return appendWithOptionalReset(arena, list, key, &max_steps_choices);
+    if (std.mem.eql(u8, leaf, "generation.draft_length"))
+        return appendWithOptionalReset(arena, list, key, &draft_length_choices);
+    if (std.mem.eql(u8, leaf, "generation.draft_max_depth"))
+        return appendWithOptionalReset(arena, list, key, &draft_max_depth_choices);
+    if (std.mem.eql(u8, leaf, "generation.image_max_tokens"))
+        return appendWithOptionalReset(arena, list, key, &image_max_tokens_choices);
+    if (std.mem.eql(u8, leaf, "profile"))
+        return appendWithOptionalReset(arena, list, key, &profile_choices);
+    if (std.mem.eql(u8, leaf, "agent.instructions")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "auto", .description = "Read AGENTS.md, then CLAUDE.md (default)" },
+            .{ .text = "off", .description = "Do not load project instructions" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "agent.theme")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "gruvbox-dark", .description = "Default terminal palette" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "cache.memory_bytes")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "0", .description = "Disable in-memory prefix cache" },
+            .{ .text = "2g", .description = "2 GiB in-memory prefix cache" },
+            .{ .text = "4g", .description = "4 GiB in-memory prefix cache (default)" },
+            .{ .text = "8g", .description = "8 GiB in-memory prefix cache" },
+            .{ .text = "16g", .description = "16 GiB in-memory prefix cache" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "cache.disk_bytes")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "0", .description = "Disable on-disk prefix cache" },
+            .{ .text = "4g", .description = "4 GiB on-disk prefix cache" },
+            .{ .text = "8g", .description = "8 GiB on-disk prefix cache (default)" },
+            .{ .text = "16g", .description = "16 GiB on-disk prefix cache" },
+            .{ .text = "32g", .description = "32 GiB on-disk prefix cache" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "serve.memory_bytes")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "null", .description = "Auto: RAM minus 1/3, max 16 GiB kept back (default)" },
+            .{ .text = "16g", .description = "Cap open models at 16 GiB" },
+            .{ .text = "24g", .description = "Cap open models at 24 GiB" },
+            .{ .text = "32g", .description = "Cap open models at 32 GiB" },
+            .{ .text = "40g", .description = "Cap open models at 40 GiB" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "serve.transcription_bytes")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "64m", .description = "64 MiB max audio upload" },
+            .{ .text = "128m", .description = "128 MiB max audio upload" },
+            .{ .text = "256m", .description = "256 MiB max audio upload (default)" },
+            .{ .text = "512m", .description = "512 MiB max audio upload" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "serve.host")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "127.0.0.1", .description = "Loopback only (default)" },
+            .{ .text = "localhost", .description = "Loopback hostname" },
+            .{ .text = "0.0.0.0", .description = "All interfaces (no authentication)" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "serve.port")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "9000", .description = "Default nuclis API port" },
+            .{ .text = "8080", .description = "Alternate HTTP port" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "serve.timeout")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "60", .description = "1 minute queue timeout" },
+            .{ .text = "300", .description = "5 minute queue timeout (default)" },
+            .{ .text = "600", .description = "10 minute queue timeout" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "generation.sampling.temperature")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "0", .description = "Greedy (deterministic)" },
+            .{ .text = "0.6", .description = "Focused sampling" },
+            .{ .text = "0.7", .description = "Balanced sampling" },
+            .{ .text = "1.0", .description = "Creative / thinking default" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "generation.sampling.top_k")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "0", .description = "Disable top-K filtering" },
+            .{ .text = "20", .description = "Keep top 20 tokens" },
+            .{ .text = "40", .description = "Keep top 40 tokens" },
+            .{ .text = "64", .description = "Keep top 64 tokens" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "generation.sampling.top_p")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "0.8", .description = "80% probability mass" },
+            .{ .text = "0.9", .description = "90% probability mass" },
+            .{ .text = "0.95", .description = "95% probability mass" },
+            .{ .text = "1.0", .description = "Disable nucleus filtering" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "generation.sampling.min_p")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "0", .description = "Disable min-P filtering" },
+            .{ .text = "0.05", .description = "5% of top token probability" },
+            .{ .text = "0.1", .description = "10% of top token probability" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "generation.sampling.presence_penalty")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "0", .description = "No presence penalty" },
+            .{ .text = "0.5", .description = "Light presence penalty" },
+            .{ .text = "1.0", .description = "Moderate presence penalty" },
+            .{ .text = "1.5", .description = "Strong presence penalty" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "generation.sampling.repetition_penalty")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "1.0", .description = "No repetition penalty" },
+            .{ .text = "1.05", .description = "Light repetition penalty" },
+            .{ .text = "1.1", .description = "Moderate repetition penalty" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "kind")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "generation", .description = "Chat / language model" },
+            .{ .text = "decision", .description = "Typed decision model (Laya)" },
+            .{ .text = "embedding", .description = "Embedding model" },
+            .{ .text = "speech", .description = "Text-to-speech model" },
+            .{ .text = "transcription", .description = "Speech-to-text model" },
+        });
+    }
+    const choices = valueChoices(key);
+    if (choices.len == 2 and std.mem.eql(u8, choices[0], "true") and std.mem.eql(u8, choices[1], "false") or
+        (choices.len == 3 and std.mem.eql(u8, choices[0], "true") and std.mem.eql(u8, choices[1], "false")))
+    {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "true", .description = "Enable" },
+            .{ .text = "false", .description = "Disable" },
+        });
+    }
+    for (choices) |c| {
+        const desc: []const u8 = if (std.mem.eql(u8, c, "null")) "Clear override and use default" else "";
+        try list.append(arena, .{ .text = c, .description = desc });
+    }
+    if (choices.len == 0 and keyAcceptsNull(key)) {
+        try list.append(arena, .{ .text = "null", .description = "Clear override and use default" });
+    }
 }
 
 /// The spelled-out values of a `config set` key, global or `models.<n>.`.
@@ -655,23 +1094,25 @@ fn gather(arena: Allocator, io: std.Io, environ: *const std.process.Environ.Map,
         .value => |v| v,
         else => return .{},
     };
-    const wants_models = switch (kind.kind) {
-        .model, .repo => true,
-        .config_value => std.mem.eql(u8, kind.key, "engine.model"),
-        else => false,
+    const model_kind: ?catalog.ModelKind = switch (kind.kind) {
+        .model, .repo => .generation,
+        .config_value => configModelKind(kind.key),
+        else => null,
     };
-    const wants_served = kind.kind == .served;
+    const wants_models = model_kind != null;
+    const wants_served = kind.kind == .served or (kind.kind == .config_value and std.mem.eql(u8, kind.key, "serve.pin"));
     const wants_present = kind.kind == .present;
     const wants_registry = kind.kind == .config_key and std.mem.startsWith(u8, "models.", current[0..@min(current.len, "models.".len)]);
-    const wants_voices = kind.kind == .voice or kind.kind == .saved_voice;
-    if (!wants_models and !wants_served and !wants_present and !wants_registry and !wants_voices and kind.kind != .session and kind.kind != .lora) return .{};
+    const wants_voices = kind.kind == .voice or kind.kind == .saved_voice or (kind.kind == .config_value and std.mem.eql(u8, kind.key, "speech.voice"));
+    const wants_loras = kind.kind == .lora or (kind.kind == .config_value and std.mem.eql(u8, configLeaf(kind.key), "loras"));
+    if (!wants_models and !wants_served and !wants_present and !wants_registry and !wants_voices and !wants_loras and kind.kind != .session) return .{};
     const root = (paths.root(arena, environ.get("NUCLIS_HOME"), environ.get("HOME")) catch null) orelse return .{};
     var state: State = .{};
     if (kind.kind == .session) {
         state.sessions = sessions(arena, io, root) catch &.{};
         return state;
     }
-    if (kind.kind == .lora) {
+    if (wants_loras) {
         state.loras = savedLoras(arena, io, root) catch &.{};
         return state;
     }
@@ -685,8 +1126,8 @@ fn gather(arena: Allocator, io: std.Io, environ: *const std.process.Environ.Map,
         for (registry.entries) |named| list.append(arena, named.name) catch break;
         state.registry = list.items;
     }
-    if (wants_models) state.models = models(arena, io, root, registry) catch &.{};
-    if (kind.kind == .served) state.served = served(arena, io, root, registry) catch &.{};
+    if (wants_models) state.models = modelsOfKind(arena, io, root, registry, model_kind.?) catch &.{};
+    if (wants_served) state.served = served(arena, io, root, registry) catch &.{};
     if (kind.kind == .present) state.present = onDisk(arena, io, root, registry) catch &.{};
     return state;
 }
@@ -765,17 +1206,18 @@ fn loadRegistry(arena: Allocator, io: std.Io, root: []const u8) config.Models {
     return loaded.config.models;
 }
 
-/// Registry entries (where each lives), then the catalogue's names not
-/// shadowed by one (architecture, quantization, local status).
-fn models(arena: Allocator, io: std.Io, root: []const u8, registry: config.Models) ![]const Candidate {
+/// Registry entries (where each lives), then the catalogue's names of `kind`
+/// not shadowed by one (architecture, quantization, local status).
+fn modelsOfKind(arena: Allocator, io: std.Io, root: []const u8, registry: config.Models, kind: catalog.ModelKind) ![]const Candidate {
     var list: std.ArrayList(Candidate) = .empty;
     for (registry.entries) |named| {
+        if ((named.entry.kind orelse .generation) != kind) continue;
         const where = (try located(arena, named.entry)) orelse continue;
         try list.append(arena, .{ .text = named.name, .description = where });
     }
     const dir = try model.modelsDir(arena, root);
     for (&catalog.artifacts) |*e| {
-        if (e.kind != .generation or registry.locator(e.name) != null) continue;
+        if (e.kind != kind or registry.locator(e.name) != null) continue;
         const path = try catalog.localPath(arena, dir, e, e.main());
         const status = catalog.status(arena, io, path, e.main().sha256, e.main().size) catch .absent;
         try list.append(arena, .{ .text = e.name, .description = try arena.print("{s} · {s} · {s}", .{ e.architecture, e.quantization, @tagName(status) }) });
@@ -983,11 +1425,42 @@ test "commands, actions, flags, and fixed values complete from the table" {
     try expectTexts(a, &.{ "agent", "ls", "--" }, .{}, &.{"--json"});
     try expectTexts(a, &.{ "model", "inspect", "x", "--" }, .{}, &.{ "--file", "--revision", "--metadata", "--tensors", "--tensor", "--against", "--layout", "--context", "--pull", "--with", "--all", "--variants", "--role", "--register", "--profile", "--force", "--json" });
     try expectTexts(a, &.{ "completion", "" }, .{}, &.{ "fish", "bash", "zsh" });
-    // Free text, numbers, and unknown commands complete to nothing.
+    // Free text, free numbers, and unknown commands complete to nothing.
     try expectTexts(a, &.{ "agent", "--prompt", "" }, .{}, &.{});
-    try expectTexts(a, &.{ "agent", "--ctx-size", "" }, .{}, &.{});
+    try expectTexts(a, &.{ "agent", "--seed", "" }, .{}, &.{});
+    try expectTexts(a, &.{ "agent", "--ctx-size", "" }, .{}, &.{ "32k", "64k", "128k", "256k", "512k" });
+    try expectTexts(a, &.{ "agent", "--kv", "" }, .{}, &.{ "f16", "fp8_e4m3", "q8_0", "f32" });
     try expectTexts(a, &.{ "nope", "" }, .{}, &.{});
     try expectTexts(a, &.{ "model", "nope", "" }, .{}, &.{});
+}
+
+test "every config key has a description and rich values complete with descriptions" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for (config.global_keys) |k| try testing.expect(keyDescription(k.path).len > 0);
+    for (config.entry_keys) |k| try testing.expect(keyDescription(k.path).len > 0);
+
+    const ctx_ans = try answerFor(a, &.{ "config", "set", "engine.ctx_size", "" }, .{});
+    try expectTexts(a, &.{ "config", "set", "engine.ctx_size", "" }, .{}, &.{ "32k", "64k", "128k", "256k", "512k" });
+    for (ctx_ans.lines) |c| try testing.expect(c.description.len > 0);
+
+    const kv_ans = try answerFor(a, &.{ "config", "set", "engine.kv_precision", "" }, .{});
+    try expectTexts(a, &.{ "config", "set", "engine.kv_precision", "" }, .{}, &.{ "f16", "fp8_e4m3", "q8_0", "f32" });
+    for (kv_ans.lines) |c| try testing.expect(c.description.len > 0);
+
+    try expectTexts(a, &.{ "config", "set", "engine.kv_paging.mode", "" }, .{}, &.{ "off", "ssd", "memory" });
+    try expectTexts(a, &.{ "config", "set", "models.inkling-2-mini.ctx_size", "" }, .{}, &.{ "32k", "64k", "128k", "256k", "512k", "null" });
+    try expectTexts(a, &.{ "config", "set", "cache.memory_bytes", "" }, .{}, &.{ "0", "2g", "4g", "8g", "16g" });
+    try expectTexts(a, &.{ "config", "set", "serve.memory_bytes", "" }, .{}, &.{ "null", "16g", "24g", "32g", "40g" });
+    // Two-level `models.` key completion offers catalogue names without registry entries.
+    const model_keys = try answerFor(a, &.{ "config", "set", "models.inkling" }, .{});
+    try testing.expectEqual(@as(usize, 1), model_keys.lines.len);
+    try testing.expectEqualStrings("models.inkling-2-mini.", model_keys.lines[0].text);
+    try testing.expect(model_keys.lines[0].description.len > 0);
+    // File-backed config keys hand off to path completion unless typing `null`.
+    try testing.expect(try answerFor(a, &.{ "config", "set", "engine.kv_paging.index_overlay", "" }, .{}) == .file);
+    try expectTexts(a, &.{ "config", "set", "engine.kv_paging.index_overlay", "n" }, .{}, &.{"null"});
 }
 
 test "paths go to the shell, and the user's state fills models, sessions, and keys" {
@@ -1085,6 +1558,7 @@ fn sample(value: Value) []const u8 {
         .text, .file, .dir, .session, .model, .served, .lora, .present, .voice, .saved_voice => "x",
         .number => "1",
         .choice => |c| c[0],
+        .described => |c| c[0].text,
         .repo => "owner/repo",
         .config_key => "agent.think",
         .config_value => "low",
