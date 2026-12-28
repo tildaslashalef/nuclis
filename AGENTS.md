@@ -23,8 +23,7 @@ per subject (`guide/`, `models/`, `engine/`, `app/`).
 ## The session protocol
 
 Work arrives as **units**, grouped into **milestones**, in the maintainer's
-tracker. `AGENTS.local.md`, when it exists, says where the tracker is and
-how to use it: read it first. Without it, the user's request is the work.
+tracker (see § Tracker below; server URL lives in `git config forgejo.url`).
 Tracked text never names the tracker's address.
 
 | Where | Holds |
@@ -374,3 +373,64 @@ gen`, never by hand. `make check` holds every link, the kinds' rules, the
 names, and the budgets (`scripts/repo/docs-check.py`);
 `python3 scripts/repo/docs-check.py --move old=new` moves a document or a
 section's anchor with its references.
+
+## Tracker
+
+Use the `tracker` skill and follow `~/.agents/skills/tracker/references/protocol.md`
+(server address lives in `git config forgejo.url`, never committed). This
+project's choices:
+
+- **Hosting:** forgejo (`git config forgejo.repo` at `git config forgejo.url`);
+  pull requests, Actions, and the wiki are off; no runners.
+- **GitHub:** frozen at v1.1.0; push nothing there.
+- **Proposals:** issues; decided design goes into the owning doc under `docs/`.
+- **Owner:** the maintainer.
+- **Extra labels:** `type/perf`.
+- **`area/*`:** `models`, `metal`, `cpu`, `quant`, `tokenizer`, `vision`,
+  `audio`, `agent`, `tui`, `cli`, `server`, `hub`, `gates`, `build`, `site`.
+- **Version command for bug reports:** `nuclis --version`.
+- **Milestones & units:** a milestone's branch is named in its Forgejo
+  description. One commit per unit on the milestone branch (`Closes #N`, plus
+  `status/done`); milestone lands by fast-forward into `main` on the user's
+  "merge". Before each unit's commit: `make check`, `make verify-auto` (+ tiers
+  it names), `make build-linux`, then `scripts/local/test-linux.sh`.
+- **Waiting upstream:** Zig, a model or drafter release, or Apple.
+
+## Linux tests
+
+`scripts/local/test-linux.sh` (excluded via `.git/info/exclude`, never
+committed) packs the working tree and runs `zig build test -Dmetal=false` + CPU
+build on the Linux dev VM via `artoo` (~90 s). Tracked text and issues never
+name the lab: *"Linux unit tests pass on a Linux x86-64 VM (Zig <version>)"*.
+
+## Specialists
+
+Unified roles live in `~/.agents/skills/` (Jedi tiers in `~/.agents/tiers.json`,
+subagent shims in `~/.gemini/config/agents/` and `~/.pi/agent/agents/`). Base
+branch in every brief: the milestone branch from its Forgejo description.
+
+| Role | Tier | When | Brief carries |
+| --- | --- | --- | --- |
+| `airlock` | `padawan` | After every unit, before commit, and at session start | Gate 1: `make check`, `make build-linux`, `scripts/local/test-linux.sh` (read-only, report failures only). Also `start`, `land`, `handoff`. |
+| `airlock` | `padawan` | Before commit (separate call) | Gate 2: `make verify-auto` + tiers it names (`verify-cpu`, `verify-long`); budgets in `gates.json`. |
+| `chronos` | `knight` | Change may affect speed, memory, or output quality; before claiming "faster" | `make speed-base` / `make speed` / `make workload` / `make bench*`; thresholds in `docs/benchmarks/README.md`, `workloads.json`, `gates.json`. Never run alongside another GPU/perf gate. |
+| `atlas` | `knight` | Unsure of a Zig std/build API, or mapping a subsystem | Question, `zig version`, `zig env` (`std_dir` / `lib_dir` `doc/langref.html`). |
+| `sentinel` | `master` | Before finishing a unit, before landing a branch, and after risky changes (shared code, allocators, GPU lifetimes, input parsing) | `git diff <base>`, `docs/spec.md`, `docs/architecture.md`, owning doc under `docs/`, `docs/development.md`, `AGENTS.md` Engineering rules, `make docs-check` drift. |
+| `sherlock` | `master` | Stubborn crashes, GPU/Metal bugs, numerical mismatches, allocator/concurrency bugs | Exact repro/trace, failing tier/prompt, files involved, what was ruled out. |
+| `cerebro` | `master`+ | Only when the user asks for a cross-agent second opinion (`agy` ↔ `pi`) | Review brief (`--brief -`, `-b <base>`). Never auto-invoked. |
+| `yoda` | `grandmaster` | Hard design decision, bug resisting two attempts, or large refactor plan | Question, what failed, files, `AGENTS.md`, `docs/spec.md` sections. |
+
+Not used: `shuri` (only UI is the Zig TUI and static `site/`).
+
+Order around a commit: `make fmt` (+ `make lint-py` if Python changed) →
+`airlock` Gate 1 + `sentinel` in parallel → `airlock` Gate 2 (`chronos` only
+when GPU is idle) → Conventional Commit on milestone branch, no trailers.
+
+Rules:
+- Run specialist checks in an isolated subagent (`agy` `invoke_subagent` or `pi`
+  `subagent` tool) at the role's tier; every brief names files, commands, base
+  branch, and expected output.
+- All roles here are read-only; verify reports before repeating. Never run
+  GPU-sharing gates concurrently.
+- Call `yoda` (default: `agy` Gemini Carbon) only on the hardest choices or
+  after two failed attempts; pass its execution verdict on to the user.
