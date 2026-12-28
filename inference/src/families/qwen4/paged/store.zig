@@ -22,6 +22,7 @@ pub const Store = struct {
 
     pub const VTable = struct {
         writeBlock: *const fn (ptr: *anyopaque, layer: usize, block_id: u32, page: []const u8) anyerror!void,
+        writeBlocks: *const fn (ptr: *anyopaque, layer: usize, start_block: u32, pages: []const u8) anyerror!void,
         readBlocks: *const fn (ptr: *anyopaque, layer: usize, fetches: []const Fetch, pool_pages: []u8, page_bytes: usize) anyerror!void,
         bytesRead: *const fn (ptr: *anyopaque) u64,
         bytesWritten: *const fn (ptr: *anyopaque) u64,
@@ -32,6 +33,13 @@ pub const Store = struct {
     /// Persists one completed block's packed `[K | V]` bytes.
     pub fn writeBlock(self: Store, layer: usize, block_id: u32, page: []const u8) !void {
         return self.vtable.writeBlock(self.ptr, layer, block_id, page);
+    }
+
+    /// Persists a contiguous range of completed blocks `[start_block .. start_block + count)`
+    /// from `pages` (`count * page_bytes` bytes).
+    pub fn writeBlocks(self: Store, layer: usize, start_block: u32, pages: []const u8) !void {
+        if (pages.len == 0) return;
+        return self.vtable.writeBlocks(self.ptr, layer, start_block, pages);
     }
 
     /// Reads `fetches` for `layer` directly into `pool_pages[dst_slot * page_bytes ..]`.
@@ -118,6 +126,16 @@ pub const MemoryStore = struct {
         self.bytes_written += self.page_bytes;
     }
 
+    pub fn writeBlocks(self: *MemoryStore, layer: usize, start_block: u32, pages: []const u8) !void {
+        if (pages.len == 0) return;
+        if (pages.len % self.page_bytes != 0) return error.InvalidShape;
+        const count = pages.len / self.page_bytes;
+        if (@as(usize, start_block) > self.max_blocks or count > self.max_blocks - @as(usize, start_block)) return error.InvalidShape;
+        for (0..count) |i| {
+            try self.writeBlock(layer, @intCast(@as(usize, start_block) + i), pages[i * self.page_bytes ..][0..self.page_bytes]);
+        }
+    }
+
     pub fn readBlocks(self: *MemoryStore, layer: usize, fetches: []const Fetch, pool_pages: []u8, page_bytes: usize) !void {
         if (layer >= self.layers or page_bytes == 0 or page_bytes != self.page_bytes) return error.InvalidShape;
         const max_slots = pool_pages.len / page_bytes;
@@ -151,6 +169,7 @@ pub const MemoryStore = struct {
 
     const vtable: Store.VTable = .{
         .writeBlock = writeBlockErased,
+        .writeBlocks = writeBlocksErased,
         .readBlocks = readBlocksErased,
         .bytesRead = bytesReadErased,
         .bytesWritten = bytesWrittenErased,
@@ -161,6 +180,11 @@ pub const MemoryStore = struct {
     fn writeBlockErased(ptr: *anyopaque, layer: usize, block_id: u32, page: []const u8) anyerror!void {
         const self: *MemoryStore = @ptrCast(@alignCast(ptr));
         return self.writeBlock(layer, block_id, page);
+    }
+
+    fn writeBlocksErased(ptr: *anyopaque, layer: usize, start_block: u32, pages: []const u8) anyerror!void {
+        const self: *MemoryStore = @ptrCast(@alignCast(ptr));
+        return self.writeBlocks(layer, start_block, pages);
     }
 
     fn readBlocksErased(ptr: *anyopaque, layer: usize, fetches: []const Fetch, pool_pages: []u8, page_bytes: usize) anyerror!void {
@@ -365,6 +389,28 @@ pub const SsdStore = struct {
         self.bytes_written += self.page_bytes;
     }
 
+    /// Writes a contiguous block range `[start_block .. start_block + count)` in
+    /// large sequential chunks (up to 4 MiB per syscall) to minimize APFS extent
+    /// fragmentation during layer-grouped prefill.
+    pub fn writeBlocks(self: *SsdStore, layer: usize, start_block: u32, pages: []const u8) !void {
+        if (pages.len == 0) return;
+        if (layer >= self.layers or pages.len % self.page_bytes != 0) return error.InvalidShape;
+        const count = pages.len / self.page_bytes;
+        if (@as(usize, start_block) > self.max_blocks or count > self.max_blocks - @as(usize, start_block)) return error.InvalidShape;
+        const base_off = self.blockOffset(layer, start_block);
+        const chunk_bytes: usize = 4 * 1024 * 1024;
+        var pos: usize = 0;
+        while (pos < pages.len) {
+            const n = @min(chunk_bytes, pages.len - pos);
+            try self.pwriteExact(pages[pos..][0..n], base_off + @as(u64, pos));
+            pos += n;
+        }
+        for (0..count) |i| {
+            self.markWritten(layer, @intCast(@as(usize, start_block) + i));
+        }
+        self.bytes_written += pages.len;
+    }
+
     fn ensureWorkers(self: *SsdStore) void {
         if (self.spawned > 0) return;
         for (0..worker_count) |i| {
@@ -482,6 +528,7 @@ pub const SsdStore = struct {
 
     const vtable: Store.VTable = .{
         .writeBlock = writeBlockErased,
+        .writeBlocks = writeBlocksErased,
         .readBlocks = readBlocksErased,
         .bytesRead = bytesReadErased,
         .bytesWritten = bytesWrittenErased,
@@ -492,6 +539,11 @@ pub const SsdStore = struct {
     fn writeBlockErased(ptr: *anyopaque, layer: usize, block_id: u32, page: []const u8) anyerror!void {
         const self: *SsdStore = @ptrCast(@alignCast(ptr));
         return self.writeBlock(layer, block_id, page);
+    }
+
+    fn writeBlocksErased(ptr: *anyopaque, layer: usize, start_block: u32, pages: []const u8) anyerror!void {
+        const self: *SsdStore = @ptrCast(@alignCast(ptr));
+        return self.writeBlocks(layer, start_block, pages);
     }
 
     fn readBlocksErased(ptr: *anyopaque, layer: usize, fetches: []const Fetch, pool_pages: []u8, page_bytes: usize) anyerror!void {

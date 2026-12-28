@@ -1041,7 +1041,9 @@ fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision, mode: i
         return error.PagedStatsMismatch;
     }
 
-    // Exact paged prefill in two uneven mid-block chunks vs. unpaged CPU rounded oracle.
+    // Exact paged prefill in two uneven mid-block chunks (chunk=24 -> second
+    // call has 25 > 24 tokens starting mid-block at position 19, exercising
+    // multi-turn layer-grouped prefill) vs. unpaged CPU rounded oracle.
     var exact_rt = try inference.models.qwen4_runtime.Runtime.init(gpa, io, mapped.view(), binding, capacity, false, false);
     defer exact_rt.deinit();
     exact_rt.cache_rounding = kv;
@@ -1052,6 +1054,55 @@ fn pagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision, mode: i
     try gpu_plan.prefill(tokens[19..], gpu_logits, null, null, null, null, null);
     try expectFinite(gpu_logits);
     run.chunked = .of(gpu_logits, exact_logits);
+
+    // Verify layer-grouped single-call multi-chunk prefill (44 tokens, chunk=12)
+    // matches standard chunked prefill (`layer_grouped_prefill = false`) and
+    // transitions cleanly into paged decode steps.
+    if (mode == .ssd) {
+        const std_cfg: inference.kv_paging.Config = .{ .mode = .ssd, .read_target = 2, .layer_grouped_prefill = false };
+        const grp_cfg: inference.kv_paging.Config = .{ .mode = .ssd, .read_target = 2, .layer_grouped_prefill = true };
+        var std_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, false, false, std_cfg, override_slots, cache_dir);
+        defer std_plan.deinit();
+        var grp_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, false, false, grp_cfg, override_slots, cache_dir);
+        defer grp_plan.deinit();
+        const std_logits = try gpa.alloc(f32, vocabulary);
+        defer gpa.free(std_logits);
+        const grp_logits = try gpa.alloc(f32, vocabulary);
+        defer gpa.free(grp_logits);
+        try std_plan.prefill(&tokens, std_logits, null, null, null, null, null);
+        try grp_plan.prefill(&tokens, grp_logits, null, null, null, null, null);
+        try expectFinite(std_logits);
+        try expectFinite(grp_logits);
+        const grp_prefill_diff = Deviation.of(grp_logits, std_logits);
+        run.chunked = run.chunked.merge(grp_prefill_diff);
+        // Verify 4 decode steps after layer-grouped prefill run cleanly with
+        // seeded LRU pools (with evictions active) and zero non-finite logits;
+        // also check exact post-prefill decode parity when all 11 blocks fit.
+        for (0..4) |s| {
+            const tok: u32 = @intCast((s * 17 + 3) % vocabulary);
+            var grp_g: u32 = undefined;
+            try grp_plan.step(tok, grp_logits, &grp_g, null, null, null);
+            try expectFinite(grp_logits);
+        }
+        var std_full = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, false, false, std_cfg, 16, cache_dir);
+        defer std_full.deinit();
+        var grp_full = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, false, false, grp_cfg, 16, cache_dir);
+        defer grp_full.deinit();
+        try std_full.prefill(&tokens, std_logits, null, null, null, null, null);
+        try grp_full.prefill(&tokens, grp_logits, null, null, null, null, null);
+        run.chunked = run.chunked.merge(.of(grp_logits, std_logits));
+        for (0..4) |s| {
+            const tok: u32 = @intCast((s * 17 + 3) % vocabulary);
+            var std_g: u32 = undefined;
+            var grp_g: u32 = undefined;
+            try std_full.step(tok, std_logits, &std_g, null, null, null);
+            try grp_full.step(tok, grp_logits, &grp_g, null, null, null);
+            try expectFinite(std_logits);
+            try expectFinite(grp_logits);
+            run.chunked = run.chunked.merge(.of(grp_logits, std_logits));
+            run.greedy_agrees = run.greedy_agrees and (grp_g == std_g);
+        }
+    }
     return run;
 }
 

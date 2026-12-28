@@ -66,6 +66,14 @@ pub const State = struct {
     page_bytes: usize,
     max_blocks: usize,
     slot_count: usize,
+    /// Owned copy of the ephemeral SSD cache directory (e.g. `$NUCLIS_HOME/cache/kv`),
+    /// reused by layer-grouped prefill for its temporary residual spill file.
+    cache_dir: ?[]u8 = null,
+    /// Single contiguous GPU pool backing all `paged_layers` slices (`paged_layers
+    /// * slot_count * page_bytes`). During decode each layer uses its own slice;
+    /// during layer-grouped prefill the single active QSA layer borrows the full
+    /// `paged_layers * slot_count` capacity with zero extra RAM allocation.
+    pool_storage: Buffer,
     store: store_mod.Store,
     event: metal.Event,
     event_val: u64 = 0,
@@ -122,9 +130,12 @@ pub const State = struct {
         const self = try alloc.create(State);
         errdefer alloc.destroy(self);
 
+        const cache_dir_copy: ?[]u8 = if (cache_dir) |d| try alloc.dupe(u8, d) else null;
+        errdefer if (cache_dir_copy) |d| alloc.free(d);
+
         const store = switch (cfg.mode) {
             .memory => (try store_mod.MemoryStore.init(alloc, paged_layers, max_blocks, pb)).store(),
-            .ssd => (try store_mod.SsdStore.init(alloc, io, cache_dir, paged_layers, max_blocks, pb)).store(),
+            .ssd => (try store_mod.SsdStore.init(alloc, io, cache_dir_copy, paged_layers, max_blocks, pb)).store(),
             .off => unreachable,
         };
         errdefer store.deinit();
@@ -167,9 +178,10 @@ pub const State = struct {
         errdefer for (self.layers[0..init_layers]) |*l| l.pool.deinit();
 
         const pool_buf_bytes = slots * pb;
+        const pool_storage = try created.create(paged_layers * pool_buf_bytes);
         const slot_table_bytes = @max(@as(usize, 4), max_blocks * 4);
-        for (&self.layers) |*l| {
-            const pool_buf = try created.create(pool_buf_bytes);
+        for (&self.layers, 0..) |*l, g| {
+            const pool_buf = pool_storage.slice(g * pool_buf_bytes, pool_buf_bytes);
             const tail_buf = try created.create(pb);
             const slot_table_buf = try created.create(slot_table_bytes);
             const prev_q_buf = try created.create(index_query_width * 4);
@@ -209,6 +221,8 @@ pub const State = struct {
         self.page_bytes = pb;
         self.max_blocks = max_blocks;
         self.slot_count = slots;
+        self.cache_dir = cache_dir_copy;
+        self.pool_storage = pool_storage;
         self.store = store;
         self.event = event;
         self.event_val = 0;
@@ -267,13 +281,20 @@ pub const State = struct {
             b.release(l.prev_q_buf) catch {};
             b.release(l.slot_table_buf) catch {};
             b.release(l.tail_buf) catch {};
-            b.release(l.pool_buf) catch {};
         }
+        b.release(self.pool_storage) catch {};
         if (self.has_overlay) {
             for (0..paged_layers) |g| b.release(self.overlay_buffers[g]) catch {};
         }
         self.store.deinit();
+        if (self.cache_dir) |d| alloc.free(d);
         alloc.destroy(self);
+    }
+
+    /// Total physical page slots across the unified `pool_storage` buffer
+    /// (available to a single active QSA layer during layer-grouped prefill).
+    pub fn totalPoolSlots(self: *const State) usize {
+        return paged_layers * self.slot_count;
     }
 
     pub const OverlayWeight = struct { buffer: Buffer, matrix: cpu.Matrix };

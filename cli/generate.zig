@@ -460,11 +460,44 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8, setting
     const text = if (presenter.turn) |*turn| turn.split.answer.items else presentation.written();
     const reasoning = if (presenter.turn) |*turn| turn.split.reasoning.items else "";
     if (json) {
+        const KvPagingJson = struct {
+            mode: []const u8,
+            cache_mb: usize,
+            read_target: usize,
+            paged_bytes: u64,
+            decode_steps: u64,
+            prefill_blocks: u64,
+            hits: u64,
+            misses: u64,
+            evictions: u64,
+            bytes_read: u64,
+            bytes_written: u64,
+            io_milliseconds: f64,
+            hit_rate: f64,
+            misses_per_layer_step: f64,
+        };
+        const kv_paging_json: ?KvPagingJson = if (eng.model.pagedStats()) |ps| .{
+            .mode = @tagName(settings.kv_paging.mode),
+            .cache_mb = settings.kv_paging.cache_mb,
+            .read_target = settings.kv_paging.read_target,
+            .paged_bytes = eng.model.pagedBytes(),
+            .decode_steps = ps.decode_steps,
+            .prefill_blocks = ps.prefill_blocks,
+            .hits = ps.hits,
+            .misses = ps.misses,
+            .evictions = ps.evictions,
+            .bytes_read = ps.bytes_read,
+            .bytes_written = ps.bytes_written,
+            .io_milliseconds = @as(f64, @floatFromInt(ps.io_ns)) / 1e6,
+            .hit_rate = ps.hitRate(),
+            .misses_per_layer_step = ps.missesPerStep(),
+        } else null;
         try std.json.Stringify.value(.{
             .schema_version = @as(u32, 3),
             .backend = @tagName(settings.backend),
             .kv_precision = @tagName(eng.kv_precision),
-            .session_bytes = eng.model.session().bytes(),
+            .session_bytes = eng.model.session().bytes() + eng.model.pagedBytes(),
+            .kv_paging = kv_paging_json,
             .sampling = sampler.options,
             .speculative = settings.speculative,
             .draft_length = settings.draft_length,

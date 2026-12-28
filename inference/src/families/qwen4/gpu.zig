@@ -32,6 +32,7 @@ const draft_source = @import("../../core/runtime/draft.zig");
 const paged_mod = @import("paged/root.zig");
 const paged_gpu = paged_mod.gpu;
 const paged_pool = paged_mod.pool;
+const paged_prefill = paged_mod.prefill;
 const Buffer = metal.Buffer;
 
 const hidden = model.hidden;
@@ -740,6 +741,11 @@ pub const Plan = struct {
         if (penalties) |p| try self.readout.syncPenalties(p);
         try self.settle();
         try model.addSpans(&self.state, spans);
+        if (self.paged) |p| if (paged_prefill.canUseGrouped(p, self.state.position, tokens.len, self.chunk)) {
+            if (observer == null or observer.?.experts == null) {
+                return self.feedLayerGrouped(p, tokens, spans, features, logits, greedy, topk, penalties, h_rows, observer);
+            }
+        };
         // The first chunk's table rows are read before it, each later one's
         // while the GPU runs the chunk before; `warmEngram` returns once the
         // readers are done with the chunk about to run. The readers are
@@ -798,6 +804,235 @@ pub const Plan = struct {
         for (self.streams_rows.floats()[0 .. count * residual]) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
         try self.reportTap(observer, batch, count);
         try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+    }
+
+    /// Layer-grouped prefill for paged KV (`qwen4/paged/prefill.zig`): runs
+    /// all prompt chunks through 10 groups of 4 layers (3 GDN + 1 QSA) so the
+    /// single active QSA layer borrows the full `pool_storage` with zero SSD
+    /// read-back, flushes completed blocks sequentially once per group, and
+    /// spills inter-group 4-stream residuals to an unlinked `F_NOCACHE` file
+    /// past `ram_threshold_bytes`.
+    fn feedLayerGrouped(
+        self: *Plan,
+        p: *paged_gpu.State,
+        tokens: []const u32,
+        spans: []const model.VisionSpan,
+        features: []const f32,
+        logits: ?[]f32,
+        greedy: ?*u32,
+        topk: ?*sampling.TopK,
+        penalties: ?sampling.Penalties,
+        h_rows: ?[]f32,
+        observer: ?Observer,
+    ) !void {
+        const b = self.backend;
+        const start_pos = self.state.position;
+        const before_blocks = start_pos / ratio;
+        const after_blocks = (start_pos + tokens.len) / ratio;
+
+        var res_store = try paged_prefill.ResidualStore.init(self.alloc, p.io, p.cache_dir, tokens.len, residual);
+        defer res_store.deinit();
+        const saved_selected = try self.alloc.alloc(u32, paged_prefill.paged_layers * budget);
+        defer self.alloc.free(saved_selected);
+        var has_selected: [paged_prefill.paged_layers]bool = @splat(false);
+
+        try self.state.beginChunk(tokens.len);
+        errdefer self.state.fail();
+        self.syncRope(start_pos, tokens.len);
+
+        var warm: Warm.Pool = .{ .io = self.io };
+        defer warm.deinit();
+        var ids = runtime.loadHistory(self.state.layers[runtime.engram_slot].recurrent.matrix);
+        const embedding = try self.weight(self.binding.token_embedding);
+
+        for (0..paged_prefill.paged_layers) |g| {
+            const qsa_il = g * 4 + 3;
+            const is_first = (g == 0);
+            const is_last = (g + 1 == paged_prefill.paged_layers);
+            try paged_prefill.prepareLayerGroup(p, g, before_blocks, after_blocks);
+            if (is_first) {
+                try self.warmEngram(&warm, tokens[0..@min(self.chunk, tokens.len)], ids);
+            }
+
+            var offset: usize = 0;
+            var last_count: usize = 0;
+            while (offset < tokens.len) {
+                const count = @min(self.chunk, tokens.len - offset);
+                const pos = start_pos + offset;
+                const last_chunk = (offset + count == tokens.len);
+                last_count = count;
+                const chunk_tokens = tokens[offset..][0..count];
+                const images: Images = .{ .spans = spans, .features = features, .first = offset };
+
+                if (is_first) {
+                    for (chunk_tokens) |t| ids = cpu.engram.advance(self.binding.hash, ids, t);
+                    try self.warmEngram(&warm, tokens[offset + count ..][0..@min(self.chunk, tokens.len - offset - count)], ids);
+                    try self.engramRows(chunk_tokens);
+                    for (0..count) |t| if (images.row(t)) |row| @memcpy(self.x.floats()[t * hidden ..][0..hidden], row);
+                } else {
+                    try res_store.readChunk(offset, self.streams_rows.floats()[0 .. count * residual]);
+                }
+
+                try b.begin();
+                errdefer b.discard();
+                if (is_first) {
+                    for (chunk_tokens, 0..) |token, t| if (images.row(t) == null) try b.embed(embedding.buffer, embedding.matrix, token, rowOf(self.x, t, hidden));
+                    try b.hyperExpand(self.streams_rows, self.x, streams, hidden, count, residual, hidden);
+                }
+                for (g * 4..g * 4 + 4) |il| {
+                    if (il == model.engram_layer) try self.engramBlock(count);
+                    if (il == qsa_il) {
+                        try self.recordLayerGroupedQsa(p, il, pos, count);
+                    } else {
+                        try self.recordLayer(il, pos, count, false);
+                    }
+                    if (observer) |o| if (o.check) |check| try check(o.context);
+                }
+                if (is_last and last_chunk and (logits != null or greedy != null or topk != null)) {
+                    try self.hyperRead(self.output_hc, rowOf(self.streams_rows, count - 1, residual), 1, null, self.head);
+                    try self.mm(self.binding.output, self.head, hidden, self.readout.logits, model.vocabulary, 1);
+                    try self.readout.select(b, greedy != null, topk, penalties);
+                }
+                try b.commit();
+
+                const out_res = self.streams_rows.floats()[0 .. count * residual];
+                for (out_res) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+                if (!is_last) {
+                    try res_store.writeChunk(offset, out_res);
+                } else if (h_rows) |h| {
+                    @memcpy(h[offset * residual ..][0 .. count * residual], out_res);
+                }
+
+                offset += count;
+                if (observer) |o| if (o.progress) |call| try call(o.context, .{
+                    .phase = .prefill,
+                    .position = (g * tokens.len + offset) / paged_prefill.paged_layers,
+                    .target = tokens.len,
+                });
+            }
+
+            if (is_first) warm.wait();
+            const last_row_list: ?[]const u32 = if (after_blocks > budget and last_count > 0)
+                @as([*]const u32, @ptrCast(@alignCast(self.lists.host)))[(last_count - 1) * budget ..][0..budget]
+            else
+                null;
+            has_selected[g] = try paged_prefill.finishLayerGroup(p, g, before_blocks, after_blocks, last_row_list, saved_selected[g * budget ..][0..budget]);
+        }
+
+        try paged_prefill.seedDecodePools(p, after_blocks, &has_selected, saved_selected);
+        try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+        try self.state.commitChunk(tokens.len);
+    }
+
+    /// Records a QSA layer during layer-grouped prefill (one command buffer
+    /// per chunk, attending over the active layer's in-RAM `pool_storage`).
+    fn recordLayerGroupedQsa(self: *Plan, p: *paged_gpu.State, il: usize, position: usize, count: usize) !void {
+        const b = self.backend;
+        const layer = self.binding.layerAt(il);
+        const c = self.constants[il];
+        try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
+        try self.attentionPagedGrouped(p, layer.mixer.sparse_attention, c, il, position, count);
+        try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
+        try self.hyperRead(c.ffn_hc, self.streams_rows, count, self.alpha, self.input);
+        try self.mixture(layer.experts, c, il, count);
+        try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
+    }
+
+    /// In-RAM layer-grouped paged attention for one chunk: packs K/V directly
+    /// into `p.pool_storage` via identity `slot_table` and runs 16-row paged
+    /// attention dispatches inside the open command buffer with zero SSD reads.
+    fn attentionPagedGrouped(self: *Plan, p: *paged_gpu.State, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize) !void {
+        const b = self.backend;
+        const k = c.mixer.sparse_attention;
+        const heads = model.heads;
+        const kv_heads = model.kv_heads;
+        const qw = model.query_width;
+        const kw = model.kv_width;
+        const dims = model.rope_dimensions;
+        const qsa_idx = il / 4;
+        const l = &p.layers[qsa_idx];
+
+        const parts = [_]Projection{
+            .{ .weight = try self.weight(s.key), .output = self.k },
+            .{ .weight = try self.weight(s.value), .output = self.v },
+            .{ .weight = try self.weight(s.query_gate), .output = self.qg },
+        };
+        try self.projections(&parts, .plain, count);
+        try b.rmsNorm(self.qg, k.query_norm, self.q, .{ .rows = count * heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon });
+        try b.rmsNorm(self.k, k.key_norm, self.k, .{ .rows = count * kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon });
+        try b.ropeRows(self.q, self.rope_table, heads, hs, dims, position, count, qw, .split_half);
+        try b.ropeRows(self.k, self.rope_table, kv_heads, hs, dims, position, count, kw, .split_half);
+
+        const index = self.state.layers[runtime.indexSlot(il)].attention;
+        const ring = self.stateFloats(self.state.layers[runtime.ringSlot(il)].recurrent.history);
+        try self.mm(s.indexer.key, self.input, hidden, self.index_rows, index_width, count);
+        const total = position + count;
+        const before = position / ratio;
+        const after = total / ratio;
+        if (after > before) {
+            try b.sparseBlockKeysCompact(
+                ring,
+                self.index_rows,
+                k.index_key_norm,
+                self.rope_table,
+                self.stateSlice(index.keys.range(0, after * ratio)),
+                index_width,
+                ratio,
+                before,
+                after - before,
+                position,
+                count,
+                runtime.raw_ring_rows,
+                index_width,
+                index_width,
+                model.rope_dimensions,
+                model.rms_epsilon,
+                index.keys.precision,
+            );
+        }
+        try b.sparseRingWrite(self.index_rows, ring, index_width, position, count, runtime.raw_ring_rows, runtime.raw_ring_keep, index_width);
+
+        if (after > budget) {
+            try self.sparseIndex(s, k, il, position, count);
+            try b.copy(l.prev_q_buf, rowOf(self.index_query, count - 1, index_query_width), index_query_width);
+            l.has_prev_q = true;
+        }
+        if (position % ratio != 0 and after > before) {
+            try b.pagedTailPromote(l.tail_buf, p.pool_storage, l.slot_table_buf, position % ratio, kw, ratio, before, p.precision);
+        }
+        try b.pagedKvWrite(self.k, self.v, p.pool_storage, l.tail_buf, l.slot_table_buf, position, count, kw, ratio, p.precision);
+
+        const scale = 1.0 / @sqrt(@as(f32, hs));
+        const most: usize = metal.Backend.verify_max_rows;
+        var start_row: usize = 0;
+        while (start_row < count) : (start_row += most) {
+            const sub: usize = @min(most, count - start_row);
+            try b.attentionPaged(
+                p.pool_storage,
+                l.tail_buf,
+                self.q.slice(start_row * qw * 4, sub * qw * 4),
+                self.partials,
+                self.mixed_out.slice(start_row * qw * 4, sub * qw * 4),
+                self.lists.slice(start_row * budget * 4, sub * budget * 4),
+                l.slot_table_buf,
+                .{
+                    .query_heads = heads,
+                    .kv_heads = kv_heads,
+                    .head_size = hs,
+                    .position = position + start_row,
+                    .count = sub,
+                    .q_stride = qw,
+                    .out_stride = qw,
+                    .scale = scale,
+                    .block_size = ratio,
+                    .budget = budget,
+                    .complete_total = after,
+                    .precision = p.precision,
+                },
+            );
+        }
+        try b.sigmoidGate(self.mixed_out, self.qg, count * heads, hs, 2 * hs, hs);
+        try self.mm(s.output, self.mixed_out, qw, self.output, hidden, count);
     }
 
     /// Feeds `tokens` as one batch with the output head over every row. Each
