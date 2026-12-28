@@ -3,7 +3,7 @@
   "block": 3,
   "dtype": "f32",
   "data_file": "sparse-attn.f32",
-  "data_sha256": "a229c3efdc9311ff387d8dd35d00acfca07e1dcbaa576602d651b2f14d9dd5a7",
+  "data_sha256": "e40ce9e8dfb8e2c0e317899dcea959533329d077cc04e53bff02a904fa5e4a11",
   "input_spec": {
     "generator": "splitmix64_dyadic_f32",
     "seed": 89435266744325,
@@ -21,7 +21,7 @@
     2999
   ],
   "pos_500_full_forward_max_abs_diff": 0.0,
-  "pos_500_dense_causal_max_abs_diff": 2.1457672119140625e-06,
+  "pos_500_dense_causal_max_abs_diff": 3.6954879760742188e-06,
   "tensors": {
     "attn_out": {
       "offset_bytes": 0,
@@ -31,7 +31,7 @@
         2048
       ],
       "elements": 10240,
-      "sha256": "6ba54019ae85f988c86d97276854910019c44a795247481f371abb0ff07989ba"
+      "sha256": "c93ac987ac44469e9099f8fee9fa05cb737458b138c72429a970f75d00720bd6"
     },
     "attn_out_dense_500": {
       "offset_bytes": 40960,
@@ -41,7 +41,7 @@
         2048
       ],
       "elements": 2048,
-      "sha256": "658c34950f333da071e56a70bcee252f35b8909c84e954b5a3fbddb9a00fc547"
+      "sha256": "c8b892f167f0a92c9c51a8e628afc79f5c8fd573855487dff3fb6892944ddca0"
     }
   }
 }

@@ -624,8 +624,8 @@ fn emitQwen4(b: *Builder, _: u64) Allocator.Error!void {
     try b.gain(try b.label("blk.{d}.nextn.hnorm.weight", .{m}), &.{n});
 
     try qwen4Matrix(b, "output.weight", &.{ d, k.vocabulary });
+    try qwen4Matrix(b, "token_embd.weight", &.{ d, k.vocabulary });
     const iq4_nl = 20;
-    try b.encoded("token_embd.weight", &.{ d, k.vocabulary }, iq4_nl);
     const rows = std.mem.alignForward(u64, total, k.engram_row_alignment);
     try b.encoded("per_layer_token_embd.weight", &.{ k.engram_width, rows }, iq4_nl);
 }
@@ -766,8 +766,8 @@ test "the qwen4 emitter at the production constants writes the pinned directory"
             if (std.mem.eql(u8, t.name, tensor.name)) break t;
         } else return error.MissingTensor;
         try std.testing.expectEqualSlices(u64, tensor.dimensions, emitted.dimensions);
-        // The release stores its experts, its MTP block, and `output.weight`
-        // in K-quants; the emitter, in the file's matrix encoding.
+        // The release stores its experts and its MTP block in K-quants; the
+        // emitter, in the file's matrix encoding.
         const k_quant = tensor.encoding_id >= 12 and tensor.encoding_id <= 14;
         if (!k_quant) try std.testing.expectEqual(tensor.encoding_id, emitted.encoding_id);
     }

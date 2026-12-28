@@ -56,17 +56,17 @@
         },
         .{
             .path = "qwen4/chat.nutr",
-            .source = "nuclis's CPU reference (nuclis generate --backend cpu --kv f32 --prompt-tokens prompt-tokens.json --max-tokens 1 --ctx-size 32 --temperature 0 --logits --trace-dir, ReleaseFast) on Qwen4 35B-A3B (unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL shard set at 85a51187d937; the digest is shard 1's, shard 2's is 419b9385...) on the 25 ids of Hello, rendered by the qwen4 profile at effort off: 120 layer files (3 positions x 40 layers, 8192 floats) and the last position's logits.f32",
-            .revision = "d517dbc",
-            .date = "2026-12-12",
-            .model_sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+            .source = "nuclis's CPU reference (verify-harness trace --backend cpu --kv f32 --prompt-tokens prompt-tokens.json, ReleaseSafe) on Qwen4 35B-A3B (unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_XL v3.5 shard set at b068eeccbecf; the digest is shard 1's, shard 2's is 419b9385...) on the 25 ids of Hello, rendered by the qwen4 profile at effort off: 120 layer files (3 positions x 40 layers, 8192 floats) and the last position's logits.f32",
+            .revision = "ea613250",
+            .date = "2026-12-28",
+            .model_sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce",
         },
         .{
             .path = "qwen4/chat-f16.nutr",
-            .source = "qwen4/chat.nutr's command with --kv f16 (every attention key and value row rounded to F16, Runtime.cache_rounding), ReleaseFast, the same shard set (shard 1's digest); the reference of qwen4-trace-f16",
-            .revision = "49d6a2c",
-            .date = "2026-12-13",
-            .model_sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+            .source = "qwen4/chat.nutr's command with --kv f16 (every attention key and value row rounded to F16, Runtime.cache_rounding), ReleaseSafe, the same shard set (shard 1's digest); the reference of qwen4-trace-f16",
+            .revision = "ea613250",
+            .date = "2026-12-28",
+            .model_sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce",
         },
         .{
             .path = "qwen4/long.nutr",
@@ -77,10 +77,10 @@
         },
         .{
             .path = "qwen4/modules",
-            .source = "scripts/fixtures/qwen4-modules.py in a throwaway .zig-cache/qwen4-ref/ (transformers 5.26.0.dev0 at cff9901bbfb5, torch 2.15.0, numpy 2.5.5, CPU, F32) over weights decoded to F32 from the Qwen4 35B-A3B UD-Q4_K_XL shard set at 85a51187d937 (shard 1's digest; shard 2's is 419b9385...) by zig build dump-tensor, on deterministic splitmix64_dyadic_f32 inputs: engram hash and block, hyper-connection block, indexer, sparse attention, MoE route, DeltaNet split, MTP head",
-            .revision = "864c7f93",
-            .date = "2026-12-06",
-            .model_sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+            .source = "scripts/fixtures/qwen4-modules.py in a throwaway .zig-cache/qwen4-ref/ (transformers 5.26.0.dev0 at cff9901bbfb5, torch 2.16.0, numpy 2.6.0, CPU, F32) over weights decoded to F32 from the Qwen4 35B-A3B UD-Q4_K_XL v3.5 shard set at b068eeccbecf (shard 1's digest; shard 2's is 419b9385...) by zig build dump-tensor, on deterministic splitmix64_dyadic_f32 inputs: engram hash and block, hyper-connection block, indexer, sparse attention, MoE route, DeltaNet split, MTP head",
+            .revision = "ea613250",
+            .date = "2026-12-28",
+            .model_sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce",
         },
         .{
             .path = "corpora/speech-corpus.json",
@@ -96,9 +96,9 @@
         },
         .{
             .path = "perplexity",
-            .source = "pinned perplexity results on wikitext-2-raw's wiki.test.raw (SHA-256 173c87a5...), per-token decode: gemma4-e4b-* (c512x8 and c4096x4) by scripts/reference-perplexity.py --ubatch 1 against llama.cpp 7620399f, Metal, 2026-09-24; medgemma-2-e4b-* by nuclis eval --backend metal, 2026-12-07; inkling2-mini-* by nuclis on the pinned main file (8078d149, Metal, F16 cache, 8 windows of 512) at ec6ffcc1, 2026-11-27; qwen4-35b-a3b-* (c512x8 and c4096x8) by nuclis eval --backend metal at 1ddd8f80, 2026-12-16; each file records its flags, the text's digest, and its CPU cross-check where one was run",
-            .revision = "0c67d72b",
-            .date = "2026-12-16",
+            .source = "pinned perplexity results on wikitext-2-raw's wiki.test.raw (SHA-256 173c87a5...), per-token decode: gemma4-e4b-* (c512x8 and c4096x4) by scripts/reference-perplexity.py --ubatch 1 against llama.cpp 7620399f, Metal, 2026-09-24; medgemma-2-e4b-* by nuclis eval --backend metal, 2026-12-07; inkling2-mini-* by nuclis on the pinned main file (8078d149, Metal, F16 cache, 8 windows of 512) at ec6ffcc1, 2026-11-27; qwen4-35b-a3b-* (c512x8 and c4096x8) by nuclis eval --backend metal on UD-Q4_K_XL v3.5 (b068eeccbecf) at ea613250, 2026-12-28; each file records its flags, the text's digest, and its CPU cross-check where one was run",
+            .revision = "ea613250",
+            .date = "2026-12-28",
         },
         .{
             .path = "runs/gemma4-e4b",

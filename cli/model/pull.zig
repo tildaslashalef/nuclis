@@ -1421,7 +1421,7 @@ test "pull --catalogue takes the defaults, --extra the extras not archived, and 
     try std.testing.expectEqual(files[0].size, e4b_after.present);
     var out: std.Io.Writer.Allocating = .init(arena);
     try renderCataloguePlan(arena, &out.writer, after, .plain);
-    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 9 entries, 18 files, 75.23 GB · ");
+    try std.testing.expectStringStartsWith(out.written(), "◆ the catalogue · 9 entries, 18 files, 75.61 GB · ");
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\ngemma-4-e4b-qat             main mmproj draft    5.27 GB  ○ partly here\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\nlaya                        main                842.6 MB  – to fetch\n") != null);
 }

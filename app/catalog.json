@@ -11,7 +11,7 @@
    "summary": "Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself",
    "base": null,
    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-   "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+   "revision": "b068eeccbecff93347583944ec4d42bca763b8ce",
    "architecture": "qwen4exp",
    "quantization": "UD-Q4_K_XL",
    "defaults": {
@@ -23,8 +23,8 @@
      "role": "main",
      "variant": null,
      "local": "unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-     "size": 24719106144,
-     "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+     "size": 25096552544,
+     "sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce",
      "verdict": {
       "speculative": true,
       "draft_length": 2,

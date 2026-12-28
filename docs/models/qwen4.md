@@ -13,11 +13,11 @@ about 3B of 35B parameters are active a token.
 
 | Pinned file | Role | Size |
 | --- | --- | ---: |
-| `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` | main, shard 1 | 24,719,106,144 B |
+| `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` | main, shard 1 | 25,096,552,544 B |
 | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` | main, shard 2 (the engram table) | 11,520,258,240 B |
 | `mmproj-BF16.gguf` | mmproj (image input, [Qwen3-VL](qwen3vl.md)) | 902,822,144 B |
 
-All from `unsloth/Qwen4-35B-A3B-GGUF` at commit `85a51187`, digests in
+All from `unsloth/Qwen4-35B-A3B-GGUF` at commit `b068eecc`, digests in
 `app/catalog.zig` ([catalogue.md](catalogue.md)). The two shards verify and
 publish as one set. The entry forces the `qwen4` prompt profile; its draft
 source is the prediction block inside shard 1, so there is no draft file.

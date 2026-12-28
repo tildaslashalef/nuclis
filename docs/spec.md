@@ -78,7 +78,7 @@ it lacks verified status; `archived` pulls and runs by name with no gate.
 <!-- gen:catalogue -->
 | Name | Kind | Role | Support | Encoding | Main file |
 | --- | --- | --- | --- | --- | --- |
-| `qwen4-35b-a3b` | generation | default | verified | UD-Q4_K_XL | 36.24 GB |
+| `qwen4-35b-a3b` | generation | default | verified | UD-Q4_K_XL | 36.62 GB |
 | `inkling-2-mini` | generation | extra | verified | UD-Q4_K_XL | 17.63 GB |
 | `gemma-4-e4b-qat` | generation | extra | verified | Q4_0 (QAT) | 4.22 GB |
 | `medgemma-2-e4b` | generation | extra | verified | UD-Q4_K_XL | 5.13 GB |

@@ -3,7 +3,7 @@
   "block": 1,
   "dtype": "f32",
   "data_file": "engram-block.f32",
-  "data_sha256": "198cb472cfa3b271fb47a03bd513e85ebb424484093a71de1a9a60ff5bf5273d",
+  "data_sha256": "1d6ca29670ea08dad0d1c016931f4f574391eb1d67d4bd76ab2edb9ed4a4ae23",
   "input_spec": {
     "generator": "splitmix64_dyadic_f32",
     "seed": 89435266744321,
@@ -272,7 +272,7 @@
         8192
       ],
       "elements": 81920,
-      "sha256": "235aea07f79f7dbd4429c36b2cfcf61c6cf6e23d5158ff7eb61cc35eb448beae"
+      "sha256": "c1c9765586b628fd3f40e630c8780dc59e9e9238763dbddb6712d63dac53b819"
     },
     "ple_out": {
       "offset_bytes": 1147040,
@@ -282,7 +282,7 @@
         8192
       ],
       "elements": 81920,
-      "sha256": "0397cdf3d90168a419cb74df8625ff60bda78839f3a5d0d201ca30f405dd3e86"
+      "sha256": "0f5421c5eb4cde7ad9066983b805610e6cd21ed10f6cdca9ba98d64bb10fc1b6"
     },
     "hidden_out": {
       "offset_bytes": 1474720,
@@ -292,7 +292,7 @@
         8192
       ],
       "elements": 81920,
-      "sha256": "3cf8fd3e94c77f5eb49e376b7869e01502758211925e3a1e968c5334d7361ec5"
+      "sha256": "14135b885a415147a3d2801ce729cbe856f879e24b3b6efd840efe7201bde37a"
     }
   }
 }

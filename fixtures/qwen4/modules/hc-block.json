@@ -3,7 +3,7 @@
   "block": 0,
   "dtype": "f32",
   "data_file": "hc-block.f32",
-  "data_sha256": "75430b5a2ef7a0b81b322e58eefd8fdff51e8bd9f7bfcea26ddfceb50480a9d3",
+  "data_sha256": "bb92a791a6afed3cc26d02e6932a3b6f8622ec183c06f2eb495b221f4410fee4",
   "seeds": {
     "hidden_in": 89435266744322,
     "attn_layer_out": 89435266744323,
@@ -48,7 +48,7 @@
         2048
       ],
       "elements": 8192,
-      "sha256": "3c505e45b6cc78d5234584e165c9db3e4778cd28af90878bafa7516902adab83"
+      "sha256": "aca7d08defacb9071806c4535492a8279dfbc13ed52b2b8218f6496f75c2d81a"
     },
     "attn_inject_alpha": {
       "offset_bytes": 229376,
@@ -58,7 +58,7 @@
         4
       ],
       "elements": 16,
-      "sha256": "405de4dd13c00ca3dfb565cbd59df611dc041002c582abad07d3bd9e1be52b92"
+      "sha256": "4536e430b717101424b5c58317ff4ce8779ec91adfe86acee445479d52fca51d"
     },
     "after_attn_streams": {
       "offset_bytes": 229440,
@@ -68,7 +68,7 @@
         8192
       ],
       "elements": 32768,
-      "sha256": "c77805f60b8ca1e03e73c5821441d4c813c0aadd5659f5027b15ebca688b523f"
+      "sha256": "8605eda89e9f781f431c6ed94b0df76d1cf11cb2a00e4ad620b90155fab58f44"
     },
     "ffn_mixed_in": {
       "offset_bytes": 360512,
@@ -78,7 +78,7 @@
         2048
       ],
       "elements": 8192,
-      "sha256": "362ba34d636216c72733a58e635b3cb5890d5741d9906ead818566a63e0c8775"
+      "sha256": "76414f06d5b3dcfd76fea221398a60766f6234462d946178eec81ddd4152e73e"
     },
     "ffn_inject_alpha": {
       "offset_bytes": 393280,
@@ -88,7 +88,7 @@
         4
       ],
       "elements": 16,
-      "sha256": "ea45f1a7543740384548922257e510c282cc5a90faafad895067aff5e84a3444"
+      "sha256": "720bf783e0b8a7958c612537e9e7b917973a47740e786a8228382d9827750d91"
     },
     "after_ffn_streams": {
       "offset_bytes": 393344,
@@ -98,7 +98,7 @@
         8192
       ],
       "elements": 32768,
-      "sha256": "f7c88afc9a80ca0927e246de453a5d2f5e9bf7b0e3bdfce70ac876bc549ca4e9"
+      "sha256": "5707908fcf1ef4c9bb7686b267a44f3530bf59fd07fe1888d4027413c7a604e2"
     },
     "head_input": {
       "offset_bytes": 524416,
@@ -108,7 +108,7 @@
         2048
       ],
       "elements": 8192,
-      "sha256": "d16a5f036ba8a266810543d6cab2e45d77434af0059b210bca2a3adc9707641d"
+      "sha256": "7c00c8398e443c250adf764398e47c123f6dfe9e1e15abdffdb27b2dab671aa3"
     }
   }
 }

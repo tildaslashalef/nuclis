@@ -270,7 +270,7 @@ pub const artifacts = [_]Artifact{
         .role = .default,
         .summary = "Qwen's hybrid mixture of experts, 3B of 35B active, that drafts for itself",
         .repo = "unsloth/Qwen4-35B-A3B-GGUF",
-        .revision = "85a51187d937d87d799be9a10fa30732ee31432c",
+        .revision = "b068eeccbecff93347583944ec4d42bca763b8ce",
         .architecture = "qwen4exp",
         .quantization = "UD-Q4_K_XL",
         .defaults = .{ .profile = .qwen4 },
@@ -278,7 +278,7 @@ pub const artifacts = [_]Artifact{
             // The prediction block in the file, at any depth to 65,407: geometric
             // mean 1.27x greedy and 1.30x sampled, no pair below 1.10x
             // (docs/benchmarks/record/qwen4.md § The drafter's verdict (2026-12-16)).
-            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", .size = 24_719_106_144, .sha256 = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8", .verdict = .{ .speculative = true, .draft_length = 2, .stop = .{ .p_min = 0, .chain_min = 0.3 } } },
+            .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", .size = 25_096_552_544, .sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce", .verdict = .{ .speculative = true, .draft_length = 2, .stop = .{ .p_min = 0, .chain_min = 0.3 } } },
             .{ .role = .main, .path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", .size = 11_520_258_240, .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
             .{ .role = .mmproj, .path = "mmproj-BF16.gguf", .size = 902_822_144, .sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e", .used_for = "image input" },
         },
