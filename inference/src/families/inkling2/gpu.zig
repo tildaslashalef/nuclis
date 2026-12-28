@@ -33,6 +33,9 @@ const Buffer = metal.Buffer;
 const observer_types = @import("../../core/runtime/observer.zig");
 const dspark = @import("draft.zig");
 const dspark_metal = @import("draft_gpu.zig");
+const paged_mod = @import("paged/root.zig");
+const paged_gpu = paged_mod.gpu;
+const paged_prefill = paged_mod.prefill;
 
 pub const Observer = observer_types.Observer;
 
@@ -282,6 +285,13 @@ pub const Plan = struct {
     /// The projector's rows for the chunk being recorded, when it is an
     /// image span's; borrowed for that one chunk.
     image_rows: ?[]const f32,
+    /// Isolated paged KV state when `kv_paging.mode != .off`; null on default runs.
+    paged: ?*paged_gpu.State = null,
+    paged_pass: PagedPass = .decode,
+    grouped_pos: usize = 0,
+    grouped_is_last_chunk: bool = false,
+
+    const PagedPass = enum { prefill, decode, verify, grouped_prefill };
 
     /// The prompt chunk the engine should ask for (docs/models/inkling2.md
     /// § Metal).
@@ -297,16 +307,35 @@ pub const Plan = struct {
     /// loads the binding's DSpark drafter when it carries one; a plan
     /// without it refuses `verify`.
     pub fn init(alloc: std.mem.Allocator, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool) !Plan {
+        return initImpl(alloc, null, backend, view, binding, capacity, chunk, kv, checkpoint, draft, .{}, null, null);
+    }
+
+    pub fn initPaged(alloc: std.mem.Allocator, io: std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Plan {
+        if (!kv_paging.isEnabled()) return init(alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft);
+        return initImpl(alloc, io, backend, view, binding, capacity, chunk, kv, checkpoint, draft, kv_paging, override_slots, cache_dir);
+    }
+
+    fn initImpl(alloc: std.mem.Allocator, io: ?std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Plan {
         if (chunk == 0 or chunk > metal.Backend.max_chunk_rows) return error.InvalidShape;
         const spark = draft and binding.dspark != null;
         var all: [2 * model.block_count + dspark.block_count]session.Layout = undefined;
         all[0 .. 2 * model.block_count].* = runtime.layouts(kv, chunk);
+        if (kv_paging.isEnabled()) {
+            for (0..model.block_count) |il| if (model.isGlobal(il)) {
+                all[il] = .{ .recurrent = .{ .history = 1, .matrix = 1 } };
+            };
+        }
         // The drafter's caches keep every row: a block writes past the
         // position, ahead of what a windowed region's compaction admits.
         for (all[2 * model.block_count ..]) |*layout| layout.* = .{ .attention = .{ .key_row = dspark.kv_width, .value_row = dspark.kv_width, .precision = kv } };
         const used = 2 * model.block_count + @as(usize, if (spark) dspark.block_count else 0);
         var state = try session.Session.init(alloc, all[0..used], capacity, checkpoint);
         errdefer state.deinit();
+        const paged_state: ?*paged_gpu.State = if (kv_paging.isEnabled())
+            try paged_gpu.State.init(alloc, io orelse return error.UnsupportedConfiguration, backend, kv_paging, capacity, chunk, kv, override_slots, cache_dir)
+        else
+            null;
+        errdefer if (paged_state) |p| p.deinit();
         const constants = try alloc.alloc(Constants, model.stored_blocks);
         errdefer alloc.free(constants);
         var self: Plan = undefined;
@@ -326,6 +355,10 @@ pub const Plan = struct {
         self.expert_tap = null;
         self.tapping = false;
         self.image_rows = null;
+        self.paged = paged_state;
+        self.paged_pass = .decode;
+        self.grouped_pos = 0;
+        self.grouped_is_last_chunk = false;
         const rows: usize = if (draft) @max(chunk, max_verify_rows) else chunk;
         const n = metal.Backend.matmulPadded(rows);
         self.capacity_rows = n;
@@ -475,8 +508,9 @@ pub const Plan = struct {
         self.kv_proj_1 = try created.create((2 * kw + 2 * model.kv_heads * taps) * 4);
         self.partials = try created.create(metal.Backend.attentionVerifyPartials(metal.Backend.verify_max_rows, model.heads, hd) * 4);
         const materialized = chunk > metal.Backend.verify_max_rows;
-        self.strips = if (materialized) try created.create(metal.Backend.attentionStripScratch(model.heads, chunk, capacity)) else null;
-        self.kv_stage = if (materialized and (kv == .q8_0 or kv == .fp8_e4m3)) try created.create(2 * capacity * kw * 2) else null;
+        const strip_cap: usize = if (paged_state != null) @min(capacity, model.window + chunk) else capacity;
+        self.strips = if (materialized) try created.create(metal.Backend.attentionStripScratch(model.heads, chunk, strip_cap)) else null;
+        self.kv_stage = if (materialized and (kv == .q8_0 or kv == .fp8_e4m3)) try created.create(2 * strip_cap * kw * 2) else null;
         self.router_logits = try created.create(n * model.experts * 4);
         self.indices = try created.create(n * k_used * 4);
         self.route_weights = try created.create(n * k_used * 4);
@@ -496,6 +530,7 @@ pub const Plan = struct {
     pub fn deinit(self: *Plan) void {
         // GPU buffers are released with the backend, except the tap made
         // on demand; the session and the constants table are ours.
+        if (self.paged) |p| p.deinit();
         if (self.expert_tap) |tap| self.backend.release(tap) catch {};
         self.alloc.free(self.constants);
         self.backend.unwrap(self.state.memory);
@@ -504,9 +539,18 @@ pub const Plan = struct {
     }
 
     pub fn reset(self: *Plan) void {
+        if (self.paged) |p| p.reset();
         self.capture_rows = 0;
         self.state.reset();
         if (self.spark) |*d| d.reset();
+    }
+
+    pub fn pagedBytes(self: *const Plan) u64 {
+        return if (self.paged) |p| p.gpuBytes() else 0;
+    }
+
+    pub fn pagedStats(self: *const Plan) ?paged_mod.Stats {
+        return if (self.paged) |p| p.totalStats() else null;
     }
 
     /// Small F32 tensor copied into its own GPU buffer once at init.
@@ -772,8 +816,8 @@ pub const Plan = struct {
     /// failed forward does.
     pub fn replayRows(self: *Plan, kept: usize) !void {
         if (self.state.pending_rows == 0 or kept > self.state.pending_rows) return error.InvalidShape;
+        errdefer self.state.fail();
         if (kept > 0) {
-            errdefer self.state.fail();
             const b = self.backend;
             try b.begin();
             errdefer b.discard();
@@ -781,6 +825,7 @@ pub const Plan = struct {
             try b.commit();
         }
         try self.state.settleRows(kept);
+        if (self.paged) |p| try p.finishVerifyStep(kept);
     }
 
     /// Fused inter-batch transition in a single command buffer: replays `kept`
@@ -807,6 +852,7 @@ pub const Plan = struct {
         if (count > 0) try d.recordBlock(target, seed, new_pos, count, stop.active(), false, false);
         try b.commit();
         try self.state.settleRows(kept);
+        if (self.paged) |p| try p.finishVerifyStep(kept);
         self.capture_rows = 0;
         d.markCommitted(new_pos);
         if (count == 0) return 0;
@@ -923,6 +969,10 @@ pub const Plan = struct {
                     try b.begin();
                 };
             }
+            if (self.paged) |p| if ((self.paged_pass == .decode or self.paged_pass == .verify) and paged_mod.config.isPrefetchTrigger(il)) {
+                const async_overlap = !(layered and observer != null and observer.?.layer != null);
+                try self.pagedDecodePrefetch(p, il + 3, closed, bank_closed, self.state.position, count, async_overlap, self.paged_pass == .verify);
+            };
         }
         return closed;
     }
@@ -941,6 +991,13 @@ pub const Plan = struct {
             try b.depthMixCur(states, self.cur.slice(row * E * 4, E * 4), self.output_query, y, E, closed, 1, 1, state_stride, E, E, eps);
             try b.rmsNorm(y, self.output_norm, y, .{ .rows = 1, .width = E, .in_stride = E, .out_stride = E });
         }
+        try self.headFromInput(y, want_logits, greedy, topk, penalties);
+    }
+
+    /// Projects a precomputed normed head input row `y` (`E` floats) into
+    /// vocabulary logits and records the requested readout selections.
+    fn headFromInput(self: *Plan, y: Buffer, want_logits: bool, greedy: bool, topk: ?*sampling.TopK, penalties: ?sampling.Penalties) !void {
+        const b = self.backend;
         try self.mmRowsWeight(self.w_output, y, E, self.padded_logits, model.padded_vocabulary, 1);
         if (greedy and !want_logits and topk == null and penalties == null) {
             return b.argmax(self.padded_logits.slice(0, vocabulary * 4), vocabulary, self.readout.argmax_values, self.readout.argmax_indices, self.readout.argmax_result);
@@ -988,12 +1045,21 @@ pub const Plan = struct {
         errdefer self.state.fail();
         try self.beginTap(observer);
         defer self.tapping = false;
+        const async_overlap = self.paged != null and (observer == null or observer.?.layer == null);
+        if (self.paged) |p| p.beginAsyncStep();
+        errdefer if (self.paged) |p| p.discardPending();
+        self.paged_pass = .decode;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
         const closed = try self.record(&.{token}, observer, true);
         if (logits != null or greedy != null or topk != null) try self.head(0, closed, logits != null, greedy != null, topk, penalties);
+        if (self.paged) |p| if (async_overlap) try p.launchAsyncStep();
         try b.commit();
+        if (self.paged) |p| {
+            if (async_overlap) try p.waitAsyncStep();
+            try p.finishDecodeStep();
+        }
         try finite(self.cur, 1);
         try self.reportTap(observer, .decode, 1);
         try self.readout.readOutputs(logits, greedy, topk, penalties != null);
@@ -1193,8 +1259,11 @@ pub const Plan = struct {
                 dynamic_v = .{ .taps = self.dynamic_v, .heads = model.kv_heads, .stride = dyn_w };
             }
         }
+        const position = if (self.paged_pass == .grouped_prefill) self.grouped_pos else self.state.position;
+        if (global) if (self.paged) |p| {
+            return self.attentionPaged(p, il, c, closed, save_state, count, position, fast_decode, dynamic_k, dynamic_v);
+        };
         const cache = self.state.layers[il].attention;
-        const position = self.state.position;
         const precision = cache.keys.precision;
         const k_slot = self.stateSlice(cache.keys.range(position, count));
         const v_slot = self.stateSlice(cache.values.range(position, count));
@@ -1491,6 +1560,11 @@ pub const Plan = struct {
         try self.settle();
         if (self.state.status != .ready) return error.SessionNotReady;
         if (tokens.len > self.state.capacity - self.state.position) return error.ContextFull;
+        if (self.paged) |p| {
+            if (hidden_rows == null and (observer == null or observer.?.experts == null) and paged_prefill.canUseGrouped(p, self.state.position, tokens.len, self.chunk)) {
+                return self.prefillLayerGrouped(p, tokens, logits, greedy, topk, penalties, null, observer);
+            }
+        }
         self.capturing = hidden_rows != null;
         defer self.capturing = false;
         var offset: usize = 0;
@@ -1502,6 +1576,32 @@ pub const Plan = struct {
             offset += count;
             if (observer) |o| if (o.progress) |call| try call(o.context, .{ .phase = .prefill, .position = offset, .target = tokens.len });
         }
+    }
+
+    /// True when a speculative prompt commit can stream DSpark commits through
+    /// layer-grouped prefill without materializing the full prompt's hidden rows.
+    pub fn canCommitPromptGrouped(self: *const Plan, tokens_len: usize, observer: ?Observer) bool {
+        if (self.spark == null) return false;
+        if (observer) |o| if (o.layer != null or o.experts != null) return false;
+        const p = self.paged orelse return false;
+        return paged_prefill.canUseGrouped(p, self.state.position, tokens_len, self.chunk);
+    }
+
+    /// Layer-grouped prefill that streams DSpark commit rows directly during
+    /// the final layer group (`g == paged_layers - 1`).
+    pub fn prefillCommitDraft(self: *Plan, tokens: []const u32, logits: ?[]f32, h_scratch: []f32, observer: ?Observer) !void {
+        if (tokens.len == 0) return error.InvalidShape;
+        if (self.spark == null) return error.HiddenUnsupported;
+        const p = self.paged orelse return error.UnsupportedConfiguration;
+        if (observer) |o| if (o.layer != null or o.experts != null) return error.InvalidShape;
+        for (tokens) |t| if (t >= vocabulary) return error.InvalidTokenId;
+        if (logits) |out| if (out.len != vocabulary) return error.InvalidShape;
+        const min_scratch = @min(self.chunk, tokens.len) * dspark.hidden_width;
+        if (h_scratch.len < min_scratch) return error.InvalidShape;
+        try self.settle();
+        if (self.state.status != .ready) return error.SessionNotReady;
+        if (tokens.len > self.state.capacity - self.state.position) return error.ContextFull;
+        try self.prefillLayerGrouped(p, tokens, logits, null, null, null, h_scratch, observer);
     }
 
     /// Prefills a prompt with image spans: text runs and image spans are
@@ -1550,6 +1650,7 @@ pub const Plan = struct {
         errdefer self.state.fail();
         try self.beginTap(observer);
         defer self.tapping = false;
+        self.paged_pass = .prefill;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
@@ -1626,6 +1727,9 @@ pub const Plan = struct {
         errdefer self.state.fail();
         try self.beginTap(observer);
         defer self.tapping = false;
+        if (self.paged) |p| p.beginAsyncStep();
+        errdefer if (self.paged) |p| p.discardPending();
+        self.paged_pass = .verify;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
@@ -1636,7 +1740,9 @@ pub const Plan = struct {
         // carry the soft-cap `step` applies.
         try b.softcap(logits, count * vocabulary, model.final_softcap);
         if (tops) |out| try self.readout.selectVerifyTopK(b, out);
+        if (self.paged) |p| try p.launchAsyncStep();
         try b.commit();
+        if (self.paged) |p| try p.waitAsyncStep();
         try finite(self.cur, count);
         try self.reportTap(observer, .verify, count);
         if (rows) |r| @memcpy(r, logits.floats()[0 .. count * vocabulary]);
@@ -1656,13 +1762,18 @@ pub const Plan = struct {
         errdefer self.state.fail();
         try self.beginTap(observer);
         defer self.tapping = false;
+        if (self.paged) |p| p.beginAsyncStep();
+        errdefer if (self.paged) |p| p.discardPending();
+        self.paged_pass = .verify;
         const b = self.backend;
         try b.begin();
         errdefer b.discard();
         try self.recordVerify(tokens, h_rows != null, observer);
         const r = self.readout;
         for (0..count) |i| try b.argmax(self.head_rows.slice(i * model.padded_vocabulary * 4, vocabulary * 4), vocabulary, r.argmax_values, r.argmax_indices, r.verify_argmax.slice(i * 4, 4));
+        if (self.paged) |p| try p.launchAsyncStep();
         try b.commit();
+        if (self.paged) |p| try p.waitAsyncStep();
         try finite(self.cur, count);
         try self.reportTap(observer, .verify, count);
         const ids = @as([*]const u32, @ptrCast(@alignCast(r.verify_argmax.host)))[0..count];
@@ -1671,6 +1782,632 @@ pub const Plan = struct {
             token.* = id;
         }
         try self.endVerify(count, h_rows);
+    }
+
+    // --- isolated paged KV execution (`self.paged != null`) --------------
+
+    /// Applies loop controller module 0 on `x` (`E` floats) with `msg` (`E`
+    /// floats) in place for L-3 early prefetch without touching `self.messages`.
+    fn controlEarly(self: *Plan, lw: LoopWeights, x: Buffer, msg: Buffer) !void {
+        const b = self.backend;
+        try b.controlJoin(x, msg, self.joined, E, 1, E, E, 2 * E, eps);
+        try self.mmRowsWeight(lw.down[0], self.joined, 2 * E, self.rank, model.gate_rank, 1);
+        if (!b.generic_only and lw.gain[0].buffer.offset % 16 == 0 and lw.forget[0].buffer.offset % 16 == 0 and !loopHasLora(b, lw)) {
+            try b.controlApply(x, msg, self.rank, lw.gain[0].buffer, lw.forget[0].buffer, x, E, model.gate_rank, 1, E, E, model.gate_rank, E);
+            return;
+        }
+        try self.mmRowsWeight(lw.gain[0], self.rank, model.gate_rank, self.gains, E, 1);
+        try self.mmRowsWeight(lw.forget[0], self.rank, model.gate_rank, self.forgets, E, 1);
+        try b.controlBlend(x, msg, self.gains, self.forgets, x, E, 1, E, E, E, E);
+    }
+
+    /// L-3 early query + sink prefetch for global application `target_il`
+    /// (`il + 3`) during paged decode or speculative verify. Overlaps NVMe
+    /// `pread` with the two intervening sliding MoE layers (`L - 2`, `L - 1`)
+    /// through `MTLSharedEvent`.
+    fn pagedDecodePrefetch(
+        self: *Plan,
+        p: *paged_gpu.State,
+        target_il: usize,
+        closed: usize,
+        bank_closed: usize,
+        position: usize,
+        count: usize,
+        async_overlap: bool,
+        is_verify: bool,
+    ) !void {
+        const g = paged_mod.config.globalIdx(target_il);
+        const existing_complete = position / paged_gpu.block_tokens;
+        if (existing_complete <= paged_gpu.budget) {
+            try p.resolvePrefetchAndReserveRange(g, position, count, false, is_verify);
+            return;
+        }
+        const b = self.backend;
+        const l = &p.layers[g];
+        const target_ip = model.storedBlock(target_il);
+        const target_c = &self.constants[target_ip];
+        const target_looped = model.loops > 1 and target_il >= model.core_start + model.core_blocks and target_il < model.core_start + model.loops * model.core_blocks;
+        const q_query = (target_c.attention_query orelse return error.InvalidShape).slice(0, E * 4);
+        // Row 0 of `self.states`, `self.cur`, `self.bank` holds position `position`.
+        try b.depthMixCur(self.states, self.cur, q_query, p.early_in, E, closed, 1, 1, state_stride, E, E, eps);
+        if (target_looped) {
+            const at = 4 * (target_ip - model.core_start) * E * 4;
+            try b.depthMix(self.bank, self.loop_queries.slice(at, E * 4), p.early_msg, E, bank_closed + 1, 1, 1, max_bank * E, E, eps);
+            try self.controlEarly(target_c.loop_weights orelse return error.InvalidShape, p.early_in, p.early_msg);
+        }
+        try b.rmsNorm(p.early_in, target_c.norms[0] orelse return error.InvalidShape, p.early_in, .{ .rows = 1, .width = E, .in_stride = E, .out_stride = E, .vec4 = true });
+        try self.mmRowsWeight(target_c.w_query, p.early_in, E, p.early_q, qw, 1);
+        try self.mmRowsWeight(target_c.w_sink, p.early_in, E, p.early_sinks, model.heads, 1);
+        const log_scale: metal.Backend.LogScale = .{ .position = position, .floor = model.log_scale_floor, .alpha = model.log_scale_alpha };
+        try b.l2ClipRows(p.early_q, target_c.query_clip, model.qk_clip, log_scale, model.heads, hd, 1, qw);
+        if (l.has_prev_q) {
+            try b.sparseBlendQuery(p.early_q, l.prev_q_buf, p.early_q, qw, paged_gpu.prefetch_blend_alpha);
+            try b.sparseBlendQuery(p.early_sinks, l.prev_sinks_buf, p.early_sinks, model.heads, paged_gpu.prefetch_blend_alpha);
+        }
+        const scale = 1.0 / @sqrt(@as(f32, hd));
+        try b.inklingBlockScoresCached(p.early_q, p.early_sinks, l.block_keys_buf, p.block_scores, l.slot_table_buf, .{
+            .heads = model.heads,
+            .kv_heads = model.kv_heads,
+            .head_size = hd,
+            .rows = 1,
+            .blocks = existing_complete,
+            .position = existing_complete * paged_gpu.block_tokens - 1,
+            .ratio = paged_gpu.block_tokens,
+            .pinned_initial = paged_gpu.pinned_initial,
+            .pinned_recent = paged_gpu.pinned_recent,
+            .q_stride = qw,
+            .sink_stride = model.heads,
+            .out_stride = p.max_blocks,
+            .scale = scale,
+            .bonus = l.pool.bonus,
+            .resident_only = false,
+            .precision = p.precision,
+        });
+        try b.sparseSelect(p.block_scores, p.prefListBuf(g), existing_complete * paged_gpu.block_tokens - 1, 1, paged_gpu.block_tokens, paged_gpu.budget, p.max_blocks, paged_gpu.budget);
+        if (async_overlap) {
+            const sig_val = p.queueAsyncSegment(g, position, count, is_verify);
+            try b.encodeSignalEvent(p.event, sig_val);
+        } else {
+            try b.commit();
+            try p.resolvePrefetchAndReserveRange(g, position, count, true, is_verify);
+            try b.begin();
+        }
+    }
+
+    /// Scores `count` rows into `out_lists` in slices of `p.score_rows`.
+    fn scoreChunkRows(
+        self: *Plan,
+        p: *paged_gpu.State,
+        g: usize,
+        position: usize,
+        count: usize,
+        complete_blocks: usize,
+        out_lists: Buffer,
+        resident_only: bool,
+    ) !void {
+        const b = self.backend;
+        const l = &p.layers[g];
+        const scale = 1.0 / @sqrt(@as(f32, hd));
+        var row0: usize = 0;
+        while (row0 < count) {
+            const slice_rows = @min(p.score_rows, count - row0);
+            const q_slice = self.q.slice(row0 * qw * 4, slice_rows * qw * 4);
+            const s_slice = self.sinks.slice(row0 * model.heads * 4, slice_rows * model.heads * 4);
+            const list_slice = out_lists.slice(row0 * paged_gpu.budget * 4, slice_rows * paged_gpu.budget * 4);
+            try b.inklingBlockScoresCached(q_slice, s_slice, l.block_keys_buf, p.block_scores, l.slot_table_buf, .{
+                .heads = model.heads,
+                .kv_heads = model.kv_heads,
+                .head_size = hd,
+                .rows = slice_rows,
+                .blocks = complete_blocks,
+                .position = position + row0,
+                .ratio = paged_gpu.block_tokens,
+                .pinned_initial = paged_gpu.pinned_initial,
+                .pinned_recent = paged_gpu.pinned_recent,
+                .q_stride = qw,
+                .sink_stride = model.heads,
+                .out_stride = p.max_blocks,
+                .scale = scale,
+                .bonus = 0.0,
+                .resident_only = resident_only,
+                .precision = p.precision,
+            });
+            try b.sparseSelect(p.block_scores, list_slice, position + row0, slice_rows, paged_gpu.block_tokens, paged_gpu.budget, p.max_blocks, paged_gpu.budget);
+            row0 += slice_rows;
+        }
+    }
+
+    /// Global attention on paged KV (`self.paged != null`): packs K/V into the
+    /// bounded pool / `tail_buf`, updates `[K_min | K_max]` summaries, selects
+    /// active blocks, and attends with fused relative bias + sinks + sigmoid gate.
+    fn attentionPaged(
+        self: *Plan,
+        p: *paged_gpu.State,
+        il: usize,
+        c: *const Constants,
+        closed: usize,
+        save_state: bool,
+        count: usize,
+        position: usize,
+        fast_decode: bool,
+        dynamic_k: ?metal.Backend.DynamicTaps,
+        dynamic_v: ?metal.Backend.DynamicTaps,
+    ) !void {
+        const b = self.backend;
+        const g = paged_mod.config.globalIdx(il);
+        const l = &p.layers[g];
+        const ratio = paged_gpu.block_tokens;
+        const budget = paged_gpu.budget;
+        const before = position / ratio;
+        const after = (position + count) / ratio;
+        const extent = model.relative_extent;
+        const bias = c.w_relative_bias;
+        if (bias.matrix.rows != extent or bias.matrix.columns != rl) return error.InvalidShape;
+
+        const log_scale: metal.Backend.LogScale = .{ .position = position, .floor = model.log_scale_floor, .alpha = model.log_scale_alpha };
+        try b.l2ClipRows(self.q, c.query_clip, model.qk_clip, log_scale, model.heads, hd, count, qw);
+        try b.l2ClipRows(self.relative, c.relative_clip, model.relative_clip, log_scale, model.heads, rl, count, model.heads * rl);
+
+        const pk1 = self.kv_proj_1.slice(0, kw * 4);
+        const pv1 = self.kv_proj_1.slice(kw * 4, kw * 4);
+        const k_in = if (fast_decode) pk1 else self.projected_k;
+        const v_in = if (fast_decode) pv1 else self.projected_v;
+        try self.convolve(il, 0, kw, k_in, c.key_conv, dynamic_k, self.k, count);
+        try self.convolve(il, kw, kw, v_in, c.value_conv, dynamic_v, self.v, count);
+        try b.l2ClipRows(self.k, null, model.qk_clip, null, model.kv_heads, hd, count, kw);
+        if (!b.generic_only and hd <= 128) {
+            try b.rmsNormUnweighted(self.v, count * model.kv_heads, hd, hd, eps);
+        } else {
+            try b.rmsNorm(self.v, self.ones, self.v, .{ .rows = count * model.kv_heads, .width = hd, .in_stride = hd, .out_stride = hd });
+        }
+
+        const scale = 1.0 / @sqrt(@as(f32, hd));
+        const rel_base_0 = 2 * self.capacity_rows * qw;
+
+        switch (self.paged_pass) {
+            .decode => {
+                std.debug.assert(count == 1);
+                const wait_val = p.pendingWaitValue(g);
+                if (wait_val > 0) try b.encodeWaitEvent(p.event, wait_val);
+                if (position % ratio != 0 and after > before) {
+                    try b.pagedTailPromote(l.tail_buf, l.pool_buf, l.slot_table_buf, position % ratio, kw, ratio, before, p.precision);
+                }
+                try b.pagedKvWrite(self.k, self.v, l.pool_buf, l.tail_buf, l.slot_table_buf, position, 1, kw, ratio, p.precision);
+                if (after > before) {
+                    try b.pagedBlockMinMax(l.pool_buf, l.block_keys_buf, l.slot_table_buf, before, after - before, kw, ratio, p.precision);
+                }
+                try b.copy(l.prev_q_buf, self.q, qw);
+                try b.copy(l.prev_sinks_buf, self.sinks, model.heads);
+                l.has_prev_q = true;
+                if (after > budget) {
+                    try self.scoreChunkRows(p, g, position, 1, after, p.layerListBuf(g), true);
+                    l.pending_touch = true;
+                }
+                try b.attentionPagedRel(l.pool_buf, l.tail_buf, self.qgrs, self.partials, self.mixed_out, p.layerListBuf(g), l.slot_table_buf, bias.buffer, .{
+                    .query_heads = model.heads,
+                    .kv_heads = model.kv_heads,
+                    .head_size = hd,
+                    .position = position,
+                    .count = 1,
+                    .q_base_off = 0,
+                    .q_stride = qw,
+                    .rel_base_off = rel_base_0,
+                    .rel_stride = model.heads * rl,
+                    .rel_extent = extent,
+                    .out_stride = qw,
+                    .scale = scale,
+                    .block_size = ratio,
+                    .budget = budget,
+                    .complete_total = after,
+                    .precision = p.precision,
+                    .sinks = self.sinks,
+                    .gate = self.gate,
+                });
+            },
+            .verify => {
+                const wait_val = p.pendingWaitValue(g);
+                if (wait_val > 0) try b.encodeWaitEvent(p.event, wait_val);
+                if (position % ratio != 0 and after > before) {
+                    try b.pagedTailPromote(l.tail_buf, l.pool_buf, l.slot_table_buf, position % ratio, kw, ratio, before, p.precision);
+                }
+                try b.pagedKvWrite(self.k, self.v, l.pool_buf, l.tail_buf, l.slot_table_buf, position, count, kw, ratio, p.precision);
+                if (after > before) {
+                    try b.pagedBlockMinMax(l.pool_buf, l.block_keys_buf, l.slot_table_buf, before, after - before, kw, ratio, p.precision);
+                }
+                try b.copy(l.verify_q_buf, self.q, count * qw);
+                try b.copy(l.verify_sinks_buf, self.sinks, count * model.heads);
+                if (after > budget) {
+                    try self.scoreChunkRows(p, g, position, count, after, p.verifyListBuf(g), true);
+                }
+                try b.attentionPagedRel(l.pool_buf, l.tail_buf, self.qgrs, self.partials, self.mixed_out, p.verifyListBuf(g), l.slot_table_buf, bias.buffer, .{
+                    .query_heads = model.heads,
+                    .kv_heads = model.kv_heads,
+                    .head_size = hd,
+                    .position = position,
+                    .count = count,
+                    .q_base_off = 0,
+                    .q_stride = qw,
+                    .rel_base_off = rel_base_0,
+                    .rel_stride = model.heads * rl,
+                    .rel_extent = extent,
+                    .out_stride = qw,
+                    .scale = scale,
+                    .block_size = ratio,
+                    .budget = budget,
+                    .complete_total = after,
+                    .precision = p.precision,
+                    .sinks = self.sinks,
+                    .gate = self.gate,
+                });
+                l.pending_verify = .{
+                    .start_pos = position,
+                    .count = count,
+                    .before = before,
+                    .after = after,
+                    .did_select = after > budget,
+                };
+            },
+            .grouped_prefill => {
+                const active_pool = p.pool_storage;
+                if (position % ratio != 0 and after > before) {
+                    try b.pagedTailPromote(l.tail_buf, active_pool, l.slot_table_buf, position % ratio, kw, ratio, before, p.precision);
+                }
+                try b.pagedKvWrite(self.k, self.v, active_pool, l.tail_buf, l.slot_table_buf, position, count, kw, ratio, p.precision);
+                if (after > before) {
+                    try b.pagedBlockMinMax(active_pool, l.block_keys_buf, l.slot_table_buf, before, after - before, kw, ratio, p.precision);
+                }
+                if (after > budget) {
+                    try self.scoreChunkRows(p, g, position, count, after, p.chunk_lists, false);
+                }
+                if (self.grouped_is_last_chunk) {
+                    try b.copy(l.prev_q_buf, self.q.slice((count - 1) * qw * 4, qw * 4), qw);
+                    try b.copy(l.prev_sinks_buf, self.sinks.slice((count - 1) * model.heads * 4, model.heads * 4), model.heads);
+                    l.has_prev_q = true;
+                }
+                var first: usize = 0;
+                while (first < count) {
+                    const sub: usize = @min(max_verify_rows, count - first);
+                    try b.attentionPagedRel(active_pool, l.tail_buf, self.qgrs, self.partials, self.mixed_out.slice(first * qw * 4, sub * qw * 4), p.chunk_lists.slice(first * budget * 4, sub * budget * 4), l.slot_table_buf, bias.buffer, .{
+                        .query_heads = model.heads,
+                        .kv_heads = model.kv_heads,
+                        .head_size = hd,
+                        .position = position + first,
+                        .count = sub,
+                        .q_base_off = first * qw,
+                        .q_stride = qw,
+                        .rel_base_off = rel_base_0 + first * model.heads * rl,
+                        .rel_stride = model.heads * rl,
+                        .rel_extent = extent,
+                        .out_stride = qw,
+                        .scale = scale,
+                        .block_size = ratio,
+                        .budget = budget,
+                        .complete_total = after,
+                        .precision = p.precision,
+                        .sinks = self.sinks.slice(first * model.heads * 4, sub * model.heads * 4),
+                        .gate = self.gate.slice(first * qw * 4, sub * qw * 4),
+                    });
+                    first += sub;
+                }
+            },
+            .prefill => {
+                // Non-grouped chunked prefill fallback (single-chunk or >pool_storage prompts).
+                try b.commit();
+                if (after > before) try p.reservePrefillBlocks(g, before, after);
+                try b.begin();
+                if (position % ratio != 0 and after > before) {
+                    try b.pagedTailPromote(l.tail_buf, l.pool_buf, l.slot_table_buf, position % ratio, kw, ratio, before, p.precision);
+                }
+                try b.pagedKvWrite(self.k, self.v, l.pool_buf, l.tail_buf, l.slot_table_buf, position, count, kw, ratio, p.precision);
+                if (after > before) {
+                    try b.pagedBlockMinMax(l.pool_buf, l.block_keys_buf, l.slot_table_buf, before, after - before, kw, ratio, p.precision);
+                }
+                try b.copy(l.prev_q_buf, self.q.slice((count - 1) * qw * 4, qw * 4), qw);
+                try b.copy(l.prev_sinks_buf, self.sinks.slice((count - 1) * model.heads * 4, model.heads * 4), model.heads);
+                l.has_prev_q = true;
+                if (after > budget) {
+                    try self.scoreChunkRows(p, g, position, count, after, p.chunk_lists, false);
+                }
+                try b.commit();
+                if (after > before) try p.flushPrefillBlocks(g, before, after);
+                const lists_host = @as([*]const u32, @ptrCast(@alignCast(p.chunk_lists.host)))[0 .. count * budget];
+                var start_row: usize = 0;
+                while (start_row < count) {
+                    const end_row = try p.loadPrefillSubBatch(g, position, count, start_row, max_verify_rows, lists_host, after);
+                    const sub = end_row - start_row;
+                    try b.begin();
+                    try b.attentionPagedRel(l.pool_buf, l.tail_buf, self.qgrs, self.partials, self.mixed_out.slice(start_row * qw * 4, sub * qw * 4), p.chunk_lists.slice(start_row * budget * 4, sub * budget * 4), l.slot_table_buf, bias.buffer, .{
+                        .query_heads = model.heads,
+                        .kv_heads = model.kv_heads,
+                        .head_size = hd,
+                        .position = position + start_row,
+                        .count = sub,
+                        .q_base_off = start_row * qw,
+                        .q_stride = qw,
+                        .rel_base_off = rel_base_0 + start_row * model.heads * rl,
+                        .rel_stride = model.heads * rl,
+                        .rel_extent = extent,
+                        .out_stride = qw,
+                        .scale = scale,
+                        .block_size = ratio,
+                        .budget = budget,
+                        .complete_total = after,
+                        .precision = p.precision,
+                        .sinks = self.sinks.slice(start_row * model.heads * 4, sub * model.heads * 4),
+                        .gate = self.gate.slice(start_row * qw * 4, sub * qw * 4),
+                    });
+                    try b.commit();
+                    start_row = end_row;
+                }
+                try b.begin();
+            },
+        }
+
+        if (count == 2 and !b.generic_only and c.w_output.matrix.encoding == 8) {
+            try b.matvecRows(c.w_output.buffer, c.w_output.matrix, self.mixed_out, qw, self.convolved, E, count);
+        } else {
+            try self.mmRowsWeight(c.w_output, self.mixed_out, qw, self.convolved, E, count);
+        }
+        if (fast_decode and !self.taping) {
+            const slot: ?Buffer = if (save_state) from(self.states, closed * E) else null;
+            try b.shortConvStepRes(self.history(il, 2 * kw, E), self.convolved, c.attention_post_conv, self.cur, slot, E, taps);
+        } else {
+            try self.convolve(il, 2 * kw, E, self.convolved, c.attention_post_conv, null, self.projected, count);
+            if (save_state) {
+                try self.copyRows(from(self.states, closed * E), state_stride, self.cur, E, E, count);
+                try b.copy(self.cur, self.projected, count * E);
+            } else {
+                try b.add(self.cur, self.projected, count * E);
+            }
+        }
+    }
+
+    /// Compacts one sliding application's windowed KV region before advancing
+    /// it across `[pos, pos + count)` during layer-grouped prefill.
+    fn compactSlidingLayer(self: *Plan, il: usize, pos: usize, count: usize) !void {
+        const a = &self.state.layers[il].attention;
+        const w = a.keys.window orelse return;
+        const slots = a.keys.slots();
+        if (pos + count - a.keys.base <= slots) return;
+        const keep = @max(a.keys.base, pos -| (w + session.window_margin));
+        if (pos + count - keep > slots) return error.ContextFull;
+        if (self.state.hold_position) |h| if (h < keep) {
+            self.state.hold_position = null;
+        };
+        if (self.state.checkpoint_position) |cp| if (cp < keep) {
+            self.state.checkpoint_position = null;
+        };
+        inline for (.{ &a.keys, &a.values }) |rows| {
+            const n = (pos - keep) * rows.rowBytes();
+            const from_off = (keep - rows.base) * rows.rowBytes();
+            std.mem.copyForwards(u8, rows.bytes[0..n], rows.bytes[from_off..][0..n]);
+            rows.base = keep;
+        }
+    }
+
+    /// Layer-grouped prefill across Inkling 2's 8 (4 in `tiny_models`) groups
+    /// of 6 applications (5 sliding + 1 global). During each group `g`, the
+    /// active global layer borrows the unified `pool_storage` with zero SSD
+    /// read-back, then flushes completed blocks sequentially to `Store`. When
+    /// `draft_h_scratch` is non-null, captures DSpark's 3 tap rows across
+    /// groups and streams DSpark commits during the final group.
+    fn prefillLayerGrouped(
+        self: *Plan,
+        p: *paged_gpu.State,
+        tokens: []const u32,
+        logits: ?[]f32,
+        greedy: ?*u32,
+        topk: ?*sampling.TopK,
+        penalties: ?sampling.Penalties,
+        draft_h_scratch: ?[]f32,
+        observer: ?Observer,
+    ) !void {
+        const b = self.backend;
+        const start_pos = self.state.position;
+        const total_end = start_pos + tokens.len;
+        const before_blocks = start_pos / paged_gpu.block_tokens;
+        const after_blocks = total_end / paged_gpu.block_tokens;
+        const commit_draft = draft_h_scratch != null;
+
+        if (penalties) |pen| try self.readout.syncPenalties(pen);
+        self.state.status = .updating;
+        errdefer self.state.fail();
+
+        var planes: [paged_prefill.max_planes]?paged_prefill.ResidualStore = @splat(null);
+        defer for (&planes) |*pl| if (pl.*) |*rs| rs.deinit();
+
+        const tap_count = dspark.taps - 1;
+        var tap_stores: [tap_count]?paged_prefill.ResidualStore = @splat(null);
+        defer for (&tap_stores) |*ts| if (ts.*) |*rs| rs.deinit();
+
+        const saved_selected = try self.alloc.alloc(u32, paged_gpu.paged_layers * paged_gpu.budget);
+        defer self.alloc.free(saved_selected);
+        @memset(saved_selected, 0);
+        var has_selected: [paged_gpu.paged_layers]bool = @splat(false);
+
+        const prev_pass = self.paged_pass;
+        self.paged_pass = .grouped_prefill;
+        defer {
+            self.paged_pass = prev_pass;
+            self.grouped_is_last_chunk = false;
+        }
+
+        const total_work = tokens.len * paged_gpu.paged_layers;
+        var done_work: usize = 0;
+
+        for (0..paged_gpu.paged_layers) |g| {
+            const gp = paged_prefill.schedule.groups[g];
+            const il0 = g * model.attention_period;
+            try paged_prefill.prepareLayerGroup(p, g, before_blocks, after_blocks);
+
+            if (gp.save_state0_plane) |p0| {
+                if (planes[p0] == null) planes[p0] = try paged_prefill.ResidualStore.init(self.alloc, p.io, p.cache_dir, tokens.len, E);
+            }
+            if (gp.save_cur_plane) |pc| {
+                if (planes[pc] == null) planes[pc] = try paged_prefill.ResidualStore.init(self.alloc, p.io, p.cache_dir, tokens.len, E);
+            }
+            if (commit_draft) {
+                inline for (dspark.target_layers[0..tap_count], 0..) |tap, slot| {
+                    if (tap >= il0 and tap < il0 + model.attention_period and tap_stores[slot] == null) {
+                        tap_stores[slot] = try paged_prefill.ResidualStore.init(self.alloc, p.io, p.cache_dir, tokens.len, E);
+                    }
+                }
+            }
+
+            var last_chunk_rows: usize = 0;
+            var offset: usize = 0;
+            while (offset < tokens.len) {
+                const count = @min(self.chunk, tokens.len - offset);
+                const last_chunk = offset + count == tokens.len;
+                const chunk_pos = start_pos + offset;
+                self.grouped_pos = chunk_pos;
+                self.grouped_is_last_chunk = last_chunk;
+                last_chunk_rows = count;
+
+                // Compact the 5 sliding layers of this group for `[chunk_pos, chunk_pos + count)`.
+                for (il0..il0 + model.attention_period - 1) |il| {
+                    try self.compactSlidingLayer(il, chunk_pos, count);
+                }
+
+                // Load inter-group states, bank, and cur on host (GPU is idle between commits).
+                if (g > 0) {
+                    const tmp = self.projected.floats()[0 .. count * E];
+                    const states_host = self.states.floats();
+                    for (0..gp.entry_closed) |s| {
+                        try planes[gp.entry_state_planes[s]].?.readChunk(offset, tmp);
+                        for (0..count) |r| {
+                            @memcpy(states_host[r * state_stride + s * E ..][0..E], tmp[r * E ..][0..E]);
+                        }
+                    }
+                    if (gp.entry_bank > 0) {
+                        const bank_host = self.bank.floats();
+                        for (0..gp.entry_bank) |bi| {
+                            try planes[gp.entry_bank_planes[bi]].?.readChunk(offset, tmp);
+                            for (0..count) |r| {
+                                @memcpy(bank_host[r * max_bank * E + bi * E ..][0..E], tmp[r * E ..][0..E]);
+                            }
+                        }
+                    }
+                    try planes[gp.entry_cur_plane].?.readChunk(offset, self.cur.floats()[0 .. count * E]);
+                }
+
+                try b.begin();
+                errdefer b.discard();
+                if (g == 0) {
+                    const embedding = self.w_embed;
+                    for (tokens[offset..][0..count], 0..) |token, t| {
+                        try b.embed(embedding.buffer, embedding.matrix, token, self.cur.slice(t * E * 4, E * 4));
+                    }
+                    try b.rmsNorm(self.cur, self.token_norm, self.cur, .{ .rows = count, .width = E, .in_stride = E, .out_stride = E, .vec4 = true });
+                }
+
+                var closed = gp.entry_closed;
+                const looped_group = gp.entry_bank > 0;
+                var captured_tap: ?usize = null;
+                for (il0..il0 + model.attention_period) |il| {
+                    const ip = model.storedBlock(il);
+                    const block = &self.binding.blocks[ip];
+                    const c = &self.constants[ip];
+                    if (looped_group) {
+                        const at = 4 * (ip - model.core_start) * E * 4;
+                        try b.depthMix(self.bank, self.loop_queries.slice(at, 4 * E * 4), self.messages, E, gp.entry_bank, 4, count, max_bank * E, 4 * E, eps);
+                    }
+                    if (commit_draft) inline for (dspark.target_layers[0..tap_count], 0..) |tap, slot| {
+                        if (il == tap) {
+                            try b.copy(self.prelude_cur, self.cur, count * E);
+                            captured_tap = slot;
+                        }
+                    };
+                    const save_state = ip % model.residual_span == 0;
+                    try self.attention(il, block, c, closed, looped_group, save_state, count);
+                    if (save_state) closed += 1;
+                    try self.feedForward(il, block, c, closed, looped_group, count);
+                    if (observer) |o| if (o.check) |check| try check(o.context);
+                }
+                std.debug.assert(closed == gp.exit_closed);
+
+                const is_last_group = g + 1 == paged_gpu.paged_layers;
+                if (is_last_group and commit_draft) {
+                    try self.headInputs(closed, count);
+                }
+                if (is_last_group and last_chunk and (logits != null or greedy != null or topk != null)) {
+                    if (commit_draft) {
+                        // Reuse row `count - 1` from `headInputs` so `self.mixed[0..count*E]`
+                        // stays intact for DSpark's commit below.
+                        try self.headFromInput(self.mixed.slice((count - 1) * E * 4, E * 4), logits != null, greedy != null, topk, penalties);
+                    } else {
+                        try self.head(count - 1, closed, logits != null, greedy != null, topk, penalties);
+                    }
+                }
+                try b.commit();
+                try finite(self.cur, count);
+
+                // Persist inter-group planes and optional DSpark tap/commits.
+                if (gp.save_state0_plane) |p0| {
+                    const tmp = self.projected.floats()[0 .. count * E];
+                    const states_host = self.states.floats();
+                    for (0..count) |r| {
+                        @memcpy(tmp[r * E ..][0..E], states_host[r * state_stride ..][0..E]);
+                    }
+                    try planes[p0].?.writeChunk(offset, tmp);
+                }
+                if (gp.save_cur_plane) |pc| {
+                    try planes[pc].?.writeChunk(offset, self.cur.floats()[0 .. count * E]);
+                }
+                if (captured_tap) |slot| {
+                    try tap_stores[slot].?.writeChunk(offset, self.prelude_cur.floats()[0 .. count * E]);
+                }
+                if (is_last_group and commit_draft) {
+                    const d = &self.spark.?;
+                    const h_buf = draft_h_scratch.?;
+                    const tmp = self.projected.floats()[0 .. count * E];
+                    for (0..tap_count) |slot| {
+                        try tap_stores[slot].?.readChunk(offset, tmp);
+                        for (0..count) |r| {
+                            @memcpy(h_buf[r * dspark.hidden_width + slot * E ..][0..E], tmp[r * E ..][0..E]);
+                        }
+                    }
+                    const head_in = self.mixed.floats()[0 .. count * E];
+                    for (0..count) |r| {
+                        @memcpy(h_buf[r * dspark.hidden_width + tap_count * E ..][0..E], head_in[r * E ..][0..E]);
+                    }
+                    // Stream to DSpark in slices of 256 rows (`d.stage` capacity).
+                    const target = try self.sparkTarget();
+                    var sub_off: usize = 0;
+                    while (sub_off < count) {
+                        const sub: usize = @min(@as(usize, 256), count - sub_off);
+                        const sub_h = h_buf[sub_off * dspark.hidden_width ..][0 .. sub * dspark.hidden_width];
+                        for (sub_h) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
+                        @memcpy(d.stage.floats()[0..sub_h.len], sub_h);
+                        try b.begin();
+                        errdefer b.discard();
+                        try d.recordCommitRows(target, d.stage, sub, chunk_pos + sub_off, last_chunk and sub_off + sub == count);
+                        try b.commit();
+                        sub_off += sub;
+                    }
+                }
+
+                offset += count;
+                done_work += count;
+                if (observer) |o| if (o.progress) |call| {
+                    const approx = @min(tokens.len, (done_work * tokens.len) / total_work);
+                    try call(o.context, .{ .phase = .prefill, .position = approx, .target = tokens.len });
+                };
+            }
+
+            const last_row_list: ?[]const u32 = if (after_blocks > paged_gpu.budget and last_chunk_rows > 0)
+                @as([*]const u32, @ptrCast(@alignCast(p.chunk_lists.host)))[(last_chunk_rows - 1) * paged_gpu.budget ..][0..paged_gpu.budget]
+            else
+                null;
+            has_selected[g] = try paged_prefill.finishLayerGroup(p, g, before_blocks, after_blocks, last_row_list, saved_selected[g * paged_gpu.budget ..][0..paged_gpu.budget]);
+        }
+
+        try paged_prefill.seedDecodePools(p, after_blocks, &has_selected, saved_selected);
+        try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+        try self.state.commitChunk(tokens.len);
+        if (commit_draft) {
+            self.spark.?.markCommitted(self.state.position);
+        }
     }
 
     // --- the DSpark drafter ---------------------------------------------

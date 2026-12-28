@@ -749,6 +749,347 @@ fn checkPagedAttention(alloc: std.mem.Allocator, b: *Backend, random: std.Random
     return worst;
 }
 
+/// Verifies Inkling 2 `pagedBlockMinMax` + `inklingBlockScoresCached` (both
+/// few-row `rows <= 4` and tiled `rows > 4` kernels, `resident_only` false/true)
+/// across F32/F16/FP8 against the exact CPU upper-bound reference.
+fn checkInklingPagedScores(alloc: std.mem.Allocator, b: *Backend, random: std.Random, heads: usize, kv_heads: usize, block_tokens: usize, rows: usize, blocks: usize, precision: inference.session.Precision) !f64 {
+    const hd: usize = 128;
+    const qw = heads * hd;
+    const kw = kv_heads * hd;
+    const elem: usize = switch (precision) {
+        .f32 => 4,
+        .f16 => 2,
+        .fp8_e4m3 => 1,
+        .q8_0 => unreachable,
+    };
+    const page_bytes = 2 * block_tokens * kw * elem;
+    const key_bytes = 2 * kw * elem;
+    const pinned_initial: usize = 2;
+    const pinned_recent: usize = 4;
+    const position = blocks * block_tokens - 1;
+
+    const k_host = try alloc.alloc(f32, blocks * block_tokens * kw);
+    defer alloc.free(k_host);
+    fill(random, k_host, 1.5);
+    switch (precision) {
+        .f32 => {},
+        .f16 => for (k_host) |*x| {
+            x.* = @as(f16, @floatCast(x.*));
+        },
+        .fp8_e4m3 => for (k_host) |*x| {
+            x.* = inference.quant.fp8E4m3Decode(inference.quant_encode.fp8E4m3Encode(x.*));
+        },
+        .q8_0 => unreachable,
+    }
+    const q_host = try alloc.alloc(f32, rows * qw);
+    defer alloc.free(q_host);
+    fill(random, q_host, 1.0);
+    const s_host = try alloc.alloc(f32, rows * heads);
+    defer alloc.free(s_host);
+    fill(random, s_host, 1.0);
+
+    // Assign every block a shuffled physical slot for min-max extraction.
+    const pool_buf = try b.create(blocks * page_bytes);
+    defer b.release(pool_buf) catch {};
+    const keys_buf = try b.create(blocks * key_bytes);
+    defer b.release(keys_buf) catch {};
+    const slot_buf = try b.create(blocks * 4);
+    defer b.release(slot_buf) catch {};
+    const slots = @as([*]u32, @ptrCast(@alignCast(slot_buf.host)))[0..blocks];
+    for (slots, 0..) |*s, i| s.* = @intCast(i);
+    random.shuffle(u32, slots);
+    for (0..blocks) |blk| {
+        const page = pool_buf.host[@as(usize, slots[blk]) * page_bytes ..][0..page_bytes];
+        for (0..block_tokens) |t| {
+            const row = blk * block_tokens + t;
+            packPagedRow(precision, k_host[row * kw ..][0..kw], page, t, kw);
+        }
+    }
+
+    try b.begin();
+    try b.pagedBlockMinMax(pool_buf, keys_buf, slot_buf, 0, blocks, kw, block_tokens, precision);
+    try b.commit();
+
+    // Mark ~40% of middle blocks non-resident to test bonus and resident_only masking.
+    for (pinned_initial..blocks - pinned_recent) |blk| {
+        if (random.boolean()) slots[blk] = std.math.maxInt(u32);
+    }
+
+    const q_buf = try b.create(rows * qw * 4);
+    defer b.release(q_buf) catch {};
+    @memcpy(q_buf.floats()[0 .. rows * qw], q_host);
+    const s_buf = try b.create(rows * heads * 4);
+    defer b.release(s_buf) catch {};
+    @memcpy(s_buf.floats()[0 .. rows * heads], s_host);
+    const out_buf = try b.create(rows * blocks * 4);
+    defer b.release(out_buf) catch {};
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, hd));
+    const bonus: f32 = 0.75;
+    const g_ratio = heads / kv_heads;
+    var worst: f64 = 0;
+
+    for ([_]bool{ false, true }) |resident_only| {
+        try b.begin();
+        try b.inklingBlockScoresCached(q_buf, s_buf, keys_buf, out_buf, slot_buf, .{
+            .heads = heads,
+            .kv_heads = kv_heads,
+            .head_size = hd,
+            .rows = rows,
+            .blocks = blocks,
+            .position = position - (rows - 1),
+            .ratio = block_tokens,
+            .pinned_initial = pinned_initial,
+            .pinned_recent = pinned_recent,
+            .q_stride = qw,
+            .sink_stride = heads,
+            .out_stride = blocks,
+            .scale = scale,
+            .bonus = bonus,
+            .resident_only = resident_only,
+            .precision = precision,
+        });
+        try b.commit();
+
+        const got = out_buf.floats()[0 .. rows * blocks];
+        for (0..rows) |r| {
+            const complete_r = ((position - (rows - 1)) + r + 1) / block_tokens;
+            for (0..blocks) |blk| {
+                const val = got[r * blocks + blk];
+                const resident = slots[blk] != std.math.maxInt(u32);
+                if (blk >= complete_r or (resident_only and !resident)) {
+                    if (!std.math.isNegativeInf(val)) return error.InklingScoreMaskMismatch;
+                    continue;
+                }
+                if (blk < pinned_initial or blk + pinned_recent >= complete_r) {
+                    if (val != 1.0e30) return error.InklingScorePinMismatch;
+                    continue;
+                }
+                var best: f32 = -std.math.inf(f32);
+                for (0..kv_heads) |kv| {
+                    for (0..g_ratio) |j| {
+                        const h = kv * g_ratio + j;
+                        var dot: f32 = 0;
+                        for (0..hd) |d| {
+                            var lo = k_host[(blk * block_tokens) * kw + kv * hd + d];
+                            var hi = lo;
+                            for (1..block_tokens) |t| {
+                                const v = k_host[(blk * block_tokens + t) * kw + kv * hd + d];
+                                lo = @min(lo, v);
+                                hi = @max(hi, v);
+                            }
+                            const qv = q_host[r * qw + h * hd + d];
+                            dot += @max(qv * lo, qv * hi);
+                        }
+                        const u = dot * scale - s_host[r * heads + h];
+                        if (u > best) best = u;
+                    }
+                }
+                if (!resident_only and resident) best += bonus;
+                const diff = @abs(@as(f64, val) - @as(f64, best));
+                if (diff > 1e-4) return error.InklingScoreMismatch;
+                worst = @max(worst, diff);
+            }
+        }
+    }
+    return worst;
+}
+
+/// Verifies `attentionPagedRel` (Inkling 2 fused relative-position bias +
+/// attention sinks + sigmoid gate over shuffled pool slots + `tail_page`)
+/// across F32/F16/FP8 against `cpu.attention.apply` + sigmoid gate.
+fn checkInklingPagedAttentionRel(alloc: std.mem.Allocator, b: *Backend, random: std.Random, heads: usize, kv_heads: usize, block_tokens: usize, budget: usize, rel_extent: usize, position: usize, count: usize, precision: inference.session.Precision) !f64 {
+    const hd: usize = 128;
+    const rl: usize = 16;
+    const qw = heads * hd;
+    const kw = kv_heads * hd;
+    const rw = heads * rl;
+    const elem: usize = switch (precision) {
+        .f32 => 4,
+        .f16 => 2,
+        .fp8_e4m3 => 1,
+        .q8_0 => unreachable,
+    };
+    const page_bytes = 2 * block_tokens * kw * elem;
+    const total = position + count;
+    const after = total / block_tokens;
+    const pinned_recent = rel_extent / block_tokens;
+
+    const k32 = try alloc.alloc(f32, total * kw);
+    defer alloc.free(k32);
+    const v32 = try alloc.alloc(f32, total * kw);
+    defer alloc.free(v32);
+    fill(random, k32, 0.5);
+    fill(random, v32, 0.5);
+    switch (precision) {
+        .f32 => {},
+        .f16 => for ([_][]f32{ k32, v32 }) |xs| for (xs) |*x| {
+            x.* = @as(f16, @floatCast(x.*));
+        },
+        .fp8_e4m3 => for ([_][]f32{ k32, v32 }) |xs| for (xs) |*x| {
+            x.* = inference.quant.fp8E4m3Decode(inference.quant_encode.fp8E4m3Encode(x.*));
+        },
+        .q8_0 => unreachable,
+    }
+
+    // Build sorted block lists that always pin the trailing `pinned_recent` blocks.
+    const lists_host = try alloc.alloc(u32, count * budget);
+    defer alloc.free(lists_host);
+    @memset(lists_host, 0);
+    for (0..count) |r| {
+        const comp = (position + r + 1) / block_tokens;
+        const row_list = lists_host[r * budget ..][0..budget];
+        if (comp <= budget) {
+            for (0..comp) |i| row_list[i] = @intCast(i);
+        } else {
+            const recent_start = comp - pinned_recent;
+            const middle = budget - pinned_recent;
+            for (0..middle) |i| row_list[i] = @intCast((i * recent_start) / middle);
+            for (0..pinned_recent) |i| row_list[middle + i] = @intCast(recent_start + i);
+        }
+    }
+
+    const slot_count = @max(1, after + 2);
+    const slots = try alloc.alloc(u32, @max(1, after + 1));
+    defer alloc.free(slots);
+    for (slots, 0..) |*s, i| s.* = @intCast(i);
+    random.shuffle(u32, slots[0..after]);
+
+    const pool_buf = try b.create(slot_count * page_bytes);
+    defer b.release(pool_buf) catch {};
+    const tail_buf = try b.create(page_bytes);
+    defer b.release(tail_buf) catch {};
+    for (0..after) |blk| {
+        const page = pool_buf.host[@as(usize, slots[blk]) * page_bytes ..][0..page_bytes];
+        for (0..block_tokens) |t| {
+            const row = blk * block_tokens + t;
+            packPagedRow(precision, k32[row * kw ..][0..kw], page, t, kw);
+            packPagedRow(precision, v32[row * kw ..][0..kw], page, block_tokens + t, kw);
+        }
+    }
+    const tail_rows = total % block_tokens;
+    for (0..tail_rows) |t| {
+        const row = after * block_tokens + t;
+        packPagedRow(precision, k32[row * kw ..][0..kw], tail_buf.host[0..page_bytes], t, kw);
+        packPagedRow(precision, v32[row * kw ..][0..kw], tail_buf.host[0..page_bytes], block_tokens + t, kw);
+    }
+
+    // Pack `[q; gate; rel; sinks]` into one `qgrs` buffer matching `inkling2/gpu.zig`.
+    const q_floats = count * qw;
+    const rel_floats = count * rw;
+    const sink_floats = count * heads;
+    const qgrs = try b.create((2 * q_floats + rel_floats + sink_floats) * 4);
+    defer b.release(qgrs) catch {};
+    fill(random, qgrs.floats()[0 .. 2 * q_floats + rel_floats + sink_floats], 0.5);
+    const gate_buf = qgrs.slice(q_floats * 4, q_floats * 4);
+    const sinks_buf = qgrs.slice((2 * q_floats + rel_floats) * 4, sink_floats * 4);
+
+    const rel_w_buf = try b.create(rel_extent * rl * 4);
+    defer b.release(rel_w_buf) catch {};
+    fill(random, rel_w_buf.floats()[0 .. rel_extent * rl], 0.25);
+
+    const lists_buf = try b.create(count * budget * 4);
+    defer b.release(lists_buf) catch {};
+    @memcpy(@as([*]u32, @ptrCast(@alignCast(lists_buf.host)))[0 .. count * budget], lists_host);
+    const slot_buf = try b.create(slots.len * 4);
+    defer b.release(slot_buf) catch {};
+    @memcpy(@as([*]u32, @ptrCast(@alignCast(slot_buf.host)))[0..slots.len], slots);
+    const partials = try b.create(Backend.attentionVerifyPartials(count, heads, hd) * 4);
+    defer b.release(partials) catch {};
+    const out = try b.create(count * qw * 4);
+    defer b.release(out) catch {};
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, hd));
+    try b.begin();
+    try b.attentionPagedRel(pool_buf, tail_buf, qgrs, partials, out, lists_buf, slot_buf, rel_w_buf, .{
+        .query_heads = heads,
+        .kv_heads = kv_heads,
+        .head_size = hd,
+        .position = position,
+        .count = count,
+        .q_base_off = 0,
+        .q_stride = qw,
+        .rel_base_off = 2 * q_floats,
+        .rel_stride = rw,
+        .rel_extent = rel_extent,
+        .out_stride = qw,
+        .scale = scale,
+        .block_size = block_tokens,
+        .budget = budget,
+        .complete_total = after,
+        .precision = precision,
+        .sinks = sinks_buf,
+        .gate = gate_buf,
+    });
+    try b.commit();
+
+    const max_seen = budget * block_tokens + block_tokens;
+    const gk = try alloc.alloc(f32, max_seen * kw);
+    defer alloc.free(gk);
+    const gv = try alloc.alloc(f32, max_seen * kw);
+    defer alloc.free(gv);
+    const table = try alloc.alloc(f32, heads * rel_extent);
+    defer alloc.free(table);
+    const want = try alloc.alloc(f32, qw);
+    defer alloc.free(want);
+    const scratch = try alloc.alloc(f64, max_seen);
+    defer alloc.free(scratch);
+
+    const q_host = qgrs.floats()[0..q_floats];
+    const gate_host = qgrs.floats()[q_floats .. 2 * q_floats];
+    const rel_host = qgrs.floats()[2 * q_floats ..][0..rel_floats];
+    const sinks_host = qgrs.floats()[2 * q_floats + rel_floats ..][0..sink_floats];
+    const rel_w = rel_w_buf.floats()[0 .. rel_extent * rl];
+
+    var worst: f64 = 0;
+    for (0..count) |r| {
+        const n = position + r + 1;
+        const comp = n / block_tokens;
+        const chosen_b = @min(comp, budget);
+        var seen: usize = 0;
+        for (0..chosen_b) |i| {
+            const lb = if (comp <= budget) i else lists_host[r * budget + i];
+            for (0..block_tokens) |t| {
+                const src = lb * block_tokens + t;
+                @memcpy(gk[seen * kw ..][0..kw], k32[src * kw ..][0..kw]);
+                @memcpy(gv[seen * kw ..][0..kw], v32[src * kw ..][0..kw]);
+                seen += 1;
+            }
+        }
+        for (0..n % block_tokens) |t| {
+            const src = comp * block_tokens + t;
+            @memcpy(gk[seen * kw ..][0..kw], k32[src * kw ..][0..kw]);
+            @memcpy(gv[seen * kw ..][0..kw], v32[src * kw ..][0..kw]);
+            seen += 1;
+        }
+        for (0..heads) |h| {
+            const rh = rel_host[r * rw + h * rl ..][0..rl];
+            for (0..rel_extent) |d| {
+                var s: f32 = 0;
+                for (0..rl) |k| s += rh[k] * rel_w[d * rl + k];
+                table[h * rel_extent + d] = s;
+            }
+        }
+        try cpu.attention.apply(.{
+            .query_heads = heads,
+            .kv_heads = kv_heads,
+            .key_width = hd,
+            .value_width = hd,
+            .tokens = seen,
+            .visible_tokens = seen,
+            .scale = scale,
+            .queries = q_host[r * qw ..][0..qw],
+            .keys = gk[0 .. seen * kw],
+            .values = gv[0 .. seen * kw],
+            .bias = .{ .table = table, .extent = rel_extent },
+            .sinks = sinks_host[r * heads ..][0..heads],
+        }, want, scratch[0..seen]);
+        for (want, gate_host[r * qw ..][0..qw]) |*w, g| w.* *= cpu.sigmoid(g);
+        worst = @max(worst, try expectNear("inkling paged attention rel", out.floats()[r * qw ..][0..qw], want, 1e-5));
+    }
+    return worst;
+}
+
 pub fn check(alloc: std.mem.Allocator, b: *Backend) !void {
     var prng = std.Random.DefaultPrng.init(0x5ba7);
     const random = prng.random();
@@ -810,5 +1151,16 @@ pub fn check(alloc: std.mem.Allocator, b: *Backend) !void {
         }) |case|
             paged_attn = @max(paged_attn, try checkPagedAttention(alloc, b, random, tiny, case.position, case.count, precision));
     }
-    std.debug.print("sparse attention vs cpu.sparse and the gathered CPU attention, Qwen4 (indexer 4 × 128, 512 blocks; 16 / 2 × 256) and tiny (2 × 32, 4 blocks; 4 / 1 × 64) geometry: block keys within {e:.3}, scores {e:.3}, selection exact with ties, indexed verify (1-16 rows, F32/F16/FP8) {e:.3}, masked materialized chunk and its mask {e:.3}; paged kernels: blend {e:.3}, cached scores {e:.3}, paged attention {e:.3}\n", .{ keys, scores, verify, chunk, paged_blend, paged_scores, paged_attn });
+    // Inkling 2 paged kernels: min-max block keys, Quest upper-bound scores (1-row & tiled), and relative-bias paged attention.
+    var ink_scores: f64 = 0;
+    var ink_attn: f64 = 0;
+    for ([_]inference.session.Precision{ .f32, .f16, .fp8_e4m3 }) |precision| {
+        ink_scores = @max(ink_scores, try checkInklingPagedScores(alloc, b, random, 24, 8, 16, 1, 20, precision));
+        ink_scores = @max(ink_scores, try checkInklingPagedScores(alloc, b, random, 24, 8, 16, 9, 20, precision));
+        ink_scores = @max(ink_scores, try checkInklingPagedScores(alloc, b, random, 4, 2, 4, 7, 14, precision));
+        ink_attn = @max(ink_attn, try checkInklingPagedAttentionRel(alloc, b, random, 24, 8, 16, 8, 64, 159, 1, precision));
+        ink_attn = @max(ink_attn, try checkInklingPagedAttentionRel(alloc, b, random, 24, 8, 16, 8, 64, 157, 6, precision));
+        ink_attn = @max(ink_attn, try checkInklingPagedAttentionRel(alloc, b, random, 4, 2, 4, 8, 16, 45, 7, precision));
+    }
+    std.debug.print("sparse attention vs cpu.sparse and the gathered CPU attention, Qwen4 (indexer 4 × 128, 512 blocks; 16 / 2 × 256) and tiny (2 × 32, 4 blocks; 4 / 1 × 64) geometry: block keys within {e:.3}, scores {e:.3}, selection exact with ties, indexed verify (1-16 rows, F32/F16/FP8) {e:.3}, masked materialized chunk and its mask {e:.3}; paged kernels: blend {e:.3}, cached scores {e:.3}, paged attention {e:.3}; inkling2 paged: scores {e:.3}, rel attention {e:.3}\n", .{ keys, scores, verify, chunk, paged_blend, paged_scores, paged_attn, ink_scores, ink_attn });
 }

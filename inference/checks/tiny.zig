@@ -240,6 +240,81 @@ test "Inkling 2's CPU runtime frees on every failed allocation" {
     }.f, .{ &mapped, binding });
 }
 
+test "Inkling 2 paged CPU runtime matches exact below budget and rolls back speculative verify cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(prefix);
+    const family = inference.models.inkling2;
+    const variant = tiny.find("inkling2").?;
+    const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
+    defer gpa.free(bytes);
+    const path = try writeFile(gpa, io, tmp.dir, prefix, variant.name, bytes);
+    defer gpa.free(path);
+
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+
+    const vocabulary = family.vocabulary;
+    var tokens: [56]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast((i * 53 + 7) % vocabulary);
+
+    // 1. Below budget (<= 32 tokens): CPU paged F32 matches unpaged CPU closely.
+    var exact_rt = try inference.models.inkling2_runtime.Runtime.init(gpa, io, mapped.view(), binding, capacity, true, false);
+    defer exact_rt.deinit();
+    const cfg: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2 };
+    var paged_rt = try inference.models.inkling2_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, true, false, cfg, 16, null);
+    defer paged_rt.deinit();
+
+    const exact_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(exact_logits);
+    const paged_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(paged_logits);
+    const replay_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(replay_logits);
+
+    for (tokens[0..28]) |tok| {
+        try exact_rt.step(tok, exact_logits, null);
+        try paged_rt.step(tok, paged_logits, null);
+    }
+    try expectFinite(paged_logits);
+    try std.testing.expect(Deviation.of(paged_logits, exact_logits).max_abs < 1e-5);
+
+    // 2. Past budget with enough slots to avoid bogus-draft evictions:
+    // checkpoint at mid-block position 51, step 5 bogus tokens crossing block
+    // 13, rewind, and verify the real continuation produces bit-identical logits.
+    for (tokens[28..51]) |tok| try paged_rt.step(tok, null, null);
+    try paged_rt.state.checkpoint();
+    paged_rt.checkpointPaged();
+    for (0..5) |i| try paged_rt.step(@intCast((i * 31 + 5) % vocabulary), null, null);
+    try paged_rt.state.rewind();
+    paged_rt.rewindPaged(paged_rt.state.position);
+    for (tokens[51..]) |tok| try paged_rt.step(tok, paged_logits, null);
+    try expectFinite(paged_logits);
+
+    paged_rt.reset();
+    for (tokens) |tok| try paged_rt.step(tok, replay_logits, null);
+    try std.testing.expect(same(paged_logits, replay_logits));
+
+    // 3. Tight pool (override_slots = 12 < 14 blocks): exercise active
+    // evictions and rollback across block boundaries cleanly.
+    var evict_rt = try inference.models.inkling2_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .f32, true, false, cfg, 12, null);
+    defer evict_rt.deinit();
+    for (tokens[0..51]) |tok| try evict_rt.step(tok, null, null);
+    try evict_rt.state.checkpoint();
+    evict_rt.checkpointPaged();
+    for (0..5) |i| try evict_rt.step(@intCast((i * 31 + 5) % vocabulary), null, null);
+    try evict_rt.state.rewind();
+    evict_rt.rewindPaged(evict_rt.state.position);
+    for (tokens[51..]) |tok| try evict_rt.step(tok, paged_logits, null);
+    try expectFinite(paged_logits);
+    const st = evict_rt.pagedStats() orelse return error.MissingPagedStats;
+    try std.testing.expect(st.evictions > 0 and st.decode_steps > 0 and st.hits > 0);
+}
+
 test "a tiny file is a function of its seed" {
     const gpa = std.testing.allocator;
     const variant = tiny.find("inkling2").?;
@@ -1398,6 +1473,152 @@ fn pagedDraftRun(gpa: Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const u8
     return worst;
 }
 
+/// Inkling 2's isolated paged KV (`mode = .memory` and `.ssd`, `override_slots = 12`
+/// on tiny's `budget = 8` / `block_tokens = 4`, forcing active LRU evictions,
+/// L-3 early query + sink prefetch, `Store` fetches, and layer-L resident
+/// reselection):
+/// - Metal paged stepped matches CPU paged stepped across F32/F16/FP8;
+/// - Below-budget multi-chunk prefill matches unpaged CPU rounded oracle;
+/// - Under `mode = .ssd`, layer-grouped prefill matches chunked prefill,
+///   transitions cleanly into decode, and taped `verifyGreedy` + `replayRows`
+///   rollback matches CPU paged serial across block boundaries with zero leaks.
+fn inkling2PagedRun(gpa: Allocator, io: std.Io, path: []const u8, kv: Precision, mode: inference.kv_paging.Config.Mode, cache_dir: ?[]const u8) !Run {
+    const family = inference.models.inkling2;
+    const vocabulary = family.vocabulary;
+    const length = 60; // 15 complete blocks > override_slots (12) > budget (8)
+    var tokens: [length]u32 = undefined;
+    for (&tokens, 0..) |*token, i| token.* = @intCast((i * 53 + 7) % vocabulary);
+    const kv_paging: inference.kv_paging.Config = .{ .mode = mode, .read_target = 2 };
+    const override_slots: usize = 12;
+
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+    var diagnostic: [8192]u8 = @splat(0);
+    var backend = try inference.metal.Backend.init(gpa, &diagnostic);
+    defer backend.deinit();
+    backend.generic_only = true;
+
+    const cpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(cpu_logits);
+    const gpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(gpu_logits);
+    const exact_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(exact_logits);
+
+    var cpu_rt = try inference.models.inkling2_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, kv, false, false, kv_paging, override_slots, cache_dir);
+    defer cpu_rt.deinit();
+    var gpu_plan = try family.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 16, kv, false, false, kv_paging, override_slots, cache_dir);
+    defer gpu_plan.deinit();
+
+    var run: Run = .{};
+    for (tokens) |token| {
+        var greedy: u32 = undefined;
+        try cpu_rt.step(token, cpu_logits, null);
+        try gpu_plan.step(token, gpu_logits, &greedy, null, null, null);
+        try expectFinite(cpu_logits);
+        try expectFinite(gpu_logits);
+        run.stepped = run.stepped.merge(.of(gpu_logits, cpu_logits));
+        run.greedy_agrees = run.greedy_agrees and greedy == std.mem.indexOfMax(f32, cpu_logits);
+    }
+    const cpu_stats = cpu_rt.pagedStats() orelse return error.MissingPagedStats;
+    const gpu_stats = gpu_plan.pagedStats() orelse return error.MissingPagedStats;
+    if (cpu_stats.evictions == 0 or gpu_stats.evictions == 0 or gpu_stats.misses == 0 or gpu_stats.hits == 0 or gpu_stats.decode_steps != cpu_stats.decode_steps) {
+        return error.PagedStatsMismatch;
+    }
+
+    // Below-budget uneven mid-block prefill (`31` tokens <= `budget * block_tokens = 32`)
+    // must match the unpaged CPU rounded oracle.
+    var exact_rt = try inference.models.inkling2_runtime.Runtime.init(gpa, io, mapped.view(), binding, capacity, false, false);
+    defer exact_rt.deinit();
+    exact_rt.cache_rounding = kv;
+    try exact_rt.prefill(tokens[0..31], exact_logits, null, null);
+
+    gpu_plan.reset();
+    try gpu_plan.prefill(tokens[0..19], null, null, null, null, null, null);
+    try gpu_plan.prefill(tokens[19..31], gpu_logits, null, null, null, null, null);
+    try expectFinite(gpu_logits);
+    run.chunked = .of(gpu_logits, exact_logits);
+
+    if (mode == .ssd) {
+        // Layer-grouped prefill (60 tokens, chunk=12 across all 4 tiny groups)
+        // vs chunked prefill (`layer_grouped_prefill = false`), plus post-prefill decode.
+        const std_cfg: inference.kv_paging.Config = .{ .mode = .ssd, .read_target = 2, .layer_grouped_prefill = false };
+        const grp_cfg: inference.kv_paging.Config = .{ .mode = .ssd, .read_target = 2, .layer_grouped_prefill = true };
+        var std_plan = try family.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, false, false, std_cfg, 16, cache_dir);
+        defer std_plan.deinit();
+        var grp_plan = try family.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, false, false, grp_cfg, 16, cache_dir);
+        defer grp_plan.deinit();
+        const std_logits = try gpa.alloc(f32, vocabulary);
+        defer gpa.free(std_logits);
+        const grp_logits = try gpa.alloc(f32, vocabulary);
+        defer gpa.free(grp_logits);
+
+        try std_plan.prefill(&tokens, std_logits, null, null, null, null, null);
+        try grp_plan.prefill(&tokens, grp_logits, null, null, null, null, null);
+        try expectFinite(std_logits);
+        try expectFinite(grp_logits);
+        run.chunked = run.chunked.merge(.of(grp_logits, std_logits));
+
+        for (0..4) |s| {
+            const tok: u32 = @intCast((s * 17 + 3) % vocabulary);
+            var std_g: u32 = undefined;
+            var grp_g: u32 = undefined;
+            try std_plan.step(tok, std_logits, &std_g, null, null, null);
+            try grp_plan.step(tok, grp_logits, &grp_g, null, null, null);
+            try expectFinite(std_logits);
+            try expectFinite(grp_logits);
+            run.chunked = run.chunked.merge(.of(grp_logits, std_logits));
+            run.greedy_agrees = run.greedy_agrees and (grp_g == std_g);
+        }
+
+        // Taped verify + `replayRows` rollback across block boundaries (`draft = true`,
+        // `override_slots = 16` exact parity vs CPU paged serial, plus evicting `override_slots = 12`).
+        var v_cpu = try inference.models.inkling2_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, kv, true, true, grp_cfg, 16, cache_dir);
+        defer v_cpu.deinit();
+        var v_gpu = try family.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, true, true, grp_cfg, 16, cache_dir);
+        defer v_gpu.deinit();
+        try v_cpu.prefill(tokens[0..35], null, null, null);
+        try v_gpu.prefill(tokens[0..35], null, null, null, null, null, null);
+
+        const rounds = [_][2]usize{ .{ 2, 5 }, .{ 3, 6 }, .{ 1, 4 } };
+        var at: usize = 35;
+        var batch: [8]u32 = undefined;
+        var choices: [8]u32 = undefined;
+        for (rounds) |round| {
+            const kept, const count = round;
+            for (batch[0..count], 0..) |*t, i| t.* = if (i < kept) tokens[at + i] else @intCast((i * 31 + 5) % vocabulary);
+            for (batch[0..kept]) |tok| try v_cpu.step(tok, null, null);
+            try v_gpu.state.checkpointPositionOnly();
+            try v_gpu.verifyGreedy(batch[0..count], choices[0..count], null, null);
+            try v_gpu.replayRows(kept);
+            at += kept;
+            if (v_gpu.state.position != at) return error.PositionMismatch;
+        }
+        try v_cpu.step(tokens[at], cpu_logits, null);
+        try v_gpu.step(tokens[at], gpu_logits, null, null, null, null);
+        try expectFinite(gpu_logits);
+        run.chunked = run.chunked.merge(.of(gpu_logits, cpu_logits));
+
+        // Active eviction stress during verify + replayRows.
+        var ev_gpu = try family.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, capacity, 12, kv, true, true, grp_cfg, override_slots, cache_dir);
+        defer ev_gpu.deinit();
+        try ev_gpu.prefill(tokens[0..48], null, null, null, null, null, null);
+        var ev_at: usize = 48;
+        for (rounds) |round| {
+            const kept, const count = round;
+            for (batch[0..count], 0..) |*t, i| t.* = if (i < kept) tokens[ev_at + i] else @intCast((i * 31 + 5) % vocabulary);
+            try ev_gpu.state.checkpointPositionOnly();
+            try ev_gpu.verifyGreedy(batch[0..count], choices[0..count], null, null);
+            try ev_gpu.replayRows(kept);
+            ev_at += kept;
+        }
+        try ev_gpu.step(tokens[ev_at], gpu_logits, null, null, null, null);
+        try expectFinite(gpu_logits);
+    }
+    return run;
+}
+
 /// A run of 64 bytes in the middle of `blk.0.ffn_up.weight` changed (of
 /// `blk.0.attn_q.weight` in a family without one), a block or so of one
 /// early matrix: what a decoder wrong in a corner would do. The stepped
@@ -1507,6 +1728,28 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 const pg_draft_ok = pg_draft.within(bounds.fp8);
                 passed = passed and pg_draft_ok;
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "pg-dft", pg_draft.max_abs, pg_draft.rel_rms, "", if (pg_draft_ok) "ok" else "OUT OF BOUNDS" });
+            }
+            if (std.mem.eql(u8, variant.name, "inkling2")) {
+                for ([_]Precision{ .f32, .f16, .fp8_e4m3 }, [_]Deviation{ bounds.step, bounds.half, bounds.fp8 }, [_][]const u8{ "pg-f32", "pg-f16", "pg-fp8" }) |kv, bound, label| {
+                    const paged = try inkling2PagedRun(gpa, io, path, kv, .memory, null);
+                    // Lossy caches on random-weight tiny Inkling 2 can cross a single router top-k boundary (`inkling_bounds`).
+                    const pg_ok = paged.stepped.within(bound) and paged.chunked.within(bound) and (kv != .f32 or paged.greedy_agrees);
+                    passed = passed and pg_ok;
+                    try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, label, paged.stepped.max_abs, paged.stepped.rel_rms, paged.chunked.max_abs, paged.chunked.rel_rms, if (pg_ok) "ok" else "OUT OF BOUNDS" });
+                }
+                const ssd_dir = try std.fs.path.join(gpa, &.{ prefix, "kv-ssd-inkling2" });
+                defer gpa.free(ssd_dir);
+                const ssd_run = try inkling2PagedRun(gpa, io, path, .fp8_e4m3, .ssd, ssd_dir);
+                var ssd_leaked = false;
+                {
+                    var d = try dir.openDir(io, "kv-ssd-inkling2", .{ .iterate = true });
+                    defer d.close(io);
+                    var it = d.iterate();
+                    if ((try it.next(io)) != null) ssd_leaked = true;
+                }
+                const ssd_ok = ssd_run.stepped.within(bounds.fp8) and ssd_run.chunked.within(bounds.fp8) and !ssd_leaked;
+                passed = passed and ssd_ok;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, "pg-ssd", ssd_run.stepped.max_abs, ssd_run.stepped.rel_rms, ssd_run.chunked.max_abs, ssd_run.chunked.rel_rms, if (ssd_ok) "ok" else "OUT OF BOUNDS" });
             }
             try corruptBlock(gpa, bytes);
             const mutated = try writeFile(gpa, io, dir, prefix, "mutated.gguf", bytes);

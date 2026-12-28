@@ -457,6 +457,18 @@ const shipped = enum(u32) {
     attention_paged_256,
     attention_paged_256_h,
     attention_paged_256_fp8,
+    paged_block_minmax,
+    paged_block_minmax_h,
+    paged_block_minmax_fp8,
+    inkling_block_scores_1,
+    inkling_block_scores_1_h,
+    inkling_block_scores_1_fp8,
+    inkling_block_scores_tile,
+    inkling_block_scores_tile_h,
+    inkling_block_scores_tile_fp8,
+    attention_paged_rel,
+    attention_paged_rel_h,
+    attention_paged_rel_fp8,
 };
 
 /// The tags of `bench_files`, after the shipped ones so every value stays its

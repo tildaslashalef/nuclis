@@ -8,6 +8,16 @@
 //! allocate no paged state and execute the exact contiguous KV cache path.
 const std = @import("std");
 
+pub const store = @import("kv_paging_store.zig");
+pub const pool = @import("kv_paging_pool.zig");
+pub const residual = @import("kv_paging_residual.zig");
+
+test {
+    _ = store;
+    _ = pool;
+    _ = residual;
+}
+
 /// Paged KV cache settings passed through `Engine.OpenOptions`.
 pub const Config = struct {
     /// Paging execution mode:

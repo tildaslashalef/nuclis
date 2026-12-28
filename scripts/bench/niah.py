@@ -267,6 +267,7 @@ def run_one(
 
         data: dict[str, Any] = json.loads(proc.stdout)
         text = str(data.get("text", ""))
+        reasoning = str(data.get("reasoning", ""))
         prompt_tokens = int(data.get("prompt_tokens", 0))
         tokens_list = data.get("tokens", [])
         generated_tokens = len(tokens_list) if isinstance(tokens_list, list) else 0
@@ -276,6 +277,9 @@ def run_one(
         prefill_tok_s = (prompt_tokens / (prefill_ms / 1000.0)) if prefill_ms > 0 else 0.0
         decode_tok_s = (max(0, generated_tokens - 1) / (decode_ms / 1000.0)) if decode_ms > 0 else 0.0
         after_cache = count_cache_files(cache_dir)
+        preview = " ".join(text.strip().split())[:120]
+        if not preview and reasoning.strip():
+            preview = "[thinking] " + " ".join(reasoning.strip().split())[:120]
 
         return NiahResult(
             ctx_size=ctx_size,
@@ -297,7 +301,7 @@ def run_one(
             kv_precision=str(data.get("kv_precision", args.kv)),
             kv_paging=data.get("kv_paging"),
             leaked_cache_files=max(0, after_cache - before_cache),
-            response_preview=" ".join(text.strip().split())[:120],
+            response_preview=preview,
         )
     finally:
         if prompt_path is not None:

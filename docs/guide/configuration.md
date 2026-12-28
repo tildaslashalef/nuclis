@@ -151,14 +151,15 @@ By default `engine.kv_precision` is `f16` and `engine.kv_paging.mode` is
 
 - Set `engine.kv_precision` to `fp8_e4m3` (`--kv fp8_e4m3`) to halve KV
   memory across every chat family while keeping all KV in RAM.
-- On Qwen4, enable `engine.kv_paging.mode` (or `models.qwen4-35b-a3b.kv_paging.mode`)
-  as `ssd` (`--kv-paging ssd`) to hold a bounded GPU LRU page pool
-  (`cache_mb`, default 1024 MiB) backed by ephemeral direct-I/O NVMe files
-  under `$NUCLIS_HOME/cache/kv/` (immediately unlinked, zero leaks), or
-  `memory` for in-RAM paging simulation. `read_target` tunes the per-layer
-  adaptive cache bonus (default 24 blocks/step), `layer_grouped_prefill`
-  (default `true`) avoids SSD read thrashing during long prompts, and
-  `index_overlay` optionally mounts a safetensors `indexer.q_proj` file.
+- On Qwen4 and Inkling 2, enable `engine.kv_paging.mode` (or
+  `models.<name>.kv_paging.mode`) as `ssd` (`--kv-paging ssd`) to hold a
+  bounded GPU LRU page pool (`cache_mb`, default 1024 MiB) backed by
+  ephemeral direct-I/O NVMe files under `$NUCLIS_HOME/cache/kv/`
+  (immediately unlinked, zero leaks), or `memory` for in-RAM paging
+  simulation. `read_target` tunes the per-layer adaptive cache bonus
+  (default 24 blocks/step), `layer_grouped_prefill` (default `true`) avoids
+  SSD read thrashing during long prompts, and `index_overlay` optionally
+  mounts a safetensors `indexer.q_proj` file on Qwen4.
 
 ```sh
 nuclis config set engine.kv_precision fp8_e4m3

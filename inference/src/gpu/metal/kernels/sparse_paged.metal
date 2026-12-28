@@ -448,3 +448,341 @@ kernel void nu_attention_paged_256_t(device const KV * pool_pages [[buffer(0)]],
 template [[host_name("nu_attention_paged_256")]] kernel void nu_attention_paged_256_t<float, 2u>(device const float *, device const float *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint, uint);
 template [[host_name("nu_attention_paged_256_h")]] kernel void nu_attention_paged_256_t<half, 2u>(device const half *, device const half *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint, uint);
 template [[host_name("nu_attention_paged_256_fp8")]] kernel void nu_attention_paged_256_t<uchar, 2u>(device const uchar *, device const uchar *, device const float *, device float *, device const uint *, device const uint *, constant AttentionPagedParams &, uint, uint, uint, uint);
+
+// Vectorized 4-channel contiguous loads for `head_size == 128` (`lane * 4 .. +4`).
+inline void nu_paged_load4(device const float * row, uint lane, thread float * out) {
+    device const packed_float4 * r = (device const packed_float4 *)(row + 4u * lane);
+    const float4 a = float4(r[0]);
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+}
+inline void nu_paged_load4(device const half * row, uint lane, thread float * out) {
+    device const packed_half4 * r = (device const packed_half4 *)(row + 4u * lane);
+    const float4 a = float4(half4(r[0]));
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+}
+inline void nu_paged_load4(device const uchar * row, uint lane, thread float * out) {
+    device const packed_uchar4 * r = (device const packed_uchar4 *)(row + 4u * lane);
+    const uchar4 a = uchar4(r[0]);
+    out[0] = nu_fp8_e4m3_decode(a.x); out[1] = nu_fp8_e4m3_decode(a.y);
+    out[2] = nu_fp8_e4m3_decode(a.z); out[3] = nu_fp8_e4m3_decode(a.w);
+}
+
+// Builds per-block channel-wise `[K_min, K_max]` summaries from completed pages
+// in `pool_pages[slot_table[start_block + g]]` for Inkling 2's training-free
+// block-key selector. One threadgroup per completed block.
+struct PagedBlockMinMaxParams {
+    uint start_block, block_count, kv_width, ratio, page_elems;
+};
+template <typename KV>
+kernel void nu_paged_block_minmax_t(device const KV * pool_pages [[buffer(0)]],
+                                    device KV * block_keys [[buffer(1)]],
+                                    device const uint * slot_table [[buffer(2)]],
+                                    constant PagedBlockMinMaxParams & p [[buffer(7)]],
+                                    uint g [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint threads [[threads_per_threadgroup]]) {
+    if (g >= p.block_count) return;
+    const uint b = p.start_block + g;
+    const uint slot = slot_table[b];
+    if (slot == 0xffffffffu) return;
+    device const KV * page = pool_pages + ulong(slot) * p.page_elems;
+    device KV * dst_min = block_keys + ulong(b) * 2u * p.kv_width;
+    device KV * dst_max = dst_min + p.kv_width;
+    for (uint c = tid; c < p.kv_width; c += threads) {
+        float lo = nu_paged_decode_kv(page, c);
+        float hi = lo;
+        for (uint t = 1u; t < p.ratio; ++t) {
+            const float v = nu_paged_decode_kv(page, ulong(t) * p.kv_width + c);
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+        nu_paged_encode_kv(lo, dst_min + c);
+        nu_paged_encode_kv(hi, dst_max + c);
+    }
+}
+template [[host_name("nu_paged_block_minmax")]] kernel void nu_paged_block_minmax_t<float>(device const float *, device float *, device const uint *, constant PagedBlockMinMaxParams &, uint, uint, uint);
+template [[host_name("nu_paged_block_minmax_h")]] kernel void nu_paged_block_minmax_t<half>(device const half *, device half *, device const uint *, constant PagedBlockMinMaxParams &, uint, uint, uint);
+template [[host_name("nu_paged_block_minmax_fp8")]] kernel void nu_paged_block_minmax_t<uchar>(device const uchar *, device uchar *, device const uint *, constant PagedBlockMinMaxParams &, uint, uint, uint);
+
+// Training-free Quest min/max upper-bound block scoring for Inkling 2:
+//   score(row, b) = max_h (scale * sum_d max(q[row,h,d] * K_min[b,kv,d], q[row,h,d] * K_max[b,kv,d]) - sinks[row,h])
+// with pinned initial/recent blocks receiving `1e30f` (guaranteed selection),
+// `resident_only == 0` adding `bonus` to resident blocks, and `resident_only != 0`
+// masking non-resident blocks to `-INFINITY` without reading `block_keys`.
+struct InklingBlockScoresParams {
+    uint heads, kv_heads, head_size, rows, blocks;
+    uint position, ratio, pinned_initial, pinned_recent;
+    uint q_stride, sink_stride, out_stride;
+    float scale, bonus;
+    uint resident_only;
+};
+
+// Few-row path (`rows <= 4`): 4 SIMD groups per threadgroup, 1 block per SIMD group.
+template <typename KV>
+kernel void nu_inkling_block_scores_1_t(device const float * queries [[buffer(0)]],
+                                        device const float * sinks [[buffer(1)]],
+                                        device const KV * block_keys [[buffer(2)]],
+                                        device float * out [[buffer(3)]],
+                                        device const uint * slot_table [[buffer(4)]],
+                                        constant InklingBlockScoresParams & p [[buffer(7)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint b = group.x * 4u + sg;
+    const uint row = group.y;
+    if (b >= p.blocks || row >= p.rows) return;
+    const uint complete_r = (p.position + row + 1u) / p.ratio;
+    if (b >= complete_r) {
+        if (lane == 0u) out[ulong(row) * p.out_stride + b] = -INFINITY;
+        return;
+    }
+    const bool resident = (slot_table[b] != 0xffffffffu);
+    if (p.resident_only != 0u && !resident) {
+        if (lane == 0u) out[ulong(row) * p.out_stride + b] = -INFINITY;
+        return;
+    }
+    if (b < p.pinned_initial || complete_r - b <= p.pinned_recent) {
+        if (lane == 0u) out[ulong(row) * p.out_stride + b] = 1.0e30f;
+        return;
+    }
+    const uint kv_width = p.kv_heads * 128u;
+    const uint g = p.heads / p.kv_heads;
+    device const KV * kmin_blk = block_keys + ulong(b) * 2u * kv_width;
+    device const KV * kmax_blk = kmin_blk + kv_width;
+    device const float * qrow = queries + ulong(row) * p.q_stride;
+    device const float * srow = sinks + ulong(row) * p.sink_stride;
+    float best = -INFINITY;
+    for (uint kv = 0u; kv < p.kv_heads; ++kv) {
+        float klo[4], khi[4];
+        nu_paged_load4(kmin_blk + ulong(kv) * 128u, lane, klo);
+        nu_paged_load4(kmax_blk + ulong(kv) * 128u, lane, khi);
+        for (uint j = 0u; j < g; ++j) {
+            const uint h = kv * g + j;
+            device const float * qh = qrow + ulong(h) * 128u + lane * 4u;
+            float partial = 0.0f;
+            for (uint i = 0u; i < 4u; ++i) {
+                const float qv = qh[i];
+                partial += fmax(qv * klo[i], qv * khi[i]);
+            }
+            const float u = simd_sum(partial) * p.scale - srow[h];
+            best = max(best, u);
+        }
+    }
+    if (p.resident_only == 0u && resident) best += p.bonus;
+    if (lane == 0u) out[ulong(row) * p.out_stride + b] = best;
+}
+template [[host_name("nu_inkling_block_scores_1")]] kernel void nu_inkling_block_scores_1_t<float>(device const float *, device const float *, device const float *, device float *, device const uint *, constant InklingBlockScoresParams &, uint2, uint, uint);
+template [[host_name("nu_inkling_block_scores_1_h")]] kernel void nu_inkling_block_scores_1_t<half>(device const float *, device const float *, device const half *, device float *, device const uint *, constant InklingBlockScoresParams &, uint2, uint, uint);
+template [[host_name("nu_inkling_block_scores_1_fp8")]] kernel void nu_inkling_block_scores_1_t<uchar>(device const float *, device const float *, device const uchar *, device float *, device const uint *, constant InklingBlockScoresParams &, uint2, uint, uint);
+
+// Multi-row tiled path (`rows > 4`, prefill chunks): 1 threadgroup (128 threads,
+// 4 SIMD groups) handles 1 block `b` against up to 32 query rows, reading
+// `K_min[b]` and `K_max[b]` once into threadgroup memory (`<= 8 KiB`).
+template <typename KV>
+kernel void nu_inkling_block_scores_tile_t(device const float * queries [[buffer(0)]],
+                                           device const float * sinks [[buffer(1)]],
+                                           device const KV * block_keys [[buffer(2)]],
+                                           device float * out [[buffer(3)]],
+                                           device const uint * slot_table [[buffer(4)]],
+                                           constant InklingBlockScoresParams & p [[buffer(7)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float kmin_s[1024u];
+    threadgroup float kmax_s[1024u];
+    const uint b = group.x;
+    const uint r0 = group.y * 32u;
+    const uint r_end = min(p.rows, r0 + 32u);
+    if (b >= p.blocks || r0 >= p.rows) return;
+    const bool resident = (slot_table[b] != 0xffffffffu);
+    if (p.resident_only != 0u && !resident) {
+        for (uint r = r0 + tid; r < r_end; r += 128u) out[ulong(r) * p.out_stride + b] = -INFINITY;
+        return;
+    }
+    const uint max_complete = (p.position + r_end) / p.ratio;
+    if (b >= max_complete) {
+        for (uint r = r0 + tid; r < r_end; r += 128u) out[ulong(r) * p.out_stride + b] = -INFINITY;
+        return;
+    }
+    const uint kv_width = p.kv_heads * 128u;
+    device const KV * kmin_blk = block_keys + ulong(b) * 2u * kv_width;
+    device const KV * kmax_blk = kmin_blk + kv_width;
+    for (uint c = tid; c < kv_width; c += 128u) {
+        kmin_s[c] = nu_paged_decode_kv(kmin_blk, c);
+        kmax_s[c] = nu_paged_decode_kv(kmax_blk, c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g = p.heads / p.kv_heads;
+    for (uint row = r0 + sg; row < r_end; row += 4u) {
+        const uint complete_r = (p.position + row + 1u) / p.ratio;
+        if (b >= complete_r) {
+            if (lane == 0u) out[ulong(row) * p.out_stride + b] = -INFINITY;
+            continue;
+        }
+        if (b < p.pinned_initial || complete_r - b <= p.pinned_recent) {
+            if (lane == 0u) out[ulong(row) * p.out_stride + b] = 1.0e30f;
+            continue;
+        }
+        device const float * qrow = queries + ulong(row) * p.q_stride;
+        device const float * srow = sinks + ulong(row) * p.sink_stride;
+        float best = -INFINITY;
+        for (uint kv = 0u; kv < p.kv_heads; ++kv) {
+            const uint base = kv * 128u + lane * 4u;
+            const float klo0 = kmin_s[base], klo1 = kmin_s[base + 1u], klo2 = kmin_s[base + 2u], klo3 = kmin_s[base + 3u];
+            const float khi0 = kmax_s[base], khi1 = kmax_s[base + 1u], khi2 = kmax_s[base + 2u], khi3 = kmax_s[base + 3u];
+            for (uint j = 0u; j < g; ++j) {
+                const uint h = kv * g + j;
+                device const float * qh = qrow + ulong(h) * 128u + lane * 4u;
+                float partial = fmax(qh[0] * klo0, qh[0] * khi0)
+                              + fmax(qh[1] * klo1, qh[1] * khi1)
+                              + fmax(qh[2] * klo2, qh[2] * khi2)
+                              + fmax(qh[3] * klo3, qh[3] * khi3);
+                const float u = simd_sum(partial) * p.scale - srow[h];
+                best = max(best, u);
+            }
+        }
+        if (p.resident_only == 0u && resident) best += p.bonus;
+        if (lane == 0u) out[ulong(row) * p.out_stride + b] = best;
+    }
+}
+template [[host_name("nu_inkling_block_scores_tile")]] kernel void nu_inkling_block_scores_tile_t<float>(device const float *, device const float *, device const float *, device float *, device const uint *, constant InklingBlockScoresParams &, uint2, uint, uint, uint);
+template [[host_name("nu_inkling_block_scores_tile_h")]] kernel void nu_inkling_block_scores_tile_t<half>(device const float *, device const float *, device const half *, device float *, device const uint *, constant InklingBlockScoresParams &, uint2, uint, uint, uint);
+template [[host_name("nu_inkling_block_scores_tile_fp8")]] kernel void nu_inkling_block_scores_tile_t<uchar>(device const float *, device const float *, device const uchar *, device float *, device const uint *, constant InklingBlockScoresParams &, uint2, uint, uint, uint);
+
+// Flash-decoding paged attention with fused Inkling 2 relative-position bias
+// (`head_size == 128`, `g <= 4`, `rl == 16`). Reads both `queries` (at
+// `q_base_off`) and `relative` (at `rel_base_off`) from `qgrs` so total buffer
+// bindings stay within 7. Reuses `nu_attention_merge_sink[_gate]` for the split
+// reduction, attention sinks, and optional output sigmoid gate.
+struct AttentionPagedRelParams {
+    uint query_heads, kv_heads, head_size, visible, splits;
+    float scale;
+    uint rows, q_base_off, q_stride, rel_base_off, rel_stride, rel_extent;
+    uint position, block_size, budget, complete_total, page_elems;
+};
+template <typename KV, uint GROUP>
+kernel void nu_attention_paged_rel_t(device const KV * pool_pages [[buffer(0)]],
+                                     device const KV * tail_page [[buffer(1)]],
+                                     device const float * qgrs [[buffer(2)]],
+                                     device float * partials [[buffer(3)]],
+                                     device const uint * lists [[buffer(4)]],
+                                     device const uint * slot_table [[buffer(5)]],
+                                     device const float * rel_weights [[buffer(6)]],
+                                     constant AttentionPagedRelParams & p [[buffer(7)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float stage_acc[GROUP * 128u];
+    threadgroup float stage_m[GROUP];
+    threadgroup float stage_l[GROUP];
+    const uint g = p.query_heads / p.kv_heads;
+    const uint kv = group % p.kv_heads, rest = group / p.kv_heads;
+    const uint split = rest % p.splits, row = rest / p.splits;
+    const uint per = (p.visible + p.splits - 1u) / p.splits;
+    const uint n = p.position + row + 1u;
+    const uint complete = n / p.block_size;
+    const uint chosen_blocks = min(complete, p.budget);
+    const uint chosen_rows = chosen_blocks * p.block_size;
+    const uint seen = chosen_rows + (n - complete * p.block_size);
+    const uint start = split * per, end = min(seen, start + per);
+    device const uint * list = lists + ulong(row) * p.budget;
+    device const float * queries = qgrs + p.q_base_off + ulong(row) * p.q_stride;
+    device const float * rel = qgrs + p.rel_base_off + ulong(row) * p.rel_stride;
+
+    float q[GROUP][4];
+    float r_val[GROUP];
+    for (uint h = 0u; h < GROUP; ++h) {
+        if (h < g) {
+            device const float * qp = queries + ulong(kv * g + h) * 128u + lane * 4u;
+            for (uint i = 0u; i < 4u; ++i) q[h][i] = qp[i] * p.scale;
+            r_val[h] = lane < 16u ? rel[ulong(kv * g + h) * 16u + lane] : 0.0f;
+        } else {
+            for (uint i = 0u; i < 4u; ++i) q[h][i] = 0.0f;
+            r_val[h] = 0.0f;
+        }
+    }
+    float m[GROUP], l[GROUP], acc[GROUP][4];
+    for (uint h = 0u; h < GROUP; ++h) {
+        m[h] = -INFINITY;
+        l[h] = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) acc[h][i] = 0.0f;
+    }
+    const ulong kv_row = ulong(p.kv_heads) * 128u;
+    const ulong v_block_off = ulong(p.block_size) * kv_row;
+    const ulong head_off = ulong(kv) * 128u;
+
+    for (uint t = start + sg; t < end; t += 4u) {
+        device const KV * page;
+        uint in_blk, tok_pos;
+        if (t < chosen_rows) {
+            const uint logical_b = (complete <= p.budget) ? (t / p.block_size) : list[t / p.block_size];
+            in_blk = t % p.block_size;
+            tok_pos = logical_b * p.block_size + in_blk;
+            const uint slot = slot_table[logical_b];
+            if (slot == 0xffffffffu) continue;
+            page = pool_pages + ulong(slot) * p.page_elems;
+        } else {
+            in_blk = t - chosen_rows;
+            tok_pos = complete * p.block_size + in_blk;
+            if (complete < p.complete_total) {
+                const uint slot = slot_table[complete];
+                if (slot == 0xffffffffu) continue;
+                page = pool_pages + ulong(slot) * p.page_elems;
+            } else {
+                page = tail_page;
+            }
+        }
+        const uint dist = (n - 1u) - tok_pos;
+        const float b_val = (lane < 16u && dist < p.rel_extent) ? rel_weights[ulong(dist) * 16u + lane] : 0.0f;
+        const ulong k_off = ulong(in_blk) * kv_row + head_off;
+        float kr[4], vr[4];
+        nu_paged_load4(page + k_off, lane, kr);
+        nu_paged_load4(page + v_block_off + k_off, lane, vr);
+        for (uint h = 0u; h < GROUP; ++h) {
+            if (h < g) {
+                float partial = r_val[h] * b_val;
+                for (uint i = 0u; i < 4u; ++i) partial = fma(q[h][i], kr[i], partial);
+                const float sc = simd_sum(partial);
+                const float m_new = max(m[h], sc);
+                const float alpha = exp(m[h] - m_new), pr = exp(sc - m_new);
+                l[h] = fma(l[h], alpha, pr);
+                m[h] = m_new;
+                for (uint i = 0u; i < 4u; ++i) acc[h][i] = fma(acc[h][i], alpha, pr * vr[i]);
+            }
+        }
+    }
+    for (uint r = 1u; r < 4u; ++r) {
+        if (sg == r) {
+            for (uint h = 0u; h < GROUP; ++h) {
+                if (lane == 0u) { stage_m[h] = m[h]; stage_l[h] = l[h]; }
+                for (uint i = 0u; i < 4u; ++i) stage_acc[h * 128u + lane * 4u + i] = acc[h][i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            for (uint h = 0u; h < GROUP; ++h) {
+                const float mr = stage_m[h];
+                if (mr != -INFINITY) {
+                    const float m_new = max(m[h], mr);
+                    const float a0 = exp(m[h] - m_new), ar = exp(mr - m_new);
+                    l[h] = l[h] * a0 + stage_l[h] * ar;
+                    m[h] = m_new;
+                    for (uint i = 0u; i < 4u; ++i) acc[h][i] = acc[h][i] * a0 + stage_acc[h * 128u + lane * 4u + i] * ar;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg != 0u) return;
+    const uint stride = 2u + 128u;
+    for (uint h = 0u; h < GROUP; ++h) {
+        if (h >= g) break;
+        device float * out = partials + ((ulong(row) * p.query_heads + kv * g + h) * p.splits + split) * stride;
+        if (lane == 0u) { out[0] = m[h]; out[1] = l[h]; }
+        for (uint i = 0u; i < 4u; ++i) out[2u + lane * 4u + i] = acc[h][i];
+    }
+}
+template [[host_name("nu_attention_paged_rel")]] kernel void nu_attention_paged_rel_t<float, 4u>(device const float *, device const float *, device const float *, device float *, device const uint *, device const uint *, device const float *, constant AttentionPagedRelParams &, uint, uint, uint);
+template [[host_name("nu_attention_paged_rel_h")]] kernel void nu_attention_paged_rel_t<half, 4u>(device const half *, device const half *, device const float *, device float *, device const uint *, device const uint *, device const float *, constant AttentionPagedRelParams &, uint, uint, uint);
+template [[host_name("nu_attention_paged_rel_fp8")]] kernel void nu_attention_paged_rel_t<uchar, 4u>(device const uchar *, device const uchar *, device const float *, device float *, device const uint *, device const uint *, device const float *, constant AttentionPagedRelParams &, uint, uint, uint);

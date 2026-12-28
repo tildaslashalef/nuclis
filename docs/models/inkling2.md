@@ -87,6 +87,19 @@ Notation: `rms(x) = x / √(mean(x²) + 1e-6)`; `σ` the logistic function;
 ### Session state
 
 - 48 KV caches, one per application: 8 full, 40 windowed at 1,024.
+- When `engine.kv_paging.mode` is `memory` or `ssd` (`--kv-paging`), the 8
+  global applications (`il mod 6 = 5`) move out of contiguous `Session`
+  memory into isolated paged KV pools (`paged/`): 16-token `[K | V]` pages
+  (32 KiB in `fp8_e4m3`, 64 KiB in `f16`, 128 KiB in `f32`; `q8_0` and
+  `index_overlay` are refused), training-free `[K_min | K_max]` block-key
+  summaries with Quest upper-bound scoring relative to per-head attention
+  sinks (`budget` 512 blocks = 8,192 tokens: 2 initial + 446 selected + 64
+  recent blocks covering 100% of `relative_extent = 1,024`), bounded GPU
+  LRU pools (`engine.kv_paging.cache_mb`), single-CB `MTLSharedEvent` L-3
+  prefetch overlapped behind two sliding MoE layers (`L - 2`, `L - 1`),
+  layer-grouped prefill across the 8 six-layer groups with rotating
+  `ResidualStore` planes, and DSpark `replayRows` / `recoverCommitPropose`
+  verify settlement. Default runs (`mode = off`) allocate no paged state.
 - Per application a recurrent region: the convolution history, 3 rows of
   6,656 F32 channels (K, V, attention output, FFN output; `cpu.layouts`).
   Attention layer `il`, recurrent layer `48 + il`.
@@ -159,6 +172,7 @@ All under `inference/src/families/inkling2/` (`root.zig` re-exports each):
 | `draft.zig`, `draft_cpu.zig`, `draft_gpu.zig` | the DSpark binding, its CPU reference `Draft`, and its Metal `Draft` |
 | `profile.zig` | the prompt profile: `render`, `prefix`, `parseTool`, `samplingDefaults` |
 | `vision.zig`, `vision_gpu.zig` | the `inkling2v` projector: `bind`, `Runtime`, `Plan` |
+| `paged/` | isolated paged KV executor (`config.zig`, `cpu.zig`, `gpu.zig`, `prefill.zig`, `root.zig`) |
 
 A Metal verify batch tapes its rows' convolution inputs for `replayRows`
 ([session.md](../engine/session.md), [metal-kernels.md](../engine/metal-kernels.md)).

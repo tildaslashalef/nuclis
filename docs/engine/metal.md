@@ -135,10 +135,14 @@ row's complete blocks fit the budget it reads every row.
 When `kv_paging` is enabled, `ops/sparse_paged.zig` (`sparse_paged.metal`)
 adds `sparseBlendQuery`, `sparseScoresCached` (bonus for L-3 prefetch,
 resident-only mask for layer-L reselection), `pagedTailPromote`,
-`pagedKvWrite`, and `attentionPaged` (with a head-split `head_size == 256`
-variant reusing `nu_attention_merge`). Single-CB decode and verify overlap
-uses `MTLSharedEvent` (`encodeSignalEvent` at L-3, host `eventWaitCpu` ->
-NVMe fetch -> `eventSignalCpu`, and `encodeWaitEvent` at layer L).
+`pagedKvWrite`, `attentionPaged` (with a head-split `head_size == 256`
+variant reusing `nu_attention_merge`), and the Inkling 2 training-free
+paged kernels `pagedBlockMinMax`, `inklingBlockScoresCached` (1-row and
+tiled Quest upper-bound scoring), and `attentionPagedRel` (fused relative
+bias reusing `nu_attention_merge_sink_gate`). Single-CB decode and verify
+overlap uses `MTLSharedEvent` (`encodeSignalEvent` at L-3, host
+`eventWaitCpu` -> NVMe fetch -> `eventSignalCpu`, and `encodeWaitEvent` at
+layer L).
 
 ### Encoders' attention
 

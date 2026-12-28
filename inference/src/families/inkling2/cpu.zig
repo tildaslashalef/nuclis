@@ -26,6 +26,8 @@ const Tensor = @import("../../core/formats/gguf.zig").Tensor;
 const dspark = @import("draft.zig");
 const dspark_runtime = @import("draft_cpu.zig");
 const Drafter = @import("../../core/runtime/draft.zig").Drafter;
+const paged_mod = @import("paged/root.zig");
+const paged_cpu = paged_mod.cpu;
 
 pub const Observer = @import("../../core/runtime/observer.zig").Observer;
 
@@ -154,17 +156,38 @@ pub const Runtime = struct {
     /// The last step's commit row (`dspark.taps` rows of `embedding`), filled
     /// only while a drafter is loaded.
     capture: []f32,
+    /// Isolated paged KV state when `kv_paging.mode != .off`; null on default runs.
+    paged: ?*paged_cpu.State = null,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, checkpoint: bool, draft: bool) !Runtime {
+        return initImpl(gpa, io, view, binding, capacity, .f32, checkpoint, draft, .{}, null, null);
+    }
+
+    pub fn initPaged(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Runtime {
+        if (!kv_paging.isEnabled()) return init(gpa, io, view, binding, capacity, checkpoint, draft);
+        return initImpl(gpa, io, view, binding, capacity, kv, checkpoint, draft, kv_paging, override_slots, cache_dir);
+    }
+
+    fn initImpl(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Runtime {
         const spark = draft and binding.dspark != null;
         var all: [2 * model.block_count + dspark.block_count]session.Layout = undefined;
         all[0 .. 2 * model.block_count].* = layouts(.f32, 0);
+        if (kv_paging.isEnabled()) {
+            for (0..model.block_count) |il| if (model.isGlobal(il)) {
+                all[il] = .{ .recurrent = .{ .history = 1, .matrix = 1 } };
+            };
+        }
         // The drafter's caches keep every row: a block writes past the
         // position, ahead of what a windowed region's compaction admits.
         for (all[2 * model.block_count ..]) |*layout| layout.* = .{ .attention = .{ .key_row = dspark.kv_width, .value_row = dspark.kv_width } };
         const used = 2 * model.block_count + @as(usize, if (spark) dspark.block_count else 0);
         var state = try session.Session.init(gpa, all[0..used], capacity, checkpoint);
         errdefer state.deinit();
+        const paged_state: ?*paged_cpu.State = if (kv_paging.isEnabled())
+            try paged_cpu.State.init(gpa, io, kv_paging, capacity, kv, override_slots, cache_dir)
+        else
+            null;
+        errdefer if (paged_state) |p| p.deinit();
         var storage: std.heap.ArenaAllocator = .init(gpa);
         errdefer storage.deinit();
         const a = storage.allocator();
@@ -195,7 +218,7 @@ pub const Runtime = struct {
         r.control_scratch = try a.alloc(f32, 2 * E + model.gate_rank + E + E + 2 * E);
         r.mix_scratch = try a.alloc(f64, 2 * (max_blocks + 1));
         r.conv_scratch = try a.alloc(f64, model.kv_width);
-        r.attention_scratch = try a.alloc(f64, capacity);
+        r.attention_scratch = try a.alloc(f64, if (paged_state != null) @min(capacity, @max(model.window, paged_cpu.max_selected_rows)) else capacity);
         r.padded_logits = try a.alloc(f32, model.padded_vocabulary);
         r.verify_logits = try a.alloc(f32, model.vocabulary);
         r.spark = if (spark) try dspark_runtime.Draft.init(a, io, binding.dspark.?, capacity) else null;
@@ -236,8 +259,9 @@ pub const Runtime = struct {
             };
         }
         r.storage = storage;
-        r.cache_rounding = .f32;
+        r.cache_rounding = if (paged_state != null) kv else .f32;
         r.cache_half_reads = false;
+        r.paged = paged_state;
         r.state = state;
         r.view = view;
         r.io = io;
@@ -246,14 +270,32 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
+        if (self.paged) |p| p.deinit();
         self.state.deinit();
         self.storage.deinit();
         self.* = undefined;
     }
 
     pub fn reset(self: *Runtime) void {
+        if (self.paged) |p| p.reset();
         self.state.reset();
         if (self.spark) |*d| d.reset();
+    }
+
+    pub fn checkpointPaged(self: *Runtime) void {
+        if (self.paged) |p| p.checkpoint();
+    }
+
+    pub fn rewindPaged(self: *Runtime, position: usize) void {
+        if (self.paged) |p| p.rewind(position);
+    }
+
+    pub fn pagedBytes(self: *const Runtime) u64 {
+        return if (self.paged) |p| p.poolBytes() else 0;
+    }
+
+    pub fn pagedStats(self: *const Runtime) ?paged_mod.Stats {
+        return if (self.paged) |p| p.totalStats() else null;
     }
 
     fn mm(self: *Runtime, tensor: *const Tensor, input: []const f32, output: []f32) !void {
@@ -393,6 +435,9 @@ pub const Runtime = struct {
                 if (o.check) |check| try check(o.context);
                 if (o.layer) |report| try report(o.context, il, self.cur);
             }
+            if (self.paged) |p| if (paged_mod.config.isPrefetchTrigger(il)) {
+                try self.pagedPrefetch(p, il + 3, count, bank_count);
+            };
         }
         const y = rowOf(self.inputs, 0);
         if (logits != null or self.spark != null) {
@@ -483,6 +528,29 @@ pub const Runtime = struct {
             const value = self.v[h * hd ..][0..hd];
             try cpu.rmsNorm(value, value, model.rms_epsilon);
         }
+        if (global) if (self.paged) |p| {
+            const g = paged_mod.config.globalIdx(il);
+            try p.writeRow(g, position, self.k, self.v);
+            const seen = try p.selectAndGather(g, position, self.q, self.sinks);
+            try cpu.attention.apply(.{
+                .query_heads = model.heads,
+                .kv_heads = model.kv_heads,
+                .key_width = hd,
+                .value_width = hd,
+                .tokens = seen,
+                .visible_tokens = seen,
+                .scale = 1.0 / @sqrt(@as(f32, hd)),
+                .queries = self.q,
+                .keys = p.gathered_keys[0 .. seen * kw],
+                .values = p.gathered_values[0 .. seen * kw],
+                .bias = .{ .table = table, .extent = extent },
+                .sinks = self.sinks,
+            }, self.mixed_out, self.attention_scratch);
+            for (self.mixed_out, self.gate) |*o, g_val| o.* *= cpu.sigmoid(g_val);
+            try self.mm(block.output, self.mixed_out, self.convolved);
+            try cpu.recurrent.shortConvolution(self.convolved, c.attention_post_conv, null, self.history(il, attention_offset, E), self.projected, taps, &.{});
+            return;
+        };
         try roundRow(self.cache_rounding, self.cache_half_reads, self.k);
         try roundRow(self.cache_rounding, self.cache_half_reads, self.v);
         const cache = self.state.layers[il].attention;
@@ -508,6 +576,37 @@ pub const Runtime = struct {
         for (self.mixed_out, self.gate) |*o, g| o.* *= cpu.sigmoid(g);
         try self.mm(block.output, self.mixed_out, self.convolved);
         try cpu.recurrent.shortConvolution(self.convolved, c.attention_post_conv, null, self.history(il, attention_offset, E), self.projected, taps, &.{});
+    }
+
+    /// L-3 early query + sink prefetch for global application `target_il`
+    /// (`il + 3`), matching Metal `pagedDecodePrefetch` bit-for-bit.
+    fn pagedPrefetch(self: *Runtime, p: *paged_cpu.State, target_il: usize, count: usize, bank_count: usize) !void {
+        const existing_complete = self.state.position / paged_cpu.block_tokens;
+        if (existing_complete <= paged_cpu.budget) return;
+        const g = paged_mod.config.globalIdx(target_il);
+        const target_ip = model.storedBlock(target_il);
+        const target_block = &self.binding.blocks[target_ip];
+        const target_c = &self.constants[target_ip];
+        const target_looped = model.loops > 1 and target_il >= model.core_start + model.core_blocks and target_il < model.core_start + model.loops * model.core_blocks;
+        const q_query = (target_c.attention_query orelse return error.InvalidShape)[0..E];
+        try self.mixWithCur(count, q_query, p.early_in);
+        if (target_looped) {
+            const loop = target_block.loop orelse return error.InvalidShape;
+            const at = 2 * (target_ip - model.core_start) * E;
+            const bank = self.bank[0 .. (bank_count + 1) * E];
+            try cpu.depth.mix(bank, self.loop_query[at..][0..E], E, model.rms_epsilon, p.early_msg, self.mix_scratch);
+            try cpu.depth.control(self.io, try self.controller(loop, 0), p.early_in, p.early_msg, model.rms_epsilon, p.early_in, self.control_scratch);
+        }
+        try norm(p.early_in, p.early_in, target_c.norms[0]);
+        try self.mm(target_block.query, p.early_in, p.early_q);
+        try self.mm(target_block.sink_projection, p.early_in, p.early_sinks);
+        const lambda = cpu.logPositionScale(self.state.position, model.log_scale_floor, model.log_scale_alpha);
+        for (0..model.heads) |h| {
+            const head = p.early_q[h * hd ..][0..hd];
+            try cpu.l2Clip(head, target_c.query_clip[h * hd ..][0..hd], model.qk_clip, head);
+            for (head) |*x| x.* *= lambda;
+        }
+        try p.prefetch(g, existing_complete);
     }
 
     /// `values` as a cache of `precision` holds them: F16 by round to

@@ -622,8 +622,10 @@ test "kv_paging mode off is a no-op across families; enabled modes refuse unsupp
     const ssd: KvPaging = .{ .mode = .ssd };
     try validateKvPaging(.qwen4exp, mem);
     try validateKvPaging(.qwen4exp, ssd);
+    try validateKvPaging(.inkling2_loop, mem);
+    try validateKvPaging(.inkling2_loop, ssd);
     for (std.enums.values(models.Adapter)) |adapter| {
-        if (adapter == .qwen4exp) continue;
+        if (adapter == .qwen4exp or adapter == .inkling2_loop) continue;
         try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(adapter, mem));
         try std.testing.expectError(error.UnsupportedConfiguration, validateKvPaging(adapter, ssd));
     }

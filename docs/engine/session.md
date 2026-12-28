@@ -165,10 +165,11 @@ hold the state at `position - pending_rows`.
 `Plan.replayRows(kept)` applies the kept prefix in one command buffer
 (`convolutionHistory` and `deltaReplay` per DeltaNet layer on Qwen4,
 `convolutionHistoryBatch` over all 48 histories on Inkling 2) and
-`Session.settleRows(kept)` drops the rest. On Qwen4 with `kv_paging`
-enabled, `replayRows` also settles pending paged verify state (persisting
-accepted completed blocks to the backing store, restoring `tail_buf`, and
-invalidating rejected blocks from the LRU pool). Every other plan entry, and
+`Session.settleRows(kept)` drops the rest. On Qwen4 and Inkling 2 with
+`kv_paging` enabled, `replayRows` (and Inkling 2's `recoverCommitPropose`)
+also settles pending paged verify state (persisting accepted completed
+blocks to the backing store, restoring `tail_buf`, and invalidating
+rejected blocks from the LRU pool). Every other plan entry, and
 `Model.snapshot`, `checkpoint`, and `rewindTo`, first replays all pending
 rows. While rows are pending, `beginChunk`, `checkpoint`, `snapshot`,
 `saveRecurrent`, `truncate`, and `rewindTo` refuse with `ReplayPending`;
