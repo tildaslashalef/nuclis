@@ -14,7 +14,8 @@ snapshot on disk.
 | File | Entry symbols | Role |
 | --- | --- | --- |
 | `inference/src/core/runtime/session.zig` | `Session`, `Layout`, `Precision`, `Rows`, `Layer`, `Snapshot`, `Recurrent`, `PositionSpan` | the block, its views, the state machine, every copy and rewind |
-| `inference/src/core/runtime/prefix_cache.zig` | `Key`, `save`, `load`, `modelDigest`, `tokenDigest`, `fileName` | a snapshot on disk, keyed by model, tokens, and layout |
+| `inference/src/core/runtime/kv_paging.zig` | `Config`, `Stats` | shared paged KV contract (`engine.kv_paging.*`); family executors stay under `families/<name>/paged/` |
+| `inference/src/core/runtime/prefix_cache.zig` | `Key`, `save`, `load`, `modelDigest`, `modelDigestWithExtras`, `tokenDigest`, `fileName` | a snapshot on disk, keyed by model, adapters/overlay, tokens, and layout |
 | `inference/src/core/runtime/draft.zig` | `Drafter.carried` | what a drafter keeps outside the session, copied with it |
 | `inference/src/core/runtime/observer.zig` | `Observer`, `Phase` | layer-boundary callbacks; an error from one fails the step |
 | `inference/src/engine/model.zig` | `Model.snapshot`, `restore`, `saveRecurrent`, `restoreRecurrent`, `checkpoint`, `recover`, `rewindTo`, `hold`, `abandon` | the session's operations on both executors, with the drafter's carried row |
@@ -164,7 +165,10 @@ hold the state at `position - pending_rows`.
 `Plan.replayRows(kept)` applies the kept prefix in one command buffer
 (`convolutionHistory` and `deltaReplay` per DeltaNet layer on Qwen4,
 `convolutionHistoryBatch` over all 48 histories on Inkling 2) and
-`Session.settleRows(kept)` drops the rest. Every other plan entry, and
+`Session.settleRows(kept)` drops the rest. On Qwen4 with `kv_paging`
+enabled, `replayRows` also settles pending paged verify state (persisting
+accepted completed blocks to the backing store, restoring `tail_buf`, and
+invalidating rejected blocks from the LRU pool). Every other plan entry, and
 `Model.snapshot`, `checkpoint`, and `rewindTo`, first replays all pending
 rows. While rows are pending, `beginChunk`, `checkpoint`, `snapshot`,
 `saveRecurrent`, `truncate`, and `rewindTo` refuse with `ReplayPending`;
@@ -181,11 +185,14 @@ rows. While rows are pending, `beginChunk`, `checkpoint`, `snapshot`,
 benchmark (`nuclis bench --prefix-cache`) or a long verify gate restores
 its prompt in seconds instead of prefilling it. The file is
 `<model>-<tokens>-<layout>.snap` (16 hex digits each): `Key.model` is
-`modelDigest` over each file's size and first MiB (every shard of a set,
-and the draft companion), `Key.tokens` the prefix's Wyhash, `Key.layout`
-the session digest. The file holds a `Header` (`NUCLSNAP`, version 3), the
-spans, the session bytes, and the carried floats, written through an
-atomic rename in pieces of at most 1 GiB.
+`modelDigestWithExtras` over each file's size and first MiB (every shard
+of a set, the draft companion, LoRAs, and any `kv_paging.index_overlay`),
+`Key.tokens` the prefix's Wyhash, `Key.layout` the session digest. Saved
+prefixes snapshot contiguous `Session` memory (unpaged runs); paged KV
+pools use ephemeral NVMe backing files under `$NUCLIS_HOME/cache/kv/`. The
+file holds a `Header` (`NUCLSNAP`, version 3), the spans, the session
+bytes, and the carried floats, written through an atomic rename in pieces
+of at most 1 GiB.
 
 `load` returns null when no file exists, `PrefixMismatch` for a header,
 key, size, or span set that does not match (spans must pass `validSpans`),

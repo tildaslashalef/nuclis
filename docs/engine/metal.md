@@ -21,12 +21,12 @@ it every entry point returns `error.MetalNotEnabled`.
 
 | File | Holds |
 | --- | --- |
-| `gpu/metal/bridge.m` | the C ABI (`nu_metal_create`, `_pipeline`, `_buffer_create`, `_buffer_wrap`, `_buffer_release`, `_begin`, `_dispatch`, `_commit`, `_discard`, `_profile_enable`, `_profile_read`, `_capture_next`) over device, queue, library, pipelines, and buffers |
-| `gpu/metal/root.zig` | `Backend` (init, buffers, `begin` / `beginIndependent` / `commit` / `discard`, `dispatch` / `dispatch2`) and one alias line per encoder; `Buffer`; `Precision` |
+| `gpu/metal/bridge.m` | the C ABI (`nu_metal_create`, `_pipeline`, `_buffer_create`, `_buffer_wrap`, `_buffer_release`, `_event_*`, `_begin`, `_dispatch`, `_commit`, `_discard`, `_profile_enable`, `_profile_read`, `_capture_next`) over device, queue, library, pipelines, buffers, and `MTLSharedEvent`s |
+| `gpu/metal/root.zig` | `Backend` (init, buffers, `eventCreate`/`eventDestroy`/`encodeSignalEvent`/`encodeWaitEvent`/`eventWaitCpu`/`eventSignalCpu`, `begin` / `beginIndependent` / `commit` / `discard`, `dispatch` / `dispatch2`) and one alias line per encoder; `Buffer`; `Event`; `Precision` |
 | `gpu/metal/kernels.zig` | the MSL source (codebooks, `dequant.metal`, then `kernels/*.metal` in order) and `Kernel`, whose tags name the entry points |
 | `gpu/metal/created.zig` | `Created`, the init-local record a plan's `init` releases on failure |
 | `gpu/metal/profile.zig` | `Profile`, `Shape`, `Tick`, `PipelineStats` |
-| `gpu/metal/ops/*.zig` | one encoder file per kernel file: `matvec`, `matmul`, `experts`, `rowwise`, `recurrent`, `attention`, `sparse`, `sampling`, `encoders`, `audio`, `asr`, `cohere`, `cohere_heads`, `tts`, `depth`, `hyper` |
+| `gpu/metal/ops/*.zig` | one encoder file per kernel file: `matvec`, `matmul`, `experts`, `rowwise`, `recurrent`, `attention`, `sparse`, `sparse_paged`, `sampling`, `encoders`, `audio`, `asr`, `cohere`, `cohere_heads`, `tts`, `depth`, `hyper` |
 | `media/image_bridge.m`, `media/audio_bridge.m` | ImageIO and AudioToolbox decoding, separate from the GPU bridge ([vision.md](vision.md), [audio.md](audio.md)) |
 
 ## The bridge
@@ -76,8 +76,8 @@ Plans record one command buffer per decode step and one per prompt chunk;
 ## Attention
 
 `ops/attention.zig` holds the decode, verify, and chunk paths over a cache
-of `session.Precision` `f32`, `f16`, or `q8_0` ([session.md](session.md)).
-Queries, scores, and outputs are F32 throughout.
+of `session.Precision` `f32`, `f16`, `q8_0`, or `fp8_e4m3`
+([session.md](session.md)). Queries, scores, and outputs are F32 throughout.
 
 ### Decode
 
@@ -112,25 +112,33 @@ Above `materialized_min_rows` (16) a plan may route to
 as matmul tiles, in groups of tiles that fit `strip_scratch_bytes`
 (256 MiB). A chunk covers at most `max_chunk_rows` (16,384) rows.
 
-### Q8_0 cache
+### Q8_0 and FP8 E4M3FN caches
 
 `packQ8` writes a cache row with the arithmetic of the CPU's
-`quant_encode.q8_0Row`, bit for bit; `packHalf` rounds to nearest even as
-`@floatCast` does. Decode and verify read Q8_0 blocks in place; the chunk
-bodies read no Q8_0, so a plan expands the rows a chunk sees to F16 first
-(`unpackQ8`). `storeRows` picks the copy, the half pack, or the Q8_0 pack
-from the precision, so a plan's cache write is one call.
+`quant_encode.q8_0Row`, bit for bit; `packFp8` matches
+`quant_encode.fp8E4m3Row`; `packHalf` rounds to nearest even as
+`@floatCast` does. Decode and verify read `q8_0` and `fp8_e4m3` blocks in
+place; the materialized chunk bodies expand visible rows to F16 first
+(`unpackQ8` / `unpackFp8`). `storeRows` picks the encoder from the
+precision, so a plan's cache write is one call.
 
-### Index-selected attention
+### Index-selected and paged attention
 
-Qwen4's sparse layers keep each row's index key and each completed block's
-key in the session. `sparseBlockKeys` pools, normalizes, and rotates block
-keys; `sparseScores` and `sparseSelect` choose each query row's `budget`
-best complete blocks (`cpu.sparse` is the reference, ties to the lower
-block). Attention over the chosen rows is `attentionVerify` with a
-`BlockIndex`, or the materialized body with a `BlockMask` from
-`sparseMask`; while a row's complete blocks fit the budget it reads every
-row.
+Qwen4's sparse layers keep completed block keys and a 16-row raw staging
+ring in the session (`sparseBlockKeysCompact`, `sparseRingWrite`).
+`sparseScores` and `sparseSelect` choose each query row's `budget` best
+complete blocks (`cpu.sparse` is the reference, ties to the lower block).
+Attention over the chosen rows is `attentionVerify` with a `BlockIndex`,
+or the materialized body with a `BlockMask` from `sparseMask`; while a
+row's complete blocks fit the budget it reads every row.
+
+When `kv_paging` is enabled, `ops/sparse_paged.zig` (`sparse_paged.metal`)
+adds `sparseBlendQuery`, `sparseScoresCached` (bonus for L-3 prefetch,
+resident-only mask for layer-L reselection), `pagedTailPromote`,
+`pagedKvWrite`, and `attentionPaged` (with a head-split `head_size == 256`
+variant reusing `nu_attention_merge`). Single-CB decode and verify overlap
+uses `MTLSharedEvent` (`encodeSignalEvent` at L-3, host `eventWaitCpu` ->
+NVMe fetch -> `eventSignalCpu`, and `encodeWaitEvent` at layer L).
 
 ### Encoders' attention
 

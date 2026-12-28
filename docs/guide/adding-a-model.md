@@ -205,17 +205,47 @@ opt into the shared paged KV configuration contract
 (`inference/src/core/runtime/kv_paging.zig`, exposed as
 `engine.kv_paging.*`, `models.<name>.kv_paging.*`, and `--kv-paging`):
 
-- Keep all family paging code isolated under
-  `inference/src/families/<name>/paged/` (`config.zig`, `root.zig`, and
-  the family's paged CPU/GPU modules). Re-export `kv_paging.Config` and
-  expose `pub fn supportsMode(mode: Config.Mode) bool`, then declare
-  `pub const paged = @import("paged/root.zig");` on the family's
-  `model.zig` `family` struct. `kinds/chat.zig` checks the hook at
+- **Strict isolation.** Keep all family paging code under
+  `inference/src/families/<name>/paged/` (`config.zig`, `root.zig`,
+  `pool.zig`, `store.zig`, `cpu.zig`, `gpu.zig`, `prefill.zig`, and
+  optional `index_overlay.zig`) and any
+  dedicated kernels in `gpu/metal/{kernels,ops}/sparse_paged.*`. Re-export
+  `kv_paging.Config`, expose `pub fn supportsMode(mode: Config.Mode) bool`,
+  and declare `pub const paged = @import("paged/root.zig");` on the family's
+  `model.zig` `family` struct. `kinds/chat.zig` validates the hook at
   compile time and `engine/open.zig` refuses unsupported modes with
   `UnsupportedConfiguration`.
-- Leave `mode == .off` strictly untouched: zero paged allocations, zero
-  event overhead, and unchanged default gates. Pair every paged Metal
-  path with a paged CPU reference verified in `make check-gpu`.
+- **Zero default impact.** When `mode == .off`, allocate zero paged state,
+  no events, and run unchanged default gates. Pair every paged Metal path
+  with a paged CPU reference verified in `make check-gpu`.
+- **Single-CB `MTLSharedEvent` overlap.** During decode and speculative
+  verify, project an early index query several layers ahead (e.g. L-3
+  before 3 recurrent layers) and call `encodeSignalEvent` inside the open
+  command buffer. A persistent coordinator thread blocks in `eventWaitCpu`,
+  resolves LRU misses from the backing store directly into shared GPU pool
+  memory, and calls `eventSignalCpu`; layer L calls `encodeWaitEvent` right
+  before reading the pool so NVMe reads overlap behind intervening layers
+  with zero command-buffer splits.
+- **Ephemeral `F_NOCACHE` `SsdStore`.** Create per-session backing files
+  under `$NUCLIS_HOME/cache/kv/` with `0o600`, immediately unlink them so
+  even crashes or cancellations leave zero leaked files, set `F_NOCACHE` on
+  macOS to bypass the OS page cache, and service cold 4 KiB page reads with
+  a persistent `pread` worker pool (8 threads beat `MTLIOCommandQueue` by
+  ~2x on Apple Silicon NVMe).
+- **Layer-grouped prefill with `ResidualStore` spill.** Allocate one
+  contiguous GPU `pool_storage` buffer shared across all paged layers so
+  prefill runs one layer group at a time with the active layer borrowing
+  the full pool (zero SSD read-back up to 512K+) and flushing completed
+  blocks sequentially once per group. Keep inter-group hidden residuals in
+  RAM below a bounded threshold (256 MiB) and spill sequentially in 4 MiB
+  chunks to an immediately unlinked `F_NOCACHE` scratch file past it, then
+  seed each layer's decode LRU pool before entering decode.
+- **Drafter integration.** Keep a small embedded drafter's single attention
+  layer resident at the session's `kv` precision (compact under
+  `fp8_e4m3`), stream prompt commits to it from the final prefill group
+  (`prefillCommitDraft`), and defer backing-store writes during taped
+  verify batches until `replayRows` persists accepted blocks, restores
+  `tail_buf`, and invalidates rejected blocks from the LRU pool.
 
 ## Draft sources
 

@@ -503,6 +503,84 @@ test "Qwen4's prediction block on the CPU: speculative rounds leave what serial 
     try std.testing.expect(draft_rows / DraftRun.family.compress_ratio > DraftRun.family.top_k / DraftRun.family.compress_ratio);
 }
 
+test "Qwen4's prediction block with paged KV on CPU: speculative rounds match serial commits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(prefix);
+    const variant = tiny.find("qwen4").?;
+    const bytes = try tiny.generate(gpa, variant, variant.encodings[0], default_seed);
+    defer gpa.free(bytes);
+    const path = try writeFile(gpa, io, tmp.dir, prefix, "qwen4.gguf", bytes);
+    defer gpa.free(path);
+
+    const family = DraftRun.family;
+    const n = family.residual;
+    const kv_paging: inference.kv_paging.Config = .{ .mode = .memory, .read_target = 2 };
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+
+    var serial_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .fp8_e4m3, true, true, kv_paging, 16, null);
+    defer serial_rt.deinit();
+    var rounds_rt = try inference.models.qwen4_runtime.Runtime.initPaged(gpa, io, mapped.view(), binding, capacity, .fp8_e4m3, true, true, kv_paging, 16, null);
+    defer rounds_rt.deinit();
+
+    const h_rows = try gpa.alloc(f32, 8 * n);
+    defer gpa.free(h_rows);
+    var tokens: [8]u32 = undefined;
+    for (tokens[0..DraftRun.prefix], 0..) |*token, i| token.* = DraftRun.tokenAt(i);
+    var at: usize = DraftRun.prefix;
+    try serial_rt.prefill(tokens[0..at], null, h_rows[0 .. at * n], null);
+    try serial_rt.commit(tokens[0..at], h_rows[0 .. at * n]);
+    try rounds_rt.prefill(tokens[0..at], null, h_rows[0 .. at * n], null);
+    try rounds_rt.commit(tokens[0..at], h_rows[0 .. at * n]);
+
+    var serial_prop: [DraftRun.proposed]u32 = undefined;
+    var rounds_prop: [DraftRun.proposed]u32 = undefined;
+    for (DraftRun.rounds) |round| {
+        const kept, const count = round;
+        try std.testing.expectEqual(DraftRun.proposed, try serial_rt.propose(DraftRun.tokenAt(at), &serial_prop, .{}));
+        try std.testing.expectEqual(DraftRun.proposed, try rounds_rt.propose(DraftRun.tokenAt(at), &rounds_prop, .{}));
+        try std.testing.expectEqualSlices(u32, &serial_prop, &rounds_prop);
+
+        for (tokens[0..count], 0..) |*token, i| token.* = if (i < kept) DraftRun.tokenAt(at + i) else @intCast((i * 31 + 5) % family.vocabulary);
+        // Serial commits only the kept tokens.
+        for (tokens[0..kept]) |token| {
+            try serial_rt.prefill(&.{token}, null, h_rows[0..n], null);
+            try serial_rt.commit(&.{token}, h_rows[0..n]);
+        }
+        // Rounds runs full verify with rejected drafts, rewinds paged + recurrent state, replays kept, and commits.
+        var choices: [8]u32 = undefined;
+        try rounds_rt.state.checkpoint();
+        rounds_rt.checkpointPaged();
+        try rounds_rt.verifyGreedy(tokens[0..count], choices[0..count], h_rows[0 .. count * n], null);
+        try rounds_rt.state.rewind();
+        rounds_rt.rewindPaged(rounds_rt.state.position);
+        try rounds_rt.prefill(tokens[0..kept], null, h_rows[0 .. kept * n], null);
+        try rounds_rt.commit(tokens[0..kept], h_rows[0 .. kept * n]);
+        at += kept;
+        try std.testing.expectEqual(at, rounds_rt.state.position);
+    }
+    const next = DraftRun.tokenAt(at);
+    const s_logits = try gpa.alloc(f32, family.vocabulary);
+    defer gpa.free(s_logits);
+    const r_logits = try gpa.alloc(f32, family.vocabulary);
+    defer gpa.free(r_logits);
+    const s_block = try gpa.alloc(f32, family.vocabulary);
+    defer gpa.free(s_block);
+    const r_block = try gpa.alloc(f32, family.vocabulary);
+    defer gpa.free(r_block);
+    try serial_rt.draftForward(serial_rt.draft_pending_h, next, at, s_block);
+    try rounds_rt.draftForward(rounds_rt.draft_pending_h, next, at, r_block);
+    try serial_rt.step(next, s_logits, null);
+    try rounds_rt.step(next, r_logits, null);
+    try std.testing.expect(same(s_logits, r_logits));
+    try std.testing.expect(same(s_block, r_block));
+}
+
 /// A prompt with one image span for Qwen4's tiny model: text, 12 rows of
 /// made-up features on a 4 × 3 grid that start inside a block, then text.
 /// The span crosses the selection budget (4 blocks of 4 rows), and block
@@ -1201,6 +1279,125 @@ fn pagedOverlayRun(gpa: Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const 
     return .{ .parity = parity, .moved = moved };
 }
 
+/// Qwen4's embedded MTP drafter (block 40) with `kv_paging.mode = .ssd` on
+/// Metal: verifies layer-grouped prompt commit (`prefillCommitDraft`), single-CB
+/// overlapped `verifyGreedy`, and `replayRows` rollback across block boundaries
+/// against an unpaged FP8-rounded CPU serial reference, plus active LRU eviction
+/// with zero cache-dir leaks.
+fn pagedDraftRun(gpa: Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const u8, path: []const u8) !Deviation {
+    const family = inference.models.qwen4;
+    const n = family.residual;
+    const vocabulary = family.vocabulary;
+    const prompt_len = 25; // > chunk (12) -> exercises layer-grouped `prefillCommitDraft`
+    const total_cap = 64;
+
+    var mapped = try inference.weights.Mapped.open(gpa, io, path);
+    defer mapped.deinit(io);
+    const binding = try family.bind(gpa, &mapped.document);
+    var diagnostic: [8192]u8 = @splat(0);
+    var backend = try inference.metal.Backend.init(gpa, &diagnostic);
+    defer backend.deinit();
+    backend.generic_only = true;
+
+    const ssd_dir = try std.fs.path.join(gpa, &.{ prefix, "kv-ssd-draft" });
+    defer gpa.free(ssd_dir);
+    const ssd_cfg: inference.kv_paging.Config = .{ .mode = .ssd, .read_target = 2, .layer_grouped_prefill = true };
+
+    // 1. Exact parity check (`override_slots = 16` so all blocks fit): compare
+    // Metal SSD-paged speculative rounds against CPU FP8-rounded serial commits.
+    var cpu_rt = try inference.models.qwen4_runtime.Runtime.init(gpa, io, mapped.view(), binding, total_cap, true, true);
+    defer cpu_rt.deinit();
+    cpu_rt.cache_rounding = .fp8_e4m3;
+
+    var gpu_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, total_cap, 12, .fp8_e4m3, true, true, ssd_cfg, 16, ssd_dir);
+    defer gpu_plan.deinit();
+
+    var prefix_tokens: [prompt_len]u32 = undefined;
+    for (&prefix_tokens, 0..) |*t, i| t.* = DraftRun.tokenAt(i);
+    const h_scratch = try gpa.alloc(f32, 12 * n);
+    defer gpa.free(h_scratch);
+    const cpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(cpu_logits);
+    const gpu_logits = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(gpu_logits);
+    const cpu_block = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(cpu_block);
+    const gpu_block = try gpa.alloc(f32, vocabulary);
+    defer gpa.free(gpu_block);
+
+    for (prefix_tokens, 0..) |tok, i| {
+        try cpu_rt.prefill(&.{tok}, if (i + 1 == prefix_tokens.len) cpu_logits else null, h_scratch[0..n], null);
+        try cpu_rt.commit(&.{tok}, h_scratch[0..n]);
+    }
+    if (!gpu_plan.canCommitPromptGrouped(prefix_tokens.len, null)) return error.ExpectedGroupedCommit;
+    try gpu_plan.prefillCommitDraft(&prefix_tokens, gpu_logits, h_scratch, null);
+    try expectFinite(gpu_logits);
+    var worst = Deviation.of(gpu_logits, cpu_logits);
+
+    var at: usize = prefix_tokens.len;
+    var batch_tokens: [8]u32 = undefined;
+    for (DraftRun.rounds) |round| {
+        const kept, const count = round;
+        var cpu_prop: [DraftRun.proposed]u32 = undefined;
+        var gpu_prop: [DraftRun.proposed]u32 = undefined;
+        if (try cpu_rt.propose(DraftRun.tokenAt(at), &cpu_prop, .{}) != DraftRun.proposed) return error.ShortProposal;
+        if (try gpu_plan.propose(DraftRun.tokenAt(at), &gpu_prop, .{}) != DraftRun.proposed) return error.ShortProposal;
+        if (!std.mem.eql(u32, &cpu_prop, &gpu_prop)) return error.ProposalMismatch;
+
+        for (batch_tokens[0..count], 0..) |*t, i| t.* = if (i < kept) DraftRun.tokenAt(at + i) else @intCast((i * 31 + 5) % vocabulary);
+        for (batch_tokens[0..kept]) |tok| {
+            try cpu_rt.prefill(&.{tok}, null, h_scratch[0..n], null);
+            try cpu_rt.commit(&.{tok}, h_scratch[0..n]);
+        }
+        var choices: [8]u32 = undefined;
+        try gpu_plan.state.checkpointPositionOnly();
+        try gpu_plan.verifyGreedy(batch_tokens[0..count], choices[0..count], h_scratch[0 .. count * n], null);
+        try gpu_plan.replayRows(kept);
+        try gpu_plan.commit(batch_tokens[0..kept], h_scratch[0 .. kept * n]);
+        at += kept;
+        if (gpu_plan.state.position != at) return error.PositionMismatch;
+    }
+    const next = DraftRun.tokenAt(at);
+    try cpu_rt.draftForward(cpu_rt.draft_pending_h, next, at, cpu_block);
+    try gpu_plan.draftForwardHost(gpu_plan.drafter().?.carried(), next, at, null, null, gpu_block);
+    try cpu_rt.step(next, cpu_logits, null);
+    try gpu_plan.step(next, gpu_logits, null, null, null, null);
+    try expectFinite(gpu_logits);
+    try expectFinite(gpu_block);
+    worst = worst.merge(.of(gpu_logits, cpu_logits)).merge(.of(gpu_block, cpu_block));
+
+    // 2. Evicting SSD-paged speculative stress (`override_slots = 8` < 11 blocks):
+    // verifies active LRU evictions + cold SsdStore reads during verify batches
+    // and zero leaked files in `kv-ssd-draft`.
+    {
+        var evict_plan = try inference.models.qwen4_metal.Plan.initPaged(gpa, io, &backend, mapped.view(), binding, total_cap, 12, .fp8_e4m3, true, true, ssd_cfg, 8, ssd_dir);
+        defer evict_plan.deinit();
+        try evict_plan.prefillCommitDraft(&prefix_tokens, gpu_logits, h_scratch, null);
+        var evict_at: usize = prefix_tokens.len;
+        for (DraftRun.rounds) |round| {
+            const kept, const count = round;
+            var prop: [DraftRun.proposed]u32 = undefined;
+            if (try evict_plan.propose(DraftRun.tokenAt(evict_at), &prop, .{}) != DraftRun.proposed) return error.ShortProposal;
+            for (batch_tokens[0..count], 0..) |*t, i| t.* = if (i < kept) DraftRun.tokenAt(evict_at + i) else @intCast((i * 31 + 5) % vocabulary);
+            var choices: [8]u32 = undefined;
+            try evict_plan.state.checkpointPositionOnly();
+            try evict_plan.verifyGreedy(batch_tokens[0..count], choices[0..count], h_scratch[0 .. count * n], null);
+            try evict_plan.replayRows(kept);
+            try evict_plan.commit(batch_tokens[0..kept], h_scratch[0 .. kept * n]);
+            evict_at += kept;
+        }
+        try evict_plan.step(DraftRun.tokenAt(evict_at), gpu_logits, null, null, null, null);
+        try expectFinite(gpu_logits);
+        const st = evict_plan.pagedStats() orelse return error.MissingPagedStats;
+        if (st.evictions == 0 or st.decode_steps == 0 or st.hits == 0) return error.PagedStatsMismatch;
+    }
+    var d = try dir.openDir(io, "kv-ssd-draft", .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    if ((try it.next(io)) != null) return error.LeakedCacheFile;
+    return worst;
+}
+
 /// A run of 64 bytes in the middle of `blk.0.ffn_up.weight` changed (of
 /// `blk.0.attn_q.weight` in a family without one), a block or so of one
 /// early matrix: what a decoder wrong in a corner would do. The stepped
@@ -1306,6 +1503,10 @@ fn checkVariant(gpa: Allocator, io: std.Io, out: *std.Io.Writer, dir: std.Io.Dir
                 const ovl_ok = ovl.parity.stepped.within(bounds.step) and ovl.parity.greedy_agrees and ovl.moved.max_abs > 1e-4;
                 passed = passed and ovl_ok;
                 try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {e:>9.2} {e:>9.2} {s}\n", .{ variant.name, "pg-ovl", ovl.parity.stepped.max_abs, ovl.parity.stepped.rel_rms, ovl.moved.max_abs, ovl.moved.rel_rms, if (ovl_ok) "ok" else "OUT OF BOUNDS" });
+                const pg_draft = try pagedDraftRun(gpa, io, dir, prefix, path);
+                const pg_draft_ok = pg_draft.within(bounds.fp8);
+                passed = passed and pg_draft_ok;
+                try out.print("{s:<16} {s:>8} {e:>9.2} {e:>9.2} {s:>19} {s}\n", .{ variant.name, "pg-dft", pg_draft.max_abs, pg_draft.rel_rms, "", if (pg_draft_ok) "ok" else "OUT OF BOUNDS" });
             }
             try corruptBlock(gpa, bytes);
             const mutated = try writeFile(gpa, io, dir, prefix, "mutated.gguf", bytes);

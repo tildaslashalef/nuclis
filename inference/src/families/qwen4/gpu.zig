@@ -366,7 +366,6 @@ pub const Plan = struct {
     /// `init` with opt-in paged KV cache (`kv_paging.mode != .off`).
     pub fn initPaged(alloc: std.mem.Allocator, io: std.Io, backend: *metal.Backend, view: weights.View, binding: model.Binding, capacity: usize, chunk: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Plan {
         if (!kv_paging.isEnabled()) return init(alloc, backend, view, binding, capacity, chunk, kv, checkpoint, draft);
-        if (draft) return error.UnsupportedConfiguration;
         return initImpl(alloc, io, backend, view, binding, capacity, chunk, kv, checkpoint, draft, kv_paging, override_slots, cache_dir);
     }
 
@@ -729,6 +728,32 @@ pub const Plan = struct {
     pub fn prefillVision(self: *Plan, tokens: []const u32, spans: []const model.VisionSpan, features: []const f32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, observer: ?Observer) !void {
         return self.feed(tokens, spans, features, logits, greedy, topk, penalties, null, observer);
     }
+    /// Whether a multi-chunk speculative prompt commit can run through
+    /// layer-grouped prefill, streaming Block 40 commits during Group 9 so
+    /// 64K-512K prompts prefill without SSD read thrashing.
+    pub fn canCommitPromptGrouped(self: *const Plan, tokens_len: usize, observer: ?Observer) bool {
+        const p = self.paged orelse return false;
+        if (!self.has_draft) return false;
+        if (observer) |o| if (o.experts != null or o.layer != null) return false;
+        return paged_prefill.canUseGrouped(p, self.state.position, tokens_len, self.chunk);
+    }
+
+    /// Prefills `tokens` via layer-grouped prefill and commits every chunk's
+    /// trunk hidden rows to the embedded prediction block during Group 9,
+    /// using caller-owned `h_scratch` (`>= min(tokens.len, chunk) * residual`).
+    pub fn prefillCommitDraft(self: *Plan, tokens: []const u32, logits: ?[]f32, h_scratch: []f32, observer: ?Observer) !void {
+        const p = self.paged orelse return error.UnsupportedConfiguration;
+        if (!self.has_draft) return error.NoDraftBlock;
+        if (tokens.len == 0 or h_scratch.len < @min(tokens.len, self.chunk) * residual) return error.InvalidShape;
+        if (observer) |o| if (o.layer != null or o.experts != null) return error.InvalidShape;
+        for (tokens) |t| if (t >= model.vocabulary) return error.InvalidTokenId;
+        if (logits) |out| if (out.len != model.vocabulary) return error.InvalidShape;
+        if (self.state.status != .ready) return error.SessionNotReady;
+        if (tokens.len > self.state.capacity - self.state.position) return error.ContextFull;
+        try self.settle();
+        return self.feedLayerGrouped(p, tokens, &.{}, &.{}, logits, null, null, null, null, h_scratch, observer);
+    }
+
     fn feed(self: *Plan, tokens: []const u32, spans: []const model.VisionSpan, features: []const f32, logits: ?[]f32, greedy: ?*u32, topk: ?*sampling.TopK, penalties: ?sampling.Penalties, h_rows: ?[]f32, observer: ?Observer) !void {
         if (h_rows) |h| if (h.len != tokens.len * residual) return error.InvalidShape;
         if (tokens.len == 0 or features.len != try model.spanFloats(tokens.len, spans)) return error.InvalidShape;
@@ -743,7 +768,7 @@ pub const Plan = struct {
         try model.addSpans(&self.state, spans);
         if (self.paged) |p| if (paged_prefill.canUseGrouped(p, self.state.position, tokens.len, self.chunk)) {
             if (observer == null or observer.?.experts == null) {
-                return self.feedLayerGrouped(p, tokens, spans, features, logits, greedy, topk, penalties, h_rows, observer);
+                return self.feedLayerGrouped(p, tokens, spans, features, logits, greedy, topk, penalties, h_rows, null, observer);
             }
         };
         // The first chunk's table rows are read before it, each later one's
@@ -786,7 +811,7 @@ pub const Plan = struct {
             b.discard();
             if (self.paged) |p| p.discardPending();
         }
-        try self.recordLayers(tokens, images, batch == .decode, observer);
+        try self.recordLayers(tokens, images, if (batch == .decode) .decode else .prefill, observer);
         if (logits != null or greedy != null or topk != null) {
             try self.hyperRead(self.output_hc, rowOf(self.streams_rows, count - 1, residual), 1, null, self.head);
             try self.mm(self.binding.output, self.head, hidden, self.readout.logits, model.vocabulary, 1);
@@ -823,6 +848,7 @@ pub const Plan = struct {
         topk: ?*sampling.TopK,
         penalties: ?sampling.Penalties,
         h_rows: ?[]f32,
+        draft_scratch: ?[]f32,
         observer: ?Observer,
     ) !void {
         const b = self.backend;
@@ -884,7 +910,7 @@ pub const Plan = struct {
                     if (il == qsa_il) {
                         try self.recordLayerGroupedQsa(p, il, pos, count);
                     } else {
-                        try self.recordLayer(il, pos, count, false);
+                        try self.recordLayer(il, pos, count, .prefill);
                     }
                     if (observer) |o| if (o.check) |check| try check(o.context);
                 }
@@ -899,8 +925,18 @@ pub const Plan = struct {
                 for (out_res) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
                 if (!is_last) {
                     try res_store.writeChunk(offset, out_res);
-                } else if (h_rows) |h| {
-                    @memcpy(h[offset * residual ..][0 .. count * residual], out_res);
+                } else {
+                    if (last_chunk and draft_scratch != null) {
+                        try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+                    }
+                    if (h_rows) |h| {
+                        @memcpy(h[offset * residual ..][0 .. count * residual], out_res);
+                    }
+                    if (draft_scratch) |scratch| {
+                        const dst = scratch[0 .. count * residual];
+                        @memcpy(dst, out_res);
+                        try self.commitDraftRange(chunk_tokens, dst, pos);
+                    }
                 }
 
                 offset += count;
@@ -920,7 +956,9 @@ pub const Plan = struct {
         }
 
         try paged_prefill.seedDecodePools(p, after_blocks, &has_selected, saved_selected);
-        try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+        if (draft_scratch == null) {
+            try self.readout.readOutputs(logits, greedy, topk, penalties != null);
+        }
         try self.state.commitChunk(tokens.len);
     }
 
@@ -1111,14 +1149,25 @@ pub const Plan = struct {
         try self.engramRows(tokens);
         self.syncRope(self.state.position, count);
         try b.begin();
-        errdefer b.discard();
-        try self.recordLayers(tokens, .{}, false, observer);
+        errdefer {
+            b.discard();
+            if (self.paged) |p| p.discardPending();
+        }
+        try self.recordLayers(tokens, .{}, .verify, observer);
         try self.hyperRead(self.output_hc, self.streams_rows, count, null, self.head);
         try self.mm(self.binding.output, self.head, hidden, scores, model.vocabulary, count);
         const r = self.readout;
         if (select.greedy) for (0..count) |t| try b.argmax(rowOf(scores, t, model.vocabulary), model.vocabulary, r.argmax_values, r.argmax_indices, choices.slice(t * 4, 4));
         if (select.tops) |tops| try self.readout.selectVerifyTopK(b, tops);
-        try b.commit();
+        if (self.paged) |p| try p.launchAsyncStep();
+        b.commit() catch |err| {
+            if (self.paged) |p| p.abortAsyncStep();
+            return err;
+        };
+        if (self.paged) |p| {
+            try p.waitAsyncStep();
+            if (!self.has_draft) try p.finishVerifyStep(count);
+        }
         const residuals = self.streams_rows.floats()[0 .. count * residual];
         for (residuals) |x| if (!std.math.isFinite(x)) return error.NonFiniteResult;
         if (h_rows) |h| @memcpy(h, residuals);
@@ -1131,8 +1180,8 @@ pub const Plan = struct {
     /// session failed, as a failed forward does.
     pub fn replayRows(self: *Plan, kept: usize) !void {
         if (self.state.pending_rows == 0 or kept > self.state.pending_rows) return error.InvalidShape;
+        errdefer self.state.fail();
         if (kept > 0) {
-            errdefer self.state.fail();
             const b = self.backend;
             // Each dispatch advances one state from its own tape.
             try b.beginIndependent();
@@ -1150,6 +1199,7 @@ pub const Plan = struct {
             try b.commit();
             runtime.storeHistory(engram.matrix, self.taped_ids[kept - 1]);
         }
+        if (self.paged) |p| try p.finishVerifyStep(kept);
         try self.state.settleRows(kept);
     }
     /// Applies every pending row: what a forward needs when no recovery
@@ -1186,10 +1236,10 @@ pub const Plan = struct {
             try b.rmsNorm(d.trunk.slice(c * hidden * 4, d.trunk.len - c * hidden * 4), d.hnorm.slice(c * hidden * 4, hidden * 4), d.pair.slice(at, d.pair.len - at), .{ .rows = count, .width = hidden, .in_stride = residual, .out_stride = 2 * residual, .eps = eps });
         }
         try self.mm(self.binding.draft.?.eh_proj, d.pair, 2 * hidden, self.streams_rows, hidden, count * streams);
-        if (!cache_only) return self.recordLayer(model.mtp_block, position, count, false);
+        if (!cache_only) return self.recordLayer(model.mtp_block, position, count, .prefill);
         const c = self.constants[model.mtp_block];
         try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
-        try self.attention(self.binding.layerAt(model.mtp_block).mixer.sparse_attention, c, model.mtp_block, position, count, true, false);
+        try self.attention(self.binding.layerAt(model.mtp_block).mixer.sparse_attention, c, model.mtp_block, position, count, true, .prefill);
     }
 
     /// One row of the block at `position`, paired with the residual in
@@ -1282,12 +1332,16 @@ pub const Plan = struct {
     /// row is the token's position, so the accepted prefix ends at
     /// `state.position`; the caller has already recovered the session.
     pub fn commit(self: *Plan, tokens: []const u32, h_rows: []const f32) !void {
-        const d = self.draft orelse return error.NoDraftBlock;
+        if (self.draft == null) return error.NoDraftBlock;
         try self.settle();
         if (h_rows.len != tokens.len * residual or self.state.position < tokens.len) return error.InvalidShape;
         for (tokens) |t| if (t >= model.vocabulary) return error.InvalidTokenId;
         if (tokens.len == 0) return;
-        const start = self.state.position - tokens.len;
+        try self.commitDraftRange(tokens, h_rows, self.state.position - tokens.len);
+    }
+
+    fn commitDraftRange(self: *Plan, tokens: []const u32, h_rows: []const f32, start: usize) !void {
+        const d = self.draft orelse return error.NoDraftBlock;
         const pending = self.draft_pending_h.floats()[0..residual];
         const b = self.backend;
         var base: usize = 0;
@@ -1416,10 +1470,12 @@ pub const Plan = struct {
         if (spans) self.rope_text_from = @max(self.rope_text_from, position + count);
     }
 
+    const PagedPass = enum { prefill, decode, verify };
+
     /// Records the embedding and every layer over the admitted rows, leaving
     /// the four-stream residual rows in `streams_rows`. Image rows are
     /// already in `x`.
-    fn recordLayers(self: *Plan, tokens: []const u32, images: Images, is_decode: bool, observer: ?Observer) !void {
+    fn recordLayers(self: *Plan, tokens: []const u32, images: Images, paged_pass: PagedPass, observer: ?Observer) !void {
         const b = self.backend;
         const count = tokens.len;
         const position = self.state.position;
@@ -1429,10 +1485,12 @@ pub const Plan = struct {
         const async_overlap = (observer == null or observer.?.layer == null);
         for (0..model.layers) |il| {
             if (self.paged) |p| {
-                if (is_decode and il % 4 == 0) try self.pagedDecodePrefetch(p, il + 3, position, async_overlap);
+                if ((paged_pass == .decode or paged_pass == .verify) and il % 4 == 0) {
+                    try self.pagedDecodePrefetch(p, il + 3, position, count, async_overlap, paged_pass == .verify);
+                }
             }
             if (il == model.engram_layer) try self.engramBlock(count);
-            try self.recordLayer(il, position, count, is_decode);
+            try self.recordLayer(il, position, count, paged_pass);
             if (observer) |o| {
                 if (o.check) |check| try check(o.context);
                 if (o.layer) |report| {
@@ -1448,14 +1506,14 @@ pub const Plan = struct {
 
     /// Records layer `il` over `streams_rows`: the mixer and the experts,
     /// each between a hyper-connection read and write.
-    fn recordLayer(self: *Plan, il: usize, position: usize, count: usize, is_decode: bool) !void {
+    fn recordLayer(self: *Plan, il: usize, position: usize, count: usize, paged_pass: PagedPass) !void {
         const b = self.backend;
         const layer = self.binding.layerAt(il);
         const c = self.constants[il];
         try self.hyperRead(c.attention_hc, self.streams_rows, count, self.alpha, self.input);
         switch (layer.mixer) {
             .delta_net => |d| try self.deltaNet(d, c, il, count),
-            .sparse_attention => |s| try self.attention(s, c, il, position, count, false, is_decode),
+            .sparse_attention => |s| try self.attention(s, c, il, position, count, false, paged_pass),
         }
         try b.hyperWrite(self.streams_rows, self.output, self.alpha, streams, hidden, count, residual, hidden);
         try self.hyperRead(c.ffn_hc, self.streams_rows, count, self.alpha, self.input);
@@ -1536,10 +1594,13 @@ pub const Plan = struct {
     /// (`sparseIndex`): through the verify pass up to 16 rows, else the
     /// materialized body under each row's block mask.
     /// With `cache_only` it ends once the rows are in the cache.
-    fn attention(self: *Plan, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize, cache_only: bool, is_decode: bool) !void {
+    fn attention(self: *Plan, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize, cache_only: bool, paged_pass: PagedPass) !void {
         if (self.paged) |p| if (il != model.mtp_block and !cache_only) {
-            if (is_decode) return self.attentionPagedDecode(p, s, c, il, position);
-            return self.attentionPagedPrefill(p, s, c, il, position, count);
+            return switch (paged_pass) {
+                .decode => self.attentionPagedDecode(p, s, c, il, position),
+                .verify => self.attentionPagedVerify(p, s, c, il, position, count),
+                .prefill => self.attentionPagedPrefill(p, s, c, il, position, count),
+            };
         };
         const b = self.backend;
         const k = c.mixer.sparse_attention;
@@ -1647,14 +1708,14 @@ pub const Plan = struct {
     }
 
     /// L-3 early prefetch for QSA layer `target_il` during single-token paged
-    /// decode (`self.paged != null`). When `async_overlap` is true (all normal
-    /// decode runs), signals `p.event` and keeps recording GDN layers L-3..L-1
-    /// into the same command buffer for zero-bubble I/O overlap.
-    fn pagedDecodePrefetch(self: *Plan, p: *paged_gpu.State, target_il: usize, position: usize, async_overlap: bool) !void {
+    /// decode or speculative verify (`self.paged != null`). When `async_overlap`
+    /// is true (all normal runs), signals `p.event` and keeps recording GDN
+    /// layers L-3..L-1 into the same command buffer for zero-bubble I/O overlap.
+    fn pagedDecodePrefetch(self: *Plan, p: *paged_gpu.State, target_il: usize, position: usize, count: usize, async_overlap: bool, is_verify: bool) !void {
         const qsa_idx = target_il / 4;
         const existing_complete = position / ratio;
         if (existing_complete <= budget) {
-            try p.resolvePrefetchAndReserve(qsa_idx, position, false);
+            try p.resolvePrefetchAndReserveRange(qsa_idx, position, count, false, is_verify);
             return;
         }
         const b = self.backend;
@@ -1692,13 +1753,146 @@ pub const Plan = struct {
         );
         try b.sparseSelect(self.block_scores, p.prefListBuf(qsa_idx), existing_complete * ratio - 1, 1, ratio, budget, self.max_blocks, budget);
         if (async_overlap) {
-            const sig_val = p.queueAsyncSegment(qsa_idx, position);
+            const sig_val = p.queueAsyncSegment(qsa_idx, position, count, is_verify);
             try b.encodeSignalEvent(p.event, sig_val);
         } else {
             try b.commit();
-            try p.resolvePrefetchAndReserve(qsa_idx, position, true);
+            try p.resolvePrefetchAndReserveRange(qsa_idx, position, count, true, is_verify);
             try b.begin();
         }
+    }
+
+    /// Multi-row paged sparse attention for a speculative verify batch
+    /// (`1 <= count <= max_verify_rows`) inside a single overlapped command buffer.
+    fn attentionPagedVerify(self: *Plan, p: *paged_gpu.State, s: model.Attention, c: LayerConstants, il: usize, position: usize, count: usize) !void {
+        const b = self.backend;
+        const k = c.mixer.sparse_attention;
+        const heads = model.heads;
+        const kv_heads = model.kv_heads;
+        const qw = model.query_width;
+        const kw = model.kv_width;
+        const dims = model.rope_dimensions;
+        const qsa_idx = il / 4;
+        const l = &p.layers[qsa_idx];
+
+        const parts = [_]Projection{
+            .{ .weight = try self.weight(s.key), .output = self.k },
+            .{ .weight = try self.weight(s.value), .output = self.v },
+            .{ .weight = try self.weight(s.query_gate), .output = self.qg },
+        };
+        try self.projections(&parts, .plain, count);
+        if (count == 1) {
+            try b.rmsNormRope(self.qg, k.query_norm, self.rope_table, self.q, .{ .rows = heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
+            try b.rmsNormRope(self.k, k.key_norm, self.rope_table, self.k, .{ .rows = kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon }, dims, position, .split_half);
+        } else {
+            try b.rmsNorm(self.qg, k.query_norm, self.q, .{ .rows = count * heads, .width = hs, .in_stride = 2 * hs, .out_stride = hs, .eps = model.rms_epsilon });
+            try b.rmsNorm(self.k, k.key_norm, self.k, .{ .rows = count * kv_heads, .width = hs, .in_stride = hs, .out_stride = hs, .eps = model.rms_epsilon });
+            try b.ropeRows(self.q, self.rope_table, heads, hs, dims, position, count, qw, .split_half);
+            try b.ropeRows(self.k, self.rope_table, kv_heads, hs, dims, position, count, kw, .split_half);
+        }
+
+        if (p.waitValFor(qsa_idx)) |wait_val| {
+            try b.encodeWaitEvent(p.event, wait_val);
+        }
+
+        const total = position + count;
+        const before = position / ratio;
+        const after = total / ratio;
+        if (position % ratio != 0 and after > before) {
+            try b.pagedTailPromote(l.tail_buf, l.pool_buf, l.slot_table_buf, position % ratio, kw, ratio, before, p.precision);
+        }
+        try b.pagedKvWrite(self.k, self.v, l.pool_buf, l.tail_buf, l.slot_table_buf, position, count, kw, ratio, p.precision);
+
+        const index = self.state.layers[runtime.indexSlot(il)].attention;
+        const ring = self.stateFloats(self.state.layers[runtime.ringSlot(il)].recurrent.history);
+        try self.mm(s.indexer.key, self.input, hidden, self.index_rows, index_width, count);
+        if (after > before) {
+            try b.sparseBlockKeysCompact(
+                ring,
+                self.index_rows,
+                k.index_key_norm,
+                self.rope_table,
+                self.stateSlice(index.keys.range(0, after * ratio)),
+                index_width,
+                ratio,
+                before,
+                after - before,
+                position,
+                count,
+                runtime.raw_ring_rows,
+                index_width,
+                index_width,
+                model.rope_dimensions,
+                model.rms_epsilon,
+                index.keys.precision,
+            );
+        }
+        try b.sparseRingWrite(self.index_rows, ring, index_width, position, count, runtime.raw_ring_rows, runtime.raw_ring_keep, index_width);
+
+        const verify_list = p.verifyListBuf(qsa_idx);
+        const did_select = after > budget;
+        if (did_select) {
+            const norm: metal.Backend.Norm = .{ .rows = count * model.indexer_heads, .width = index_width, .in_stride = index_width, .out_stride = index_width, .eps = model.rms_epsilon };
+            try self.project(try self.indexerQueryWeight(il, s.indexer.query), self.input, hidden, self.index_query, index_query_width, count);
+            if (count == 1) {
+                try b.rmsNormRope(self.index_query, k.index_query_norm, self.rope_table, self.index_query, norm, model.rope_dimensions, position, .split_half);
+            } else {
+                try b.rmsNorm(self.index_query, k.index_query_norm, self.index_query, norm);
+                try b.ropeRows(self.index_query, self.rope_table, model.indexer_heads, index_width, model.rope_dimensions, position, count, index_query_width, .split_half);
+            }
+            try b.copy(l.verify_q_buf, self.index_query, count * index_query_width);
+            const idx_scale = 1.0 / @sqrt(@as(f32, index_width));
+            var first: usize = 0;
+            while (first < count) : (first += self.score_rows) {
+                const rows = @min(self.score_rows, count - first);
+                const at = position + first;
+                const blocks = (at + rows) / ratio;
+                const block_keys = self.stateSlice(index.keys.range(0, blocks * ratio));
+                try b.sparseScoresCached(
+                    self.index_query.slice(first * index_query_width * 4, rows * index_query_width * 4),
+                    block_keys,
+                    self.block_scores,
+                    l.slot_table_buf,
+                    model.indexer_heads,
+                    index_width,
+                    rows,
+                    blocks,
+                    index_query_width,
+                    index_width,
+                    self.max_blocks,
+                    idx_scale,
+                    0.0,
+                    true,
+                    index.keys.precision,
+                );
+                try b.sparseSelect(self.block_scores, verify_list.slice(first * budget * 4, rows * budget * 4), at, rows, ratio, budget, self.max_blocks, budget);
+            }
+        }
+        l.pending_verify = .{
+            .start_pos = position,
+            .count = count,
+            .before = before,
+            .after = after,
+            .did_select = did_select,
+        };
+
+        const scale = 1.0 / @sqrt(@as(f32, hs));
+        try b.attentionPaged(l.pool_buf, l.tail_buf, self.q, self.partials, self.mixed_out, verify_list, l.slot_table_buf, .{
+            .query_heads = heads,
+            .kv_heads = kv_heads,
+            .head_size = hs,
+            .position = position,
+            .count = count,
+            .q_stride = qw,
+            .out_stride = qw,
+            .scale = scale,
+            .block_size = ratio,
+            .budget = budget,
+            .complete_total = after,
+            .precision = p.precision,
+        });
+        try b.sigmoidGate(self.mixed_out, self.qg, count * heads, hs, 2 * hs, hs);
+        try self.mm(s.output, self.mixed_out, qw, self.output, hidden, count);
     }
 
     /// Single-token paged sparse attention at QSA layer `il` (`self.paged != null`).

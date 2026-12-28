@@ -152,7 +152,10 @@ pub const LayerPool = struct {
         }
         var slot: u32 = undefined;
         var evicted: ?u32 = null;
-        if (self.used < self.slot_count) {
+        if (self.tail != invalid_slot and self.slot_owner[self.tail] == invalid_slot) {
+            slot = self.tail;
+            self.touch(slot);
+        } else if (self.used < self.slot_count) {
             slot = @intCast(self.used);
             self.used += 1;
             self.pushFront(slot);
@@ -223,6 +226,27 @@ pub const LayerPool = struct {
         return .{ .hits = hits, .misses = misses };
     }
 
+    /// Unmaps a logical block (e.g. a rejected speculative verify block) and
+    /// moves its physical slot to the LRU tail as free for immediate reuse.
+    pub fn invalidate(self: *LayerPool, logical_block: u32) void {
+        if (logical_block >= self.max_blocks) return;
+        const slot = self.slot_table[logical_block];
+        if (slot == invalid_slot) return;
+        self.slot_table[logical_block] = invalid_slot;
+        self.slot_owner[slot] = invalid_slot;
+        self.pin_epoch[slot] = 0;
+        self.unlink(slot);
+        self.pushBack(slot);
+    }
+
+    /// Unmaps every resident logical block `>= min_block` (used on CPU rewind).
+    pub fn invalidateFrom(self: *LayerPool, min_block: u32) void {
+        for (0..self.used) |s| {
+            const b = self.slot_owner[s];
+            if (b != invalid_slot and b >= min_block) self.invalidate(b);
+        }
+    }
+
     /// Touches every resident block in `selected` after layer L reselection.
     pub fn touchSelected(self: *LayerPool, selected: []const u32) void {
         for (selected) |b| {
@@ -268,6 +292,13 @@ pub const LayerPool = struct {
         self.next[slot] = self.head;
         if (self.head != invalid_slot) self.prev[self.head] = slot else self.tail = slot;
         self.head = slot;
+    }
+
+    fn pushBack(self: *LayerPool, slot: u32) void {
+        self.next[slot] = invalid_slot;
+        self.prev[slot] = self.tail;
+        if (self.tail != invalid_slot) self.next[self.tail] = slot else self.head = slot;
+        self.tail = slot;
     }
 };
 
@@ -330,4 +361,32 @@ test "LayerPool adaptive cache bonus increases above read_target and decays belo
     try std.testing.expectApproxEqAbs(@as(f32, 0.20), pool.bonus, 1e-6);
     for (0..20) |_| pool.updateBonus(0);
     try std.testing.expectEqual(@as(f32, 0.0), pool.bonus);
+}
+
+test "LayerPool invalidate frees rejected blocks for reuse without bogus evictions" {
+    const alloc = std.testing.allocator;
+    var pool = try LayerPool.init(alloc, 16, 4, 2, null);
+    defer pool.deinit();
+
+    pool.beginStep();
+    const r0 = try pool.insertPinned(2);
+    const r1 = try pool.insertPinned(3);
+    try std.testing.expectEqual(@as(usize, 2), pool.used);
+
+    // Invalidate block 3 (rejected draft block): slot is reused immediately.
+    pool.invalidate(3);
+    try std.testing.expect(pool.slotOf(3) == null);
+    try std.testing.expect(pool.slotOf(2) != null);
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions);
+
+    pool.beginStep();
+    const r2 = try pool.insertPinned(4);
+    try std.testing.expectEqual(r1.slot, r2.slot);
+    try std.testing.expectEqual(@as(usize, 2), pool.used);
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions);
+
+    // invalidateFrom removes blocks >= 4 while preserving block 2.
+    pool.invalidateFrom(4);
+    try std.testing.expect(pool.slotOf(4) == null);
+    try std.testing.expectEqual(r0.slot, pool.slotOf(2).?);
 }

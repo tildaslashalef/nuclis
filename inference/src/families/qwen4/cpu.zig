@@ -239,7 +239,6 @@ pub const Runtime = struct {
     /// `init` with opt-in paged KV cache (`kv_paging.mode != .off`).
     pub fn initPaged(gpa: std.mem.Allocator, io: std.Io, view: weights.View, binding: model.Binding, capacity: usize, kv: session.Precision, checkpoint: bool, draft: bool, kv_paging: paged_mod.Config, override_slots: ?usize, cache_dir: ?[]const u8) !Runtime {
         if (!kv_paging.isEnabled()) return init(gpa, io, view, binding, capacity, checkpoint, draft);
-        if (draft) return error.UnsupportedConfiguration;
         return initImpl(gpa, io, view, binding, capacity, kv, checkpoint, draft, kv_paging, override_slots, cache_dir);
     }
 
@@ -360,6 +359,12 @@ pub const Runtime = struct {
         if (self.paged) |p| p.reset();
         self.state.reset();
         @memset(self.draft_pending_h, 0);
+    }
+    pub fn checkpointPaged(self: *Runtime) void {
+        if (self.paged) |p| p.checkpoint();
+    }
+    pub fn rewindPaged(self: *Runtime, position: usize) void {
+        if (self.paged) |p| p.rewind(position);
     }
     pub fn pagedBytes(self: *const Runtime) u64 {
         const p = self.paged orelse return 0;

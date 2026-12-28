@@ -357,6 +357,9 @@ pub fn rewindSession(eng: *Engine, position: usize, last: u32) !void {
 pub fn commitPrompt(eng: *Engine, tokens: []const u32, logits: ?[]f32, observer: ?Observer) !void {
     const drafter = eng.model.drafter() orelse return error.NoDrafter;
     const s = &(eng.spec orelse return error.NoSpeculativeScratch);
+    if (eng.model.canCommitPromptGrouped(tokens.len, observer)) {
+        return eng.model.prefillCommitDraft(tokens, logits, s.hidden, observer);
+    }
     // `prefill` reports progress per internal chunk; strip it here so the
     // caller sees one cumulative position for the whole prompt.
     const inner: ?Observer = if (observer) |o| .{ .context = o.context, .check = o.check, .layer = o.layer } else null;

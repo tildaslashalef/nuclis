@@ -204,5 +204,7 @@ The decoders are pinned by `test` blocks in `quant/decode.zig`, run by
   definition with their provenance in
   [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md); the Metal
   backend emits the same IQ3_S table into its shader.
-- **Q8_0 is the only run-time encoding**, because the attention cache needs
-  one compact layout whose CPU and GPU encoders agree bit for bit.
+- **Q8_0 and FP8 E4M3FN are the run-time cache encodings**, giving compact
+  attention caches whose CPU and GPU encoders agree bit for bit: Q8_0 for
+  general models, and plain unscaled OCP `float8_e4m3fn` (`[-448, +448]`,
+  exact 4 KiB per 4-token Qwen4 block) across every chat family.

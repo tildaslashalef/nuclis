@@ -28,6 +28,16 @@ pub const budget = paged_cpu.budget;
 pub const kv_width = paged_cpu.kv_width;
 pub const index_query_width = paged_cpu.index_query_width;
 pub const prefetch_blend_alpha = paged_cpu.prefetch_blend_alpha;
+pub const max_verify_rows = metal.Backend.verify_max_rows;
+
+/// Metadata for an in-flight paged verify batch settled in `finishVerifyStep`.
+pub const PendingVerify = struct {
+    start_pos: usize,
+    count: usize,
+    before: usize,
+    after: usize,
+    did_select: bool,
+};
 
 /// Per-QSA-layer GPU paged buffers and LRU pool state.
 pub const Layer = struct {
@@ -40,20 +50,26 @@ pub const Layer = struct {
     slot_table_buf: Buffer,
     /// Previous token's actual layer-L index query (`[index_query_width] f32`).
     prev_q_buf: Buffer,
+    /// Per-row index queries from the active verify batch (`[max_verify_rows][index_query_width] f32`).
+    verify_q_buf: Buffer,
     has_prev_q: bool = false,
     /// Block completed during the current single-token decode step, flushed to
     /// `Store` once the command buffer completes.
     pending_write: ?struct { block_id: u32, slot: u32 } = null,
     /// True when layer L ran sparse reselection during the current decode step.
     pending_touch: bool = false,
+    /// Active paged verify batch awaiting settlement (`replayRows` or immediate).
+    pending_verify: ?PendingVerify = null,
 };
 
-/// One async L-3 -> L prefetch segment scheduled within a decode command buffer.
+/// One async L-3 -> L prefetch segment scheduled within a decode or verify command buffer.
 const StepSegment = struct {
     qsa_idx: usize = 0,
     sig_val: u64 = 0,
     wait_val: u64 = 0,
     position: usize = 0,
+    count: usize = 1,
+    is_verify: bool = false,
 };
 
 /// Isolated GPU paged state owned by `qwen4/gpu.Plan` when `kv_paging` is enabled.
@@ -90,6 +106,8 @@ pub const State = struct {
     pref_lists: Buffer,
     /// Per-layer selected block lists for decode-step LRU touches (`[paged_layers][budget] u32`).
     layer_lists: Buffer,
+    /// Per-layer selected block lists for verify batches (`[paged_layers][max_verify_rows][budget] u32`).
+    verify_lists: Buffer,
     /// Host scratch for miss batches and prefill sub-batch block deduplication.
     fetches: std.ArrayList(store_mod.Fetch),
     sub_blocks: std.ArrayList(u32),
@@ -124,7 +142,7 @@ pub const State = struct {
         try cfg.validate();
         const pb = try paged_cpu.pageBytes(precision);
         const max_blocks = capacity / ratio;
-        const min_slots = budget + 2;
+        const min_slots = budget + 4;
         const slots = pool_mod.slotsPerLayer(cfg.cache_mb, paged_layers, pb, max_blocks, min_slots, override_slots);
 
         const self = try alloc.create(State);
@@ -185,6 +203,7 @@ pub const State = struct {
             const tail_buf = try created.create(pb);
             const slot_table_buf = try created.create(slot_table_bytes);
             const prev_q_buf = try created.create(index_query_width * 4);
+            const verify_q_buf = try created.create(max_verify_rows * index_query_width * 4);
             const slot_slice: []u32 = if (max_blocks > 0)
                 @as([*]u32, @ptrCast(@alignCast(slot_table_buf.host)))[0..max_blocks]
             else
@@ -196,9 +215,11 @@ pub const State = struct {
                 .tail_buf = tail_buf,
                 .slot_table_buf = slot_table_buf,
                 .prev_q_buf = prev_q_buf,
+                .verify_q_buf = verify_q_buf,
                 .has_prev_q = false,
                 .pending_write = null,
                 .pending_touch = false,
+                .pending_verify = null,
             };
             init_layers += 1;
         }
@@ -208,6 +229,7 @@ pub const State = struct {
         const early_q = try created.create(index_query_width * 4);
         const pref_lists = try created.create(paged_layers * budget * 4);
         const layer_lists = try created.create(paged_layers * budget * 4);
+        const verify_lists = try created.create(paged_layers * max_verify_rows * budget * 4);
 
         const block_seen = try alloc.alloc(u32, @max(1, max_blocks));
         errdefer alloc.free(block_seen);
@@ -235,6 +257,7 @@ pub const State = struct {
         self.early_q = early_q;
         self.pref_lists = pref_lists;
         self.layer_lists = layer_lists;
+        self.verify_lists = verify_lists;
         self.fetches = .empty;
         self.sub_blocks = .empty;
         self.block_seen = block_seen;
@@ -271,6 +294,7 @@ pub const State = struct {
         self.fetches.deinit(alloc);
         self.sub_blocks.deinit(alloc);
         alloc.free(self.block_seen);
+        b.release(self.verify_lists) catch {};
         b.release(self.layer_lists) catch {};
         b.release(self.pref_lists) catch {};
         b.release(self.early_q) catch {};
@@ -278,6 +302,7 @@ pub const State = struct {
         b.release(self.early_input) catch {};
         for (&self.layers) |*l| {
             l.pool.deinit();
+            b.release(l.verify_q_buf) catch {};
             b.release(l.prev_q_buf) catch {};
             b.release(l.slot_table_buf) catch {};
             b.release(l.tail_buf) catch {};
@@ -317,9 +342,11 @@ pub const State = struct {
             @memset(l.pool_buf.host[0..l.pool_buf.len], 0);
             @memset(l.tail_buf.host[0..l.tail_buf.len], 0);
             @memset(l.prev_q_buf.host[0..l.prev_q_buf.len], 0);
+            @memset(l.verify_q_buf.host[0..l.verify_q_buf.len], 0);
             l.has_prev_q = false;
             l.pending_write = null;
             l.pending_touch = false;
+            l.pending_verify = null;
         }
         self.fetches.clearRetainingCapacity();
         self.sub_blocks.clearRetainingCapacity();
@@ -328,9 +355,9 @@ pub const State = struct {
 
     /// Total GPU-resident buffer bytes held by the paged pool and tables.
     pub fn gpuBytes(self: *const State) u64 {
-        var total: u64 = self.early_input.len + self.early_alpha.len + self.early_q.len + self.pref_lists.len + self.layer_lists.len;
+        var total: u64 = self.early_input.len + self.early_alpha.len + self.early_q.len + self.pref_lists.len + self.layer_lists.len + self.verify_lists.len;
         for (&self.layers) |*l| {
-            total += l.pool_buf.len + l.tail_buf.len + l.slot_table_buf.len + l.prev_q_buf.len;
+            total += l.pool_buf.len + l.tail_buf.len + l.slot_table_buf.len + l.prev_q_buf.len + l.verify_q_buf.len;
         }
         if (self.has_overlay) {
             for (self.overlay_buffers) |buf| total += buf.len;
@@ -358,6 +385,11 @@ pub const State = struct {
         return self.layer_lists.slice(qsa_idx * budget * 4, budget * 4);
     }
 
+    /// Returns the slice of `verify_lists` for QSA layer `qsa_idx` (`[max_verify_rows][budget] u32`).
+    pub fn verifyListBuf(self: *const State, qsa_idx: usize) Buffer {
+        return self.verify_lists.slice(qsa_idx * max_verify_rows * budget * 4, max_verify_rows * budget * 4);
+    }
+
     /// Host view of QSA layer `qsa_idx`'s prefetch list (`[budget] u32`).
     pub fn prefListHost(self: *const State, qsa_idx: usize) []const u32 {
         const buf = self.prefListBuf(qsa_idx);
@@ -370,10 +402,16 @@ pub const State = struct {
         return @as([*]const u32, @ptrCast(@alignCast(buf.host)))[0..budget];
     }
 
+    /// Host view of QSA layer `qsa_idx`'s selected list for verify row `row`.
+    pub fn verifyListHost(self: *const State, qsa_idx: usize, row: usize) []const u32 {
+        const buf = self.verifyListBuf(qsa_idx);
+        return @as([*]const u32, @ptrCast(@alignCast(buf.host)))[row * budget ..][0..budget];
+    }
+
     /// Registers an L-3 -> L async prefetch segment for QSA layer `qsa_idx`
     /// and returns the event value the GPU should signal after writing
     /// `prefListBuf(qsa_idx)`.
-    pub fn queueAsyncSegment(self: *State, qsa_idx: usize, position: usize) u64 {
+    pub fn queueAsyncSegment(self: *State, qsa_idx: usize, position: usize, count: usize, is_verify: bool) u64 {
         const sig_val = self.event_val + 1;
         const wait_val = self.event_val + 2;
         self.event_val += 2;
@@ -382,6 +420,8 @@ pub const State = struct {
             .sig_val = sig_val,
             .wait_val = wait_val,
             .position = position,
+            .count = count,
+            .is_verify = is_verify,
         };
         self.step_count += 1;
         self.step_wait_vals[qsa_idx] = wait_val;
@@ -476,7 +516,7 @@ pub const State = struct {
                     break;
                 }
                 const t0 = std.Io.Clock.awake.now(self.io);
-                self.resolvePrefetchAndReserve(seg.qsa_idx, seg.position, true) catch |err| {
+                self.resolvePrefetchAndReserveRange(seg.qsa_idx, seg.position, seg.count, true, seg.is_verify) catch |err| {
                     self.step_err = err;
                     // Unblock every subsequent GPU wait in this command buffer
                     // so `commit()` returns instead of hanging.
@@ -503,13 +543,15 @@ pub const State = struct {
 
     /// Host-side miss resolution after L-3 prefetch signal: pins resident hits,
     /// allocates LRU slots for misses, reads cold blocks from `Store` directly
-    /// into `pool_buf`, and (when `(position + 1) % ratio == 0`) also reserves
-    /// a pinned slot for the block completing at layer L.
-    pub fn resolvePrefetchAndReserve(
+    /// into `pool_buf`, and reserves pinned slots for every block completed by
+    /// `[position, position + count)`.
+    pub fn resolvePrefetchAndReserveRange(
         self: *State,
         qsa_idx: usize,
         position: usize,
+        count: usize,
         did_prefetch: bool,
+        is_verify: bool,
     ) !void {
         const l = &self.layers[qsa_idx];
         if (did_prefetch) {
@@ -517,12 +559,17 @@ pub const State = struct {
             _ = try l.pool.prepareBatch(pref, &self.fetches, self.alloc, true);
             try self.store.readBlocks(qsa_idx, self.fetches.items, l.pool_buf.host[0..l.pool_buf.len], self.page_bytes);
         }
-        if ((position + 1) % ratio == 0) {
-            const b_new: u32 = @intCast(position / ratio);
+        const before = position / ratio;
+        const after = (position + count) / ratio;
+        if (after > before) {
             if (!did_prefetch) l.pool.beginStep();
-            const res = try l.pool.insertPinned(b_new);
-            l.pending_write = .{ .block_id = b_new, .slot = res.slot };
-        } else {
+            for (before..after) |b| {
+                const res = try l.pool.insertPinned(@intCast(b));
+                if (!is_verify) {
+                    l.pending_write = .{ .block_id = @intCast(b), .slot = res.slot };
+                }
+            }
+        } else if (!is_verify) {
             l.pending_write = null;
         }
     }
@@ -545,10 +592,66 @@ pub const State = struct {
         }
     }
 
-    /// Clears pending decode flags and unlaunched async segments on a discarded step.
+    /// Settles a paged verify batch (`replayRows(kept)` or immediate for
+    /// un-drafted `verifyGreedy`): restores `tail_buf` when a rejected draft
+    /// promoted and overwrote a partial block, persists blocks completed by
+    /// the accepted prefix `[start, start + kept)` to `Store`, invalidates
+    /// rejected completed blocks from `pool`, and updates `prev_q_buf` + LRU.
+    pub fn finishVerifyStep(self: *State, kept: usize) !void {
+        for (&self.layers) |*l| {
+            if (l.pending_verify) |pv| {
+                if (kept > pv.count) return error.InvalidShape;
+            }
+        }
+        for (&self.layers, 0..) |*l, g| {
+            const pv = l.pending_verify orelse continue;
+            l.pending_verify = null;
+            const end = pv.start_pos + kept;
+            const kept_after = end / ratio;
+
+            // If block `kept_after` was completed during the verify batch (and
+            // later rejected rows may have overwritten `tail_buf`), its packed
+            // page in `pool_buf` still holds the exact accepted rows `0 .. end % ratio`.
+            if (end % ratio != 0 and kept_after < pv.after) {
+                const slot = l.pool.slotOf(@intCast(kept_after)) orelse return error.MissingBlock;
+                @memcpy(
+                    l.tail_buf.host[0..self.page_bytes],
+                    l.pool_buf.host[@as(usize, slot) * self.page_bytes ..][0..self.page_bytes],
+                );
+            }
+            for (pv.before..kept_after) |b| {
+                const slot = l.pool.slotOf(@intCast(b)) orelse return error.MissingBlock;
+                const page = l.pool_buf.host[@as(usize, slot) * self.page_bytes ..][0..self.page_bytes];
+                try self.store.writeBlock(g, @intCast(b), page);
+                l.pool.stats.prefill_blocks += 1;
+            }
+            for (kept_after..pv.after) |b| {
+                l.pool.invalidate(@intCast(b));
+            }
+            if (pv.did_select and kept > 0) {
+                const q_bytes = index_query_width * 4;
+                @memcpy(
+                    l.prev_q_buf.host[0..q_bytes],
+                    l.verify_q_buf.host[(kept - 1) * q_bytes ..][0..q_bytes],
+                );
+                l.has_prev_q = true;
+                for (0..kept) |r| {
+                    if ((pv.start_pos + r + 1) / ratio > budget) {
+                        l.pool.touchSelected(self.verifyListHost(g, r));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clears pending decode/verify flags and unlaunched async segments on a discarded step.
     pub fn discardPending(self: *State) void {
         self.abortAsyncStep();
         for (&self.layers) |*l| {
+            if (l.pending_verify) |pv| {
+                for (pv.before..pv.after) |b| l.pool.invalidate(@intCast(b));
+                l.pending_verify = null;
+            }
             l.pending_write = null;
             l.pending_touch = false;
         }

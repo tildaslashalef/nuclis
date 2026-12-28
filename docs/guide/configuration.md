@@ -144,6 +144,29 @@ Each command reads the model of its kind: `engine.model` for `agent`,
 the default speaker. `--model` on a command overrides its kind's model
 for that run.
 
+## Long context and paged KV
+
+By default `engine.kv_precision` is `f16` and `engine.kv_paging.mode` is
+`off`. For 256K–512K contexts on unified memory:
+
+- Set `engine.kv_precision` to `fp8_e4m3` (`--kv fp8_e4m3`) to halve KV
+  memory across every chat family while keeping all KV in RAM.
+- On Qwen4, enable `engine.kv_paging.mode` (or `models.qwen4-35b-a3b.kv_paging.mode`)
+  as `ssd` (`--kv-paging ssd`) to hold a bounded GPU LRU page pool
+  (`cache_mb`, default 1024 MiB) backed by ephemeral direct-I/O NVMe files
+  under `$NUCLIS_HOME/cache/kv/` (immediately unlinked, zero leaks), or
+  `memory` for in-RAM paging simulation. `read_target` tunes the per-layer
+  adaptive cache bonus (default 24 blocks/step), `layer_grouped_prefill`
+  (default `true`) avoids SSD read thrashing during long prompts, and
+  `index_overlay` optionally mounts a safetensors `indexer.q_proj` file.
+
+```sh
+nuclis config set engine.kv_precision fp8_e4m3
+nuclis config set models.qwen4-35b-a3b.ctx_size 524288
+nuclis config set models.qwen4-35b-a3b.kv_paging.mode ssd
+nuclis config set models.qwen4-35b-a3b.kv_paging.cache_mb 1024
+```
+
 ## The agent
 
 `agent.think` sets the reasoning effort (`off`, `low`, `medium`,
@@ -298,8 +321,9 @@ is the computed budget.
 ```
 <!-- /gen -->
 
-Bounds the loader holds: `generation.max_tokens` 1 to 16384;
-`generation.image_max_tokens` 1 to 4096 or `auto`;
+Bounds the loader holds: `engine.kv_paging.cache_mb` 64 to 16384;
+`engine.kv_paging.read_target` 1 to 512; `generation.max_tokens` 1 to
+16384; `generation.image_max_tokens` 1 to 4096 or `auto`;
 `agent.thinking_budget` 0 to 16384; `serve.port` 0 to 65535;
 `agent.theme` `gruvbox-dark`. The host's own limits (output sizes, step
 budgets, request sizes) are constants, not settings:

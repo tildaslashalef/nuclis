@@ -321,7 +321,11 @@ pub fn Executor(comptime Family: type) type {
             };
         }
         pub fn checkpoint(self: *Self) !void {
-            return self.sessionMut().checkpoint();
+            try self.sessionMut().checkpoint();
+            switch (self.*) {
+                .cpu => |*r| if (comptime @hasDecl(Family.Runtime, "checkpointPaged")) r.checkpointPaged(),
+                .metal => {},
+            }
         }
         /// Position-only checkpoint when the plan verifies onto a tape without
         /// mutating recurrent state; full recurrent checkpoint otherwise.
@@ -332,7 +336,7 @@ pub fn Executor(comptime Family: type) type {
                 },
                 .cpu => {},
             }
-            return self.sessionMut().checkpoint();
+            return self.checkpoint();
         }
         pub fn supportsRecoverCommitPropose(self: *const Self) bool {
             return switch (self.*) {
@@ -357,7 +361,11 @@ pub fn Executor(comptime Family: type) type {
             }
         }
         pub fn rewind(self: *Self) !void {
-            return self.sessionMut().rewind();
+            try self.sessionMut().rewind();
+            switch (self.*) {
+                .cpu => |*r| if (comptime @hasDecl(Family.Runtime, "rewindPaged")) r.rewindPaged(self.session().position),
+                .metal => {},
+            }
         }
         pub fn truncate(self: *Self, position: usize) !void {
             return self.sessionMut().truncate(position);
@@ -394,6 +402,18 @@ pub fn Executor(comptime Family: type) type {
                 .cpu => |*r| if (comptime @hasDecl(Family.Runtime, "indexOverlayDigest")) r.indexOverlayDigest() else null,
                 .metal => |*m| if (comptime @hasDecl(Family.Plan, "indexOverlayDigest")) m.plan.indexOverlayDigest() else null,
             };
+        }
+        pub fn canCommitPromptGrouped(self: *const Self, tokens_len: usize, observer: ?Observer) bool {
+            return switch (self.*) {
+                .cpu => false,
+                .metal => |*m| if (comptime @hasDecl(Family.Plan, "canCommitPromptGrouped")) m.plan.canCommitPromptGrouped(tokens_len, observer) else false,
+            };
+        }
+        pub fn prefillCommitDraft(self: *Self, tokens: []const u32, logits: ?[]f32, h_scratch: []f32, observer: ?Observer) !void {
+            switch (self.*) {
+                .cpu => return error.UnsupportedConfiguration,
+                .metal => |*m| if (comptime @hasDecl(Family.Plan, "prefillCommitDraft")) try m.plan.prefillCommitDraft(tokens, logits, h_scratch, observer) else return error.UnsupportedConfiguration,
+            }
         }
         /// Readies the plan for image spans of up to `rows` rows that must
         /// each be one chunk (a family whose plan declares `reserveRows`).
@@ -691,6 +711,16 @@ pub const Model = struct {
     pub fn commitDraft(self: *Model, tokens: []const u32, h_rows: []const f32) !void {
         const d = self.drafter() orelse return error.NoDrafter;
         try d.commit(tokens, h_rows);
+    }
+    pub fn canCommitPromptGrouped(self: *const Model, tokens_len: usize, observer: ?Observer) bool {
+        return switch (self.exec) {
+            inline else => |*e| e.canCommitPromptGrouped(tokens_len, observer),
+        };
+    }
+    pub fn prefillCommitDraft(self: *Model, tokens: []const u32, logits: ?[]f32, h_scratch: []f32, observer: ?Observer) !void {
+        switch (self.exec) {
+            inline else => |*e| try e.prefillCommitDraft(tokens, logits, h_scratch, observer),
+        }
     }
     /// How one `recover` call spent its time: the checkpoint copy and the
     /// forward (or tape replay) over the accepted prefix.

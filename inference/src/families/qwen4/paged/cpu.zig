@@ -49,6 +49,10 @@ pub const Layer = struct {
     /// Previous token's actual layer-L index query (`[index_query_width]`).
     prev_index_q: []f32,
     has_prev_q: bool = false,
+    /// Checkpoint copy for CPU speculative verify rollback.
+    saved_tail_page: []u8,
+    saved_prev_index_q: []f32,
+    saved_has_prev_q: bool = false,
 };
 
 /// Isolated CPU paged KV state owned by `qwen4/cpu.Runtime` when `kv_paging`
@@ -85,7 +89,7 @@ pub const State = struct {
         try cfg.validate();
         const pb = try pageBytes(precision);
         const max_blocks = capacity / ratio;
-        const min_slots = budget + 2;
+        const min_slots = budget + 4;
         const slots = pool_mod.slotsPerLayer(cfg.cache_mb, paged_layers, pb, max_blocks, min_slots, override_slots);
 
         const self = try alloc.create(State);
@@ -106,6 +110,8 @@ pub const State = struct {
 
         var init_layers: usize = 0;
         errdefer for (self.layers[0..init_layers]) |*l| {
+            alloc.free(l.saved_prev_index_q);
+            alloc.free(l.saved_tail_page);
             alloc.free(l.prev_index_q);
             alloc.free(l.tail_page);
             alloc.free(l.pool_pages);
@@ -121,13 +127,22 @@ pub const State = struct {
             errdefer alloc.free(tail_page);
             @memset(tail_page, 0);
             const prev_index_q = try alloc.alloc(f32, index_query_width);
+            errdefer alloc.free(prev_index_q);
             @memset(prev_index_q, 0);
+            const saved_tail_page = try alloc.alloc(u8, pb);
+            errdefer alloc.free(saved_tail_page);
+            @memset(saved_tail_page, 0);
+            const saved_prev_index_q = try alloc.alloc(f32, index_query_width);
+            @memset(saved_prev_index_q, 0);
             l.* = .{
                 .pool = lp,
                 .pool_pages = pool_pages,
                 .tail_page = tail_page,
                 .prev_index_q = prev_index_q,
                 .has_prev_q = false,
+                .saved_tail_page = saved_tail_page,
+                .saved_prev_index_q = saved_prev_index_q,
+                .saved_has_prev_q = false,
             };
             init_layers += 1;
         }
@@ -173,6 +188,8 @@ pub const State = struct {
         alloc.free(self.early_alpha);
         alloc.free(self.early_input);
         for (&self.layers) |*l| {
+            alloc.free(l.saved_prev_index_q);
+            alloc.free(l.saved_tail_page);
             alloc.free(l.prev_index_q);
             alloc.free(l.tail_page);
             alloc.free(l.pool_pages);
@@ -199,8 +216,33 @@ pub const State = struct {
             @memset(l.tail_page, 0);
             @memset(l.prev_index_q, 0);
             l.has_prev_q = false;
+            @memset(l.saved_tail_page, 0);
+            @memset(l.saved_prev_index_q, 0);
+            l.saved_has_prev_q = false;
         }
         self.fetches.clearRetainingCapacity();
+    }
+
+    /// Saves each layer's trailing partial block and previous index query
+    /// before a speculative verify batch so `rewind` can roll back cleanly.
+    pub fn checkpoint(self: *State) void {
+        for (&self.layers) |*l| {
+            @memcpy(l.saved_tail_page, l.tail_page);
+            @memcpy(l.saved_prev_index_q, l.prev_index_q);
+            l.saved_has_prev_q = l.has_prev_q;
+        }
+    }
+
+    /// Rolls back each layer's partial block, previous index query, and any
+    /// blocks completed at or after `position / ratio`.
+    pub fn rewind(self: *State, position: usize) void {
+        const min_block: u32 = @intCast(position / ratio);
+        for (&self.layers) |*l| {
+            @memcpy(l.tail_page, l.saved_tail_page);
+            @memcpy(l.prev_index_q, l.saved_prev_index_q);
+            l.has_prev_q = l.saved_has_prev_q;
+            l.pool.invalidateFrom(min_block);
+        }
     }
 
     /// Aggregates paging statistics across all QSA layers.

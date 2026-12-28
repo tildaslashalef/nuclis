@@ -93,10 +93,23 @@ rows), the engram's 9 × 8,192 dilated history with its two prior ids
 (stored `id + 1`) at region 40, 10 keys-only completed block-key regions
 (32 slots per token: F32 for `f32`/`f16` caches, FP8 E4M3FN for `fp8_e4m3`), and
 10 fixed 16-row F32 raw-key staging rings for the trailing partial block
-and taped verify batches. A drafter adds block 40's block keys, staging
-ring, and cache (`draftLayouts`, 64). The session is hybrid: `truncate` and
-`rewindTo` refuse ([spec.md](../spec.md)). Both executors share the layout,
-so a snapshot moves between them.
+and taped verify batches. A drafter adds block 40's block keys, staging ring, and cache
+(`draftLayouts`, 64). The session is hybrid: `truncate` and `rewindTo`
+refuse ([spec.md](../spec.md)). Both executors share the layout, so a
+snapshot moves between them.
+
+When `engine.kv_paging.mode` is `memory` or `ssd` (`--kv-paging`), the 10
+trunk QSA layers replace their contiguous KV slots with an isolated paged
+pool (`paged/`): packed `[4 K rows | 4 V rows]` pages (4 KiB in `fp8_e4m3`,
+8 KiB in `f16`, 16 KiB in `f32`), a bounded GPU LRU pool
+(`engine.kv_paging.cache_mb`), L-3 prefetch overlapped behind the 3
+preceding DeltaNet layers via `MTLSharedEvent`, layer-L in-VRAM
+reselection with an adaptive per-layer cache bonus, optional `.safetensors`
+query-projection overlay, and layer-grouped prefill (10 groups of 4 layers
+with sequential `ResidualStore` NVMe spill past 256 MiB). Block 40 stays
+resident at the requested `kv` precision (~64 MiB at 64K, ~256 MiB at
+256K, ~512 MiB at 512K with `--kv fp8_e4m3`) so drafting incurs zero SSD
+stalls; `mode = off` allocates none of this state.
 
 ## Code map
 
@@ -107,6 +120,7 @@ All under `inference/src/families/qwen4/`:
 | `model.zig` | the constants, `isAttention`, `executableEncoding`, `bind`, `Binding` (with `draft: ?Mtp`), vision spans (`addSpans`, `featureRow`) |
 | `cpu.zig` | `Runtime`, the CPU reference: `step`, `prefill`, `prefillVision`, `verify`, `sparseAttention`, `indexQuery`, `blockKey`, `draftForward`, `commit`, `propose`; `layouts`, `draftLayouts` |
 | `gpu.zig` | `Plan`: one command buffer per step and per chunk of 1,024 rows (`preferredChunk`), both through `recordLayers`; `verify`, `verifyGreedy`, `replayRows`, `commit`, `propose` |
+| `paged/` | opt-in MFlashKV paged KV (`root.zig`, `config.zig`, `pool.zig`, `store.zig`, `cpu.zig`, `gpu.zig`, `prefill.zig`, `index_overlay.zig`); unused when `mode == off` |
 | `profile.zig` | the prompt profile |
 
 Shared CPU pieces: `inference/src/cpu/engram.zig`, `hyper.zig`,
@@ -158,7 +172,11 @@ probabilities falls under 0.3, at any depth. `nuclis generate
 - On Metal a verify batch of up to 8 rows leaves the recurrent state as it
   was and tapes the DeltaNet and engram inputs; `replayRows` applies the
   accepted ones ([session.md](../engine/session.md),
-  [speculative-decoding.md](../engine/speculative-decoding.md)).
+  [speculative-decoding.md](../engine/speculative-decoding.md)). With
+  `kv_paging` enabled, `verifyBatch` runs single-CB `MTLSharedEvent` L-3
+  overlap, `replayRows` persists accepted blocks and rolls back rejected
+  partial/complete blocks, and `prefillCommitDraft` streams block-40
+  commits during Group 9 of layer-grouped prefill.
 
 ## Verification
 
@@ -221,5 +239,6 @@ Speed and memory: [benchmarks.md](../benchmarks.md).
 - **A deep trace cannot hold the bounds.** Past about 1,089 positions a
   near-tie sends Metal's and the CPU's histories apart, which is why the
   long gate restores one history into both.
-- **Context.** The file declares 1,048,576 tokens; contexts to 65,536 are
-  what the gates and benchmarks cover.
+- **Context.** The file declares 1,048,576 tokens; `max_capacity` is
+  524,288 (verified up to 512K in RAM with `--kv fp8_e4m3` and SSD-paged
+  with `--kv-paging ssd`); the automated gates cover up to 65,536.
