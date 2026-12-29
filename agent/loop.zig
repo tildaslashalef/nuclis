@@ -1571,6 +1571,7 @@ pub const Agent = struct {
     /// dropped) while git says there is work to lose: nothing runs
     /// (`bash.discardRefusal`). Null for any other call.
     fn shellDiscardRefusal(self: *Agent, call: Profile.ToolCall) !?tools.Result {
+        if (self.workspace.yolo) return null;
         if (!std.mem.eql(u8, call.name, "bash")) return null;
         const parsed = std.json.parseFromSlice(struct { command: []const u8 }, self.alloc, call.arguments, .{ .ignore_unknown_fields = true }) catch return null;
         defer parsed.deinit();

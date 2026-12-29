@@ -84,6 +84,10 @@ pub const Options = struct {
     /// `agent --system-prompt <path>`: the file's text replaces the built
     /// prompt sections (a tuning aid; the instructions file still follows).
     system_prompt_file: ?[]const u8 = null,
+    /// `agent --yolo`: disposable VMs only; after explicit interactive
+    /// confirmation, disables OS sandbox, static guard, git discard guard,
+    /// workspace jail, and env filter.
+    yolo: bool = false,
     model: ?[]const u8 = null,
     /// `inspect` and `model inspect`: `--metadata`, `--tensors`, and
     /// `--tensor <name>` (one tensor and its first values).
@@ -319,6 +323,9 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             i += 1;
             if (i == args.len) return error.MissingOptionValue;
             options.print.skill = args[i];
+        } else if (command == .agent and std.mem.eql(u8, args[i], "--yolo")) {
+            if (options.yolo) return error.DuplicateOption;
+            options.yolo = true;
         } else if (command == .agent and (std.mem.eql(u8, args[i], "-c") or std.mem.eql(u8, args[i], "--continue"))) {
             if (options.resume_id != null) return error.DuplicateOption;
             options.resume_id = agent.resume_mod.latest;
@@ -620,6 +627,43 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
     // Token prompts are fed as given: --raw would suggest a rendering choice that does not exist.
     if (sources > 1 or (token_prompt and (options.benchmark.raw or options.generation.raw))) return error.ConflictingPromptSources;
     return options;
+}
+
+/// Returns true only when the user explicitly typed `yolo` at the confirmation prompt.
+pub fn yoloConfirmed(line: ?[]const u8) bool {
+    const raw = line orelse return false;
+    return std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "yolo");
+}
+
+fn confirmYolo(io: std.Io, out: *std.Io.Writer, ui: kit.Ui) !bool {
+    try out.print(
+        "\n{s}WARNING: --yolo DISABLES EVERY SAFETY GUARDRAIL{s}\n\n" ++
+            "  In --yolo mode, the agent can:\n" ++
+            "  - Read, overwrite, or delete ANY file on this machine (workspace jail OFF)\n" ++
+            "  - Run sudo and destructive shell commands without OS sandboxing (sandbox & static guard OFF)\n" ++
+            "  - Destroy uncommitted git changes and stashes (git discard guard OFF)\n" ++
+            "  - Read every environment variable, secret, and credential (env filter OFF)\n\n" ++
+            "  Use --yolo ONLY inside a disposable VM or container.\n\n" ++
+            "Type \"yolo\" to proceed (Enter or Ctrl-C aborts): ",
+        .{ ui.on(.fail), ui.off(.fail) },
+    );
+    try out.flush();
+    var buf: [64]u8 = undefined;
+    var stdin_file = std.Io.File.stdin();
+    var len: usize = 0;
+    var overflowed = false;
+    while (true) {
+        var byte: [1]u8 = undefined;
+        const got = stdin_file.readStreaming(io, &.{&byte}) catch return false;
+        if (got == 0 or byte[0] == '\n') break;
+        if (len < buf.len) {
+            buf[len] = byte[0];
+            len += 1;
+        } else {
+            overflowed = true;
+        }
+    }
+    return !overflowed and yoloConfirmed(buf[0..len]);
 }
 
 /// `on`/`off` as a boolean flag value (`--speculative on`), or null for
@@ -989,6 +1033,17 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         diag.set("--pull fetches what a remote inspection judged: give a Hub URL (`--model https://huggingface.co/…`), or use `nuclis model inspect <name|owner/repo> --pull`", .{});
         return error.ConflictingOptions;
     }
+    if (options.command == .agent and options.yolo) {
+        const interactive = !options.printing and (std.Io.File.stdin().isTty(io) catch false) and (std.Io.File.stdout().isTty(io) catch false);
+        if (!interactive) {
+            diag.set("--yolo requires an interactive terminal for explicit confirmation; for scripted disposable VMs, set agent.sandbox = \"off\" in nuclis.json", .{});
+            return error.YoloRequiresTerminal;
+        }
+        if (!try confirmYolo(io, out, ui)) {
+            try out.writeAll("Aborted.\n");
+            return;
+        }
+    }
     var loaded = try config.load(alloc, io, .cwd(), config_path, diag);
     defer loaded.deinit();
     // A resume continues with the session's model, context, effort and
@@ -1074,7 +1129,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         .agent => if (options.printing)
             agent.print_mode.run(alloc, io, environ, path, config.resolve(&loaded, model_name, flags, .agent), print_options, out, diag)
         else
-            agent.run(alloc, io, environ, path, root, config.resolve(&loaded, model_name, flags, .agent), .{ .loaded = &loaded, .flags = options.flags, .model_given = options.model != null }, loras.specs, options.generation.seed, options.resume_id, options.system_prompt_file, out),
+            agent.run(alloc, io, environ, path, root, config.resolve(&loaded, model_name, flags, .agent), .{ .loaded = &loaded, .flags = options.flags, .model_given = options.model != null }, loras.specs, options.generation.seed, options.resume_id, options.system_prompt_file, options.yolo, out),
         .inspect, .validate => blk: {
             if (try isSafetensors(io, path)) {
                 if (options.command == .validate) {
@@ -1569,6 +1624,17 @@ test "agent print mode takes a prompt, JSON lines, and a session file" {
     try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "agent", "--skill", "tracker" }));
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "agent", "-p", "hi", "--skill" }));
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "-p", "hi", "--skill", "a", "--skill", "b" }));
+    // `--yolo` is accepted on `agent` once, refused on other commands, and confirmation requires exact `yolo`.
+    try std.testing.expect((try parseArgs(&.{ "agent", "--yolo" })).yolo);
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "--yolo", "--yolo" }));
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "generate", "--prompt", "hi", "--yolo" }));
+    try std.testing.expect(yoloConfirmed("yolo"));
+    try std.testing.expect(yoloConfirmed("  yolo\r\n"));
+    try std.testing.expect(!yoloConfirmed(null));
+    try std.testing.expect(!yoloConfirmed(""));
+    try std.testing.expect(!yoloConfirmed("y"));
+    try std.testing.expect(!yoloConfirmed("yes"));
+    try std.testing.expect(!yoloConfirmed("YOLO"));
 }
 
 test "agent parses sampling and effort flags without a prompt" {

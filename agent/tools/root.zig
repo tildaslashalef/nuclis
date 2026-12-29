@@ -15,6 +15,7 @@ pub const read_file = @import("read_file.zig");
 const glob = @import("glob.zig");
 const grep = @import("grep.zig");
 pub const bash = @import("bash.zig");
+pub const sandbox = @import("sandbox.zig");
 const write_file = @import("write_file.zig");
 const edit_file = @import("edit_file.zig");
 const web_search = @import("web_search.zig");
@@ -63,9 +64,16 @@ pub const Workspace = struct {
     skills: ?*const skills_mod.Catalog = null,
     /// Host ceiling in seconds for one `bash` command (`agent.bash_timeout`).
     bash_timeout: usize = app_config.default_bash_timeout,
+    /// OS-enforced Safe Auto `bash` sandbox (`agent.sandbox`).
+    sandbox: app_config.Sandbox = .auto,
+    /// `--yolo`: disables OS sandbox, static destructive guard, git discard
+    /// guard, file-tool workspace jail, and minimal env filter.
+    yolo: bool = false,
 
-    /// Whether a canonical path is the workspace's or a scratch directory's.
+    /// Whether a canonical path is the workspace's or a scratch directory's
+    /// (or any path when `yolo` is active).
     fn allowed(self: Workspace, abs: []const u8) bool {
+        if (self.yolo) return true;
         return allowedIn(self.root, self.scratch, abs);
     }
 
@@ -511,6 +519,7 @@ fn writeDisplayValue(w: *std.Io.Writer, value: std.json.Value) !void {
 
 test "the registry finds tools by name" {
     _ = load_skill;
+    _ = sandbox;
     try std.testing.expect(find("read_file") != null);
     try std.testing.expect(find("glob") != null);
     try std.testing.expect(find("grep") != null);
@@ -792,4 +801,34 @@ test "fuzz tools: any arguments to a file tool give a result, and nothing outsid
         "\x04{\"path\":\"a.txt\",\"old_string\":\"\",\"new_string\":\"x\"}",
         "\x04{\"path\":\"a.txt\",\"edits\":[{\"old_string\":\"alpha\",\"new_string\":\"x\"},{\"old_string\":\"  beta \",\"new_string\":\"y\"}],\"line\":-1}",
     }) });
+}
+
+test "yolo mode lifts the workspace jail on resolve and resolveTarget" {
+    const alloc = std.testing.allocator;
+    var inside = std.testing.tmpDir(.{});
+    defer inside.cleanup();
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    const root_path = try inside.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root_path);
+    const outside_path = try outside.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(outside_path);
+    try outside.dir.writeFile(std.testing.io, .{ .sub_path = "ext.txt", .data = "ok" });
+    const ext_file = try std.fs.path.join(alloc, &.{ outside_path, "ext.txt" });
+    defer alloc.free(ext_file);
+    const new_file = try std.fs.path.join(alloc, &.{ outside_path, "new.txt" });
+    defer alloc.free(new_file);
+
+    const jailed: Workspace = .{ .io = std.testing.io, .dir = inside.dir, .root = root_path };
+    try std.testing.expectError(error.OutsideWorkspace, jailed.resolve(alloc, ext_file));
+    try std.testing.expectError(error.OutsideWorkspace, jailed.resolveTarget(alloc, new_file));
+
+    const yolo: Workspace = .{ .io = std.testing.io, .dir = inside.dir, .root = root_path, .yolo = true };
+    const resolved = try yolo.resolve(alloc, ext_file);
+    defer alloc.free(resolved);
+    try std.testing.expectEqualStrings(ext_file, resolved);
+    const target = try yolo.resolveTarget(alloc, new_file);
+    defer alloc.free(target.abs);
+    try std.testing.expect(!target.exists);
+    try std.testing.expectEqualStrings(new_file, target.abs);
 }

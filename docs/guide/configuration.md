@@ -182,7 +182,9 @@ and 64K–512K measurements on 48 GB unified memory.
 `high`, `xhigh`), `agent.thinking_budget` caps the reasoning tokens of a turn
 (0 to 16384), `agent.max_steps` bounds the tool calls of a turn, and
 `agent.bash_timeout` sets the host wall-clock ceiling in seconds for one
-`bash` call (default 300, max 900).
+`bash` call (default 300, max 900). `agent.sandbox` controls the Safe Auto
+OS `bash` sandbox (`auto` default, `off` explicit opt-out for disposable
+VMs).
 `agent.instructions` is `auto` (read `AGENTS.md`, then `CLAUDE.md`, from
 the working directory), `off`, or a path. `agent.skills` is `auto`
 (discover skills from `.agents/skills` in the workspace then
@@ -234,7 +236,8 @@ generation.*     max_tokens, think, speculative, draft_length,
                  draft_max_depth, image_max_tokens, sampling.{temperature,
                  top_k, top_p, min_p, presence_penalty, repetition_penalty}
 agent.*          think, fold_thinking, theme, instructions, skills,
-                 skills_ignore, thinking_budget, max_steps, bash_timeout, web
+                 skills_ignore, thinking_budget, max_steps, bash_timeout,
+                 sandbox, web
 decide.*         model
 embed.*          model
 speech.*         model, voice
@@ -252,7 +255,8 @@ models.<name>.*  Overrides for one model: ctx_size, kv_paging.*, profile,
 A null sampling key takes the profile's value. agent.instructions is auto
 (AGENTS.md then CLAUDE.md), off, or a path. agent.skills is auto
 (.agents/skills then ~/.agents/skills), global, project, off, or a path;
-agent.skills_ignore excludes shared skills by name.
+agent.skills_ignore excludes shared skills by name. agent.sandbox is auto
+(Safe Auto bash sandbox) or off.
 ```
 <!-- /gen -->
 
@@ -303,6 +307,7 @@ is the computed budget.
     "thinking_budget": 2048,
     "max_steps": 32,
     "bash_timeout": 300,
+    "sandbox": "auto",
     "web": false
   },
   "decide": {

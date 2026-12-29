@@ -290,6 +290,7 @@ pub const commands = [_]Command{
             .{ .name = "--continue", .short = "-c", .summary = "continue the newest session with its model and settings" },
             .{ .name = "--system-prompt", .value = .file, .summary = "replace the built system prompt" },
             .{ .name = "--skill", .value = .text, .summary = "preload a named skill for a printed turn" },
+            .{ .name = "--yolo", .summary = "disposable VMs only: lift all safety guards after confirmation" },
             think,
             .{ .name = "--thinking-budget", .value = .{ .described = &thinking_budget_choices }, .summary = "most reasoning tokens per step" },
             .{ .name = "--max-steps", .value = .{ .described = &max_steps_choices }, .summary = "most model steps per turn" },
@@ -774,6 +775,7 @@ fn keyDescription(path: []const u8) []const u8 {
         .{ .key = "agent.thinking_budget", .desc = "Max reasoning tokens at low effort (0 uncapped)" },
         .{ .key = "agent.max_steps", .desc = "Max tool/model steps per agent turn" },
         .{ .key = "agent.bash_timeout", .desc = "Max seconds per bash command (1..900)" },
+        .{ .key = "agent.sandbox", .desc = "Safe Auto OS bash sandbox (auto or off)" },
         .{ .key = "agent.web", .desc = "Enable opt-in web tools via web.url" },
         // Per-kind model defaults
         .{ .key = "decide.model", .desc = "Default decision model for nuclis decide" },
@@ -910,6 +912,12 @@ fn appendConfigValueCandidates(arena: Allocator, list: *std.ArrayList(Candidate)
         return appendWithOptionalReset(arena, list, key, &max_steps_choices);
     if (std.mem.eql(u8, leaf, "agent.bash_timeout"))
         return appendWithOptionalReset(arena, list, key, &bash_timeout_choices);
+    if (std.mem.eql(u8, leaf, "agent.sandbox")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "auto", .description = "OS-enforced Safe Auto bash sandbox (default)" },
+            .{ .text = "off", .description = "Disable OS bash sandbox (for disposable VMs)" },
+        });
+    }
     if (std.mem.eql(u8, leaf, "generation.draft_length"))
         return appendWithOptionalReset(arena, list, key, &draft_length_choices);
     if (std.mem.eql(u8, leaf, "generation.draft_max_depth"))

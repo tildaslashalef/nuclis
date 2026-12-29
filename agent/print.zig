@@ -187,7 +187,7 @@ pub fn run(
     defer completer.deinit();
     const scratch = try tools.scratchRoots(alloc, io, environ);
     defer tools.freeScratch(alloc, scratch);
-    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch, .skills = &skill_catalog, .bash_timeout = settings.bash_timeout };
+    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch, .skills = &skill_catalog, .bash_timeout = settings.bash_timeout, .sandbox = settings.sandbox };
     // The web tools exist only when the configuration opts in (`agent.web`).
     var web_service: ?web.Service = if (settings.web_url) |url| .init(alloc, io, url, web.user_agent) else null;
     defer if (web_service) |*service| service.deinit();

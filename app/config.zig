@@ -31,6 +31,10 @@ pub const Effort = inference.profiles.Effort;
 pub const Overrides = inference.sampling.Overrides;
 pub const Profile = catalog.Profile;
 
+/// `agent.sandbox`: OS-enforced Safe Auto write/delete sandbox for `bash`
+/// (`auto` default, `off` explicit opt-out for disposable VMs).
+pub const Sandbox = enum { auto, off };
+
 /// The only schema this build reads and writes; a file that omits it is
 /// this one. Adding a key with a default does not bump it (a missing key
 /// takes the default); renaming or re-typing one does.
@@ -457,6 +461,8 @@ pub const Config = struct {
         /// 1..`max_bash_timeout`. Models may pass a shorter `timeout`, never a
         /// longer one.
         bash_timeout: usize = default_bash_timeout,
+        /// OS-enforced Safe Auto `bash` sandbox (`auto` default, `off` opt-out).
+        sandbox: Sandbox = .auto,
         /// Offer `web_search` and `web_fetch`, and `web_context` when the
         /// service answers it, served by `web.url`. Off by default: the
         /// tools and their guidelines are absent until set.
@@ -1193,6 +1199,8 @@ pub const Resolved = struct {
     max_steps: usize,
     /// `agent.bash_timeout`: host ceiling in seconds for one `bash` command.
     bash_timeout: usize,
+    /// `agent.sandbox`: Safe Auto bash sandbox (`auto` or `off`).
+    sandbox: Sandbox,
     /// The agent's token cache budgets.
     cache: Config.Cache,
     /// The search service the agent's web tools use; null unless
@@ -1393,6 +1401,7 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         .thinking_budget = thinking_budget.value,
         .max_steps = flags.max_steps orelse cfg.agent.max_steps,
         .bash_timeout = cfg.agent.bash_timeout,
+        .sandbox = cfg.agent.sandbox,
         .cache = cfg.cache,
         .web_url = if (cfg.agent.web) cfg.web.url else null,
         .config_file = if (loaded.found) loaded.path else null,
@@ -1892,7 +1901,7 @@ pub const Effective = struct {
     engine: struct { model: []const u8, backend: Backend, ctx_size: usize, kv_precision: KvPrecision, kv_paging: KvPaging },
     /// `draft_max_depth` is the resolved cap, 0 when drafting has none.
     generation: struct { max_tokens: usize, think: Effort, speculative: bool, draft_length: usize, draft_max_depth: usize, image_max_tokens: ImageMaxTokens, sampling: inference.sampling.Options },
-    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, skills: []const u8, skills_ignore: SkillNames, thinking_budget: usize, max_steps: usize, bash_timeout: usize, web: bool },
+    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, skills: []const u8, skills_ignore: SkillNames, thinking_budget: usize, max_steps: usize, bash_timeout: usize, sandbox: Sandbox, web: bool },
     decide: Config.Decide,
     embed: Config.Embed,
     speech: Config.Speech,
@@ -1913,7 +1922,7 @@ pub const Effective = struct {
             .profile = gen.profile,
             .engine = .{ .model = gen.model, .backend = gen.backend, .ctx_size = gen.ctx_size, .kv_precision = gen.kv_precision, .kv_paging = gen.kv_paging },
             .generation = .{ .max_tokens = gen.max_tokens, .think = gen.think, .speculative = gen.speculative, .draft_length = gen.draft_length, .draft_max_depth = gen.draft_max_depth orelse 0, .image_max_tokens = gen.image_max_tokens, .sampling = gen.samplingOptions() },
-            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .skills = agent.skills, .skills_ignore = loaded.config.agent.skills_ignore, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .bash_timeout = agent.bash_timeout, .web = loaded.config.agent.web },
+            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .skills = agent.skills, .skills_ignore = loaded.config.agent.skills_ignore, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .bash_timeout = agent.bash_timeout, .sandbox = agent.sandbox, .web = loaded.config.agent.web },
             .decide = loaded.config.decide,
             .embed = loaded.config.embed,
             .speech = loaded.config.speech,
@@ -3106,4 +3115,21 @@ test "agent.bash_timeout parses, defaults to 300, and enforces 1..max_bash_timeo
         try std.testing.expectError(error.InvalidConfigValue, fromText(alloc, bad, "bad.json", &d));
         try std.testing.expect(std.mem.indexOf(u8, d.message(), "agent.bash_timeout must be 1..900") != null);
     }
+}
+
+test "agent.sandbox defaults to auto, accepts off, and refuses unknown values" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var empty = try fromText(alloc, "{}", "empty.json", &diag);
+    defer empty.deinit();
+    try std.testing.expectEqual(Sandbox.auto, empty.config.agent.sandbox);
+    try std.testing.expectEqual(Sandbox.auto, resolve(&empty, null, .{}, .agent).sandbox);
+
+    var off = try fromText(alloc, "{\"agent\": {\"sandbox\": \"off\"}}", "off.json", &diag);
+    defer off.deinit();
+    try std.testing.expectEqual(Sandbox.off, off.config.agent.sandbox);
+    try std.testing.expectEqual(Sandbox.off, resolve(&off, null, .{}, .agent).sandbox);
+
+    var bad_diag: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidConfigValue, fromText(alloc, "{\"agent\": {\"sandbox\": \"strict\"}}", "bad.json", &bad_diag));
 }

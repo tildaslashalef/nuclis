@@ -2957,7 +2957,7 @@ fn switchModel(ui: *Ui, open: *Open, sampler: *inference.sampling.Sampler, path:
 /// overrides, and the initial thinking fold. `switching` lets `/model`
 /// resolve another entry the same way. `loras` are the starting model's
 /// adapters as files (`lora.zig`), borrowed for the run.
-pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, model_path: []const u8, root_dir: ?[]const u8, settings: config.Resolved, switching: Switching, loras: []const inference.lora.Spec, seed: ?u64, resume_id: ?[]const u8, system_prompt_file: ?[]const u8, out: *std.Io.Writer) !void {
+pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, model_path: []const u8, root_dir: ?[]const u8, settings: config.Resolved, switching: Switching, loras: []const inference.lora.Spec, seed: ?u64, resume_id: ?[]const u8, system_prompt_file: ?[]const u8, yolo: bool, out: *std.Io.Writer) !void {
     // Validates the overrides against the starting effort's profile before
     // the model loads; later efforts are rebuilt per turn (see `runTurn`).
     var sampler = try inference.sampling.Sampler.init(seed orelse 0, settings.samplingOptions());
@@ -3042,7 +3042,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
         .ignore = settings.skills_ignore,
     });
     defer skill_catalog.deinit(alloc);
-    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch, .skills = &skill_catalog, .bash_timeout = settings.bash_timeout };
+    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch, .skills = &skill_catalog, .bash_timeout = settings.bash_timeout, .sandbox = settings.sandbox, .yolo = yolo };
     // The web tools exist only when the configuration opts in (`agent.web`).
     var web_service: ?web.Service = if (settings.web_url) |url| .init(alloc, io, url, web.user_agent) else null;
     defer if (web_service) |*service| service.deinit();
@@ -3132,6 +3132,9 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             try scr.insertAbove(welcome);
         }
         primeSession(&ui);
+        if (yolo) {
+            ui.emit(.{ .notice = "  — YOLO mode active: OS sandbox, destructive-command guard, git discard guard, workspace jail, and env filter are OFF" }) catch {};
+        }
         // A forced profile renders the pinned protocol onto a file whose own
         // template says something else: worth one line, every time.
         if (open.eng.profile_forced) {

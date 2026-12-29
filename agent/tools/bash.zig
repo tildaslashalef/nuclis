@@ -32,6 +32,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const sandbox = @import("sandbox.zig");
 const config = @import("app").config;
 const interrupt = @import("app").interrupt;
 
@@ -153,6 +154,10 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
     if (command.len == 0) return root.fail(alloc, "bash: command is empty", .{});
     if (command.len > max_command) return root.fail(alloc, "bash: command is too long ({d} bytes, max {d})", .{ command.len, max_command });
     if (std.mem.indexOfScalar(u8, command, 0) != null) return root.fail(alloc, "bash: command contains a NUL byte", .{});
+    // Layer 2 static guard for model-invoked commands (lifted in `--yolo` mode).
+    if (jobs == null and !workspace.yolo) {
+        if (try destructiveRefusal(alloc, workspace, command)) |refused| return refused;
+    }
     const limit_s = effectiveTimeout(workspace.bash_timeout, requested_timeout);
     const limit_ns: i96 = @as(i96, limit_s) * std.time.ns_per_s;
 
@@ -169,17 +174,29 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
     defer alloc.free(script);
     const argv = [_][]const u8{ "/bin/sh", "-c", script };
 
-    var child = std.process.spawn(workspace.io, .{
-        .argv = &argv,
-        .cwd = childCwd(workspace),
-        .environ_map = &env,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .expand_arg0 = .no_expand,
-        // Its own group, so `stop` reaches every process the command starts.
-        .pgid = 0,
-    }) catch |err| return root.fail(alloc, "bash: could not start a shell: {s}", .{@errorName(err)});
+    const want_sandbox = jobs == null and !workspace.yolo and workspace.sandbox == .auto;
+    var sandboxed = false;
+    var child: std.process.Child = blk: {
+        if (want_sandbox) {
+            const maybe = sandbox.spawnSandboxed(alloc, workspace.io, workspace, childCwd(workspace), script, &env) catch |err|
+                return root.fail(alloc, "bash: could not start a shell: {s}", .{@errorName(err)});
+            if (maybe) |spawned| {
+                sandboxed = true;
+                break :blk spawned;
+            }
+        }
+        break :blk std.process.spawn(workspace.io, .{
+            .argv = &argv,
+            .cwd = childCwd(workspace),
+            .environ_map = &env,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .expand_arg0 = .no_expand,
+            // Its own group, so `stop` reaches every process the command starts.
+            .pgid = 0,
+        }) catch |err| return root.fail(alloc, "bash: could not start a shell: {s}", .{@errorName(err)});
+    };
 
     const reader = &pipes.reader;
     var reader_ready = false;
@@ -403,6 +420,14 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
         },
         else => {},
     }
+    const exit_nonzero = switch (term) {
+        .exited => |code| code != 0,
+        .signal => true,
+        else => false,
+    };
+    if (sandboxed and exit_nonzero and hasPermissionError(text.items)) {
+        try text.appendSlice(alloc, "\n" ++ sandbox_eperm_note);
+    }
     // Blank output from a clean run reads to a model like a broken tool, not
     // like its own script matching nothing; say which it was.
     const clean = outcome == .completed and term == .exited and term.exited == 0;
@@ -420,20 +445,457 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
     return .{ .text = try text.toOwnedSlice(alloc), .truncated = outcome == .truncated, .is_error = is_error, .summary = owned_summary, .exit_code = exit_code };
 }
 
-/// The child's environment: `forward_env` from the parent, `PATH` and
-/// `LANG` defaults, then `fixed_env`. The caller owns the map.
+/// The child's environment: `forward_env` from the parent (or the full parent
+/// environment in `--yolo` mode), `PATH` and `LANG` defaults, then `fixed_env`
+/// (always applied so git/ssh never block on a TTY prompt). Caller owns the map.
 fn childEnv(alloc: std.mem.Allocator, workspace: root.Workspace) std.mem.Allocator.Error!std.process.Environ.Map {
     var env = std.process.Environ.Map.init(alloc);
     errdefer env.deinit();
     if (workspace.environ) |parent| {
-        for (forward_env) |key| {
-            if (parent.get(key)) |value| try env.put(key, value);
+        if (workspace.yolo) {
+            var it = parent.iterator();
+            while (it.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
+        } else {
+            for (forward_env) |key| {
+                if (parent.get(key)) |value| try env.put(key, value);
+            }
         }
     }
     if (env.get("PATH") == null) try env.put("PATH", fallback_path);
     if (env.get("LANG") == null) try env.put("LANG", "C");
     for (fixed_env) |pair| try env.put(pair[0], pair[1]);
     return env;
+}
+
+pub const sandbox_eperm_note = "[bash: the Safe Auto sandbox blocks deleting files outside the workspace and /tmp, and protects ~/Downloads, sibling repos, dotfiles, and credentials]";
+
+/// Whether a command's output contains a kernel permission denial that warrants
+/// appending `sandbox_eperm_note`.
+pub fn hasPermissionError(output: []const u8) bool {
+    return std.mem.indexOf(u8, output, "Operation not permitted") != null or
+        std.mem.indexOf(u8, output, "Permission denied") != null or
+        std.mem.indexOf(u8, output, "EPERM") != null;
+}
+
+/// Static classification of an obviously destructive out-of-workspace command
+/// refused before spawning `/bin/sh` (Layer 2 guard, lifted in `--yolo` mode).
+pub const Destructive = struct {
+    kind: Kind,
+    detail: []const u8,
+
+    pub const Kind = enum {
+        outside_delete,
+        privilege,
+        disk,
+        recursive_perm,
+    };
+};
+
+/// Returns a typed refusal result when `command` triggers the Layer 2 static
+/// destructive-command guard, or null when allowed.
+pub fn destructiveRefusal(alloc: std.mem.Allocator, workspace: root.Workspace, command: []const u8) std.mem.Allocator.Error!?root.Result {
+    const home = if (workspace.environ) |env| env.get("HOME") else null;
+    const found = destructiveCommand(command, workspace.root, workspace.scratch, home) orelse return null;
+    return switch (found.kind) {
+        .outside_delete => try root.fail(alloc, "bash: refused: deleting `{s}` targets a path outside the workspace and /tmp; nothing was run", .{found.detail}),
+        .privilege => try root.fail(alloc, "bash: refused: `{s}` (privilege escalation) is not allowed; nothing was run", .{found.detail}),
+        .disk => try root.fail(alloc, "bash: refused: `{s}` writes or erases raw disks/filesystems; nothing was run", .{found.detail}),
+        .recursive_perm => try root.fail(alloc, "bash: refused: recursive permission/ownership change on `{s}` targets a path outside the workspace; nothing was run", .{found.detail}),
+    };
+}
+
+/// Pure Layer 2 classifier: inspects every simple command in `command` (using
+/// `Commands` and `Words`) for `sudo`/`doas`, `mkfs*`, `diskutil erase*`,
+/// `dd of=/dev/...`, `rm`/`rmdir` targeting outside `workspace_root` and
+/// `/tmp`/`scratch`, and recursive `chmod`/`chown` outside `workspace_root`.
+pub fn destructiveCommand(command: []const u8, workspace_root: []const u8, scratch: []const []const u8, home: ?[]const u8) ?Destructive {
+    return destructiveCommandDepth(command, workspace_root, scratch, home, 0);
+}
+
+fn destructiveCommandDepth(command: []const u8, workspace_root: []const u8, scratch: []const []const u8, home: ?[]const u8, depth: usize) ?Destructive {
+    if (depth > 4) return null;
+    // Also scan command substitutions `$(...)` and backticks inside `command`.
+    if (scanSubstitutions(command, workspace_root, scratch, home, depth)) |found| return found;
+
+    var cwd: PathBuf = .fromSlice(workspace_root);
+    var cwd_unknown = false;
+    var subshell_depth: usize = 0;
+    var saved_cwd: PathBuf = cwd;
+    var saved_unknown = false;
+    var commands: Commands = .{ .text = command };
+    while (commands.next()) |stage| {
+        const trimmed = std.mem.trim(u8, stage, " \t\r");
+        if (trimmed.len == 0) continue;
+        // Track `(...)` subshells across compound stages so `cd` inside a
+        // subshell never leaks into commands after `)`.
+        const opens = countLeading(trimmed, '(');
+        const closes = countTrailing(trimmed, ')');
+        if (opens > 0 and subshell_depth == 0) {
+            saved_cwd = cwd;
+            saved_unknown = cwd_unknown;
+        }
+        subshell_depth += opens;
+        defer if (closes > 0) {
+            subshell_depth -|= closes;
+            if (subshell_depth == 0) {
+                cwd = saved_cwd;
+                cwd_unknown = saved_unknown;
+            }
+        };
+        const simple = std.mem.trim(u8, trimmed, " \t\r({})");
+        if (simple.len == 0) continue;
+
+        var words: Words = .{ .text = simple };
+        const head = unwrapCommand(&words) orelse continue;
+        switch (head) {
+            .privilege => |priv| return .{ .kind = .privilege, .detail = priv },
+            .command => {},
+        }
+        const bin = std.fs.path.basename(head.command);
+
+        if (std.mem.eql(u8, bin, "cd")) {
+            var cd_args: GitArgs = .{ .words = &words };
+            var after_dashes = false;
+            var target: ?[]const u8 = null;
+            while (cd_args.next()) |arg| {
+                if (!after_dashes and std.mem.eql(u8, arg, "--")) {
+                    after_dashes = true;
+                    continue;
+                }
+                if (!after_dashes and arg.len > 1 and arg[0] == '-') continue;
+                target = arg;
+                break;
+            }
+            if (target) |to| {
+                if (std.mem.eql(u8, to, "-")) {
+                    cwd_unknown = true;
+                } else if (resolveStaticPath(if (cwd_unknown) "/__unknown__" else cwd.slice(), to, home)) |next_dir| {
+                    cwd = next_dir;
+                    cwd_unknown = false;
+                } else {
+                    cwd_unknown = true;
+                }
+            } else if (home) |h| {
+                cwd = .fromSlice(h);
+                cwd_unknown = false;
+            } else {
+                cwd_unknown = true;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, bin, "mkfs") or std.mem.startsWith(u8, bin, "mkfs.")) {
+            return .{ .kind = .disk, .detail = bin };
+        }
+        if (std.mem.eql(u8, bin, "diskutil")) {
+            var d_args: GitArgs = .{ .words = &words };
+            if (d_args.next()) |sub| {
+                if (std.mem.startsWith(u8, sub, "erase") or
+                    std.mem.eql(u8, sub, "partitionDisk") or
+                    std.mem.eql(u8, sub, "zeroDisk") or
+                    std.mem.eql(u8, sub, "secureErase"))
+                {
+                    return .{ .kind = .disk, .detail = sub };
+                }
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, bin, "dd")) {
+            var dd_args: GitArgs = .{ .words = &words };
+            while (dd_args.next()) |arg| {
+                var unquoted_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const clean = unquoteWord(arg, &unquoted_buf);
+                if (std.mem.startsWith(u8, clean, "of=")) {
+                    const out_raw = clean["of=".len..];
+                    const resolved = resolveStaticPath(if (cwd_unknown) "/__unknown__" else cwd.slice(), out_raw, home);
+                    const out_path = if (resolved) |*r| r.slice() else out_raw;
+                    if (std.mem.startsWith(u8, out_path, "/dev/") and
+                        !std.mem.eql(u8, out_path, "/dev/null") and
+                        !std.mem.eql(u8, out_path, "/dev/zero") and
+                        !std.mem.eql(u8, out_path, "/dev/stdout") and
+                        !std.mem.eql(u8, out_path, "/dev/stderr"))
+                    {
+                        return .{ .kind = .disk, .detail = arg };
+                    }
+                }
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, bin, "rm") or std.mem.eql(u8, bin, "rmdir")) {
+            var after_dashes = false;
+            var args: GitArgs = .{ .words = &words };
+            while (args.next()) |arg| {
+                if (!after_dashes and std.mem.eql(u8, arg, "--")) {
+                    after_dashes = true;
+                    continue;
+                }
+                if (!after_dashes and arg.len > 1 and arg[0] == '-') continue;
+                const cur = if (cwd_unknown) "/__unknown__" else cwd.slice();
+                if (!pathAllowedForDelete(cur, arg, workspace_root, scratch, home)) {
+                    return .{ .kind = .outside_delete, .detail = arg };
+                }
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, bin, "chmod") or std.mem.eql(u8, bin, "chown")) {
+            var recursive = false;
+            var after_dashes = false;
+            var saw_spec = false;
+            var args: GitArgs = .{ .words = &words };
+            while (args.next()) |arg| {
+                if (!after_dashes and std.mem.eql(u8, arg, "--")) {
+                    after_dashes = true;
+                    continue;
+                }
+                if (!after_dashes and arg.len > 1 and arg[0] == '-') {
+                    if (std.mem.eql(u8, arg, "--recursive") or shortFlag(arg, 'R', "")) recursive = true;
+                    if (std.mem.startsWith(u8, arg, "--reference=")) saw_spec = true;
+                    continue;
+                }
+                if (!saw_spec) {
+                    saw_spec = true;
+                    continue;
+                }
+                const cur = if (cwd_unknown) "/__unknown__" else cwd.slice();
+                if (recursive and !pathAllowedForDelete(cur, arg, workspace_root, scratch, home)) {
+                    return .{ .kind = .recursive_perm, .detail = arg };
+                }
+            }
+            continue;
+        }
+    }
+    return null;
+}
+
+fn countLeading(s: []const u8, ch: u8) usize {
+    var n: usize = 0;
+    while (n < s.len and s[n] == ch) : (n += 1) {}
+    return n;
+}
+
+fn countTrailing(s: []const u8, ch: u8) usize {
+    var n: usize = 0;
+    while (n < s.len and s[s.len - 1 - n] == ch) : (n += 1) {}
+    return n;
+}
+
+fn scanSubstitutions(command: []const u8, workspace_root: []const u8, scratch: []const []const u8, home: ?[]const u8, depth: usize) ?Destructive {
+    var i: usize = 0;
+    var single_quoted = false;
+    var double_quoted = false;
+    while (i < command.len) : (i += 1) {
+        const c = command[i];
+        if (single_quoted) {
+            if (c == '\'') single_quoted = false;
+            continue;
+        }
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            double_quoted = !double_quoted;
+            continue;
+        }
+        if (c == '\'' and !double_quoted) {
+            single_quoted = true;
+            continue;
+        }
+        if (c == '$' and i + 1 < command.len and command[i + 1] == '(') {
+            const start = i + 2;
+            var paren: usize = 1;
+            var j = start;
+            while (j < command.len and paren > 0) : (j += 1) {
+                if (command[j] == '\\') {
+                    j += 1;
+                    continue;
+                }
+                if (command[j] == '(') paren += 1 else if (command[j] == ')') paren -= 1;
+            }
+            const end = if (paren == 0) j - 1 else command.len;
+            if (destructiveCommandDepth(command[start..end], workspace_root, scratch, home, depth + 1)) |found| return found;
+            i = end;
+        } else if (c == '`') {
+            const start = i + 1;
+            var j = start;
+            while (j < command.len and command[j] != '`') : (j += 1) {
+                if (command[j] == '\\') j += 1;
+            }
+            if (destructiveCommandDepth(command[start..j], workspace_root, scratch, home, depth + 1)) |found| return found;
+            i = j;
+        }
+    }
+    return null;
+}
+
+const Unwrapped = union(enum) { privilege: []const u8, command: []const u8 };
+
+/// Advances past env assignments (`K=V`) and command wrappers (`env`, `command`,
+/// `exec`, `nohup`, `time`, `nice`, with or without path prefixes and flags),
+/// catching `sudo`/`doas` at any position before the target command.
+fn unwrapCommand(words: *Words) ?Unwrapped {
+    while (words.next()) |word| {
+        if (std.mem.indexOfScalar(u8, word, '=')) |eq| if (eq > 0 and (std.ascii.isAlphabetic(word[0]) or word[0] == '_')) continue;
+        const base = std.fs.path.basename(word);
+        if (std.mem.eql(u8, base, "sudo") or std.mem.eql(u8, base, "doas")) return .{ .privilege = base };
+        if (std.mem.eql(u8, base, "env") or std.mem.eql(u8, base, "command") or std.mem.eql(u8, base, "exec") or
+            std.mem.eql(u8, base, "nohup") or std.mem.eql(u8, base, "time") or std.mem.eql(u8, base, "nice"))
+        {
+            // Skip wrapper flags (and option arguments for `-u`, `-C`, `-a`, `-n`).
+            while (words.next()) |w| {
+                if (std.mem.eql(u8, w, "--")) {
+                    const after = words.next() orelse return null;
+                    const inner = std.fs.path.basename(after);
+                    if (std.mem.eql(u8, inner, "sudo") or std.mem.eql(u8, inner, "doas")) return .{ .privilege = inner };
+                    return .{ .command = after };
+                }
+                if (w.len > 1 and w[0] == '-') {
+                    if (std.mem.eql(u8, w, "-u") or std.mem.eql(u8, w, "-C") or std.mem.eql(u8, w, "-a") or std.mem.eql(u8, w, "-n")) {
+                        _ = words.next();
+                    }
+                    continue;
+                }
+                if (std.mem.indexOfScalar(u8, w, '=')) |eq| if (eq > 0 and (std.ascii.isAlphabetic(w[0]) or w[0] == '_')) continue;
+                const inner = std.fs.path.basename(w);
+                if (std.mem.eql(u8, inner, "sudo") or std.mem.eql(u8, inner, "doas")) return .{ .privilege = inner };
+                if (std.mem.eql(u8, inner, "env") or std.mem.eql(u8, inner, "command") or std.mem.eql(u8, inner, "exec") or
+                    std.mem.eql(u8, inner, "nohup") or std.mem.eql(u8, inner, "time") or std.mem.eql(u8, inner, "nice"))
+                {
+                    continue;
+                }
+                return .{ .command = w };
+            }
+            return null;
+        }
+        return .{ .command = word };
+    }
+    return null;
+}
+
+/// Strips shell quotes (`"` and `'`) from a word into `buf` for path checks.
+fn unquoteWord(raw: []const u8, buf: []u8) []const u8 {
+    var len: usize = 0;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < raw.len and len < buf.len) : (i += 1) {
+        const c = raw[i];
+        if (quote == 0) {
+            if (c == '\'' or c == '"') {
+                quote = c;
+            } else if (c == '\\' and i + 1 < raw.len) {
+                i += 1;
+                buf[len] = raw[i];
+                len += 1;
+            } else {
+                buf[len] = c;
+                len += 1;
+            }
+        } else if (c == quote) {
+            quote = 0;
+        } else if (quote == '"' and c == '\\' and i + 1 < raw.len) {
+            i += 1;
+            buf[len] = raw[i];
+            len += 1;
+        } else {
+            buf[len] = c;
+            len += 1;
+        }
+    }
+    return buf[0..len];
+}
+
+const PathBuf = struct {
+    buf: [std.fs.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn fromSlice(path: []const u8) PathBuf {
+        var p: PathBuf = .{};
+        const n = @min(path.len, p.buf.len);
+        @memcpy(p.buf[0..n], path[0..n]);
+        p.len = n;
+        return p;
+    }
+
+    fn slice(self: *const PathBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Resolves `raw` relative to `cwd`, expanding leading `~`, `$HOME`, `${HOME}`,
+/// and normalizing `.` and `..`. Returns null for unresolved dynamic variables
+/// like `$FILE` that do not start with a home/root/parent anchor.
+fn resolveStaticPath(cwd: []const u8, raw_word: []const u8, home: ?[]const u8) ?PathBuf {
+    var unquoted_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const raw = unquoteWord(raw_word, &unquoted_buf);
+    if (raw.len == 0) return null;
+    var base: PathBuf = .{};
+    var rest: []const u8 = raw;
+    if (std.mem.eql(u8, raw, "~") or std.mem.startsWith(u8, raw, "~/")) {
+        base = .fromSlice(home orelse "/__unexpanded_home__");
+        rest = if (raw.len > 1) raw[2..] else "";
+    } else if (raw[0] == '~') {
+        // `~otheruser/...` always targets outside the workspace.
+        return .fromSlice("/__other_home__");
+    } else if (std.mem.eql(u8, raw, "$HOME") or std.mem.startsWith(u8, raw, "$HOME/")) {
+        base = .fromSlice(home orelse "/__unexpanded_home__");
+        rest = if (raw.len > "$HOME".len) raw["$HOME/".len..] else "";
+    } else if (std.mem.eql(u8, raw, "${HOME}") or std.mem.startsWith(u8, raw, "${HOME}/")) {
+        base = .fromSlice(home orelse "/__unexpanded_home__");
+        rest = if (raw.len > "${HOME}".len) raw["${HOME}/".len..] else "";
+    } else if (raw[0] == '/') {
+        base = .fromSlice("/");
+        rest = raw[1..];
+    } else if (raw[0] == '$') {
+        return null;
+    } else {
+        base = .fromSlice(cwd);
+    }
+
+    var parts = std.mem.splitScalar(u8, rest, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (base.len <= 1) {
+                base = .fromSlice("/");
+            } else {
+                const trimmed = std.mem.trimEnd(u8, base.slice(), "/");
+                if (std.mem.lastIndexOfScalar(u8, trimmed, '/')) |slash| {
+                    base.len = if (slash == 0) 1 else slash;
+                } else base = .fromSlice("/");
+            }
+            continue;
+        }
+        const need_sep = base.len > 0 and base.buf[base.len - 1] != '/';
+        const add_len = @as(usize, @intFromBool(need_sep)) + part.len;
+        if (base.len + add_len > base.buf.len) return null;
+        if (need_sep) {
+            base.buf[base.len] = '/';
+            base.len += 1;
+        }
+        @memcpy(base.buf[base.len..][0..part.len], part);
+        base.len += part.len;
+    }
+    if (base.len == 0) return .fromSlice("/");
+    return base;
+}
+
+fn pathAllowedForDelete(cwd: []const u8, raw: []const u8, workspace_root: []const u8, scratch: []const []const u8, home: ?[]const u8) bool {
+    // Unresolved simple variable inside workspace (e.g. `rm -f "$PIDFILE"`):
+    // allow statically and let the OS kernel sandbox enforce the real path.
+    if (raw.len > 0 and raw[0] == '$' and !std.mem.startsWith(u8, raw, "$HOME") and !std.mem.startsWith(u8, raw, "${HOME}")) {
+        return isAllowedRoot(cwd, workspace_root, scratch);
+    }
+    const resolved = resolveStaticPath(cwd, raw, home) orelse return false;
+    const abs = resolved.slice();
+    if (std.mem.eql(u8, abs, "/") or std.mem.eql(u8, abs, "/tmp") or std.mem.eql(u8, abs, "/private/tmp")) return false;
+    if (home) |h| if (std.mem.eql(u8, abs, std.mem.trimEnd(u8, h, "/"))) return false;
+    return isAllowedRoot(abs, workspace_root, scratch);
+}
+
+fn isAllowedRoot(abs: []const u8, workspace_root: []const u8, scratch: []const []const u8) bool {
+    if (root.within(workspace_root, abs)) return true;
+    if (root.within("/tmp", abs) or root.within("/private/tmp", abs)) return true;
+    for (scratch) |dir| if (root.within(dir, abs)) return true;
+    return false;
 }
 
 /// The answer to a model's `bash` command that would discard the user's
@@ -2498,4 +2960,126 @@ test "effectiveTimeout clamps model requests to [1, host_timeout] and bash enfor
     try testing.expect(elapsed_ns < 8 * std.time.ns_per_s);
     try testing.expect(std.mem.indexOf(u8, result.text, "timed out after 1 s") != null);
     try testing.expectEqualStrings("timed out after 1 s · 0 lines", result.summary.?);
+}
+
+test "static destructive-command guard blocks out-of-workspace deletes, sudo, and disk hazards while allowing workspace and /tmp" {
+    const ws = "/Users/alef/Code/nuclis";
+    const home = "/Users/alef";
+    const scratch = [_][]const u8{"/private/var/folders/x/T"};
+
+    // Blocked: out-of-workspace rm/rmdir, cd escapes, home/tilde, sudo, dd, mkfs, diskutil, recursive chmod/chown outside workspace.
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("rm -rf ../other", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("rm ~/Downloads/foo.zim", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("rm -f $HOME/file.txt", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("cd .. && rm -rf sibling", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("rmdir /Users/alef/Documents/old", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.privilege, destructiveCommand("sudo rm -rf ./build", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.disk, destructiveCommand("dd if=/dev/zero of=/dev/disk2", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.disk, destructiveCommand("mkfs.ext4 /dev/sdb1", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.disk, destructiveCommand("diskutil eraseDisk APFS Test disk2", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.recursive_perm, destructiveCommand("chmod -R 777 ../sibling", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.recursive_perm, destructiveCommand("chown -R user:staff /etc/hosts", ws, &scratch, home).?.kind);
+    // Wrapper flags, partial quotes, subshells, command substitutions, `cd -P`, `~user`, and normalized `dd`.
+    try testing.expectEqual(Destructive.Kind.privilege, destructiveCommand("env -i sudo id", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("/usr/bin/env -i rm -rf ../sibling", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("echo $(rm -rf ../sibling)", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("rm -rf \"/Users/alef\"/Downloads/a", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("rm -rf ~alef/Downloads/a", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("cd -P / && rm -rf etc", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.disk, destructiveCommand("dd if=/dev/zero of=/tmp/../dev/disk2", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.recursive_perm, destructiveCommand("chmod --reference=a -R ../sibling", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.privilege, destructiveCommand("env -- sudo id", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("command -- rm -rf ../sibling", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("echo \"'$(rm -rf ../sibling)'\"", ws, &scratch, home).?.kind);
+    try testing.expectEqual(Destructive.Kind.outside_delete, destructiveCommand("(true && cd /tmp/a); rm -rf ../sibling", ws, &scratch, home).?.kind);
+
+    // Allowed: workspace paths, /tmp, $TMPDIR scratch, /dev/null dd, non-recursive or in-workspace chmod.
+    try testing.expect(destructiveCommand("rm -rf ./build", ws, &scratch, home) == null);
+    try testing.expect(destructiveCommand("rm -rf /tmp/nuclis-test-foo", ws, &scratch, home) == null);
+    try testing.expect(destructiveCommand("cd /tmp && rm -rf foo", ws, &scratch, home) == null);
+    try testing.expect(destructiveCommand("rm -rf /private/var/folders/x/T/sub", ws, &scratch, home) == null);
+    try testing.expect(destructiveCommand("dd if=/dev/zero of=/dev/null bs=1k count=1", ws, &scratch, home) == null);
+    try testing.expect(destructiveCommand("chmod -R +x ./scripts", ws, &scratch, home) == null);
+}
+
+test "yolo mode lifts static guard and minimal env filter while keeping fixed_env" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    // Normal mode blocks `rm -rf ../outside-nope` before spawning.
+    var blocked = try run(fixture.ws, alloc, "{\"command\":\"rm -rf ../outside-nope\"}");
+    defer blocked.deinit(alloc);
+    try testing.expect(blocked.is_error);
+    try testing.expect(std.mem.indexOf(u8, blocked.text, "bash: refused: deleting") != null);
+
+    // Parent env secret is filtered in normal mode, forwarded in yolo mode, while fixed_env still holds.
+    var parent = std.process.Environ.Map.init(alloc);
+    defer parent.deinit();
+    try parent.put("PATH", fallback_path);
+    try parent.put("MY_SECRET_TOKEN", "top-secret-42");
+    try parent.put("GIT_EDITOR", "vim");
+
+    var safe_ws = fixture.ws;
+    safe_ws.environ = &parent;
+    var safe_env = try run(safe_ws, alloc, "{\"command\":\"printf '%s|%s' \\\"$MY_SECRET_TOKEN\\\" \\\"$GIT_EDITOR\\\"\"}");
+    defer safe_env.deinit(alloc);
+    try testing.expectEqualStrings("|true", safe_env.text);
+
+    var yolo_ws = fixture.ws;
+    yolo_ws.environ = &parent;
+    yolo_ws.yolo = true;
+    var yolo_env = try run(yolo_ws, alloc, "{\"command\":\"printf '%s|%s' \\\"$MY_SECRET_TOKEN\\\" \\\"$GIT_EDITOR\\\"\"}");
+    defer yolo_env.deinit(alloc);
+    try testing.expectEqualStrings("top-secret-42|true", yolo_env.text);
+
+    // Static guard is bypassed in yolo mode (`rm -f` of a non-existent parent path runs and exits 0).
+    var yolo_rm = try run(yolo_ws, alloc, "{\"command\":\"rm -f ../nuclis-nonexistent-yolo-probe\"}");
+    defer yolo_rm.deinit(alloc);
+    try testing.expect(!yolo_rm.is_error);
+}
+
+test "hasPermissionError detects kernel sandbox denial messages" {
+    try testing.expect(hasPermissionError("rm: /Users/alef/Downloads/a: Operation not permitted\n"));
+    try testing.expect(hasPermissionError("open: Permission denied\n"));
+    try testing.expect(hasPermissionError("error.EPERM\n"));
+    try testing.expect(!hasPermissionError("exit code 1\n"));
+}
+
+test "Safe Auto OS sandbox blocks sibling writes and appends EPERM note while allowing workspace and /tmp" {
+    const alloc = testing.allocator;
+    if (builtin.os.tag.isDarwin() and !sandbox.seatbeltAvailable(alloc, testing.io)) return error.SkipZigTest;
+    var parent = testing.tmpDir(.{});
+    defer parent.cleanup();
+    try parent.dir.createDirPath(testing.io, "ws");
+    try parent.dir.createDirPath(testing.io, "sibling");
+    var ws_dir = try parent.dir.openDir(testing.io, "ws", .{});
+    defer ws_dir.close(testing.io);
+    const ws_root = try ws_dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(ws_root);
+    const parent_root = try parent.dir.realPathFileAlloc(testing.io, ".", alloc);
+    defer alloc.free(parent_root);
+    const sibling_file = try std.fs.path.join(alloc, &.{ parent_root, "sibling", "escape.txt" });
+    defer alloc.free(sibling_file);
+
+    const ws: root.Workspace = .{ .io = testing.io, .dir = ws_dir, .root = ws_root, .sandbox = .auto };
+
+    // Workspace write + remove succeeds under the OS sandbox.
+    var ok = try run(ws, alloc, "{\"command\":\"echo hi > a.txt && rm a.txt && echo ok\"}");
+    defer ok.deinit(alloc);
+    try testing.expect(!ok.is_error);
+    try testing.expectEqualStrings("ok\n", ok.text);
+
+    // Sibling write outside workspace is blocked by the kernel (Seatbelt or Landlock) with EPERM note.
+    // Note: on Linux kernels without Landlock, spawnSandboxed returns null and skips kernel enforcement.
+    const cmd = try std.fmt.allocPrint(alloc, "{{\"command\":\"touch '{s}'\"}}", .{sibling_file});
+    defer alloc.free(cmd);
+    var escaped = try run(ws, alloc, cmd);
+    defer escaped.deinit(alloc);
+    if (builtin.os.tag.isDarwin()) {
+        try testing.expect(escaped.is_error);
+        try testing.expect(std.mem.indexOf(u8, escaped.text, sandbox_eperm_note) != null);
+    } else if (escaped.is_error) {
+        try testing.expect(std.mem.indexOf(u8, escaped.text, sandbox_eperm_note) != null);
+    }
 }

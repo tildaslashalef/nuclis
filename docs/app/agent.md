@@ -35,7 +35,7 @@ definitions are `app/web/` (`client.zig`, `tools.zig`), because
 | `agent/event.zig` | the typed event union every consumer reads | `Event` (`writeJson`), `StopReason`, `TurnStats`, `Replay`, `Phase` |
 | `agent/diff.zig` | a pure line diff: structured rows and unified text from one edit script | `compute`, `Diff`, `Row`, `cloneRows`, `context_lines`, `unified_context_lines` |
 | `agent/tools/root.zig` | the registry, the workspace, argument checks | `Tool`, `Result`, `Workspace` (`resolve`, `resolveTarget`, `replaceFile`, `webTier`, `hasSkills`, `offeredTools`), `Tick`, `Web`, `Offered`, `offered`, `findOffered`, `checkArguments` |
-| `agent/tools/*.zig` | one file per tool: `read_file`, `glob`, `grep`, `write_file`, `edit_file`, `bash`, `load_skill`, `web_search`, `web_fetch`, `web_context`; `ignore.zig` is the `.gitignore` subset the walks honour | each exports `tool` |
+| `agent/tools/*.zig` | one file per tool: `read_file`, `glob`, `grep`, `write_file`, `edit_file`, `bash`, `load_skill`, `web_search`, `web_fetch`, `web_context`; `sandbox.zig` is the OS Safe Auto sandbox (Seatbelt / Landlock); `ignore.zig` is the `.gitignore` subset the walks honour | each exports `tool` |
 | `agent/session.zig` | the append-only JSONL session file and its markdown export | `Session`, `create`, `Header`, `Entry`, `load`, `parseText`, `exportMarkdown`, `format_version`, `filePath` |
 | `agent/record.zig` | one mapping from a loop `Record` to a session `Entry`, shared by both drivers | `entry`, `Scratch` |
 | `agent/resume.zig` | listing, finding, and deleting sessions; rebuilding the message list | `list`, `find`, `match`, `delete`, `conversation`, `lastBoundary`, `lastConfig`, `latest`, `pick` |
@@ -139,13 +139,34 @@ command's process group (including background jobs with redirected stdio)
 cannot outlive the call while normal exits incur zero idle delay. A quiet command
 listening on TCP is stopped as a foreground server only when no sibling
 foreground process (such as a polling loop or test runner) is active beside
-the listener. The child sees only `PATH`, `HOME`, `LANG`, `TERM`, and
-`TMPDIR` from the parent plus fixed values (`fixed_env`) that silence git's
-editor, pager, and prompts and ssh's questions. A git command that would
-discard uncommitted work (`discardsWork`) is refused as a result. While it
-runs, `bash` calls the workspace's `Tick` once per poll so the chat surface
-can read Ctrl-C (a key, not a signal, in raw mode) and repaint; print mode
-installs none.
+the listener. Model-invoked `bash` commands run under the **Safe Auto**
+sandbox (`agent.sandbox`: `auto` default, `off` opt-out;
+`agent/tools/sandbox.zig`): on macOS, Seatbelt (`sandbox-exec`, falling back
+when nested) allows read/write/delete in the workspace, `/tmp`, `$TMPDIR`,
+and package/build caches (never executable `$PATH` prefixes), keeps
+`~/Downloads`–`~/Music`, sibling repos under `dirname(workspace)` (except
+under `/`, `$HOME`, or temp roots), dotfiles/configs, and `~/Library`
+read-only, hides credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`,
+`~/.config/{forgejo,gh,gcloud}`, `~/Library/Keychains`, `~/.npmrc`,
+`~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`,
+`~/.kube/config`), and blocks out-of-workspace deletes and hard links while
+allowing new `$HOME` app dirs; on Linux, Landlock syscalls keep everything
+outside workspace, temp, and existing caches read-only (failing closed on
+`restrict_self`/workspace errors, degrading on older kernels). A pre-exec
+static guard (`destructiveRefusal`) also blocks out-of-workspace
+`rm`/`rmdir`, `sudo`/`doas`, `dd of=/dev/...`, `mkfs*`, destructive
+`diskutil`, and out-of-workspace recursive `chmod`/`chown`; kernel denials
+append one diagnostic note. User-typed `!` commands (`runTyped`) run
+unsandboxed. On disposable VMs, `nuclis agent --yolo` confirms `yolo` on an
+interactive TTY (refused non-interactively) and lifts the OS sandbox, static
+and git discard guards, `Workspace.resolve`/`resolveTarget` jail, and
+minimal env filter while keeping host bounds and `fixed_env`. The child sees only `PATH`, `HOME`, `LANG`, `TERM`, and
+`TMPDIR` from the parent (or the full parent environment in `--yolo` mode)
+plus fixed values (`fixed_env`) that silence git's editor, pager, and
+prompts and ssh's questions. A git command that would discard uncommitted
+work (`discardsWork`) is refused as a result. While it runs, `bash` calls
+the workspace's `Tick` once per poll so the chat surface can read Ctrl-C (a
+key, not a signal, in raw mode) and repaint; print mode installs none.
 
 `grep` is literal and native, honours each directory's `.gitignore`
 (`tools/ignore.zig`), and follows no symlinks, so the same tree answers the

@@ -99,6 +99,7 @@
         "--max-steps",
         "--system-prompt",
         "--skill",
+        "--yolo",
         "--image-max-tokens",
         "--model",
         "--backend",
@@ -479,7 +480,8 @@
     "                   draft_max_depth, image_max_tokens, sampling.{temperature,",
     "                   top_k, top_p, min_p, presence_penalty, repetition_penalty}",
     "  agent.*          think, fold_thinking, theme, instructions, skills,",
-    "                   skills_ignore, thinking_budget, max_steps, bash_timeout, web",
+    "                   skills_ignore, thinking_budget, max_steps, bash_timeout,",
+    "                   sandbox, web",
     "  decide.*         model",
     "  embed.*          model",
     "  speech.*         model, voice",
@@ -497,9 +499,10 @@
     "  A null sampling key takes the profile's value. agent.instructions is auto",
     "  (AGENTS.md then CLAUDE.md), off, or a path. agent.skills is auto",
     "  (.agents/skills then ~/.agents/skills), global, project, off, or a path;",
-    "  agent.skills_ignore excludes shared skills by name."
+    "  agent.skills_ignore excludes shared skills by name. agent.sandbox is auto",
+    "  (Safe Auto bash sandbox) or off."
   ],
-  "config_init": "{\n  \"schema_version\": 1,\n  \"engine\": {\n    \"model\": \"qwen4-35b-a3b\",\n    \"backend\": \"metal\",\n    \"ctx_size\": 65536,\n    \"kv_precision\": \"f16\",\n    \"kv_paging\": {\n      \"mode\": \"off\",\n      \"cache_mb\": 1024,\n      \"read_target\": 24,\n      \"index_overlay\": null,\n      \"layer_grouped_prefill\": true\n    }\n  },\n  \"generation\": {\n    \"max_tokens\": 8192,\n    \"think\": \"off\",\n    \"speculative\": false,\n    \"draft_length\": 4,\n    \"draft_max_depth\": null,\n    \"image_max_tokens\": \"auto\",\n    \"sampling\": {\n      \"temperature\": null,\n      \"top_k\": null,\n      \"top_p\": null,\n      \"min_p\": null,\n      \"presence_penalty\": null,\n      \"repetition_penalty\": null\n    }\n  },\n  \"agent\": {\n    \"think\": \"low\",\n    \"fold_thinking\": true,\n    \"theme\": \"gruvbox-dark\",\n    \"instructions\": \"auto\",\n    \"skills\": \"auto\",\n    \"skills_ignore\": [],\n    \"thinking_budget\": 2048,\n    \"max_steps\": 32,\n    \"bash_timeout\": 300,\n    \"web\": false\n  },\n  \"decide\": {\n    \"model\": \"laya\"\n  },\n  \"embed\": {\n    \"model\": \"embeddinggemma-2\"\n  },\n  \"speech\": {\n    \"model\": \"qwen3-tts-1.7b-customvoice\",\n    \"voice\": \"sohee\"\n  },\n  \"transcribe\": {\n    \"model\": \"nemotron-asr-0.6b\"\n  },\n  \"serve\": {\n    \"host\": \"127.0.0.1\",\n    \"port\": 9000,\n    \"log\": true,\n    \"request_log\": true,\n    \"timeout\": 300,\n    \"memory_bytes\": null,\n    \"web\": false,\n    \"pin\": [],\n    \"transcription_bytes\": 268435456\n  },\n  \"web\": {\n    \"url\": null\n  },\n  \"cache\": {\n    \"memory_bytes\": 4294967296,\n    \"disk_bytes\": 8589934592\n  },\n  \"models\": {}\n}\n",
+  "config_init": "{\n  \"schema_version\": 1,\n  \"engine\": {\n    \"model\": \"qwen4-35b-a3b\",\n    \"backend\": \"metal\",\n    \"ctx_size\": 65536,\n    \"kv_precision\": \"f16\",\n    \"kv_paging\": {\n      \"mode\": \"off\",\n      \"cache_mb\": 1024,\n      \"read_target\": 24,\n      \"index_overlay\": null,\n      \"layer_grouped_prefill\": true\n    }\n  },\n  \"generation\": {\n    \"max_tokens\": 8192,\n    \"think\": \"off\",\n    \"speculative\": false,\n    \"draft_length\": 4,\n    \"draft_max_depth\": null,\n    \"image_max_tokens\": \"auto\",\n    \"sampling\": {\n      \"temperature\": null,\n      \"top_k\": null,\n      \"top_p\": null,\n      \"min_p\": null,\n      \"presence_penalty\": null,\n      \"repetition_penalty\": null\n    }\n  },\n  \"agent\": {\n    \"think\": \"low\",\n    \"fold_thinking\": true,\n    \"theme\": \"gruvbox-dark\",\n    \"instructions\": \"auto\",\n    \"skills\": \"auto\",\n    \"skills_ignore\": [],\n    \"thinking_budget\": 2048,\n    \"max_steps\": 32,\n    \"bash_timeout\": 300,\n    \"sandbox\": \"auto\",\n    \"web\": false\n  },\n  \"decide\": {\n    \"model\": \"laya\"\n  },\n  \"embed\": {\n    \"model\": \"embeddinggemma-2\"\n  },\n  \"speech\": {\n    \"model\": \"qwen3-tts-1.7b-customvoice\",\n    \"voice\": \"sohee\"\n  },\n  \"transcribe\": {\n    \"model\": \"nemotron-asr-0.6b\"\n  },\n  \"serve\": {\n    \"host\": \"127.0.0.1\",\n    \"port\": 9000,\n    \"log\": true,\n    \"request_log\": true,\n    \"timeout\": 300,\n    \"memory_bytes\": null,\n    \"web\": false,\n    \"pin\": [],\n    \"transcription_bytes\": 268435456\n  },\n  \"web\": {\n    \"url\": null\n  },\n  \"cache\": {\n    \"memory_bytes\": 4294967296,\n    \"disk_bytes\": 8589934592\n  },\n  \"models\": {}\n}\n",
   "encodings": [
     {
       "id": 0,
