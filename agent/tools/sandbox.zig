@@ -414,6 +414,7 @@ fn spawnLandlock(
     var env_it = env.iterator();
     while (env_it.next()) |entry| {
         const pair = try std.fmt.allocPrintSentinel(alloc, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }, 0);
+        errdefer alloc.free(pair);
         try env_strs.append(alloc, pair);
     }
     const envp = try alloc.allocSentinel(?[*:0]const u8, env_strs.items.len, null);
@@ -444,6 +445,10 @@ fn spawnLandlock(
     if (pid < 0) return error.SystemResources;
     if (pid == 0) {
         _ = linux.setpgid(0, 0);
+        // Change working directory before `dup2` can overwrite any low `cwd_fd <= 2`.
+        if (cwd_fd) |fd| {
+            if (@as(isize, @bitCast(linux.fchdir(fd))) < 0) linux.exit_group(126);
+        }
         // Move any source fd in {0, 1, 2} above 2 so `dup2(src, dst)` always
         // has `src != dst` (clearing O_CLOEXEC and preventing aliasing).
         const in_fd = liftStdioFd(devnull_fd);
@@ -453,9 +458,6 @@ fn spawnLandlock(
         if (@as(isize, @bitCast(linux.dup2(in_fd, 0))) < 0) linux.exit_group(126);
         if (@as(isize, @bitCast(linux.dup2(out_fd, 1))) < 0) linux.exit_group(126);
         if (@as(isize, @bitCast(linux.dup2(err_fd, 2))) < 0) linux.exit_group(126);
-        if (cwd_fd) |fd| {
-            if (@as(isize, @bitCast(linux.fchdir(fd))) < 0) linux.exit_group(126);
-        }
         // Fail closed: never exec `/bin/sh` unsandboxed if Landlock fails to apply.
         if (@as(isize, @bitCast(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0))) < 0) linux.exit_group(126);
         if (@as(isize, @bitCast(linux.syscall2(.landlock_restrict_self, @intCast(ruleset_fd), 0))) < 0) linux.exit_group(126); // checked: non-negative fd

@@ -3190,6 +3190,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             // Everything below uses the engine, except a plain submit, whose
             // turn settles the encode with its own label (`loadMedia`).
             if (ui.ctx_request != null or ui.draft_request or ui.model_request != null or ui.new_session or ui.resume_request != null or ui.reprime_request or ui.quit) ahead.settle();
+            if (ui.quit) break;
             if (ui.reprime_request) {
                 ui.reprime_request = false;
                 primeSession(&ui);

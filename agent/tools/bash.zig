@@ -706,7 +706,7 @@ fn scanSubstitutions(command: []const u8, workspace_root: []const u8, scratch: [
             var j = start;
             while (j < command.len and paren > 0) : (j += 1) {
                 if (command[j] == '\\') {
-                    j += 1;
+                    if (j + 1 < command.len) j += 1;
                     continue;
                 }
                 if (command[j] == '(') paren += 1 else if (command[j] == ')') paren -= 1;
@@ -718,10 +718,11 @@ fn scanSubstitutions(command: []const u8, workspace_root: []const u8, scratch: [
             const start = i + 1;
             var j = start;
             while (j < command.len and command[j] != '`') : (j += 1) {
-                if (command[j] == '\\') j += 1;
+                if (command[j] == '\\' and j + 1 < command.len) j += 1;
             }
-            if (destructiveCommandDepth(command[start..j], workspace_root, scratch, home, depth + 1)) |found| return found;
-            i = j;
+            const end = @min(j, command.len);
+            if (destructiveCommandDepth(command[start..end], workspace_root, scratch, home, depth + 1)) |found| return found;
+            i = end;
         }
     }
     return null;
@@ -3044,6 +3045,14 @@ test "hasPermissionError detects kernel sandbox denial messages" {
     try testing.expect(hasPermissionError("open: Permission denied\n"));
     try testing.expect(hasPermissionError("error.EPERM\n"));
     try testing.expect(!hasPermissionError("exit code 1\n"));
+}
+
+test "scanSubstitutions handles unclosed backticks and trailing escapes without panicking" {
+    try testing.expect(destructiveCommand("`\\`", "/ws", &.{}, "/Users/test") == null);
+    try testing.expect(destructiveCommand("`\\", "/ws", &.{}, "/Users/test") == null);
+    try testing.expect(destructiveCommand("echo `foo\\", "/ws", &.{}, "/Users/test") == null);
+    try testing.expect(destructiveCommand("echo $(foo\\", "/ws", &.{}, "/Users/test") == null);
+    try testing.expect(destructiveCommand("echo `rm -rf /`", "/ws", &.{}, "/Users/test") != null);
 }
 
 test "Safe Auto OS sandbox blocks sibling writes and appends EPERM note while allowing workspace and /tmp" {

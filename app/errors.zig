@@ -121,6 +121,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.ShardMismatch => "the shards of this split GGUF do not form one valid set",
         error.InsufficientSpace => "not enough free disk space for the download",
         error.PickerRequiresTerminal => "--full-catalogue needs an interactive terminal (use `nuclis model pull --catalogue` for non-interactive pulls)",
+        error.YoloRequiresTerminal => "--yolo requires an interactive terminal (never allowed with --print or piped stdin)",
         else => "",
     };
 }
