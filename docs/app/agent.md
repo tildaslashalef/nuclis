@@ -34,12 +34,13 @@ definitions are `app/web/` (`client.zig`, `tools.zig`), because
 | `agent/loop.zig` | the loop: steps, budgets, tool execution, compaction, hand-off | `Agent` (`init`, `turn`, `proceed`, `steer`, `restore`, `adoptSystem`, `handoff`, `abortTurn`), `Events`, `Record`, `Step`, `Result`, `Stop`, `resultBudget`, `low_water_percent`, `max_turns` |
 | `agent/event.zig` | the typed event union every consumer reads | `Event` (`writeJson`), `StopReason`, `TurnStats`, `Replay`, `Phase` |
 | `agent/diff.zig` | a pure line diff: structured rows and unified text from one edit script | `compute`, `Diff`, `Row`, `cloneRows`, `context_lines`, `unified_context_lines` |
-| `agent/tools/root.zig` | the registry, the workspace, argument checks | `Tool`, `Result`, `Workspace` (`resolve`, `resolveTarget`, `replaceFile`, `webTier`), `Tick`, `Web`, `offered`, `findOffered`, `checkArguments` |
-| `agent/tools/*.zig` | one file per tool: `read_file`, `glob`, `grep`, `write_file`, `edit_file`, `bash`, `web_search`, `web_fetch`, `web_context`; `ignore.zig` is the `.gitignore` subset the walks honour | each exports `tool` |
+| `agent/tools/root.zig` | the registry, the workspace, argument checks | `Tool`, `Result`, `Workspace` (`resolve`, `resolveTarget`, `replaceFile`, `webTier`, `hasSkills`, `offeredTools`), `Tick`, `Web`, `Offered`, `offered`, `findOffered`, `checkArguments` |
+| `agent/tools/*.zig` | one file per tool: `read_file`, `glob`, `grep`, `write_file`, `edit_file`, `bash`, `load_skill`, `web_search`, `web_fetch`, `web_context`; `ignore.zig` is the `.gitignore` subset the walks honour | each exports `tool` |
 | `agent/session.zig` | the append-only JSONL session file and its markdown export | `Session`, `create`, `Header`, `Entry`, `load`, `parseText`, `exportMarkdown`, `format_version`, `filePath` |
 | `agent/record.zig` | one mapping from a loop `Record` to a session `Entry`, shared by both drivers | `entry`, `Scratch` |
 | `agent/resume.zig` | listing, finding, and deleting sessions; rebuilding the message list | `list`, `find`, `match`, `delete`, `conversation`, `lastBoundary`, `lastConfig`, `latest`, `pick` |
 | `agent/handoff.zig` | the pure pieces of the hand-off message | `Ledger`, `write`, `argumentStub`, `instruction`, `header` |
+| `agent/skills.zig` | progressive-disclosure skill discovery, frontmatter parser, sandboxed loader | `discover`, `Catalog`, `Skill`, `parseFrontmatter`, `loadBody`, `loadFile`, `wrapForUser`, `max_skills`, `max_index_bytes`, `max_skill_bytes` |
 | `agent/system_prompt.zig` | the system prompt, built from sections | `build`, `Options`, `guideline`, `load` (instructions file), `max_instructions_bytes`, `default_files` |
 | `agent/print.zig` | `nuclis agent --print`: one turn, no terminal | `run`, `Options` |
 | `agent/history.zig` | prompt history on disk (`<root>/agent/history.jsonl`) | `load`, `append`, `max_read`, `max_persisted` |
@@ -93,12 +94,14 @@ result, so every call keeps a result.
 ## Tools and host limits
 
 Six tools are always offered (`tools.all`): `read_file`, `glob`, `grep`,
-`write_file`, `edit_file`, `bash`. The web tools are offered by tier
-(`tools.Web`): `off`, `search` (adds `web_search`, `web_fetch`), or
-`context` (adds `web_context` when the service's `/v1/health` probe lists
-`/v1/context`). The tier is fixed for a session, so the primed prompt
-prefix stays valid; `Agent.init` derives both the prompt and the
-definitions from `Workspace.webTier()`, so they cannot disagree.
+`write_file`, `edit_file`, `bash`. `load_skill` is offered when at least
+one model-visible skill is discovered (`agent/skills.zig`). The web tools
+are offered by tier (`tools.Web`): `off`, `search` (adds `web_search`,
+`web_fetch`), or `context` (adds `web_context` when the service's
+`/v1/health` probe lists `/v1/context`). Optional tools are fixed for a
+session, so the primed prompt prefix stays valid; `Agent.init` derives both
+the prompt and the definitions from `Workspace.offeredTools()`, so they
+cannot disagree.
 
 The contract every tool keeps:
 
@@ -111,6 +114,9 @@ The contract every tool keeps:
   refuses anything outside the root or the system temp directories
   (`scratchRoots`). `resolveTarget` does the same for a target that may not
   exist yet; writes go through `replaceFile`, a temp-file replacement.
+  `load_skill` reads only inside each discovered skill's own canonical
+  directory (`agent/skills.zig`), keeping the file tools' workspace jail
+  untouched.
 - **Every limit is a host constant**, never model-supplied, and exceeding
   one is a result with `truncated` set, never an abort. A result is also
   cut to `resultBudget` tokens, a sixth of the prompt ceiling and at least
@@ -174,7 +180,7 @@ list from the entries, applying each recorded cut where it was written, so
 the resumed conversation is the one the model last saw. `Agent.restore`
 appends it to a fresh loop and continues the correlation ids past the
 highest restored one; `Agent.adoptSystem` renders under the session's own
-system block when only its date or instructions differ. The next turn
+system block when only its date, instructions, or skills index differ. The next turn
 prefills the replay, unless the token cache restores a state at the file's
 last `boundary` (`resume.lastBoundary`, `Completer.resumeFrom`).
 
@@ -205,11 +211,18 @@ A turn that starts above 85% of the ceiling compacts before its first step.
 
 `system_prompt.build` assembles sections: identity and workspace, the
 working rules, one guideline per offered tool, the cost rule, the
-environment (date, platform, the user's own `$ ` shell lines), and the
+environment (date, platform, the user's own `$ ` shell lines), the
 project instructions file (`agent.instructions`: `auto` reads `AGENTS.md`
-then `CLAUDE.md`, at most `max_instructions_bytes`). The profile renders the
+then `CLAUDE.md`, at most `max_instructions_bytes`), and `<available_skills>`
+when skills are discovered (`agent.skills`: `auto` scans `.agents/skills`
+then `~/.agents/skills`, excluding `agent.skills_ignore` and skills whose
+`agents` frontmatter omits `nuclis`; `disable-model-invocation: true`
+omits a skill from the index and `load_skill`, keeping it manual-only via
+`/skill` or `--skill`). Only YAML frontmatter is read at startup so full
+bodies stay out of context until loaded on demand. The profile renders the
 tool definitions; this text follows them. `--system-prompt <file>` replaces
-the built sections for measurement; the instructions still follow.
+the built sections for measurement; the instructions and skill index still
+follow.
 
 ## Print mode
 

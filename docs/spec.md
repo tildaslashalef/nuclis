@@ -220,6 +220,9 @@ is a typed result or refusal, and truncation is always marked:
 | agent steps per turn, most | 128 | app/config.zig `max_steps` |
 | agent turns per session | 256 | agent/loop.zig `max_turns` |
 | agent instructions file (bytes) | 8,192 | agent/system_prompt.zig `max_instructions_bytes` |
+| agent skills discovered | 64 | agent/skills.zig `max_skills` |
+| agent skill index (bytes) | 4,096 | agent/skills.zig `max_index_bytes` |
+| agent skill body (bytes) | 16,384 | agent/skills.zig `max_skill_bytes` |
 | read_file lines per call | 2,000 | agent/tools/read_file.zig `max_lines` |
 | read_file default lines | 120 | agent/tools/read_file.zig `default_lines` |
 | read_file bytes | 1,048,576 | agent/tools/read_file.zig `max_bytes` |

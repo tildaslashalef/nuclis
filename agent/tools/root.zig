@@ -20,6 +20,8 @@ const edit_file = @import("edit_file.zig");
 const web_search = @import("web_search.zig");
 const web_fetch = @import("web_fetch.zig");
 const web_context = @import("web_context.zig");
+const load_skill = @import("load_skill.zig");
+const skills_mod = @import("../skills.zig");
 const web = @import("app").web;
 
 pub const Allocator = std.mem.Allocator;
@@ -56,6 +58,8 @@ pub const Workspace = struct {
     /// The page a web fetch asks for (`web.tools.pageChars`); the loop sets
     /// it from its result budget, so a page fits the result it becomes.
     web_page_chars: u32 = web.tools.max_page_chars,
+    /// Discovered skills for this session; null or empty omits `load_skill`.
+    skills: ?*const skills_mod.Catalog = null,
 
     /// Whether a canonical path is the workspace's or a scratch directory's.
     fn allowed(self: Workspace, abs: []const u8) bool {
@@ -72,6 +76,18 @@ pub const Workspace = struct {
     pub fn webTier(self: Workspace) Web {
         const service = self.web orelse return .off;
         return if (service.context_offered) .context else .search;
+    }
+
+    /// Whether `load_skill` is offered: at least one model-visible skill was
+    /// discovered.
+    pub fn hasSkills(self: Workspace) bool {
+        const catalog = self.skills orelse return false;
+        return catalog.modelVisibleCount() > 0;
+    }
+
+    /// The optional tool set this workspace enables for the session.
+    pub fn offeredTools(self: Workspace) Offered {
+        return .{ .web = self.webTier(), .skills = self.hasSkills() };
     }
 
     /// Canonicalizes `path` and rejects anything outside the workspace. The
@@ -327,32 +343,42 @@ pub const all = [_]Tool{ read_file.tool, glob.tool, grep.tool, write_file.tool, 
 /// Offered after `all`, and only when the workspace has a search service;
 /// `web_context` only when the service answers it.
 pub const web_tools = [_]Tool{ web_search.tool, web_fetch.tool };
+const skill_tools = [_]Tool{load_skill.tool};
+const with_skills = all ++ skill_tools;
 const with_web = all ++ web_tools;
+const with_web_skills = with_web ++ skill_tools;
 const with_context = with_web ++ [_]Tool{web_context.tool};
+const with_context_skills = with_context ++ skill_tools;
 
 /// The web tools offered: none, search and fetch, or those and context.
 /// Fixed for a session, so the primed prompt stays valid.
 pub const Web = enum { off, search, context };
 
+/// Optional tool capabilities fixed for a session.
+pub const Offered = struct {
+    web: Web = .off,
+    skills: bool = false,
+};
+
 /// The tools the model is shown and may call, in registry order.
-pub fn offered(tier: Web) []const Tool {
-    return switch (tier) {
-        .off => &all,
-        .search => &with_web,
-        .context => &with_context,
+pub fn offered(offer: Offered) []const Tool {
+    return switch (offer.web) {
+        .off => if (offer.skills) &with_skills else &all,
+        .search => if (offer.skills) &with_web_skills else &with_web,
+        .context => if (offer.skills) &with_context_skills else &with_context,
     };
 }
 
 /// Any registered tool, offered or not: the transcript describes a resumed
-/// session's web calls even when the web tools are off.
+/// session's web or skill calls even when those tools are off.
 pub fn find(name: []const u8) ?Tool {
-    for (with_context) |tool| if (std.mem.eql(u8, tool.name, name)) return tool;
+    for (with_context_skills) |tool| if (std.mem.eql(u8, tool.name, name)) return tool;
     return null;
 }
 
-/// A tool the model may call now; a web tool this tier lacks is not one.
-pub fn findOffered(tier: Web, name: []const u8) ?Tool {
-    for (offered(tier)) |tool| if (std.mem.eql(u8, tool.name, name)) return tool;
+/// A tool the model may call now; an unoffered optional tool is not one.
+pub fn findOffered(offer: Offered, name: []const u8) ?Tool {
+    for (offered(offer)) |tool| if (std.mem.eql(u8, tool.name, name)) return tool;
     return null;
 }
 
@@ -481,6 +507,7 @@ fn writeDisplayValue(w: *std.Io.Writer, value: std.json.Value) !void {
 }
 
 test "the registry finds tools by name" {
+    _ = load_skill;
     try std.testing.expect(find("read_file") != null);
     try std.testing.expect(find("glob") != null);
     try std.testing.expect(find("grep") != null);
@@ -490,13 +517,19 @@ test "the registry finds tools by name" {
     try std.testing.expect(find("nonexistent") == null);
     try std.testing.expect(find("web_search") != null);
     try std.testing.expect(find("web_context") != null);
-    try std.testing.expect(findOffered(.off, "web_search") == null);
-    try std.testing.expect(findOffered(.search, "web_fetch") != null);
-    try std.testing.expect(findOffered(.search, "web_context") == null);
-    try std.testing.expect(findOffered(.context, "web_context") != null);
-    try std.testing.expectEqual(@as(usize, 6), offered(.off).len);
-    try std.testing.expectEqual(@as(usize, 8), offered(.search).len);
-    try std.testing.expectEqual(@as(usize, 9), offered(.context).len);
+    try std.testing.expect(find("load_skill") != null);
+    try std.testing.expect(findOffered(.{}, "web_search") == null);
+    try std.testing.expect(findOffered(.{}, "load_skill") == null);
+    try std.testing.expect(findOffered(.{ .skills = true }, "load_skill") != null);
+    try std.testing.expect(findOffered(.{ .web = .search }, "web_fetch") != null);
+    try std.testing.expect(findOffered(.{ .web = .search }, "web_context") == null);
+    try std.testing.expect(findOffered(.{ .web = .context }, "web_context") != null);
+    try std.testing.expectEqual(@as(usize, 6), offered(.{}).len);
+    try std.testing.expectEqual(@as(usize, 7), offered(.{ .skills = true }).len);
+    try std.testing.expectEqual(@as(usize, 8), offered(.{ .web = .search }).len);
+    try std.testing.expectEqual(@as(usize, 9), offered(.{ .web = .search, .skills = true }).len);
+    try std.testing.expectEqual(@as(usize, 9), offered(.{ .web = .context }).len);
+    try std.testing.expectEqual(@as(usize, 10), offered(.{ .web = .context, .skills = true }).len);
 }
 
 test "checkArguments names a missing or mistyped argument and passes a good call" {
@@ -526,7 +559,7 @@ test "checkArguments names a missing or mistyped argument and passes a good call
 
 test "every tool's subject is the first property of its schema" {
     const alloc = std.testing.allocator;
-    for (with_context) |tool| {
+    for (with_context_skills) |tool| {
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, tool.parameters, .{});
         defer parsed.deinit();
         const properties = parsed.value.object.get("properties").?.object;

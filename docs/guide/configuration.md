@@ -182,7 +182,11 @@ and 64K–512K measurements on 48 GB unified memory.
 `high`, `xhigh`), `agent.thinking_budget` caps the reasoning tokens of a turn
 (0 to 16384), and `agent.max_steps` bounds the tool calls of a turn.
 `agent.instructions` is `auto` (read `AGENTS.md`, then `CLAUDE.md`, from
-the working directory), `off`, or a path. `agent.fold_thinking` folds the
+the working directory), `off`, or a path. `agent.skills` is `auto`
+(discover skills from `.agents/skills` in the workspace then
+`~/.agents/skills`), `global`, `project`, `off`, or a directory path;
+`agent.skills_ignore` lists skill names to exclude when a global skills
+directory is shared with other agents. `agent.fold_thinking` folds the
 reasoning after each answer. [The agent](../app/agent.md) covers the
 loop.
 
@@ -227,8 +231,8 @@ engine.*         model, backend, ctx_size, kv_precision, kv_paging.{mode,
 generation.*     max_tokens, think, speculative, draft_length,
                  draft_max_depth, image_max_tokens, sampling.{temperature,
                  top_k, top_p, min_p, presence_penalty, repetition_penalty}
-agent.*          think, fold_thinking, theme, instructions, thinking_budget,
-                 max_steps, web
+agent.*          think, fold_thinking, theme, instructions, skills,
+                 skills_ignore, thinking_budget, max_steps, web
 decide.*         model
 embed.*          model
 speech.*         model, voice
@@ -244,7 +248,9 @@ models.<name>.*  Overrides for one model: ctx_size, kv_paging.*, profile,
                  catalogue also needs path, or repo + file (+ revision,
                  mmproj, draft), which model pull --register writes.
 A null sampling key takes the profile's value. agent.instructions is auto
-(AGENTS.md then CLAUDE.md), off, or a path.
+(AGENTS.md then CLAUDE.md), off, or a path. agent.skills is auto
+(.agents/skills then ~/.agents/skills), global, project, off, or a path;
+agent.skills_ignore excludes shared skills by name.
 ```
 <!-- /gen -->
 
@@ -290,6 +296,8 @@ is the computed budget.
     "fold_thinking": true,
     "theme": "gruvbox-dark",
     "instructions": "auto",
+    "skills": "auto",
+    "skills_ignore": [],
     "thinking_budget": 2048,
     "max_steps": 32,
     "web": false

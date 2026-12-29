@@ -100,7 +100,7 @@ ahead. An entry that fails is reported and the rest continue
 | `cli/chat/tui.zig` | re-exports | The surface's public face: `term`'s modules plus `transcript`, `status`, and the agent's `event` and `diff`. |
 | `cli/chat/transcript.zig` | `Transcript`, `Block`, `Row` | Events in, rows out; a closed block is written to scrollback exactly once (`takeClosed`, `liveRows`, `replayRows`). |
 | `cli/chat/status.zig` | `Status`, `Paint`, `causePhrase` | The status bar as a value with a pure `paint`; only measurements and settings, an unmeasured rate prints `—`. |
-| `cli/chat/commands.zig` | `table`, `parse`, `help`, `retired`, `completePaths` | Slash commands (`/model`, `/resume`, `/compact`, `/steps`, `/jobs`, `/clear`, `/help`), the `!` and `!!` shell forms (`isShell`), and `@path` completion. |
+| `cli/chat/commands.zig` | `table`, `parse`, `help`, `retired`, `completePaths` | Slash commands (`/model`, `/skill`, `/resume`, `/compact`, `/steps`, `/jobs`, `/clear`, `/help`), the `!` and `!!` shell forms (`isShell`), and `@path` completion. |
 | `cli/chat/resume_replay.zig` | `ls`, `render`, `replay` | `nuclis agent ls` as a table, and a stored conversation replayed into the transcript. |
 
 The screen owns no full-screen grid: startup clears the visible screen

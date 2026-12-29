@@ -282,6 +282,7 @@ pub const commands = [_]Command{
             .{ .name = "--resume", .value = .session, .optional = true, .summary = "replay a saved session first" },
             .{ .name = "--continue", .short = "-c", .summary = "continue the newest session with its model and settings" },
             .{ .name = "--system-prompt", .value = .file, .summary = "replace the built system prompt" },
+            .{ .name = "--skill", .value = .text, .summary = "preload a named skill for a printed turn" },
             think,
             .{ .name = "--thinking-budget", .value = .{ .described = &thinking_budget_choices }, .summary = "most reasoning tokens per step" },
             .{ .name = "--max-steps", .value = .{ .described = &max_steps_choices }, .summary = "most model steps per turn" },
@@ -761,6 +762,8 @@ fn keyDescription(path: []const u8) []const u8 {
         .{ .key = "agent.fold_thinking", .desc = "Fold reasoning blocks after each answer" },
         .{ .key = "agent.theme", .desc = "Terminal color palette" },
         .{ .key = "agent.instructions", .desc = "Project instructions file (auto, off, or path)" },
+        .{ .key = "agent.skills", .desc = "Skill discovery (auto, global, project, off, or path)" },
+        .{ .key = "agent.skills_ignore", .desc = "Skill names excluded from discovery (comma-separated)" },
         .{ .key = "agent.thinking_budget", .desc = "Max reasoning tokens at low effort (0 uncapped)" },
         .{ .key = "agent.max_steps", .desc = "Max tool/model steps per agent turn" },
         .{ .key = "agent.web", .desc = "Enable opt-in web tools via web.url" },
@@ -909,6 +912,14 @@ fn appendConfigValueCandidates(arena: Allocator, list: *std.ArrayList(Candidate)
         return appendWithOptionalReset(arena, list, key, &.{
             .{ .text = "auto", .description = "Read AGENTS.md, then CLAUDE.md (default)" },
             .{ .text = "off", .description = "Do not load project instructions" },
+        });
+    }
+    if (std.mem.eql(u8, leaf, "agent.skills")) {
+        return appendWithOptionalReset(arena, list, key, &.{
+            .{ .text = "auto", .description = "Read .agents/skills then ~/.agents/skills (default)" },
+            .{ .text = "global", .description = "Read ~/.agents/skills only" },
+            .{ .text = "project", .description = "Read .agents/skills in the workspace only" },
+            .{ .text = "off", .description = "Do not load skills" },
         });
     }
     if (std.mem.eql(u8, leaf, "agent.theme")) {
@@ -1585,7 +1596,7 @@ test "every flag in the table is one the parser takes for that command" {
         const sources = [_][]const u8{ "--prompt", "--prompt-file", "--prompt-tokens" };
         if (contains(&.{ "generate", "bench", "tokenize" }, command.name) and !contains(&sources, f.name) and !std.mem.eql(u8, f.name, "--kernel-stats")) try args.appendSlice(a, &.{ "--prompt", "x" });
         if (std.mem.eql(u8, command.name, "eval") and !std.mem.eql(u8, f.name, "--file")) try args.appendSlice(a, &.{ "--file", "x" });
-        if (std.mem.eql(u8, command.name, "agent") and action.name.len == 0 and contains(&.{ "--json", "--session", "--print" }, f.name)) try args.appendSlice(a, &.{ "-p", "x" });
+        if (std.mem.eql(u8, command.name, "agent") and action.name.len == 0 and contains(&.{ "--json", "--session", "--print", "--skill" }, f.name)) try args.appendSlice(a, &.{ "-p", "x" });
         if (std.mem.eql(u8, f.name, "--profile") and std.mem.eql(u8, action.name, "pull")) try args.appendSlice(a, &.{ "--register", "x" });
         if (std.mem.eql(u8, f.name, "--variants") and std.mem.eql(u8, action.name, "pull")) try args.append(a, "--all");
         if (std.mem.eql(u8, f.name, "--all") and std.mem.eql(u8, action.name, "ls")) try args.append(a, "--available");

@@ -17,6 +17,7 @@ pub const print = @import("print.zig");
 pub const record = @import("record.zig");
 pub const resume_mod = @import("resume.zig");
 pub const session = @import("session.zig");
+pub const skills = @import("skills.zig");
 pub const system_prompt = @import("system_prompt.zig");
 pub const text = @import("text.zig");
 pub const tools = @import("tools/root.zig");
@@ -35,6 +36,7 @@ test {
     _ = record;
     _ = resume_mod;
     _ = session;
+    _ = skills;
     _ = system_prompt;
     _ = text;
     _ = tools;

@@ -79,10 +79,32 @@ pub fn run(
     out: *std.Io.Writer,
     diag: *config.Diagnostic,
 ) !void {
-    const prompt = try engine.readPrompt(alloc, io, options.prompt, options.prompt_file);
-    defer alloc.free(prompt);
+    const prompt_raw = try engine.readPrompt(alloc, io, options.prompt, options.prompt_file);
+    defer alloc.free(prompt_raw);
     const root = try paths.root(alloc, environ.get("NUCLIS_HOME"), environ.get("HOME"));
     defer if (root) |dir| alloc.free(dir);
+    const needs_global = std.mem.eql(u8, settings.skills, loop.skills.setting_auto) or std.mem.eql(u8, settings.skills, loop.skills.setting_global);
+    const global_skills = if (needs_global) try paths.globalSkillsPath(alloc, environ.get("HOME")) else null;
+    defer if (global_skills) |dir| alloc.free(dir);
+    var skill_catalog = try loop.skills.discover(alloc, io, .cwd(), .{
+        .setting = settings.skills,
+        .global_dir = global_skills,
+        .ignore = settings.skills_ignore,
+    });
+    defer skill_catalog.deinit(alloc);
+    const prompt: []u8 = if (options.skill) |skill_name| blk: {
+        const skill = skill_catalog.find(skill_name) orelse {
+            diag.set("no skill named \"{s}\" (check agent.skills and agent.skills_ignore)", .{skill_name});
+            return error.SkillNotFound;
+        };
+        var loaded = loop.skills.loadBody(alloc, io, skill) catch |err| {
+            diag.set("could not load skill \"{s}\": {s}", .{ skill_name, @errorName(err) });
+            return err;
+        };
+        defer loaded.deinit(alloc);
+        break :blk try loop.skills.wrapForUser(alloc, skill.name, loaded.text, prompt_raw);
+    } else try alloc.dupe(u8, prompt_raw);
+    defer alloc.free(prompt);
     const capacity = settings.ctx_size;
     const limit = settings.max_tokens;
     if (capacity == 0 or capacity > config.max_context or limit == 0 or limit > config.max_output_tokens) return error.InvalidGenerationBudget;
@@ -165,7 +187,7 @@ pub fn run(
     defer completer.deinit();
     const scratch = try tools.scratchRoots(alloc, io, environ);
     defer tools.freeScratch(alloc, scratch);
-    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch };
+    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch, .skills = &skill_catalog };
     // The web tools exist only when the configuration opts in (`agent.web`).
     var web_service: ?web.Service = if (settings.web_url) |url| .init(alloc, io, url, web.user_agent) else null;
     defer if (web_service) |*service| service.deinit();
@@ -250,6 +272,8 @@ pub const Options = struct {
     seed: ?u64 = null,
     /// `--system-prompt`: a file whose text replaces the built prompt sections.
     system_prompt: ?[]const u8 = null,
+    /// `--skill`: preload a discovered skill ahead of the prompt.
+    skill: ?[]const u8 = null,
     /// The LoRA adapters to open the model with, resolved to files; borrowed.
     loras: []const inference.lora.Spec = &.{},
 };

@@ -421,8 +421,8 @@ fn agent(p: *Page) !void {
     try row(p, "--thinking-budget <n>", "reasoning cap at low (x2 medium ... x4 xhigh, at");
     try more(p, "most max-tokens - 2048); 0 none; entry's, else 2048");
     try row(p, "--max-steps <n>", "steps a turn may take; default 32, print mode 16");
-    try row(p, "--system-prompt <path>", "the file's text replaces the built prompt");
-    try more(p, "sections (for tuning); AGENTS.md still follows");
+    try row(p, "--system-prompt <path>", "replace the built prompt (AGENTS.md still follows)");
+    try row(p, "--skill <name>", "in print mode: preload a discovered skill");
     try row(p, "--image-max-tokens <n>", "most tokens a dropped image becomes: auto (the");
     try more(p, "projector's maximum) or a count; default auto");
     try engineOptions(p);
@@ -443,6 +443,7 @@ fn agent(p: *Page) !void {
     try heading(p, "Commands:");
     try row(p, "/model [name]", "switch the model; pick its effort and context window");
     try row(p, "/resume [<id>]", "continue a saved session; Ctrl-D in the list deletes");
+    try row(p, "/skill [name]", "load or stage a skill (workspace or global)");
     try row(p, "/clear", "drop the conversation; the session stays resumable");
     try row(p, "/help", "keys and commands, inside the surface");
 
@@ -452,12 +453,11 @@ fn agent(p: *Page) !void {
     try example(p, "nuclis agent ls", "the sessions saved for this directory");
 
     try heading(p, "Notes:");
-    try plain(p, "Completed turns are written into the terminal's scrollback and survive");
-    try plain(p, "exit; the live region at the bottom holds the turn being written, the");
-    try plain(p, "editor, and a status bar. A paste of more than a few lines becomes one");
-    try plain(p, "chip; the input limit is 128 KiB. Sessions live under ~/.nuclis/agent");
-    try plain(p, "(sessions/, exports/, history.jsonl), created when first written; print");
-    try plain(p, "mode writes nothing unless --session names a file.");
+    try plain(p, "Completed turns write to scrollback and survive exit; the live region at");
+    try plain(p, "the bottom holds the active turn, editor, and status bar. Long pastes");
+    try plain(p, "become chips (128 KiB limit). Sessions live under ~/.nuclis/agent");
+    try plain(p, "(sessions/, exports/, history.jsonl), created on first write; print mode");
+    try plain(p, "writes nothing unless --session names a file.");
     try p.end();
 }
 
@@ -1150,7 +1150,9 @@ fn config(p: *Page) !void {
     try more(p, "or repo + file (+ revision, mmproj, draft), which");
     try more(p, "model pull --register writes.");
     try plain(p, "A null sampling key takes the profile's value. agent.instructions is");
-    try plain(p, "auto (AGENTS.md then CLAUDE.md), off, or a path.");
+    try plain(p, "auto (AGENTS.md then CLAUDE.md), off, or a path. agent.skills is auto");
+    try plain(p, "(.agents/skills then ~/.agents/skills), global, project, off, or a path;");
+    try plain(p, "agent.skills_ignore excludes shared skills by name.");
 
     try heading(p, "Examples:");
     try example(p, "nuclis config show", "every value and its source, file or not");

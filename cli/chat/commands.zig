@@ -20,7 +20,7 @@ const status = @import("status.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { clear, compact, resume_session, model, steps, jobs, help, shell };
+pub const Kind = enum { clear, compact, resume_session, model, skill, steps, jobs, help, shell };
 
 pub const Form = enum { action, chooser };
 
@@ -37,6 +37,7 @@ pub const Spec = struct {
 
 pub const table = [_]Spec{
     .{ .kind = .model, .name = "model", .form = .chooser, .argument = "[name]", .summary = "switch the model, its effort, and its context window" },
+    .{ .kind = .skill, .name = "skill", .form = .chooser, .argument = "[name]", .summary = "load or stage a skill (or /skill <name> <prompt>)" },
     .{ .kind = .resume_session, .name = "resume", .form = .chooser, .argument = "[id]", .summary = "continue a saved session (Ctrl-D in the list deletes one)" },
     .{ .kind = .compact, .name = "compact", .form = .chooser, .argument = "[focus]", .summary = "replace the conversation with a hand-off summary, to continue with room" },
     .{ .kind = .steps, .name = "steps", .form = .chooser, .argument = "[n]", .summary = "show or set the steps one turn may take (1..128)" },
@@ -73,6 +74,8 @@ pub const Command = union(enum) {
     resume_session: ?[]const u8,
     /// A model name (or a fuzzy query for one), or null to pick it.
     model: ?[]const u8,
+    /// A skill name (and optional prompt), or null to pick one.
+    skill: ?[]const u8,
     /// The new step budget as typed, or null to show the current one.
     steps: ?[]const u8,
     /// `stop` and an optional job number as typed, or null to list them.
@@ -127,6 +130,7 @@ pub fn parse(line: []const u8) ?Result {
                 .help => .help,
                 .resume_session => .{ .resume_session = argument },
                 .model => .{ .model = argument },
+                .skill => .{ .skill = argument },
                 .steps => .{ .steps = argument },
                 .jobs => .{ .jobs = argument },
                 .shell => unreachable, // never in the table
@@ -185,7 +189,7 @@ pub fn help(alloc: Allocator, ascii: bool, continue_steps: usize) ![]const []con
         .{ .title = "the input", .keys = &.{
             .{ "Shift-Enter", "newline (Ctrl-J too)" },
             .{ "Up / Down", "move in the input; history at the first and last row" },
-            .{ "Tab", "complete a /command or an @path, otherwise fold thinking" },
+            .{ "Tab", "complete a /command, /skill, or @path; else fold thinking" },
             .{ "Ctrl-E", "expand a paste, file, image, or audio chip into editable text" },
             .{ "Ctrl-G", "edit the input in $VISUAL or $EDITOR" },
         } },
@@ -323,6 +327,8 @@ test "a line is a command only when it is unmistakably one" {
     try testing.expectEqualStrings("1a2b", parse("/resume 1a2b").?.command.resume_session.?);
     try testing.expect(parse("/model").?.command.model == null);
     try testing.expectEqualStrings("gemma 12b", parse("/model  gemma 12b ").?.command.model.?);
+    try testing.expect(parse("/skill").?.command.skill == null);
+    try testing.expectEqualStrings("tracker check issues", parse("/skill  tracker check issues ").?.command.skill.?);
     // An action given an argument is a usage error, not an ignored word.
     try testing.expectEqual(Kind.clear, parse("/clear everything").?.usage.kind);
     // Anything else is a prompt, including the paths that start with a slash.

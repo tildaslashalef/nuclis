@@ -124,9 +124,9 @@ const Ui = struct {
     /// The session file: append-only, one entry per turn boundary.
     log: *session_log.Session,
     /// The completion list, empty unless the word under the cursor asks for
-    /// one (`/command`, `@path`).
+    /// one (`/command`, `/skill <name>`, `@path`).
     comp: *choice.Choice,
-    comp_kind: enum { none, command, path } = .none,
+    comp_kind: enum { none, command, skill, path } = .none,
     effort: Profile.Effort,
     /// Configured and flagged sampling overrides, applied over the effort's
     /// profile per turn.
@@ -175,6 +175,17 @@ const Ui = struct {
     /// The project instructions file in the prompt, for the warm-up notice.
     instructions_name: ?[]const u8 = null,
     instructions_tokens: usize = 0,
+    /// Discovered skills catalog for `/skill` and the warm-up notice; borrowed
+    /// from `run`.
+    skills: ?*const loop.skills.Catalog = null,
+    skills_count: usize = 0,
+    skills_tokens: usize = 0,
+    /// Skill staged by standalone `/skill <name>` for the next user message.
+    /// Owned.
+    staged_skill: ?[]u8 = null,
+    /// Replacement text shown in the transcript for the next `.user` event
+    /// when a skill wrapper was prepended to the model-bound message.
+    display_user: ?[]const u8 = null,
     /// The next user event is not shown: a `!` command's output goes to the
     /// model as the message, and the transcript already shows the command.
     quiet_user: bool = false,
@@ -235,10 +246,10 @@ const Ui = struct {
     /// A message typed while a turn was running, to be sent as the next one
     /// (steering). Owned.
     queued: std.ArrayList(u8) = .empty,
-    /// The open chooser (`/resume`, `/model`); it owns the keyboard while
-    /// open.
+    /// The open chooser (`/resume`, `/model`, `/skill`); it owns the keyboard
+    /// while open.
     pick: *picker.Picker,
-    pick_kind: enum { none, resume_session, model } = .none,
+    pick_kind: enum { none, resume_session, model, skill } = .none,
     /// What each picker item names, parallel to its items: a session file's
     /// path or a model's name. Owned.
     pick_keys: std.ArrayList([]u8) = .empty,
@@ -320,11 +331,16 @@ const Ui = struct {
         if (self.model_request) |request| self.alloc.free(request.name);
         if (self.model_label.len != 0) self.alloc.free(self.model_label);
         if (self.projector) |path| self.alloc.free(path);
+        if (self.staged_skill) |name| self.alloc.free(name);
     }
     fn newSession(self: *Ui) void {
         // The log is replaced by the main loop, which owns its storage.
         self.new_session = true;
         self.continuable = false;
+        if (self.staged_skill) |name| {
+            self.alloc.free(name);
+            self.staged_skill = null;
+        }
         self.tr.reset();
         self.bar = .{};
         self.agent.resetConversation();
@@ -712,6 +728,13 @@ const Ui = struct {
             self.quiet_user = false;
             return;
         }
+        if (e == .user and self.display_user != null) {
+            const shown = self.display_user.?;
+            self.display_user = null;
+            try self.tr.apply(.{ .user = shown });
+            try self.showAttachments();
+            return;
+        }
         if (e == .notice and std.mem.eql(u8, e.notice, loop.Agent.handoff_start_notice)) {
             self.live_phase = .compacting;
             self.phase_started = std.Io.Clock.awake.now(self.io);
@@ -1019,6 +1042,7 @@ const Ui = struct {
                 .choose => switch (self.pick_kind) {
                     .resume_session => try self.acceptResume(),
                     .model => try self.acceptModel(),
+                    .skill => try self.acceptSkill(),
                     .none => self.closePicker(),
                 },
                 .moved => if (self.pick_kind == .model) try self.modelOptions(),
@@ -1091,7 +1115,7 @@ const Ui = struct {
                 .tab => return self.accept(),
                 // Enter on an open command list runs the highlighted command:
                 // a half-typed `/` is never sent to the model.
-                .enter => if (self.comp_kind == .command) return self.acceptCommand(),
+                .enter => if (self.comp_kind == .command or self.comp_kind == .skill) return self.acceptCommand(),
                 .escape => return self.comp.set(&.{}),
                 else => {},
             }
@@ -1518,6 +1542,55 @@ const Ui = struct {
         }
     }
 
+    /// Opens the fuzzy chooser over discovered skills.
+    fn openSkills(self: *Ui, query: []const u8) !void {
+        const available = self.skills orelse {
+            try self.emit(.{ .notice = "  — no skills found (check .agents/skills, ~/.agents/skills, and agent.skills)" });
+            return;
+        };
+        if (available.skills.len == 0) {
+            try self.emit(.{ .notice = "  — no skills found (check .agents/skills, ~/.agents/skills, and agent.skills)" });
+            return;
+        }
+        self.closePicker();
+        errdefer self.closePicker();
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var items: std.ArrayList(picker.Item) = .empty;
+        for (available.skills) |skill| {
+            try self.pick_keys.append(self.alloc, try self.alloc.dupe(u8, skill.name));
+            const tag = @tagName(skill.scope);
+            const detail = if (skill.disable_model_invocation)
+                try a.print("{s} · manual · {s}", .{ tag, skill.description })
+            else
+                try a.print("{s} · {s}", .{ tag, skill.description });
+            const staged = if (self.staged_skill) |name| std.mem.eql(u8, name, skill.name) else false;
+            try items.append(a, .{
+                .label = skill.name,
+                .detail = detail,
+                .search = try a.print("{s} {s}", .{ skill.name, skill.description }),
+                .current = staged,
+            });
+        }
+        try self.pick.open("Skill", items.items, query);
+        self.pick_kind = .skill;
+        self.status = "skill";
+    }
+
+    /// Enter in `/skill`: pre-fills `/skill <name> ` into the editor so the
+    /// user can type a prompt for a single turn, or press Enter to stage it.
+    fn acceptSkill(self: *Ui) !void {
+        const index = self.pick.chosen() orelse return;
+        const name = try self.alloc.dupe(u8, self.pick_keys.items[index]);
+        defer self.alloc.free(name);
+        self.closePicker();
+        self.ed.clear();
+        var prefix: [96]u8 = undefined;
+        try self.ed.insert(std.fmt.bufPrint(&prefix, "/skill {s} ", .{name}) catch "/skill ");
+        try self.refreshCompletion();
+    }
+
     /// The settings `name` opens with: its entry over the file's globals,
     /// the command-line flags that are not per-model on top.
     fn resolveModel(self: *Ui, name: []const u8) config.Resolved {
@@ -1560,6 +1633,14 @@ const Ui = struct {
                 else
                     try a.print("/{s}", .{spec.name});
                 try items.append(a, .{ .label = label, .detail = spec.summary });
+            }
+        } else if (skillCompletionQuery(self.ed.text(), word)) |prefix| {
+            self.comp_kind = .skill;
+            if (self.skills) |available| {
+                for (available.skills) |skill| {
+                    if (!std.ascii.startsWithIgnoreCase(skill.name, prefix)) continue;
+                    try items.append(a, .{ .label = skill.name, .detail = skill.description });
+                }
             }
         } else if (word.len >= 1 and word[0] == '@') {
             self.comp_kind = .path;
@@ -1814,8 +1895,13 @@ fn primeSession(ui: *Ui) void {
             .memory => ", restored from memory",
             .disk => ", restored from disk",
         };
-        const text = if (ui.instructions_name) |name|
-            std.fmt.bufPrint(&note, "  — warmed up in {d:.1}s · {d} tokens ({d} from {s}){s}", .{ elapsed, primed.tokens, ui.instructions_tokens, name, how }) catch "  — warmed up"
+        const text = if (ui.instructions_name) |name| blk: {
+            if (ui.skills_count > 0) {
+                break :blk std.fmt.bufPrint(&note, "  — warmed up in {d:.1}s · {d} tokens ({d} from {s}, {d} skill{s} · {d} tokens){s}", .{ elapsed, primed.tokens, ui.instructions_tokens, name, ui.skills_count, if (ui.skills_count == 1) "" else "s", ui.skills_tokens, how }) catch "  — warmed up";
+            }
+            break :blk std.fmt.bufPrint(&note, "  — warmed up in {d:.1}s · {d} tokens ({d} from {s}){s}", .{ elapsed, primed.tokens, ui.instructions_tokens, name, how }) catch "  — warmed up";
+        } else if (ui.skills_count > 0)
+            std.fmt.bufPrint(&note, "  — warmed up in {d:.1}s · {d} tokens ({d} skill{s} · {d} tokens){s}", .{ elapsed, primed.tokens, ui.skills_count, if (ui.skills_count == 1) "" else "s", ui.skills_tokens, how }) catch "  — warmed up"
         else
             std.fmt.bufPrint(&note, "  — warmed up in {d:.1}s · {d} tokens{s}", .{ elapsed, primed.tokens, how }) catch "  — warmed up";
         ui.emit(.{ .notice = text }) catch {};
@@ -2220,11 +2306,78 @@ fn runCommand(ui: *Ui, sampler: *inference.sampling.Sampler, parsed: commands.Re
             .compact => |focus| try compactCommand(ui, focus orelse ""),
             .resume_session => |query| try ui.resumeCommand(a, query),
             .model => |query| try ui.modelCommand(a, query),
+            .skill => |arg| try skillCommand(ui, sampler, a, arg),
             .steps => |value| try stepsCommand(ui, a, value),
             .jobs => |value| try jobsCommand(ui, a, value),
             .shell => |shell| try runShell(ui, sampler, shell),
         },
     }
+}
+
+/// `/skill [name] [prompt]`: opens the picker with no argument, stages a
+/// skill for the next prompt when named alone, or runs one turn immediately
+/// with the skill prepended when a prompt follows the name.
+fn skillCommand(ui: *Ui, sampler: *inference.sampling.Sampler, a: std.mem.Allocator, argument: ?[]const u8) !void {
+    const available = ui.skills orelse {
+        return ui.emit(.{ .notice = "  — no skills found (check .agents/skills, ~/.agents/skills, and agent.skills)" });
+    };
+    if (available.skills.len == 0) {
+        return ui.emit(.{ .notice = "  — no skills found (check .agents/skills, ~/.agents/skills, and agent.skills)" });
+    }
+    const arg = argument orelse return ui.openSkills("");
+    const sep = std.mem.indexOfAny(u8, arg, " \t\r\n");
+    const name = if (sep) |at| arg[0..at] else arg;
+    const prompt_raw = if (sep) |at| std.mem.trim(u8, arg[at + 1 ..], " \t\r\n") else "";
+    const skill = available.find(name) orelse {
+        if (prompt_raw.len == 0) return ui.openSkills(name);
+        return ui.emit(.{ .notice = try a.print("  — no skill named {s}; /skill lists them", .{name}) });
+    };
+
+    var loaded = loop.skills.loadBody(ui.alloc, ui.io, skill) catch |err| {
+        return ui.emit(.{ .notice = try a.print("  — could not load skill {s}: {s}", .{ skill.name, @errorName(err) }) });
+    };
+    defer loaded.deinit(ui.alloc);
+
+    if (prompt_raw.len == 0) {
+        const owned = try ui.alloc.dupe(u8, skill.name);
+        if (ui.staged_skill) |old| ui.alloc.free(old);
+        ui.staged_skill = owned;
+        const m = ui.completer.model();
+        const tokens = m.count(m.context, loaded.text) catch 0;
+        return ui.emit(.{ .notice = if (tokens > 0)
+            try a.print("  — staged skill {s} ({d} lines · {d} tokens) for the next message", .{ skill.name, loaded.lines, tokens })
+        else
+            try a.print("  — staged skill {s} ({d} lines) for the next message", .{ skill.name, loaded.lines }) });
+    }
+
+    const wrapped = try loop.skills.wrapForUser(ui.alloc, skill.name, loaded.text, prompt_raw);
+    defer ui.alloc.free(wrapped);
+    try ui.emit(.{ .notice = try a.print("  — loaded skill {s} ({d} lines)", .{ skill.name, loaded.lines }) });
+    ui.display_user = prompt_raw;
+    defer ui.display_user = null;
+    try runTurn(ui, sampler, wrapped, &.{});
+}
+
+/// Runs a normal user turn, prepending any skill staged via standalone `/skill <name>`.
+fn runPromptWithStagedSkill(ui: *Ui, sampler: *inference.sampling.Sampler, user: []const u8, wanted: []const Wanted) !void {
+    const staged_name = ui.staged_skill orelse return runTurn(ui, sampler, user, wanted);
+    ui.staged_skill = null;
+    defer ui.alloc.free(staged_name);
+    const available = ui.skills orelse return runTurn(ui, sampler, user, wanted);
+    const skill = available.find(staged_name) orelse return runTurn(ui, sampler, user, wanted);
+    var loaded = loop.skills.loadBody(ui.alloc, ui.io, skill) catch |err| {
+        var note: [160]u8 = undefined;
+        try ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — could not load staged skill {s}: {s}", .{ skill.name, @errorName(err) }) catch "  — could not load staged skill" });
+        return runTurn(ui, sampler, user, wanted);
+    };
+    defer loaded.deinit(ui.alloc);
+    const wrapped = try loop.skills.wrapForUser(ui.alloc, skill.name, loaded.text, user);
+    defer ui.alloc.free(wrapped);
+    var note: [160]u8 = undefined;
+    try ui.emit(.{ .notice = std.fmt.bufPrint(&note, "  — using skill {s} ({d} lines)", .{ skill.name, loaded.lines }) catch "  — using staged skill" });
+    ui.display_user = user;
+    defer ui.display_user = null;
+    try runTurn(ui, sampler, wrapped, wanted);
 }
 
 /// `/steps [n]`: the step budget of the turns that follow, for this
@@ -2880,7 +3033,16 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     defer ahead.deinit();
     const scratch = try tools.scratchRoots(alloc, io, environ);
     defer tools.freeScratch(alloc, scratch);
-    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch };
+    const needs_global = std.mem.eql(u8, settings.skills, loop.skills.setting_auto) or std.mem.eql(u8, settings.skills, loop.skills.setting_global);
+    const global_skills = if (needs_global) try paths.globalSkillsPath(alloc, environ.get("HOME")) else null;
+    defer if (global_skills) |dir| alloc.free(dir);
+    var skill_catalog = try loop.skills.discover(alloc, io, .cwd(), .{
+        .setting = settings.skills,
+        .global_dir = global_skills,
+        .ignore = settings.skills_ignore,
+    });
+    defer skill_catalog.deinit(alloc);
+    var workspace: tools.Workspace = .{ .io = io, .dir = .cwd(), .root = cwd, .environ = environ, .scratch = scratch, .skills = &skill_catalog };
     // The web tools exist only when the configuration opts in (`agent.web`).
     var web_service: ?web.Service = if (settings.web_url) |url| .init(alloc, io, url, web.user_agent) else null;
     defer if (web_service) |*service| service.deinit();
@@ -2924,10 +3086,19 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     defer agent.deinit();
     agent.continue_hint = std.fmt.comptimePrint(" · Enter continues with {d} more, or type to steer", .{continue_steps});
     try bind(&ui, &open, &sampler, modelLabel(settings, &open.eng), settings.think);
+    ui.skills = &skill_catalog;
     if (instructions) |ins| {
         const m = completer.model();
         ui.instructions_name = ins.name;
         ui.instructions_tokens = m.count(m.context, ins.text) catch 0;
+    }
+    if (skill_catalog.modelVisibleCount() > 0) {
+        if (skill_catalog.formatIndex(alloc)) |index| {
+            defer alloc.free(index);
+            const m = completer.model();
+            ui.skills_count = skill_catalog.modelVisibleCount();
+            ui.skills_tokens = m.count(m.context, index) catch 0;
+        } else |_| {}
     }
     {
         defer term.deinit();
@@ -3131,7 +3302,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
                 // A history write is a convenience, never a reason to lose a turn.
                 prompt_history.append(io, std.Io.Dir.cwd(), history_path.?, user, now) catch {};
             }
-            const outcome = if (parsed) |command| runCommand(&ui, &sampler, command) else runTurn(&ui, &sampler, user, wanted);
+            const outcome = if (parsed) |command| runCommand(&ui, &sampler, command) else runPromptWithStagedSkill(&ui, &sampler, user, wanted);
             outcome catch |err| {
                 ui.agent.abortTurn();
                 ui.eng.model.reset();
@@ -3158,6 +3329,17 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
     }
 }
 
+/// The prefix being typed as the skill name in `/skill <prefix>`, or null
+/// when the input is not completing `/skill`'s first argument.
+fn skillCompletionQuery(text: []const u8, word: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimStart(u8, text, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "/skill ")) return null;
+    const after = std.mem.trimStart(u8, trimmed["/skill ".len..], " \t");
+    // Only complete the skill name itself, not words of a prompt after it.
+    if (std.mem.indexOfAny(u8, after, " \t\n") != null) return null;
+    return if (after.len == 0) "" else word;
+}
+
 /// Whether an `@path` list has nothing left to offer: its one candidate is a
 /// file and the word already names it. A directory stays open to walk into,
 /// and a command list stays open to show its summary.
@@ -3165,6 +3347,13 @@ fn completionSettled(kind: @FieldType(Ui, "comp_kind"), word: []const u8, items:
     if (kind != .path or items.len != 1) return false;
     const label = items[0].label;
     return !std.mem.endsWith(u8, label, "/") and std.mem.eql(u8, label, word);
+}
+
+test "skillCompletionQuery completes only the skill name after /skill" {
+    try std.testing.expectEqualStrings("", skillCompletionQuery("/skill ", "").?);
+    try std.testing.expectEqualStrings("tr", skillCompletionQuery("/skill tr", "tr").?);
+    try std.testing.expect(skillCompletionQuery("/skill tracker check", "check") == null);
+    try std.testing.expect(skillCompletionQuery("/model qwen", "qwen") == null);
 }
 
 test "an @path list closes on its one file, and stays open for a directory" {

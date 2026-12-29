@@ -194,6 +194,47 @@ pub const Pins = union(enum) {
     }
 };
 
+/// `agent.skills_ignore`: skill names excluded from discovery, as a JSON list
+/// or one comma-separated string (what `config set agent.skills_ignore a,b`
+/// writes).
+pub const SkillNames = union(enum) {
+    names: []const []const u8,
+
+    pub const none: SkillNames = .{ .names = &.{} };
+    pub const description = "a list of skill names, or one string of names separated by commas";
+    /// The most names an ignore list holds.
+    pub const max = 64;
+
+    pub fn fromJsonAlloc(arena: Allocator, value: std.json.Value) Allocator.Error!?SkillNames {
+        var names: std.ArrayList([]const u8) = .empty;
+        switch (value) {
+            .array => |a| for (a.items) |item| {
+                if (item != .string) return null;
+                try names.append(arena, try arena.dupe(u8, item.string));
+            },
+            .string => |text| {
+                const trimmed = std.mem.trim(u8, text, " \t");
+                if (trimmed.len > 0) {
+                    var it = std.mem.splitScalar(u8, trimmed, ',');
+                    while (it.next()) |part| try names.append(arena, try arena.dupe(u8, std.mem.trim(u8, part, " \t")));
+                }
+            },
+            else => return null,
+        }
+        if (names.items.len > max) return null;
+        for (names.items) |n| if (n.len == 0 or n.len > max_entry_name_bytes) return null;
+        return .{ .names = names.items };
+    }
+    pub fn format(self: SkillNames, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        for (self.names, 0..) |n, i| w.print("{s}{s}", .{ if (i > 0) "," else "", n }) catch return "…";
+        return if (self.names.len == 0) "none" else w.buffered();
+    }
+    pub fn jsonStringify(self: SkillNames, jws: anytype) !void {
+        try jws.write(self.names);
+    }
+};
+
 /// `generation.image_max_tokens`: the most tokens one image becomes,
 /// `auto` (the projector's own maximum) or a count the projector clamps
 /// to its family's range when it loads. JSON `"auto"` or an integer.
@@ -397,6 +438,13 @@ pub const Config = struct {
         /// (AGENTS.md, then CLAUDE.md, whichever the workspace has), `off`,
         /// or a workspace-relative path (`agent/system_prompt.zig`).
         instructions: []const u8 = "auto",
+        /// Where the agent discovers skills: `auto` (`.agents/skills` in the
+        /// workspace then `~/.agents/skills`), `global`, `project`, `off`, or
+        /// a directory path (`agent/skills.zig`).
+        skills: []const u8 = "auto",
+        /// Skill names excluded from discovery, for shared global skill
+        /// directories that also hold skills for other agents.
+        skills_ignore: SkillNames = .none,
         /// The most reasoning tokens one agent step spends at `low` effort
         /// before the engine closes the reasoning itself; 0 for no cap. The
         /// other efforts are uncapped.
@@ -1122,6 +1170,11 @@ pub const Resolved = struct {
     /// `agent.instructions`: the instructions file setting, a workspace
     /// matter with no per-model override.
     instructions: []const u8,
+    /// `agent.skills`: where skills are discovered (`auto`, `global`,
+    /// `project`, `off`, or a directory path).
+    skills: []const u8,
+    /// `agent.skills_ignore`: skill names excluded from discovery.
+    skills_ignore: []const []const u8,
     /// `agent.thinking_budget`; `thinkingBudget` applies it to an effort.
     thinking_budget: usize,
     /// `agent.max_steps` or `--max-steps`: a turn's step budget.
@@ -1321,6 +1374,8 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         .fold_thinking = e.agent.fold_thinking orelse cfg.agent.fold_thinking,
         .theme = cfg.agent.theme,
         .instructions = cfg.agent.instructions,
+        .skills = cfg.agent.skills,
+        .skills_ignore = cfg.agent.skills_ignore.names,
         .thinking_budget = thinking_budget.value,
         .max_steps = flags.max_steps orelse cfg.agent.max_steps,
         .cache = cfg.cache,
@@ -1822,7 +1877,7 @@ pub const Effective = struct {
     engine: struct { model: []const u8, backend: Backend, ctx_size: usize, kv_precision: KvPrecision, kv_paging: KvPaging },
     /// `draft_max_depth` is the resolved cap, 0 when drafting has none.
     generation: struct { max_tokens: usize, think: Effort, speculative: bool, draft_length: usize, draft_max_depth: usize, image_max_tokens: ImageMaxTokens, sampling: inference.sampling.Options },
-    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, thinking_budget: usize, max_steps: usize, web: bool },
+    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, skills: []const u8, skills_ignore: SkillNames, thinking_budget: usize, max_steps: usize, web: bool },
     decide: Config.Decide,
     embed: Config.Embed,
     speech: Config.Speech,
@@ -1843,7 +1898,7 @@ pub const Effective = struct {
             .profile = gen.profile,
             .engine = .{ .model = gen.model, .backend = gen.backend, .ctx_size = gen.ctx_size, .kv_precision = gen.kv_precision, .kv_paging = gen.kv_paging },
             .generation = .{ .max_tokens = gen.max_tokens, .think = gen.think, .speculative = gen.speculative, .draft_length = gen.draft_length, .draft_max_depth = gen.draft_max_depth orelse 0, .image_max_tokens = gen.image_max_tokens, .sampling = gen.samplingOptions() },
-            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .web = loaded.config.agent.web },
+            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .skills = agent.skills, .skills_ignore = loaded.config.agent.skills_ignore, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .web = loaded.config.agent.web },
             .decide = loaded.config.decide,
             .embed = loaded.config.embed,
             .speech = loaded.config.speech,
@@ -2043,6 +2098,33 @@ test "the voice keys: speech and transcription models, the default speaker, pins
     var reloaded = try fromText(alloc, edit.text, "c.json", &diag);
     defer reloaded.deinit();
     try std.testing.expectEqualStrings("qwen3-tts-1.7b-customvoice", reloaded.config.serve.pin.names[1]);
+}
+
+test "agent.skills and agent.skills_ignore accept defaults, lists, and comma-separated names" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var defaults = try fromText(alloc, "{}", "c.json", &diag);
+    defer defaults.deinit();
+    try std.testing.expectEqualStrings("auto", defaults.config.agent.skills);
+    try std.testing.expectEqual(@as(usize, 0), defaults.config.agent.skills_ignore.names.len);
+
+    var listed = try fromText(alloc, "{ \"agent\": { \"skills\": \"global\", \"skills_ignore\": [\"yoda\", \"airlock\"] } }", "c.json", &diag);
+    defer listed.deinit();
+    try std.testing.expectEqualStrings("global", listed.config.agent.skills);
+    try std.testing.expectEqual(@as(usize, 2), listed.config.agent.skills_ignore.names.len);
+    try std.testing.expectEqualStrings("airlock", listed.config.agent.skills_ignore.names[1]);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("yoda,airlock", listed.config.agent.skills_ignore.format(&buffer));
+
+    var edit = try set(alloc, null, "c.json", "agent.skills_ignore", "yoda, airlock", &diag);
+    defer edit.deinit(alloc);
+    var reloaded = try fromText(alloc, edit.text, "c.json", &diag);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reloaded.config.agent.skills_ignore.names.len);
+    try std.testing.expectEqualStrings("airlock", reloaded.config.agent.skills_ignore.names[1]);
+
+    try std.testing.expectError(error.InvalidConfigValue, fromText(alloc, "{ \"agent\": { \"skills_ignore\": [1] } }", "c.json", &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "agent.skills_ignore must be a list of skill names") != null);
 }
 
 test "a model entry's adapters parse, default to scale 1, resolve, and round-trip sparse" {

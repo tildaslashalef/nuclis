@@ -50,6 +50,7 @@ pub const freeImages = completer.freeImages;
 pub const Overflow = completer.Overflow;
 pub const Window = completer.Window;
 pub const increment = completer.increment;
+pub const skills = @import("skills.zig");
 pub const system_prompt = @import("system_prompt.zig");
 
 const Allocator = std.mem.Allocator;
@@ -415,14 +416,16 @@ pub const Agent = struct {
         };
         errdefer agent.thinking.deinit();
         errdefer agent.answer.deinit();
-        // The workspace decides whether the web tools exist; the prompt's
-        // guidelines and the definitions follow it, so they cannot disagree.
+        // The workspace decides whether the optional web and skill tools exist;
+        // the prompt's guidelines and the definitions follow it, so they cannot
+        // disagree.
         var options = prompt;
         options.web = workspace.webTier();
+        options.skills = workspace.skills;
         agent.fresh_system = try system_prompt.build(alloc, options);
         agent.system = agent.fresh_system;
         errdefer alloc.free(agent.fresh_system);
-        agent.tool_defs = try toolDefs(alloc, options.web);
+        agent.tool_defs = try toolDefs(alloc, workspace.offeredTools());
         return agent;
     }
 
@@ -503,8 +506,8 @@ pub const Agent = struct {
 
     /// Renders a resumed session under its recorded system block `text`, the
     /// one its cached turns were saved under, when it differs from the fresh
-    /// one only in its date or instructions (`system_prompt.sameBut`): the
-    /// tools, workspace, and prompt are this process's. Null (none recorded,
+    /// one only in its date, instructions, or skills index (`system_prompt.sameBut`):
+    /// the tools, workspace, and prompt are this process's. Null (none recorded,
     /// or a new conversation), or a block that differs in more, renders the
     /// fresh one, recorded at the next turn. Whether `text` was kept over a
     /// different fresh block.
@@ -1825,7 +1828,7 @@ pub const Agent = struct {
     /// Looks up a registered tool and runs it. An unknown name is a typed
     /// error result, not a failure (docs/spec.md § The loop).
     fn runTool(self: *Agent, call: Profile.ToolCall) Allocator.Error!tools.Result {
-        const tool = tools.findOffered(self.workspace.webTier(), call.name) orelse
+        const tool = tools.findOffered(self.workspace.offeredTools(), call.name) orelse
             return tools.fail(self.alloc, "{s} is not a tool I have", .{call.name});
         if (try tools.checkArguments(self.alloc, tool, call.arguments)) |problem| return problem;
         return tool.run(self.workspace, self.alloc, call.arguments);
@@ -1989,7 +1992,7 @@ pub const Agent = struct {
     fn substituteCuts(self: *Agent, stop: inference.engine.StopReason) !void {
         for (self.cut_calls.items) |*cut| {
             cut.message = try self.formatCutMessage(cut, stop);
-            const offered = cut.name.len > 0 and tools.findOffered(self.workspace.webTier(), cut.name) != null;
+            const offered = cut.name.len > 0 and tools.findOffered(self.workspace.offeredTools(), cut.name) != null;
             const name = try self.alloc.dupe(u8, if (offered) cut.name else "invalid_call");
             errdefer self.alloc.free(name);
             const arguments = try self.alloc.dupe(u8, "{}");
@@ -2145,8 +2148,8 @@ pub const Agent = struct {
 
 /// The tool definitions handed to the profile, in registry order. The names,
 /// descriptions, and schemas borrow the static registry; the slice is owned.
-fn toolDefs(alloc: Allocator, tier: tools.Web) Allocator.Error![]Profile.ToolDefinition {
-    const offered = tools.offered(tier);
+fn toolDefs(alloc: Allocator, offer: tools.Offered) Allocator.Error![]Profile.ToolDefinition {
+    const offered = tools.offered(offer);
     const defs = try alloc.alloc(Profile.ToolDefinition, offered.len);
     for (offered, 0..) |tool, i| {
         defs[i] = .{ .name = tool.name, .description = tool.description, .parameters = tool.parameters };
@@ -3548,7 +3551,7 @@ test "the tools block the profile renders is pinned to its measured size" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const defs = try toolDefs(a, .off);
+    const defs = try toolDefs(a, .{});
     const sys = try system_prompt.build(a, .{ .root = "/w" });
     const messages = [_]Profile.Message{
         .{ .role = .system, .content = sys },
@@ -3981,7 +3984,7 @@ test "the primed prefix is what the first turn's rendering starts with" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const defs = try toolDefs(a, .off);
+    const defs = try toolDefs(a, .{});
     const sys = try system_prompt.build(a, .{ .root = "/w" });
     inline for (.{ .off, .low, .xhigh }) |effort| {
         const head = try Profile.qwen4.prefix(a, &.{.{ .role = .system, .content = sys }}, defs, effort, .{});

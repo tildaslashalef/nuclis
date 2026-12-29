@@ -23,6 +23,15 @@ pub fn root(alloc: Allocator, override: ?[]const u8, home: ?[]const u8) !?[]u8 {
     return try std.fs.path.join(alloc, &.{ dir, ".nuclis" });
 }
 
+/// The user's global skills directory (`$HOME/.agents/skills`), shared across
+/// coding agents and independent of `NUCLIS_HOME`. Null when `home` is unset;
+/// `InvalidHome` when `home` is empty or relative. Caller-owned storage.
+pub fn globalSkillsPath(alloc: Allocator, home: ?[]const u8) !?[]u8 {
+    const dir = home orelse return null;
+    if (dir.len == 0 or !std.fs.path.isAbsolute(dir)) return error.InvalidHome;
+    return try std.fs.path.join(alloc, &.{ dir, ".agents", "skills" });
+}
+
 /// `<root>/nuclis.json`. Caller-owned storage.
 pub fn configPath(alloc: Allocator, root_dir: []const u8) ![]u8 {
     return std.fs.path.join(alloc, &.{ root_dir, config_file });
@@ -359,6 +368,16 @@ test "resolve the root from HOME or the override" {
     const settings_path = try configPath(alloc, normal);
     defer alloc.free(settings_path);
     try std.testing.expectEqualStrings("/users/example/.nuclis/nuclis.json", settings_path);
+}
+
+test "resolve the global skills directory from HOME" {
+    const alloc = std.testing.allocator;
+    const dir = (try globalSkillsPath(alloc, "/users/example")).?;
+    defer alloc.free(dir);
+    try std.testing.expectEqualStrings("/users/example/.agents/skills", dir);
+    try std.testing.expect((try globalSkillsPath(alloc, null)) == null);
+    try std.testing.expectError(error.InvalidHome, globalSkillsPath(alloc, ""));
+    try std.testing.expectError(error.InvalidHome, globalSkillsPath(alloc, "relative"));
 }
 
 test "the agent's data root is <root>/agent, with its files inside it" {

@@ -314,6 +314,11 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
             i += 1;
             if (i == args.len) return error.MissingOptionValue;
             options.system_prompt_file = args[i];
+        } else if (command == .agent and std.mem.eql(u8, args[i], "--skill")) {
+            if (options.print.skill != null) return error.DuplicateOption;
+            i += 1;
+            if (i == args.len) return error.MissingOptionValue;
+            options.print.skill = args[i];
         } else if (command == .agent and (std.mem.eql(u8, args[i], "-c") or std.mem.eql(u8, args[i], "--continue"))) {
             if (options.resume_id != null) return error.DuplicateOption;
             options.resume_id = agent.resume_mod.latest;
@@ -592,6 +597,7 @@ fn parseAt(args: []const []const u8, at: *usize) !Options {
         if (options.json and !options.printing and options.agent_action != .ls) return error.UnknownOption;
         if (options.printing and options.print.prompt == null and options.print.prompt_file == null) return error.MissingPrompt;
         if (options.print.session != null and !options.printing) return error.UnknownOption;
+        if (options.print.skill != null and !options.printing) return error.UnknownOption;
         options.print.json = options.json;
         options.print.seed = options.generation.seed;
         // A script has no picker: a bare `--resume` is the newest session.
@@ -1557,6 +1563,12 @@ test "agent print mode takes a prompt, JSON lines, and a session file" {
     try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "agent", "--system-prompt" }));
     try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "--system-prompt", "a", "--system-prompt", "b" }));
     try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "generate", "--system-prompt", "a" }));
+    // `--skill` is print-mode only, needs a value, and is given once.
+    const skilled = try parseArgs(&.{ "agent", "-p", "hi", "--skill", "tracker" });
+    try std.testing.expectEqualStrings("tracker", skilled.print.skill.?);
+    try std.testing.expectError(error.UnknownOption, parseArgs(&.{ "agent", "--skill", "tracker" }));
+    try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "agent", "-p", "hi", "--skill" }));
+    try std.testing.expectError(error.DuplicateOption, parseArgs(&.{ "agent", "-p", "hi", "--skill", "a", "--skill", "b" }));
 }
 
 test "agent parses sampling and effort flags without a prompt" {
