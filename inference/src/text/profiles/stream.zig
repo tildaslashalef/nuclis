@@ -34,11 +34,14 @@ const Utf8 = @import("../tokenizer/stream.zig").Stream;
 const events = @import("../../events.zig");
 const ToolCall = events.ToolCall;
 const Token = @import("../tokenizer/vocabulary.zig").Token;
+const ToolDefinition = @import("root.zig").ToolDefinition;
 
 /// A template's native call grammar: the bracket tokens and the body parser.
 /// `parse` returns an owned call (the slices live until the caller frees
 /// them), or null for a body that is not one complete, well-formed call.
 pub const ParseTool = *const fn (alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!?ToolCall;
+/// Schema-aware variant of `ParseTool` receiving the offered tool definitions.
+pub const ParseToolWithTools = *const fn (alloc: std.mem.Allocator, body: []const u8, tools: []const ToolDefinition) std.mem.Allocator.Error!?ToolCall;
 /// Why a body that `ParseTool` refused is not a call, and the name it gave,
 /// for the report the consumer turns into a result. `name` borrows `body`.
 pub const Diagnosis = struct { reason: events.CutReason, at: usize, name: []const u8 = "" };
@@ -47,6 +50,10 @@ pub const Tool = struct {
     open: u32,
     close: u32,
     parse: ParseTool,
+    /// Optional schema-aware parser; when set, called with `tools` instead of `parse`.
+    parse_with_tools: ?ParseToolWithTools = null,
+    /// Offered tool definitions borrowed for the decoder's lifetime.
+    tools: []const ToolDefinition = &.{},
     /// Explains a refused body; without it a cut says only `malformed`.
     diagnose: ?Diagnose = null,
     /// The profile's one-line reminder of its call syntax, sent with a cut.
@@ -57,6 +64,11 @@ pub const Tool = struct {
     unparsed: Unparsed = .text,
 
     pub const Unparsed = enum { text, cut };
+
+    fn parseBody(self: Tool, alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!?ToolCall {
+        if (self.parse_with_tools) |p| return p(alloc, body, self.tools);
+        return self.parse(alloc, body);
+    }
 };
 
 /// The message-header grammar: `start` opens a header, `message` ends it
@@ -266,7 +278,7 @@ pub const Decoder = struct {
             self.channel_tool_name.clearRetainingCapacity();
         }
         if (eos) {
-            if (try self.markers.tool.?.parse(self.alloc, self.tool_buf.items)) |call| { // checked: `in_tool` is set without a channel only under `markers.tool`
+            if (try self.markers.tool.?.parseBody(self.alloc, self.tool_buf.items)) |call| { // checked: `in_tool` is set without a channel only under `markers.tool`
                 defer {
                     self.alloc.free(call.name);
                     self.alloc.free(call.arguments);
@@ -551,7 +563,7 @@ pub const Decoder = struct {
     /// release it as answer text or drop it, as `Tool.unparsed` says.
     fn finishTool(self: *Decoder, sink: anytype) !void {
         const tool = self.markers.tool.?; // checked: reached only from the `markers.tool` branch of `feed` and from `endTool` under it
-        const parsed = try tool.parse(self.alloc, self.tool_buf.items);
+        const parsed = try tool.parseBody(self.alloc, self.tool_buf.items);
         if (parsed) |call| {
             defer {
                 self.alloc.free(call.name);

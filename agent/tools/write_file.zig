@@ -426,3 +426,31 @@ test "write_file includes trailing seam lines on long create" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "created long.html (21 lines)\nends at:\n  19: line 19\n  20: line 20\n  21: </script>") != null);
 }
+
+test "write_file accepts pretty-printed JSON parsed through Qwen4 schema-aware parseToolWithTools" {
+    const inference = @import("inference");
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    const defs = [_]inference.profiles.ToolDefinition{.{
+        .name = tool.name,
+        .description = tool.description,
+        .parameters = tool.parameters,
+    }};
+    const pretty_json = "{\n  \"name\": \"app\",\n  \"private\": true,\n  \"scripts\": {\n    \"dev\": \"vite\"\n  }\n}\n";
+    const body = "\n<function=write_file>\n<parameter=path>\npackage.json\n</parameter>\n<parameter=content>\n" ++ pretty_json ++ "\n</parameter>\n</function>\n";
+    const call = (try inference.profiles.qwen4.parseToolWithTools(alloc, body, &defs)).?;
+    defer {
+        alloc.free(call.name);
+        alloc.free(call.arguments);
+    }
+
+    try testing.expect((try root.checkArguments(alloc, tool, call.arguments)) == null);
+    var result = try run(fixture.ws, alloc, call.arguments);
+    defer result.deinit(alloc);
+    try testing.expect(!result.is_error);
+    const written = try fixture.tmp.dir.readFileAlloc(testing.io, "package.json", alloc, .limited(1024));
+    defer alloc.free(written);
+    try testing.expectEqualStrings(pretty_json, written);
+}

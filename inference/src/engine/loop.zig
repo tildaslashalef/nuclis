@@ -244,6 +244,9 @@ pub const CompletionBuffers = struct {
     /// Extra tokens past `limit` granted while an open tool call is streaming
     /// (plus a short tail so the stop token can follow the closing marker).
     tool_grace: usize = 0,
+    /// Offered tool definitions borrowed for the duration of `complete`, used
+    /// by profiles with schema-aware tool call parsers.
+    tools: []const profiles.ToolDefinition = &.{},
 };
 
 /// Completes a rendered prompt as semantic events. `sink.send(Event)` is a
@@ -320,7 +323,7 @@ pub fn complete(
             return forced;
         }
     };
-    var bridge: Bridge = .{ .eng = eng, .decoder = try profile.decoder(eng.alloc, eng.vocab, buffers.effort, tokens), .sink = sink, .budget = buffers.thinking_budget };
+    var bridge: Bridge = .{ .eng = eng, .decoder = try profile.decoderWithTools(eng.alloc, eng.vocab, buffers.effort, tokens, buffers.tools), .sink = sink, .budget = buffers.thinking_budget };
     defer bridge.decoder.deinit();
     var outcome = try runLoop(eng, tokens, limit, sampler, history, settings, images, buffers.logits, buffers.candidates, buffers.generated, observer, .{
         .context = &bridge,

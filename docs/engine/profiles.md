@@ -16,9 +16,9 @@ the profile's fixtures did not verify.
 | File | Entry symbols | Role |
 | --- | --- | --- |
 | `inference/src/text/profiles/root.zig` | `Profile`, `forDocument`, `forTemplate`, `validate`, `Builder`, `Message`, `ToolCall`, `ToolDefinition`, `Effort`, `Limits`, `StreamMarkers` | the registry and the shared conversation types |
-| `inference/src/text/profiles/stream.zig` | `Decoder`, `Markers`, `Tool`, `Channel`, `opensInReasoning`, `ParseTool` | incremental decoding of generated tokens |
+| `inference/src/text/profiles/stream.zig` | `Decoder`, `Markers`, `Tool`, `Channel`, `opensInReasoning`, `ParseTool`, `ParseToolWithTools` | incremental decoding of generated tokens |
 | `inference/src/text/profiles/decision.zig` | `Question`, `Kind`, `Diagnostic`, `pythonJson` | the decision request shape (Laya) |
-| `inference/src/families/qwen4/profile.zig` | `render`, `prefix`, `parseTool`, `samplingDefaults` | Qwen4 |
+| `inference/src/families/qwen4/profile.zig` | `render`, `prefix`, `parseTool`, `parseToolWithTools`, `samplingDefaults` | Qwen4 |
 | `inference/src/families/gemma4/profile.zig` | `render`, `renderWith`, `prefix`, `parseTool`, `samplingDefaults` | Gemma 4, MedGemma |
 | `inference/src/families/gemma4/profile_e.zig` | `render`, `rewritesTurn` | the Gemma 4 E-series template |
 | `inference/src/families/inkling2/profile.zig` | `render`, `prefix`, `parseTool`, `effortLevel` | Inkling 2 |
@@ -117,10 +117,11 @@ Turns, tools, reasoning markers, stop tokens, and sampling are Gemma 4's.
 
 Native tool-call conversion belongs here; executing a call belongs to the
 agent ([app/agent.md](../app/agent.md)). `Profile.decoder(allocator,
-vocabulary, effort, prompt)` resolves the profile's `stream_markers` to ids
-once per completion and returns a `stream.Decoder`; `feed(token, piece,
-sink)` turns each generated token into `Event`s, and `end(outcome, sink)`
-flushes and emits the single `stop`.
+vocabulary, effort, prompt)` (and `Profile.decoderWithTools`, which passes
+the offered `ToolDefinition`s for schema-aware parsing) resolves the
+profile's `stream_markers` to ids once per completion and returns a
+`stream.Decoder`; `feed(token, piece, sink)` turns each generated token into
+`Event`s, and `end(outcome, sink)` flushes and emits the single `stop`.
 
 - **Recognized by id.** A marker spelled with ordinary tokens is ordinary
   text; any token that is neither `normal` nor `byte` is structure, never
@@ -134,8 +135,12 @@ flushes and emits the single `stop`.
   last reasoning control is the opening one (`opensInReasoning`) and the
   effort is not `off`.
 - **Calls.** Body pieces collect between the brackets with `tool_progress`
-  every 64 bytes; the close parses them with the profile's `parseTool` into
-  one `tool_call` whose `arguments` is a complete JSON object. A body that
+  every 64 bytes; the close parses them with the profile's `parseTool` (or
+  `parseToolWithTools` where supplied: Qwen4 keeps parameters whose schema
+  declares `"type": "string"` verbatim as JSON strings instead of parsing
+  embedded JSON literals, preserving both file formatting and incremental
+  KV-cache byte parity) into one `tool_call` whose `arguments` is a complete
+  JSON object. A body that
   does not parse is a `tool_cut` with a `CutReason`, the profile's
   diagnosis, and its one-line `cut_hint`. Qwen4 and Gemma 4 set
   `tool_unparsed = .cut`: their brackets are control tokens, so a refused

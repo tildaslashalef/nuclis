@@ -1146,6 +1146,7 @@ pub const Completer = struct {
         buffers.keep_cancelled = self.mark != null;
         const grace_room = @min(self.buffers.generated.len -| limit, (session.capacity -| (reused + tokens.len)) -| limit);
         buffers.tool_grace = @min(self.tool_grace, grace_room);
+        buffers.tools = definitions;
         const settings: inference.engine.Speculative = if (media_fed) .{ .enabled = false, .draft_length = self.speculative.draft_length } else self.speculative;
         const outcome = try inference.engine.complete(
             self.eng,

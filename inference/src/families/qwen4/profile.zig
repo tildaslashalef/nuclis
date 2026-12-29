@@ -59,6 +59,7 @@ pub const stream_markers: profiles.StreamMarkers = .{
     .tool_open = "<tool_call>",
     .tool_close = "</tool_call>",
     .tool_parse = parseTool,
+    .tool_parse_with_tools = parseToolWithTools,
     .tool_unparsed = .cut,
     .tool_diagnose = diagnoseTool,
     .tool_cut_hint = "A call is one function block naming the tool, with each argument in its own parameter block.",
@@ -355,6 +356,14 @@ fn writeJsonString(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void
 /// `</function>` with only optional whitespace around it and a structural
 /// `</parameter>` for every parameter block.
 pub fn parseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!?profiles.ToolCall {
+    return parseToolWithTools(alloc, body, &.{});
+}
+
+/// Schema-aware `parseTool`: when `tools` declares a matching tool property
+/// with `"type": "string"`, that parameter's body is always emitted verbatim as
+/// a JSON string rather than parsed as JSON, preserving both JSON file content
+/// and incremental KV-cache byte parity when re-rendered by `renderCall`.
+pub fn parseToolWithTools(alloc: std.mem.Allocator, body: []const u8, tools: []const profiles.ToolDefinition) std.mem.Allocator.Error!?profiles.ToolCall {
     const function_marker = "<function=";
     const function_close = "</function>";
     const parameter_marker = "<parameter=";
@@ -365,6 +374,23 @@ pub fn parseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.E
     const end = std.mem.indexOfScalarPos(u8, body, start, '>') orelse return null;
     const name = std.mem.trim(u8, body[start..end], " \t\r\n");
     if (name.len == 0) return null;
+
+    var schema_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (schema_parsed) |p| p.deinit();
+    const properties: ?std.json.ObjectMap = blk: {
+        for (tools) |tool| {
+            if (!std.mem.eql(u8, tool.name, name)) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, alloc, tool.parameters, .{ .parse_numbers = false }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :blk null,
+            };
+            schema_parsed = parsed;
+            if (parsed.value != .object) break :blk null;
+            const props = parsed.value.object.get("properties") orelse break :blk null;
+            break :blk if (props == .object) props.object else null;
+        }
+        break :blk null;
+    };
 
     var arguments: std.Io.Writer.Allocating = .init(alloc);
     defer arguments.deinit();
@@ -385,7 +411,7 @@ pub fn parseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.E
         const value_start = key_end + 1;
         const value_end = valueEnd(body, value_start) orelse return null;
         json.objectField(key) catch return error.OutOfMemory;
-        try writeArgumentValue(&json, alloc, delimited(body[value_start..value_end]));
+        try writeArgumentValue(&json, alloc, delimited(body[value_start..value_end]), parameterIsString(properties, key));
         cursor = value_end + parameter_close.len;
     }
     json.endObject() catch return error.OutOfMemory;
@@ -393,6 +419,14 @@ pub fn parseTool(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.E
     errdefer alloc.free(arguments_owned);
     const name_owned = try alloc.dupe(u8, name);
     return .{ .id = 0, .name = name_owned, .arguments = arguments_owned };
+}
+
+fn parameterIsString(properties: ?std.json.ObjectMap, key: []const u8) bool {
+    const props = properties orelse return false;
+    const prop = props.get(key) orelse return false;
+    if (prop != .object) return false;
+    const ty = prop.object.get("type") orelse return false;
+    return ty == .string and std.mem.eql(u8, ty.string, "string");
 }
 
 fn isAsciiSpace(byte: u8) bool {
@@ -446,16 +480,18 @@ fn delimited(raw: []const u8) []const u8 {
     return text;
 }
 
-fn writeArgumentValue(json: *std.json.Stringify, alloc: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!void {
-    const typed = std.mem.trim(u8, raw, " \t\r\n");
-    if (typed.len > 0) {
-        if (std.json.parseFromSlice(std.json.Value, alloc, typed, .{ .parse_numbers = false })) |parsed| {
-            defer parsed.deinit();
-            if (try checkJsonDepth(alloc, parsed.value)) {
-                json.write(parsed.value) catch return error.OutOfMemory;
-                return;
-            }
-        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+fn writeArgumentValue(json: *std.json.Stringify, alloc: std.mem.Allocator, raw: []const u8, force_string: bool) std.mem.Allocator.Error!void {
+    if (!force_string) {
+        const typed = std.mem.trim(u8, raw, " \t\r\n");
+        if (typed.len > 0) {
+            if (std.json.parseFromSlice(std.json.Value, alloc, typed, .{ .parse_numbers = false })) |parsed| {
+                defer parsed.deinit();
+                if (try checkJsonDepth(alloc, parsed.value)) {
+                    json.write(parsed.value) catch return error.OutOfMemory;
+                    return;
+                }
+            } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        }
     }
     json.write(raw) catch return error.OutOfMemory;
 }
@@ -630,6 +666,77 @@ test "parseTool round-trips rendered calls, handles embedded closing tags, and r
     try std.testing.expectEqualStrings("write_file", unclosed.name);
 }
 
+test "parseToolWithTools keeps declared string parameters verbatim and preserves KV-cache byte parity" {
+    const alloc = std.testing.allocator;
+    const tools = [_]profiles.ToolDefinition{
+        .{
+            .name = "write_file",
+            .description = "Write a file.",
+            .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"append\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}",
+        },
+        .{
+            .name = "edit_file",
+            .description = "Edit a file.",
+            .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"path\"]}",
+        },
+    };
+
+    // Pure JSON, booleans, numbers, and arrays inside string-typed `content` stay verbatim strings,
+    // while boolean `append` still parses as JSON boolean.
+    const pretty_json = "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\"\n}";
+    const generated_call = "<tool_call>\n<function=write_file>\n<parameter=path>\npackage.json\n</parameter>\n<parameter=content>\n" ++ pretty_json ++ "\n</parameter>\n<parameter=append>\ntrue\n</parameter>\n</function>\n</tool_call>";
+    const body = generated_call["<tool_call>".len .. generated_call.len - "</tool_call>".len];
+    const parsed = (try parseToolWithTools(alloc, body, &tools)).?;
+    defer {
+        alloc.free(parsed.name);
+        alloc.free(parsed.arguments);
+    }
+    try std.testing.expectEqualStrings("write_file", parsed.name);
+    {
+        const args = try std.json.parseFromSlice(std.json.Value, alloc, parsed.arguments, .{});
+        defer args.deinit();
+        try std.testing.expectEqualStrings("package.json", args.value.object.get("path").?.string);
+        try std.testing.expectEqualStrings(pretty_json, args.value.object.get("content").?.string);
+        try std.testing.expectEqual(true, args.value.object.get("append").?.bool);
+    }
+
+    // Round-trip through renderCall reproduces the exact generated call bytes (zero KV-cache mismatch).
+    const rendered = try render(alloc, &.{
+        .{ .role = .user, .content = "write package.json" },
+        .{ .role = .assistant, .content = "", .tool_calls = &.{parsed} },
+        .{ .role = .tool, .content = "created package.json", .tool_call_id = 0 },
+    }, &tools, .off, .{});
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, generated_call) != null);
+
+    // Scalar JSON literals inside string parameters remain strings.
+    for ([_][]const u8{ "true", "42", "[1,2]", "{\"name\":\"app\"}" }) |literal| {
+        const raw = try std.fmt.allocPrint(alloc, "\n<function=write_file>\n<parameter=path>\nx.txt\n</parameter>\n<parameter=content>\n{s}\n</parameter>\n</function>\n", .{literal});
+        defer alloc.free(raw);
+        const call = (try parseToolWithTools(alloc, raw, &tools)).?;
+        defer {
+            alloc.free(call.name);
+            alloc.free(call.arguments);
+        }
+        const args = try std.json.parseFromSlice(std.json.Value, alloc, call.arguments, .{});
+        defer args.deinit();
+        try std.testing.expect(args.value.object.get("content").? == .string);
+        try std.testing.expectEqualStrings(literal, args.value.object.get("content").?.string);
+    }
+
+    // Non-string array parameter (`edits`) still parses as a JSON array.
+    const edit_body = "\n<function=edit_file>\n<parameter=path>\na.json\n</parameter>\n<parameter=edits>\n[{\"old_string\":\"1\",\"new_string\":\"2\"}]\n</parameter>\n</function>\n";
+    const edit_call = (try parseToolWithTools(alloc, edit_body, &tools)).?;
+    defer {
+        alloc.free(edit_call.name);
+        alloc.free(edit_call.arguments);
+    }
+    const edit_args = try std.json.parseFromSlice(std.json.Value, alloc, edit_call.arguments, .{});
+    defer edit_args.deinit();
+    try std.testing.expect(edit_args.value.object.get("edits").? == .array);
+    try std.testing.expectEqual(@as(usize, 1), edit_args.value.object.get("edits").?.array.items.len);
+}
+
 test "streaming decoder: one call, two calls, embedded closing marker text, and truncated call" {
     const alloc = std.testing.allocator;
     const tok_think_open: u32 = 1;
@@ -774,6 +881,27 @@ test "streaming decoder: one call, two calls, embedded closing marker text, and 
         try std.testing.expectEqual(events.CutReason.unclosed, sink.last_cut_reason.?);
         try std.testing.expectEqualStrings("write_file", sink.last_cut_name.items);
     }
+
+    // 5. Schema-aware streaming decoder keeps pretty-printed JSON string arguments verbatim.
+    {
+        var sink: Sink = .{ .alloc = alloc };
+        defer sink.deinit();
+        const defs = [_]profiles.ToolDefinition{.{
+            .name = "write_file",
+            .description = "Write a file.",
+            .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+        }};
+        var dec = try profiles.Profile.qwen4.decoderWithTools(alloc, &vocab, .off, &.{ tok_think_open, tok_think_close }, &defs);
+        defer dec.deinit();
+        try dec.feed(tok_call_open, "<tool_call>", &sink);
+        try dec.feed(tok_text, "\n<function=write_file>\n<parameter=path>\ntsconfig.json\n</parameter>\n<parameter=content>\n{\n  \"compilerOptions\": {}\n}\n</parameter>\n</function>\n", &sink);
+        try dec.feed(tok_call_close, "</tool_call>", &sink);
+        try dec.end(eos_outcome, &sink);
+        try std.testing.expectEqual(@as(usize, 1), sink.calls.items.len);
+        const args = try std.json.parseFromSlice(std.json.Value, alloc, sink.calls.items[0].arguments, .{});
+        defer args.deinit();
+        try std.testing.expectEqualStrings("{\n  \"compilerOptions\": {}\n}", args.value.object.get("content").?.string);
+    }
 }
 
 test "a reasoning cut's forced ending matches the tight history render" {
@@ -796,12 +924,16 @@ test "sampling defaults follow the model card and flags override per option" {
 }
 
 fn allocationCase(alloc: std.mem.Allocator) !void {
-    const tool: profiles.ToolDefinition = .{ .name = "read_file", .description = "Read.", .parameters = "{\"type\":\"object\"}" };
+    const tool: profiles.ToolDefinition = .{ .name = "read_file", .description = "Read.", .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}" };
     const prompt = try render(alloc, &.{
         .{ .role = .system, .content = "Be precise." },
         .{ .role = .user, .content = "Explain slices. <think>" },
     }, &.{tool}, .high, .{ .literal_marks = true });
     defer alloc.free(prompt);
+    if (try parseToolWithTools(alloc, "\n<function=read_file>\n<parameter=path>\n{\"a\":1}\n</parameter>\n</function>\n", &.{tool})) |call| {
+        alloc.free(call.name);
+        alloc.free(call.arguments);
+    }
 }
 
 test "hostile inputs: nested markers, deep JSON, empty keys, and markers in call values" {

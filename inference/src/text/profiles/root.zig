@@ -45,11 +45,12 @@ pub const ToolCall = struct {
     repaired: bool = false,
 };
 
-/// A tool the model may call, supplied to rendering: the name the model
-/// emits, a human-readable description, and its parameter schema as a UTF-8
-/// JSON object. All slices are borrowed only for the render call. A profile
-/// serializes the definitions into its own tools block; the shared shape
-/// carries no wire syntax.
+/// A tool the model may call, supplied to rendering and decoding: the name
+/// the model emits, a human-readable description, and its parameter schema as
+/// a UTF-8 JSON object. All slices are borrowed for the duration of the render
+/// call or the `stream.Decoder` / `engine.complete` call that receives them. A
+/// profile serializes the definitions into its own tools block; the shared
+/// shape carries no wire syntax.
 pub const ToolDefinition = struct {
     name: []const u8,
     description: []const u8,
@@ -163,6 +164,7 @@ pub const StreamMarkers = struct {
     tool_open: ?[]const u8 = null,
     tool_close: ?[]const u8 = null,
     tool_parse: ?stream.ParseTool = null,
+    tool_parse_with_tools: ?stream.ParseToolWithTools = null,
     tool_unparsed: stream.Tool.Unparsed = .text,
     /// Explains a body `tool_parse` refused (`stream.Tool.diagnose`).
     tool_diagnose: ?stream.Diagnose = null,
@@ -196,6 +198,12 @@ pub const Profile = enum {
     /// completion starts in reasoning only where `prompt`, the tokens about
     /// to be fed, ends inside an open channel (`stream.opensInReasoning`).
     pub fn decoder(self: Profile, alloc: std.mem.Allocator, vocab: *const vocabulary.Vocabulary, effort: Effort, prompt: []const u32) !stream.Decoder {
+        return self.decoderWithTools(alloc, vocab, effort, prompt, &.{});
+    }
+
+    /// Like `decoder`, passing offered tool definitions (`tools`, borrowed for
+    /// the decoder's lifetime) to profiles with schema-aware tool parsers.
+    pub fn decoderWithTools(self: Profile, alloc: std.mem.Allocator, vocab: *const vocabulary.Vocabulary, effort: Effort, prompt: []const u32, tools: []const ToolDefinition) !stream.Decoder {
         return switch (self) {
             inline else => |p| blk: {
                 const m = p.module().stream_markers;
@@ -212,6 +220,8 @@ pub const Profile = enum {
                         .open = vocab.tokenId(open_text) orelse return error.MissingToolToken,
                         .close = vocab.tokenId(m.tool_close.?) orelse return error.MissingToolToken,
                         .parse = m.tool_parse.?,
+                        .parse_with_tools = m.tool_parse_with_tools,
+                        .tools = tools,
                         .unparsed = m.tool_unparsed,
                         .diagnose = m.tool_diagnose,
                         .cut_hint = m.tool_cut_hint,
