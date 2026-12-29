@@ -3079,6 +3079,12 @@ test "Safe Auto OS sandbox blocks sibling writes and appends EPERM note while al
     try testing.expect(!ok.is_error);
     try testing.expectEqualStrings("ok\n", ok.text);
 
+    // Shell here-documents (macOS /bin/sh creates temp files in /var/tmp -> /private/var/tmp) succeed.
+    var hd = try run(ws, alloc, "{\"command\":\"cat <<'EOF'\\nheredoc-ok\\nEOF\"}");
+    defer hd.deinit(alloc);
+    try testing.expect(!hd.is_error);
+    try testing.expectEqualStrings("heredoc-ok\n", hd.text);
+
     // Sibling write outside workspace is blocked by the kernel (Seatbelt or Landlock) with EPERM note.
     // Note: on Linux kernels without Landlock, spawnSandboxed returns null and skips kernel enforcement.
     const cmd = try std.fmt.allocPrint(alloc, "{{\"command\":\"touch '{s}'\"}}", .{sibling_file});

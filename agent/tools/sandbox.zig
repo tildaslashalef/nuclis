@@ -175,7 +175,7 @@ pub fn buildSeatbeltProfile(alloc: std.mem.Allocator, policy: Policy) std.mem.Al
     }
 
     w.writeAll("(allow file-write* file-write-unlink file-link\n") catch return error.OutOfMemory;
-    for ([_][]const u8{ "/tmp", "/private/tmp", "/private/var/folders" }) |dir| {
+    for ([_][]const u8{ "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/private/var/folders" }) |dir| {
         try writeRule(w, "subpath", dir);
     }
     if (tmpdir) |t| try writeRule(w, "subpath", t);
@@ -558,6 +558,7 @@ test "buildSeatbeltProfile enforces exact last-match-wins ordering" {
     defer alloc.free(sbpl);
 
     const deny_unlink = std.mem.indexOf(u8, sbpl, "(deny file-write-unlink file-link)").?;
+    try testing.expect(std.mem.indexOf(u8, sbpl, "(subpath \"/private/var/tmp\")") != null);
     const deny_downloads = std.mem.indexOf(u8, sbpl, "(subpath \"/Users/alef/Downloads\")").?;
     const allow_caches = std.mem.indexOf(u8, sbpl, "(subpath \"/Users/alef/Library/Caches\")").?;
     const deny_parent = std.mem.indexOf(u8, sbpl, "(subpath \"/Users/alef/Code\")").?;
