@@ -547,7 +547,7 @@ pub const default_thinking_budget: usize = 2048;
 
 /// `agent.max_steps`' default, and the host ceiling any setting, flag, or
 /// `/steps` is held to.
-pub const default_max_steps: usize = 32;
+pub const default_max_steps: usize = 64;
 pub const max_steps: usize = 128;
 
 /// `agent.bash_timeout`'s default and host ceiling (seconds).

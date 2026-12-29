@@ -305,7 +305,7 @@ is the computed budget.
     "skills": "auto",
     "skills_ignore": [],
     "thinking_budget": 2048,
-    "max_steps": 32,
+    "max_steps": 64,
     "bash_timeout": 300,
     "sandbox": "auto",
     "web": false

@@ -178,8 +178,8 @@ const thinking_budget_choices = [_]Candidate{
 const max_steps_choices = [_]Candidate{
     .{ .text = "8", .description = "8 model steps per turn" },
     .{ .text = "16", .description = "16 model steps per turn" },
-    .{ .text = "32", .description = "32 model steps per turn (default)" },
-    .{ .text = "64", .description = "64 model steps per turn" },
+    .{ .text = "32", .description = "32 model steps per turn" },
+    .{ .text = "64", .description = "64 model steps per turn (default)" },
     .{ .text = "128", .description = "128 model steps per turn (max)" },
 };
 const bash_timeout_choices = [_]Candidate{

@@ -418,7 +418,7 @@ fn agent(p: *Page) !void {
     try row(p, "-c, --continue", "resume this directory's newest session, or start one");
     try row(p, "--think <effort>", "off, low, medium, high, xhigh; default low");
     try row(p, "--thinking-budget <n>", "reasoning cap at low (0 none; default 2048)");
-    try row(p, "--max-steps <n>", "steps a turn may take; default 32, print mode 16");
+    try row(p, "--max-steps <n>", "steps a turn may take; default 64, print mode 16");
     try row(p, "--system-prompt <path>", "replace the built prompt (AGENTS.md still follows)");
     try row(p, "--skill <name>", "in print mode: preload a discovered skill");
     try row(p, "--yolo", "disposable VMs: lift safety guards (confirms on TTY)");

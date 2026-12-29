@@ -216,7 +216,7 @@ is a typed result or refusal, and truncation is always marked:
 | draft length | 15 | inference/src/engine/speculative.zig `max_draft_length` |
 | prefill chunk (tokens) | 256 | inference/src/engine/open.zig `prefill_chunk` |
 | config file (bytes) | 65,536 | app/config.zig `max_file_bytes` |
-| agent steps per turn (`agent.max_steps`) | 32 | app/config.zig `default_max_steps` |
+| agent steps per turn (`agent.max_steps`) | 64 | app/config.zig `default_max_steps` |
 | agent steps per turn, most | 128 | app/config.zig `max_steps` |
 | agent bash timeout (`agent.bash_timeout`, seconds) | 300 | app/config.zig `default_bash_timeout` |
 | agent bash timeout, most (seconds) | 900 | app/config.zig `max_bash_timeout` |

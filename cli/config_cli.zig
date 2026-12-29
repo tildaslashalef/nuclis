@@ -214,7 +214,7 @@ test "show without a file names default, profile, or catalogue for every value" 
     try expectRow(out.written(), "generation.speculative", "true", "catalogue");
     try expectRow(out.written(), "agent.think", "low", "default");
     try expectRow(out.written(), "agent.thinking_budget", "2048", "default");
-    try expectRow(out.written(), "agent.max_steps", "32", "default");
+    try expectRow(out.written(), "agent.max_steps", "64", "default");
     out.clearRetainingCapacity();
     try show(arena, &loaded, &out.writer, true, .plain);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
