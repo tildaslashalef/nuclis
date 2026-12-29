@@ -2835,28 +2835,28 @@ test "a mutation sends a diff event and the model reads the unified change" {
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "old\n" });
+    const edit_call: Profile.ToolCall = .{ .id = 0, .name = "edit_file", .arguments = "{\"path\":\"new.txt\",\"old_string\":\"old\",\"new_string\":\"hello\"}" };
     var stub: Stub = .{
         .answers = &.{ "", "done" },
-        .calls = &.{&.{write_new}},
+        .calls = &.{&.{edit_call}},
     };
     var capture = Capture.init(alloc);
     defer capture.deinit();
     var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
     defer agent.deinit();
 
-    try testing.expectEqual(Stop.done, try agent.turn("create it", &.{}));
+    try testing.expectEqual(Stop.done, try agent.turn("edit it", &.{}));
     try testing.expectEqual(@as(usize, 1), capture.calls);
     try testing.expectEqual(@as(usize, 1), capture.diffs);
     try testing.expectEqual(@as(usize, 1), capture.results.items.len);
-    // The model's `.tool` result carries the unified diff, not just the status
-    // line, so it can see exactly what it changed.
+    // `edit_file` echoes the unified diff so the model sees exactly what changed.
     try testing.expect(std.mem.indexOf(u8, agent.history.items[2].content, "-old\n+hello") != null);
     const contents = try fixture.tmp.dir.readFileAlloc(testing.io, "new.txt", alloc, .limited(1024));
     defer alloc.free(contents);
-    try testing.expectEqualStrings("hello", contents);
+    try testing.expectEqualStrings("hello\n", contents);
 }
 
-test "a new file's diff is drawn for the user but not echoed to the model" {
+test "a write_file create or replace draws a diff for the user without echoing it to the model" {
     const alloc = testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
@@ -2872,6 +2872,20 @@ test "a new file's diff is drawn for the user but not echoed to the model" {
     try testing.expectEqual(Stop.done, try agent.turn("create it", &.{}));
     try testing.expectEqual(@as(usize, 1), capture.diffs);
     try testing.expectEqualStrings("created new.txt (1 line)", agent.history.items[2].content);
+
+    // Replacing an existing file via `write_file` keeps the diff event for the
+    // transcript while returning a compact `+A −R` summary + tail seam.
+    var replace_stub: Stub = .{
+        .answers = &.{ "", "done" },
+        .calls = &.{&.{.{ .id = 0, .name = "write_file", .arguments = "{\"path\":\"new.txt\",\"content\":\"updated\\n\"}" }}},
+    };
+    var replace_capture = Capture.init(alloc);
+    defer replace_capture.deinit();
+    var replace_agent = try Agent.init(alloc, testing.io, fixture.ws, replace_stub.model(), replace_capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+    defer replace_agent.deinit();
+    try testing.expectEqual(Stop.done, try replace_agent.turn("replace it", &.{}));
+    try testing.expectEqual(@as(usize, 1), replace_capture.diffs);
+    try testing.expectEqualStrings("replaced new.txt (1 line, +1 −1)\nends at:\n  1: updated", replace_agent.history.items[2].content);
 }
 
 test "a result over the context budget is cut at a line and told how to continue" {

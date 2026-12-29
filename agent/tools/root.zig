@@ -275,7 +275,7 @@ pub const Change = struct {
     path: []u8,
     diff: diff_mod.Diff,
     /// Whether the model reads the unified text after the result; false when
-    /// it would only repeat what the model just wrote (a new file).
+    /// it would only repeat what the model just wrote (`write_file`).
     echo: bool = true,
 
     pub fn deinit(self: *Change, alloc: Allocator) void {

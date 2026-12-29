@@ -32,8 +32,13 @@ pub const max_edits: usize = 16;
 /// The most of a region a miss shows.
 const region_lines: usize = 40;
 const region_bytes: usize = 4096;
-/// The line-similarity score, 0 to 1, a region needs to be shown.
+/// Maximum combined error message bytes across a multi-edit batch failure.
+const max_batch_error_bytes: usize = 16 * 1024;
+/// The line-similarity score, 0 to 1, a region needs for a high-confidence hint.
 const similar_threshold: f64 = 0.6;
+/// Secondary fallback threshold when no region reaches `similar_threshold`:
+/// reports the best region labelled as an approximate match.
+const approx_similar_threshold: f64 = 0.45;
 /// The similarity search's bounds: the file's lines, windows times
 /// `old_string` lines for the cheap upper bound, the bytes of each trimmed
 /// line compared, and the LCS cells spent on exact scores. Past either of
@@ -113,40 +118,96 @@ fn run(workspace: root.Workspace, alloc: Allocator, arguments: []const u8) Alloc
     if (!std.unicode.utf8ValidateSlice(content)) return root.fail(alloc, "edit_file: {s} is not valid UTF-8", .{path});
 
     // A batch that repeats an old_string with no line takes its matches in
-    // file order: each repeat matches only past the previous one's
-    // replacement, tracked through the edits between them.
-    var floors: [max_edits]?usize = @splat(null);
-    var previous: [max_edits]?usize = @splat(null);
+    // file order: each repeat matches only past the previous succeeded repeat's
+    // replacement, tracked through the edits between them (falling back to 0 if
+    // an earlier occurrence failed so later occurrences are still validated).
+    var repeated: [max_edits]bool = @splat(false);
     for (edits, 0..) |edit, i| if (hints[i] == null) {
         for (0..edits.len) |j| if (j != i and hints[j] == null and std.mem.eql(u8, edits[j].old_string, edit.old_string)) {
-            if (j < i) previous[i] = j;
-            floors[i] = 0;
+            repeated[i] = true;
+            break;
         };
     };
+
+    const Failure = struct { index: usize, message: []u8, had_prior_applied: bool };
+    var failures: [max_edits]Failure = undefined;
+    var failed_count: usize = 0;
+    defer for (failures[0..failed_count]) |f| alloc.free(f.message);
 
     var running = try alloc.dupe(u8, content);
     defer alloc.free(running);
     var applied: [max_edits]Applied = undefined;
-    var ends: [max_edits]usize = undefined;
-    for (edits, 0..) |edit, i| switch (try apply(alloc, running, path, edit.old_string, edit.new_string, hints[i], if (previous[i]) |j| ends[j] else floors[i])) {
-        .failed => |message| {
-            defer alloc.free(message);
-            if (edits.len == 1) return root.fail(alloc, "edit_file: {s}", .{message});
-            const after = if (i > 0) " (its line numbers are of the file after the edits before it)" else "";
-            return root.fail(alloc, "edit_file: edit {d} of {d} failed, so none was applied{s}: {s}", .{ i + 1, edits.len, after, message });
-        },
-        .replaced => |replaced| {
-            alloc.free(running);
-            running = replaced.content;
-            applied[i] = replaced.applied;
-            applied[i].hint = hints[i];
-            const done = replaced.applied;
-            for (ends[0..i]) |*end| if (done.start < end.*) {
-                end.* = (end.* -| done.removed) + done.inserted;
-            };
-            ends[i] = done.start + done.inserted;
-        },
-    };
+    var ends: [max_edits]usize = @splat(0);
+    var succeeded: [max_edits]bool = @splat(false);
+    var applied_count: usize = 0;
+    for (edits, 0..) |edit, i| {
+        const floor: ?usize = if (!repeated[i]) null else blk: {
+            var k = i;
+            while (k > 0) {
+                k -= 1;
+                if (succeeded[k] and hints[k] == null and std.mem.eql(u8, edits[k].old_string, edit.old_string)) {
+                    break :blk ends[k];
+                }
+            }
+            break :blk 0;
+        };
+        switch (try apply(alloc, running, path, edit.old_string, edit.new_string, hints[i], floor)) {
+            .failed => |message| {
+                failures[failed_count] = .{ .index = i, .message = message, .had_prior_applied = applied_count > 0 };
+                failed_count += 1;
+            },
+            .replaced => |replaced| {
+                alloc.free(running);
+                running = replaced.content;
+                applied[i] = replaced.applied;
+                applied[i].hint = hints[i];
+                succeeded[i] = true;
+                applied_count += 1;
+                const done = replaced.applied;
+                for (0..i) |k| if (succeeded[k] and done.start < ends[k]) {
+                    ends[k] = (ends[k] -| done.removed) + done.inserted;
+                };
+                ends[i] = done.start + done.inserted;
+            },
+        }
+    }
+
+    if (failed_count > 0) {
+        if (edits.len == 1) return root.fail(alloc, "edit_file: {s}", .{failures[0].message});
+        if (failed_count == 1) {
+            const after = if (failures[0].had_prior_applied) " (its line numbers are of the file after the edits before it)" else "";
+            return root.fail(alloc, "edit_file: edit {d} of {d} failed, so none was applied{s}: {s}", .{ failures[0].index + 1, edits.len, after, failures[0].message });
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.print(alloc, "edit_file: {d} of {d} edits failed, so none was applied:", .{ failed_count, edits.len });
+        for (failures[0..failed_count], 0..) |f, fi| {
+            const after = if (f.had_prior_applied) " (after prior edits)" else "";
+            const prefix = try std.fmt.allocPrint(alloc, "\n- edit {d}{s}: ", .{ f.index + 1, after });
+            defer alloc.free(prefix);
+            if (out.items.len + prefix.len >= max_batch_error_bytes) {
+                const rem = failed_count - fi;
+                try out.print(alloc, "\n[cut: {d} more failing edit{s} omitted]", .{ rem, if (rem == 1) "" else "s" });
+                break;
+            }
+            try out.appendSlice(alloc, prefix);
+            const room = max_batch_error_bytes - out.items.len;
+            if (f.message.len <= room) {
+                try out.appendSlice(alloc, f.message);
+            } else {
+                var keep = room;
+                while (keep > 0 and (f.message[keep] & 0xC0) == 0x80) keep -= 1;
+                try out.appendSlice(alloc, f.message[0..keep]);
+                try out.appendSlice(alloc, "\n[cut]");
+                if (fi + 1 < failed_count) {
+                    const rem = failed_count - fi - 1;
+                    try out.print(alloc, "\n[cut: {d} more failing edit{s} omitted]", .{ rem, if (rem == 1) "" else "s" });
+                }
+                break;
+            }
+        }
+        return .{ .text = try out.toOwnedSlice(alloc), .is_error = true };
+    }
 
     const path_owned = try alloc.dupe(u8, path);
     var change: root.Change = .{ .path = path_owned, .diff = undefined };
@@ -693,7 +754,7 @@ fn closest(alloc: Allocator, file: []const FileLine, content: []const u8, lines:
     var complete = true;
     for (order) |slot| {
         const i: usize = slot;
-        if (bounds[i] < similar_threshold or bounds[i] <= best) break;
+        if (bounds[i] < approx_similar_threshold or bounds[i] <= best) break;
         var need: usize = 0;
         for (old_keys, 0..) |old_key, j| need += @as(usize, file_len[i + j]) * old_key.len;
         if (cells + need > max_cells) {
@@ -712,7 +773,7 @@ fn closest(alloc: Allocator, file: []const FileLine, content: []const u8, lines:
             best_first = i;
         }
     }
-    if (best < similar_threshold) return if (complete) .none else .cut_short;
+    if (best < approx_similar_threshold) return if (complete) .none else .cut_short;
     return .{ .found = .{ .first = best_first, .score = best, .complete = complete } };
 }
 
@@ -840,7 +901,10 @@ fn notFound(alloc: Allocator, content: []const u8, path: []const u8, lines: OldL
             const first_line = region.first + 1;
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(alloc);
-            const which = if (region.complete) "the closest region is" else "the search was cut short; a similar region is";
+            const which = if (region.score >= similar_threshold)
+                (if (region.complete) "the closest region is" else "the search was cut short; a similar region is")
+            else
+                (if (region.complete) "the closest approximate region is" else "the search was cut short; an approximate region is");
             try out.print(alloc, "old_string was not found in {s}; {s} lines {d} to {d} (similarity {d:.2}): ", .{ path, which, first_line, first_line + window.len - 1, region.score });
             try writeDiagnosis(&out, alloc, diagnose(texts, old_lines, first_line));
             try out.appendSlice(alloc, ". Those lines are:\n");
@@ -1336,4 +1400,85 @@ test "edit_file strips copied line-number prefixes when direct tiers miss" {
             return error.TestUnexpectedResult;
         },
     }
+}
+
+test "multi-edit batch reports all failing edits in one pass without modifying disk" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const original = "alpha = 1\nbeta = 2\ngamma = 3\ndelta = 4\n";
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = original });
+
+    var res = try run(fixture.ws, alloc, "{\"path\":\"a.txt\",\"edits\":[" ++
+        "{\"old_string\":\"alpha = 1\",\"new_string\":\"alpha = 10\"}," ++
+        "{\"old_string\":\"beta = 999\",\"new_string\":\"beta = 20\"}," ++
+        "{\"old_string\":\"gamma = 3\",\"new_string\":\"gamma = 30\"}," ++
+        "{\"old_string\":\"delta = 888\",\"new_string\":\"delta = 40\"}]}");
+    defer res.deinit(alloc);
+    try testing.expect(res.is_error);
+    try testing.expect(std.mem.indexOf(u8, res.text, "edit_file: 2 of 4 edits failed, so none was applied:") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "- edit 2 (after prior edits):") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "beta = 2") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "- edit 4 (after prior edits):") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "delta = 4") != null);
+
+    // Atomicity: disk content is untouched.
+    const on_disk = try fixture.tmp.dir.readFileAlloc(testing.io, "a.txt", alloc, .limited(1024));
+    defer alloc.free(on_disk);
+    try testing.expectEqualStrings(original, on_disk);
+}
+
+test "batch repeated old_string falls back to floor 0 if the first occurrence fails, and bounds large batch errors" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // Repeated old_string where the first edit fails (same old == new -> no-op error),
+    // yet the second occurrence still checks from floor 0 cleanly without crashing or skipping.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "rep.txt", .data = "item\nother\nitem\n" });
+    var rep = try run(fixture.ws, alloc, "{\"path\":\"rep.txt\",\"edits\":[" ++
+        "{\"old_string\":\"item\",\"new_string\":\"item\"}," ++
+        "{\"old_string\":\"item\",\"new_string\":\"changed\"}]}");
+    defer rep.deinit(alloc);
+    try testing.expect(rep.is_error);
+    try testing.expect(std.mem.indexOf(u8, rep.text, "edit 1 of 2 failed") != null);
+
+    // Many large failing edits are bounded within max_batch_error_bytes (+ small cut trailer).
+    var big_file: std.ArrayList(u8) = .empty;
+    defer big_file.deinit(alloc);
+    for (0..30) |n| {
+        try big_file.print(alloc, "section_{d}_", .{n});
+        try big_file.appendNTimes(alloc, 'x', 200);
+        try big_file.append(alloc, '\n');
+    }
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "big.txt", .data = big_file.items });
+    var args: std.Io.Writer.Allocating = .init(alloc);
+    defer args.deinit();
+    try args.writer.writeAll("{\"path\":\"big.txt\",\"edits\":[");
+    for (0..16) |n| {
+        if (n > 0) try args.writer.writeByte(',');
+        try args.writer.print("{{\"old_string\":\"section_{d}_", .{n});
+        for (0..195) |_| try args.writer.writeByte('x');
+        try args.writer.writeAll("YYYYY\",\"new_string\":\"z\"}");
+    }
+    try args.writer.writeAll("]}");
+    var bounded = try run(fixture.ws, alloc, args.written());
+    defer bounded.deinit(alloc);
+    try testing.expect(bounded.is_error);
+    try testing.expect(bounded.text.len <= max_batch_error_bytes + 128);
+}
+
+test "near-miss between 0.45 and 0.60 reports closest approximate region" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "notes.md",
+        .data = "# Notes\n- Configure cache eviction policy for bounded GPU memory\n- Keep logs short\n",
+    });
+    // Slightly paraphrased line whose Dice LCS ratio sits between 0.45 and 0.60.
+    var res = try run(fixture.ws, alloc, "{\"path\":\"notes.md\",\"old_string\":\"- Setup cache eviction rules on local VRAM\",\"new_string\":\"- Updated\"}");
+    defer res.deinit(alloc);
+    try testing.expect(res.is_error);
+    try testing.expect(std.mem.indexOf(u8, res.text, "closest approximate region is lines 2 to 2") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "Configure cache eviction policy") != null);
 }

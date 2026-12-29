@@ -139,28 +139,26 @@ command's process group (including background jobs with redirected stdio)
 cannot outlive the call while normal exits incur zero idle delay. A quiet command
 listening on TCP is stopped as a foreground server only when no sibling
 foreground process (such as a polling loop or test runner) is active beside
-the listener. Model-invoked `bash` commands run under the **Safe Auto**
-sandbox (`agent.sandbox`: `auto` default, `off` opt-out;
-`agent/tools/sandbox.zig`): on macOS, Seatbelt (`sandbox-exec`, falling back
-when nested) allows read/write/delete in the workspace, `/tmp`, `$TMPDIR`,
-and package/build caches (never executable `$PATH` prefixes), keeps
-`~/Downloads`–`~/Music`, sibling repos under `dirname(workspace)` (except
-under `/`, `$HOME`, or temp roots), dotfiles/configs, and `~/Library`
-read-only, hides credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`,
-`~/.config/{forgejo,gh,gcloud}`, `~/Library/Keychains`, `~/.npmrc`,
-`~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`,
-`~/.kube/config`), and blocks out-of-workspace deletes and hard links while
-allowing new `$HOME` app dirs; on Linux, Landlock syscalls keep everything
-outside workspace, temp, and existing caches read-only (failing closed on
-`restrict_self`/workspace errors, degrading on older kernels). A pre-exec
-static guard (`destructiveRefusal`) also blocks out-of-workspace
-`rm`/`rmdir`, `sudo`/`doas`, `dd of=/dev/...`, `mkfs*`, destructive
-`diskutil`, and out-of-workspace recursive `chmod`/`chown`; kernel denials
-append one diagnostic note. User-typed `!` commands (`runTyped`) run
-unsandboxed. On disposable VMs, `nuclis agent --yolo` confirms `yolo` on an
-interactive TTY (refused non-interactively) and lifts the OS sandbox, static
-and git discard guards, `Workspace.resolve`/`resolveTarget` jail, and
-minimal env filter while keeping host bounds and `fixed_env`. The child sees only `PATH`, `HOME`, `LANG`, `TERM`, and
+the listener. Model-invoked `bash` runs under **Safe Auto**
+(`agent.sandbox`: `auto` default, `off` opt-out; `agent/tools/sandbox.zig`):
+on macOS, Seatbelt (`sandbox-exec`, falling back when nested) allows
+read/write/delete in workspace, `/tmp`, `$TMPDIR`, and package/build caches
+(never `$PATH` prefixes), keeps `~/Downloads`–`~/Music`, sibling repos
+under `dirname(workspace)` (except under `/`, `$HOME`, or temp roots),
+dotfiles, and `~/Library` read-only, hides credentials (`~/.ssh`,
+`~/.gnupg`, `~/.aws`, `~/.config/{forgejo,gh,gcloud}`, `~/Library/Keychains`,
+`~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`,
+`~/.docker/config.json`, `~/.kube/config`), and blocks out-of-workspace
+deletes and hard links while allowing new `$HOME` app dirs; on Linux,
+Landlock syscalls keep everything outside workspace, temp, and caches
+read-only (failing closed on errors, degrading on older kernels). A static
+guard (`destructiveRefusal`) blocks out-of-workspace `rm`/`rmdir`,
+`sudo`/`doas`, `dd of=/dev/...`, `mkfs*`, destructive `diskutil`, and
+out-of-workspace recursive `chmod`/`chown`; kernel denials append a note.
+User `!` commands (`runTyped`) run unsandboxed. On disposable VMs, `nuclis
+agent --yolo` confirms `yolo` on a TTY and lifts the OS sandbox, static and
+git discard guards, `Workspace` file jail, and env filter while keeping host
+bounds and `fixed_env`. The child sees only `PATH`, `HOME`, `LANG`, `TERM`, and
 `TMPDIR` from the parent (or the full parent environment in `--yolo` mode)
 plus fixed values (`fixed_env`) that silence git's editor, pager, and
 prompts and ssh's questions. A git command that would discard uncommitted
@@ -168,11 +166,13 @@ work (`discardsWork`) is refused as a result. While it runs, `bash` calls
 the workspace's `Tick` once per poll so the chat surface can read Ctrl-C (a
 key, not a signal, in raw mode) and repaint; print mode installs none.
 
-`grep` is literal and native, honours each directory's `.gitignore`
-(`tools/ignore.zig`), and follows no symlinks, so the same tree answers the
-same on every machine; a regex is one `bash` call away. `edit_file`
-applies up to `max_edits` unique replacements, all or none. The values of
-every limit are the generated table in [spec.md](../spec.md).
+`grep` is literal and native, honours `.gitignore` (`tools/ignore.zig`),
+and follows no symlinks; a regex is one `bash` call away. `edit_file`
+validates up to `max_edits` hunks in one pass (all or none), reporting all
+failing edits with approximate near-miss hints down to 0.45 similarity;
+`write_file` replace keeps its diff for the transcript (`echo = false`)
+and returns a compact `+A −R` summary plus trailing seam. Limits are in
+[spec.md](../spec.md).
 
 The web tools call a search service on another host, named by `web.url`
 and enabled by `agent.web` ([configuration.md](../guide/configuration.md)).

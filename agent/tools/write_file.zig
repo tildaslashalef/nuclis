@@ -11,9 +11,9 @@
 //! than blindly overwritten — the model is told why, as a result it can read.
 //!
 //! The old and new contents become a structured diff (`diff.zig`) attached to
-//! the result, which the loop turns into the `diff` event and, for a
-//! replacement, the unified text the model and session record; a new file's
-//! or an append's diff would only repeat the content the model just wrote.
+//! the result for the transcript, with `echo = false` across create, replace,
+//! and append so the model receives a compact summary and trailing seam rather
+//! than a duplicate copy of the content it just emitted.
 const std = @import("std");
 const root = @import("root.zig");
 const diff_mod = @import("../diff.zig");
@@ -93,7 +93,7 @@ const Mode = enum { create, replace, append };
 /// return early without touching the file system.
 fn commit(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const u8, target: root.ResolvedTarget, old: []const u8, content: []const u8, mode: Mode) std.mem.Allocator.Error!root.Result {
     const path_owned = try alloc.dupe(u8, display);
-    var change: root.Change = .{ .path = path_owned, .diff = undefined, .echo = mode == .replace };
+    var change: root.Change = .{ .path = path_owned, .diff = undefined, .echo = false };
     change.diff = diff_mod.compute(alloc, old, content) catch |err| {
         alloc.free(path_owned);
         return err;
@@ -114,15 +114,13 @@ fn commit(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const 
     const lines = countLines(content);
     const added = if (mode == .append) countLines(content[old.len..]) else lines;
     const plural = if (added == 1) "" else "s";
-    const text = try resultText(workspace, alloc, display, target, content, mode, lines, added);
+    const replace_counts: ?[]u8 = if (mode == .replace) try root.changeSummary(alloc, change.diff.rows) else null;
+    defer if (replace_counts) |c| alloc.free(c);
+    const text = try resultText(workspace, alloc, display, target, content, mode, lines, added, replace_counts);
     errdefer alloc.free(text);
     const summary = switch (mode) {
         .create => try alloc.print("Wrote {d} line{s} to {s}", .{ lines, plural, display }),
-        .replace => blk: {
-            const counts = try root.changeSummary(alloc, change.diff.rows);
-            defer alloc.free(counts);
-            break :blk try alloc.print("Replaced {s}: {s} lines", .{ display, counts });
-        },
+        .replace => try alloc.print("Replaced {s}: {s} lines", .{ display, replace_counts.? }), // checked: set when `mode == .replace`
         .append => try alloc.print("Appended {d} line{s} to {s}", .{ added, plural, display }),
     };
     keep = true;
@@ -159,7 +157,7 @@ const seam_create_lines: usize = 20;
 const seam_max_lines: usize = 3;
 const seam_max_bytes: usize = 120;
 
-fn resultText(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const u8, target: root.ResolvedTarget, content: []const u8, mode: Mode, lines: usize, added: usize) std.mem.Allocator.Error![]u8 {
+fn resultText(workspace: root.Workspace, alloc: std.mem.Allocator, display: []const u8, target: root.ResolvedTarget, content: []const u8, mode: Mode, lines: usize, added: usize, replace_counts: ?[]const u8) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     const plural = if (added == 1) "" else "s";
@@ -168,10 +166,10 @@ fn resultText(workspace: root.Workspace, alloc: std.mem.Allocator, display: []co
             try out.print(alloc, "created {s} ({d} line{s}; created director{s} {s}/)", .{ display, lines, plural, if (std.mem.indexOfScalar(u8, target.missing_parents, '/') == null) "y" else "ies", createdPath(workspace, target) })
         else
             try out.print(alloc, "created {s} ({d} line{s})", .{ display, lines, plural }),
-        .replace => try out.print(alloc, "replaced {s} ({d} line{s})", .{ display, lines, plural }),
+        .replace => try out.print(alloc, "replaced {s} ({d} line{s}, {s})", .{ display, lines, plural, replace_counts orelse "+0 −0" }),
         .append => try out.print(alloc, "appended {d} line{s} to {s} ({d} line{s} now)", .{ added, plural, display, lines, if (lines == 1) "" else "s" }),
     }
-    if (mode == .append or (mode == .create and lines >= seam_create_lines)) {
+    if (mode == .append or mode == .replace or (mode == .create and lines >= seam_create_lines)) {
         try appendTailSeam(alloc, &out, content);
     }
     return try out.toOwnedSlice(alloc);
@@ -259,7 +257,8 @@ test "write_file replaces an existing file and diffs the change" {
     var result = try run(fixture.ws, alloc, "{\"path\":\"note.txt\",\"content\":\"new\\n\"}");
     defer result.deinit(alloc);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.text, "replaced note.txt") != null);
+    try testing.expectEqualStrings("replaced note.txt (1 line, +1 −1)\nends at:\n  1: new", result.text);
+    try testing.expect(!result.change.?.echo);
     try testing.expect(std.mem.indexOf(u8, result.change.?.diff.unified, "-old") != null);
     try testing.expect(std.mem.indexOf(u8, result.change.?.diff.unified, "+new") != null);
     try testing.expectEqualStrings("Replaced note.txt: +1 −1 lines", result.summary.?);
