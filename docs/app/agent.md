@@ -129,15 +129,22 @@ The contract every tool keeps:
 
 `bash` is the one tool that creates a process. The command runs through
 `/bin/sh -c` with stderr folded into stdout (`exec 2>&1`), bounded at 1 MiB
-of output and 300 s, as the leader of its own process group: cancel,
-timeout, and overflow all send the group `SIGTERM`, then `SIGKILL` after a
-grace, and reap the shell, so no background job outlives the call. The
-child sees only `PATH`, `HOME`, `LANG`, `TERM`, and `TMPDIR` from the
-parent plus fixed values (`fixed_env`) that silence git's editor, pager,
-and prompts and ssh's questions. A git command that would discard
-uncommitted work (`discardsWork`) is refused as a result. While it runs,
-`bash` calls the workspace's `Tick` once per poll so the chat surface can
-read Ctrl-C (a key, not a signal, in raw mode) and repaint; print mode
+of output and `agent.bash_timeout` seconds (default 300 s, host ceiling
+900 s; the model may pass an optional shorter `timeout`, clamped to
+`[1, agent.bash_timeout]`), as the leader of its own process group. Cancel,
+timeout, overflow, and clean exit of a model-invoked command all end any
+process left in the group (`SIGTERM`, polling up to the grace window, then
+`SIGKILL`) before reaping the shell, so processes remaining in the
+command's process group (including background jobs with redirected stdio)
+cannot outlive the call while normal exits incur zero idle delay. A quiet command
+listening on TCP is stopped as a foreground server only when no sibling
+foreground process (such as a polling loop or test runner) is active beside
+the listener. The child sees only `PATH`, `HOME`, `LANG`, `TERM`, and
+`TMPDIR` from the parent plus fixed values (`fixed_env`) that silence git's
+editor, pager, and prompts and ssh's questions. A git command that would
+discard uncommitted work (`discardsWork`) is refused as a result. While it
+runs, `bash` calls the workspace's `Tick` once per poll so the chat surface
+can read Ctrl-C (a key, not a signal, in raw mode) and repaint; print mode
 installs none.
 
 `grep` is literal and native, honours each directory's `.gitignore`

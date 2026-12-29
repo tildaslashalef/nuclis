@@ -182,6 +182,13 @@ const max_steps_choices = [_]Candidate{
     .{ .text = "64", .description = "64 model steps per turn" },
     .{ .text = "128", .description = "128 model steps per turn (max)" },
 };
+const bash_timeout_choices = [_]Candidate{
+    .{ .text = "60", .description = "60 seconds per bash command" },
+    .{ .text = "120", .description = "120 seconds per bash command" },
+    .{ .text = "300", .description = "300 seconds per bash command (default)" },
+    .{ .text = "600", .description = "600 seconds per bash command" },
+    .{ .text = "900", .description = "900 seconds per bash command (max)" },
+};
 const draft_length_choices = [_]Candidate{
     .{ .text = "2", .description = "2 draft tokens per verify step (Qwen4 default)" },
     .{ .text = "3", .description = "3 draft tokens per verify step (Inkling 2 default)" },
@@ -766,6 +773,7 @@ fn keyDescription(path: []const u8) []const u8 {
         .{ .key = "agent.skills_ignore", .desc = "Skill names excluded from discovery (comma-separated)" },
         .{ .key = "agent.thinking_budget", .desc = "Max reasoning tokens at low effort (0 uncapped)" },
         .{ .key = "agent.max_steps", .desc = "Max tool/model steps per agent turn" },
+        .{ .key = "agent.bash_timeout", .desc = "Max seconds per bash command (1..900)" },
         .{ .key = "agent.web", .desc = "Enable opt-in web tools via web.url" },
         // Per-kind model defaults
         .{ .key = "decide.model", .desc = "Default decision model for nuclis decide" },
@@ -900,6 +908,8 @@ fn appendConfigValueCandidates(arena: Allocator, list: *std.ArrayList(Candidate)
         return appendWithOptionalReset(arena, list, key, &thinking_budget_choices);
     if (std.mem.eql(u8, leaf, "agent.max_steps"))
         return appendWithOptionalReset(arena, list, key, &max_steps_choices);
+    if (std.mem.eql(u8, leaf, "agent.bash_timeout"))
+        return appendWithOptionalReset(arena, list, key, &bash_timeout_choices);
     if (std.mem.eql(u8, leaf, "generation.draft_length"))
         return appendWithOptionalReset(arena, list, key, &draft_length_choices);
     if (std.mem.eql(u8, leaf, "generation.draft_max_depth"))

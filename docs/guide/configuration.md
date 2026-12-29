@@ -180,7 +180,9 @@ and 64K–512K measurements on 48 GB unified memory.
 
 `agent.think` sets the reasoning effort (`off`, `low`, `medium`,
 `high`, `xhigh`), `agent.thinking_budget` caps the reasoning tokens of a turn
-(0 to 16384), and `agent.max_steps` bounds the tool calls of a turn.
+(0 to 16384), `agent.max_steps` bounds the tool calls of a turn, and
+`agent.bash_timeout` sets the host wall-clock ceiling in seconds for one
+`bash` call (default 300, max 900).
 `agent.instructions` is `auto` (read `AGENTS.md`, then `CLAUDE.md`, from
 the working directory), `off`, or a path. `agent.skills` is `auto`
 (discover skills from `.agents/skills` in the workspace then
@@ -232,7 +234,7 @@ generation.*     max_tokens, think, speculative, draft_length,
                  draft_max_depth, image_max_tokens, sampling.{temperature,
                  top_k, top_p, min_p, presence_penalty, repetition_penalty}
 agent.*          think, fold_thinking, theme, instructions, skills,
-                 skills_ignore, thinking_budget, max_steps, web
+                 skills_ignore, thinking_budget, max_steps, bash_timeout, web
 decide.*         model
 embed.*          model
 speech.*         model, voice
@@ -300,6 +302,7 @@ is the computed budget.
     "skills_ignore": [],
     "thinking_budget": 2048,
     "max_steps": 32,
+    "bash_timeout": 300,
     "web": false
   },
   "decide": {

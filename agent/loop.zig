@@ -3561,7 +3561,7 @@ test "the tools block the profile renders is pinned to its measured size" {
     const without = try Profile.qwen4.render(a, &messages, &.{}, .low, .{});
     // The six tools' block in the Qwen4 rendering, in bytes. Pinned so a
     // tool description edit cannot grow the context silently.
-    try testing.expectEqual(@as(usize, 4826), with_tools.len - without.len);
+    try testing.expectEqual(@as(usize, 4933), with_tools.len - without.len);
 }
 
 test "every step that reasoned closes its own thinking block" {

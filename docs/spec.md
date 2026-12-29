@@ -218,6 +218,8 @@ is a typed result or refusal, and truncation is always marked:
 | config file (bytes) | 65,536 | app/config.zig `max_file_bytes` |
 | agent steps per turn (`agent.max_steps`) | 32 | app/config.zig `default_max_steps` |
 | agent steps per turn, most | 128 | app/config.zig `max_steps` |
+| agent bash timeout (`agent.bash_timeout`, seconds) | 300 | app/config.zig `default_bash_timeout` |
+| agent bash timeout, most (seconds) | 900 | app/config.zig `max_bash_timeout` |
 | agent turns per session | 256 | agent/loop.zig `max_turns` |
 | agent instructions file (bytes) | 8,192 | agent/system_prompt.zig `max_instructions_bytes` |
 | agent skills discovered | 64 | agent/skills.zig `max_skills` |

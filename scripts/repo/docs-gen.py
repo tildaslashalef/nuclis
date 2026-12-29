@@ -43,6 +43,8 @@ LIMITS = [
     ("config file (bytes)", "app/config.zig", "max_file_bytes"),
     ("agent steps per turn (`agent.max_steps`)", "app/config.zig", "default_max_steps"),
     ("agent steps per turn, most", "app/config.zig", "max_steps"),
+    ("agent bash timeout (`agent.bash_timeout`, seconds)", "app/config.zig", "default_bash_timeout"),
+    ("agent bash timeout, most (seconds)", "app/config.zig", "max_bash_timeout"),
     ("agent turns per session", "agent/loop.zig", "max_turns"),
     ("agent instructions file (bytes)", "agent/system_prompt.zig", "max_instructions_bytes"),
     ("agent skills discovered", "agent/skills.zig", "max_skills"),

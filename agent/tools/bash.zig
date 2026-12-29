@@ -1,18 +1,21 @@
 //! `bash` — run one shell command in the workspace.
 //!
 //! One command string through `/bin/sh -c`, with host-constant bounds on the
-//! combined output (1 MiB) and wall time (300 s). The command's stderr is
-//! folded into its stdout at the shell level (`exec 2>&1`), so the model reads
-//! one ordered stream rather than two interleaved approximations. The shell
-//! leads its own process group: cancellation, the timeout, and the output
-//! bound end the whole group (`stop`: TERM, a grace, then KILL) and reap the
-//! shell, so a command that ignores TERM, a pipeline, or a `&` job cannot
-//! outlive them. Exceeding the output bound returns the prefix with
-//! `truncated` set. A command quiet 15 s with a process of its group
-//! listening on TCP is a server in the foreground and is stopped the same
-//! way (`listening`). A command the user types (`runTyped`) is checked
-//! sooner, and its server, or a `&` job left holding its output, runs on
-//! as a `Job` in the caller's `Jobs` instead, its output still read so it
+//! combined output (1 MiB) and wall time (`agent.bash_timeout`, default 300 s,
+//! ceiling 900 s; a model-supplied `timeout` is clamped to
+//! `[1, agent.bash_timeout]`). The command's stderr is folded into its stdout
+//! at the shell level (`exec 2>&1`), so the model reads one ordered stream
+//! rather than two interleaved approximations. The shell leads its own process
+//! group: cancellation, the timeout, the output bound, and clean exit of a
+//! model-invoked command end any surviving process in the group (TERM, polling
+//! up to the grace window, then KILL) before reaping the shell, so a command
+//! that ignores TERM, a pipeline, or a `&` job in the group cannot outlive
+//! them. Exceeding the output bound returns the prefix with `truncated` set.
+//! A command quiet 15 s with a process of its group listening on TCP and no
+//! active sibling foreground work is a server in the foreground and is stopped
+//! the same way (`listening`). A command the user types (`runTyped`) is
+//! checked sooner, and its server, or a `&` job left holding its output, runs
+//! on as a `Job` in the caller's `Jobs` instead, its output still read so it
 //! never blocks on a full pipe. An output longer than
 //! `head_lines + tail_lines` reaches the model as its head and tail with the
 //! omitted count marked between them.
@@ -29,12 +32,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const config = @import("app").config;
 const interrupt = @import("app").interrupt;
 
 pub const tool: root.Tool = .{
     .name = "bash",
     .description = "Run a shell command in the workspace and get its exit status and output (stdout and stderr together, bounded). For running things: tests, builds, git, scripts, and counting over files (wc, grep -c, sort | uniq -c). Not for workspace files: read_file reads one, grep and glob search, write_file creates one, edit_file changes one, and they show the user the change.",
-    .parameters = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The command line, run by /bin/sh from the workspace root.\"}},\"required\":[\"command\"]}",
+    .parameters = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The command line, run by /bin/sh from the workspace root.\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Optional deadline in seconds; clamped to the host limit.\"}},\"required\":[\"command\"]}",
     .label = "Running command",
     .display = "Bash",
     .subject = "command",
@@ -53,7 +57,6 @@ pub const note_prefix = "[bash: ";
 /// How the elision marker, `note_prefix` and a count, ends.
 pub const omitted_suffix = " lines omitted]";
 const max_command: usize = 32 * 1024;
-const timeout_ns: i96 = 300 * std.time.ns_per_s;
 const poll_ms: i64 = 100;
 /// How long a stopped command's group has to exit on TERM before KILL.
 const grace_ms: i64 = 2000;
@@ -82,7 +85,19 @@ const git_probe_max: usize = 256;
 const git_probe_timeout_ms: i64 = 5000;
 const fallback_path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-const Args = struct { command: []const u8 };
+const Args = struct { command: []const u8, timeout: ?i64 = null };
+
+/// Resolves the effective bash wall-clock deadline in seconds: the host ceiling
+/// (`agent.bash_timeout`, bounded to `1..config.max_bash_timeout`), optionally
+/// lowered by a model-supplied `timeout` clamped to `[1, host_timeout]`.
+pub fn effectiveTimeout(host_timeout: usize, requested: ?i64) usize {
+    const host = std.math.clamp(host_timeout, 1, config.max_bash_timeout);
+    const req = requested orelse return host;
+    if (req <= 1) return 1;
+    const req_u: u64 = @intCast(req); // checked: `req > 1`
+    if (req_u >= host) return host;
+    return @intCast(req_u); // checked: `req_u < host <= config.max_bash_timeout`
+}
 
 /// How long the output is still read after the shell exits while a process
 /// it left in the background holds the output open.
@@ -113,10 +128,10 @@ const Outcome = enum { completed, timed_out, cancelled, truncated, read_failed, 
 
 fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u8) std.mem.Allocator.Error!root.Result {
     const parsed = std.json.parseFromSlice(Args, alloc, arguments, .{ .ignore_unknown_fields = true }) catch {
-        return root.fail(alloc, "bash: arguments must be a JSON object with a \"command\" string", .{});
+        return root.fail(alloc, "bash: arguments must be a JSON object with a \"command\" string and optional integer \"timeout\"", .{});
     };
     defer parsed.deinit();
-    return execute(workspace, alloc, parsed.value.command, null);
+    return execute(workspace, alloc, parsed.value.command, parsed.value.timeout, null);
 }
 
 /// Runs a command the user typed (`!`): `run`'s bounds and result, except
@@ -124,7 +139,7 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
 /// as a `Job` in `jobs` while fewer than `max_jobs` do. The result is
 /// owned by `jobs.alloc`.
 pub fn runTyped(workspace: root.Workspace, jobs: *Jobs, command: []const u8) std.mem.Allocator.Error!root.Result {
-    return execute(workspace, jobs.alloc, command, jobs);
+    return execute(workspace, jobs.alloc, command, null, jobs);
 }
 
 /// The readers of a command's output, on the heap: a kept job takes them
@@ -134,10 +149,12 @@ const Pipes = struct {
     storage: std.Io.File.MultiReader.Buffer(2),
 };
 
-fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const u8, jobs: ?*Jobs) std.mem.Allocator.Error!root.Result {
+fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const u8, requested_timeout: ?i64, jobs: ?*Jobs) std.mem.Allocator.Error!root.Result {
     if (command.len == 0) return root.fail(alloc, "bash: command is empty", .{});
     if (command.len > max_command) return root.fail(alloc, "bash: command is too long ({d} bytes, max {d})", .{ command.len, max_command });
     if (std.mem.indexOfScalar(u8, command, 0) != null) return root.fail(alloc, "bash: command contains a NUL byte", .{});
+    const limit_s = effectiveTimeout(workspace.bash_timeout, requested_timeout);
+    const limit_ns: i96 = @as(i96, limit_s) * std.time.ns_per_s;
 
     var env = try childEnv(alloc, workspace);
     defer env.deinit();
@@ -194,7 +211,7 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
             outcome = .cancelled;
             break;
         }
-        if (started.durationTo(std.Io.Clock.awake.now(workspace.io)).nanoseconds >= timeout_ns) {
+        if (started.durationTo(std.Io.Clock.awake.now(workspace.io)).nanoseconds >= limit_ns) {
             outcome = .timed_out;
             break;
         }
@@ -231,9 +248,20 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
                 (if (checked_at) |at| at.durationTo(now).nanoseconds >= check_ms * std.time.ns_per_ms else true))
             {
                 checked_at = now;
-                if (listening(alloc, workspace.io, child.id.?, &ports)) { // checked: spawned
-                    outcome = .serving;
-                    break;
+                const pgid = child.id.?; // checked: spawned
+                var listeners: Listeners = .{};
+                if (listening(alloc, workspace.io, pgid, &ports, &listeners)) {
+                    var sibling = hasSiblingWork(alloc, workspace.io, pgid, listeners.slice());
+                    if (!sibling and !containsPid(listeners.slice(), pgid)) {
+                        // One brief re-probe guards against catching the sub-millisecond
+                        // fork gap between iterations of a background-server polling loop.
+                        workspace.io.sleep(.fromMilliseconds(60), .awake) catch {};
+                        sibling = hasSiblingWork(alloc, workspace.io, pgid, listeners.slice());
+                    }
+                    if (!sibling) {
+                        outcome = .serving;
+                        break;
+                    }
                 }
             }
         }
@@ -249,7 +277,8 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
     // with its readers as they are, emptied of what this result holds.
     var kept: ?*Job = null;
     if (jobs) |list| if (list.list.items.len < max_jobs and (outcome == .serving or outcome == .left_running)) {
-        if (outcome == .left_running) _ = listening(alloc, workspace.io, child.id.?, &ports); // checked: spawned
+        var listeners: Listeners = .{};
+        if (outcome == .left_running) _ = listening(alloc, workspace.io, child.id.?, &ports, &listeners); // checked: spawned
         reader.reader(0).tossBuffered();
         reader.reader(1).tossBuffered();
         kept = try list.adopt(child, pipes, command, ports, outcome == .serving);
@@ -257,25 +286,44 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
         reader_ready = false;
         child_live = false;
     };
-    if (reader_ready) {
-        reader.deinit();
-        reader_ready = false;
-    }
 
     var term: std.process.Child.Term = .{ .exited = 0 };
     var stopped_left = false;
+    var stopped_orphan = false;
     if (kept != null) {
         // Its shell is the job's: reaped when the job ends or is stopped.
     } else if (outcome == .left_running) {
-        // The shell is done: end what it left in its group while the
-        // unreaped shell still holds the group's id, then reap it.
-        stopped_left = endGroup(child.id.?, workspace.io); // checked: spawned
+        // Signal surviving group members while the unreaped shell pins `-pgid`
+        // and while pipes are still open (so writers do not race on SIGPIPE),
+        // then close pipes and reap the shell.
+        const pid = child.id.?; // checked: spawned
+        stopped_left = endGroupOrphans(pid, workspace.io);
+        if (reader_ready) {
+            reader.deinit();
+            reader_ready = false;
+        }
         term = child.wait(workspace.io) catch |err| return root.fail(alloc, "bash: could not reap the command: {s}", .{@errorName(err)});
         child_live = false;
     } else if (outcome == .completed) {
+        if (reader_ready) {
+            reader.deinit();
+            reader_ready = false;
+        }
+        const pid = child.id.?; // checked: spawned
+        // Wait until the shell has exited without reaping it so its exit status
+        // is locked in and `-pgid` stays pinned while any stray orphans in the
+        // group are stopped (model-invoked commands only).
+        if (jobs == null) {
+            waitExitedNoReap(pid);
+            stopped_orphan = endGroupOrphans(pid, workspace.io);
+        }
         term = child.wait(workspace.io) catch |err| return root.fail(alloc, "bash: could not reap the command: {s}", .{@errorName(err)});
         child_live = false;
     } else {
+        if (reader_ready) {
+            reader.deinit();
+            reader_ready = false;
+        }
         stop(&child, workspace.io);
         child_live = false;
     }
@@ -312,8 +360,8 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
         },
         .timed_out => {
             is_error = true;
-            try text.appendSlice(alloc, "\n[bash: timed out after 300 s; a command that does not exit, such as a server, runs in the background: `cmd > cmd.log 2>&1 & sleep 2; …; kill $!`]");
-            try summary.appendSlice(alloc, "timed out after 300 s");
+            try text.print(alloc, "\n[bash: timed out after {d} s; a command that does not exit, such as a server, runs in the background: `cmd > cmd.log 2>&1 & sleep 2; …; kill $!`]", .{limit_s});
+            try summary.print(alloc, "timed out after {d} s", .{limit_s});
         },
         .read_failed => {
             is_error = true;
@@ -334,7 +382,9 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
             try text.print(alloc, "\n[bash: output stopped at {d} bytes and the command was killed]", .{max_output});
             try summary.print(alloc, "output truncated at {d} bytes", .{max_output});
         },
-        .completed => {},
+        .completed => if (stopped_orphan) {
+            try text.appendSlice(alloc, "\n[bash: stopped a background process left running after the command exited]");
+        },
     }
     switch (term) {
         .exited => |code| if (code != 0) {
@@ -420,14 +470,68 @@ fn stop(child: *std.process.Child, io: std.Io) void {
     _ = child.wait(io) catch {};
 }
 
-/// Ends what an exited, unreaped shell left in its group: TERM, a grace,
-/// then KILL. Whether anything was signalled; the shell's zombie counts as
-/// a member, so the grace is spent whole.
-fn endGroup(pid: std.posix.pid_t, io: std.Io) bool {
+/// Ends any surviving processes other than the exited, unreaped shell `pid`
+/// in process group `-pid`: returns false immediately with zero sleep when no
+/// other process is in the group; otherwise sends TERM, polls up to `grace_ms`
+/// until no other member remains, and sends KILL if any survive. The caller
+/// reaps `pid` afterward, so `-pid` stays pinned throughout and cannot be
+/// reused by an unrelated process group.
+fn endGroupOrphans(pid: std.posix.pid_t, io: std.Io) bool {
+    if (!groupHasOtherMember(pid, io)) return false;
     std.posix.kill(-pid, .TERM) catch return false;
-    io.sleep(.fromMilliseconds(grace_ms), .awake) catch {};
-    std.posix.kill(-pid, .KILL) catch {};
+    const termed = std.Io.Clock.awake.now(io);
+    while (termed.durationTo(std.Io.Clock.awake.now(io)).nanoseconds < grace_ms * std.time.ns_per_ms) {
+        if (!groupHasOtherMember(pid, io)) return true;
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+    if (groupHasOtherMember(pid, io)) std.posix.kill(-pid, .KILL) catch {};
     return true;
+}
+
+/// Whether process group `pgid` contains any live process other than `pgid`
+/// itself (the unreaped shell zombie). Zero-fork kernel lookup on macOS
+/// (`proc_listpgrppids`) and `/proc` scan on Linux.
+fn groupHasOtherMember(pgid: std.posix.pid_t, io: std.Io) bool {
+    if (builtin.os.tag.isDarwin()) {
+        const darwin = struct {
+            // Unlike `proc_listpids` (which returns bytes), `proc_listpgrppids`
+            // returns the number of `pid_t` entries written into `buffer`.
+            extern "c" fn proc_listpgrppids(pgrpid: std.posix.pid_t, buffer: ?*anyopaque, buffersize: c_int) c_int;
+        };
+        var pids: [64]std.posix.pid_t = undefined;
+        const n = darwin.proc_listpgrppids(pgid, &pids, @sizeOf(@TypeOf(pids)));
+        if (n <= 0) return false;
+        const count = @min(@as(usize, @intCast(n)), pids.len); // checked: `n > 0`
+        for (pids[0..count]) |p| if (p != pgid) return true;
+        return false;
+    } else if (builtin.os.tag == .linux) {
+        var proc_dir = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return false;
+        defer proc_dir.close(io);
+        var it = proc_dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .directory and entry.kind != .unknown) continue;
+            const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+            if (pid == pgid) continue;
+            var path_buf: [64]u8 = undefined;
+            const stat_path = std.fmt.bufPrint(&path_buf, "{s}/stat", .{entry.name}) catch continue;
+            var file = proc_dir.openFile(io, stat_path, .{}) catch continue;
+            defer file.close(io);
+            var stat_buf: [512]u8 = undefined;
+            // `/proc/<pid>/stat` reports st_size == 0; stream directly instead of stat-sizing.
+            const got = file.readStreaming(io, &.{&stat_buf}) catch continue;
+            const content = stat_buf[0..got];
+            const rparen = std.mem.lastIndexOfScalar(u8, content, ')') orelse continue;
+            var fields = std.mem.tokenizeScalar(u8, content[rparen + 1 ..], ' ');
+            const state = fields.next() orelse continue;
+            if (state.len > 0 and state[0] == 'Z') continue;
+            _ = fields.next() orelse continue; // ppid
+            const pgrp_s = fields.next() orelse continue;
+            const pgrp = std.fmt.parseInt(std.posix.pid_t, pgrp_s, 10) catch continue;
+            if (pgrp == pgid) return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 /// The addresses `listening` found, as `lsof` names them (`*:3000`).
@@ -596,14 +700,39 @@ pub const Jobs = struct {
     }
 };
 
+const Listeners = struct {
+    buf: [16]std.posix.pid_t = undefined,
+    len: usize = 0,
+
+    fn add(self: *Listeners, pid: std.posix.pid_t) void {
+        if (containsPid(self.slice(), pid)) return;
+        if (self.len < self.buf.len) {
+            self.buf[self.len] = pid;
+            self.len += 1;
+        }
+    }
+
+    fn slice(self: *const Listeners) []const std.posix.pid_t {
+        return self.buf[0..self.len];
+    }
+};
+
+fn containsPid(list: []const std.posix.pid_t, pid: std.posix.pid_t) bool {
+    for (list) |p| if (p == pid) return true;
+    return false;
+}
+
+const Proc = struct { pid: std.posix.pid_t, ppid: std.posix.pid_t };
+
 /// Whether a process in group `pgid` listens on TCP, asked of `lsof`
 /// (bounded in time and output); false when it cannot tell, as where
-/// `lsof` is missing. Fills `ports` with the addresses.
-fn listening(alloc: std.mem.Allocator, io: std.Io, pgid: std.posix.pid_t, ports: *Ports) bool {
+/// `lsof` is missing. Fills `ports` with the addresses and `listeners`
+/// with the listening PIDs.
+fn listening(alloc: std.mem.Allocator, io: std.Io, pgid: std.posix.pid_t, ports: *Ports, listeners: *Listeners) bool {
     var number: [24]u8 = undefined;
     const group = std.fmt.bufPrint(&number, "{d}", .{pgid}) catch return false;
     const result = std.process.run(alloc, io, .{
-        .argv = &.{ "lsof", "-nP", "-b", "-w", "-a", "-g", group, "-iTCP", "-sTCP:LISTEN", "-Fn" },
+        .argv = &.{ "lsof", "-nP", "-b", "-w", "-a", "-g", group, "-iTCP", "-sTCP:LISTEN", "-Fpn" },
         .stdout_limit = .limited(lsof_max),
         .stderr_limit = .limited(lsof_max),
         .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = lsof_timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
@@ -612,11 +741,19 @@ fn listening(alloc: std.mem.Allocator, io: std.Io, pgid: std.posix.pid_t, ports:
     defer alloc.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) return false;
     ports.len = 0;
+    listeners.len = 0;
     var lines = std.mem.splitScalar(u8, result.stdout, '\n');
     var found = false;
+    var current_pid: ?std.posix.pid_t = null;
     while (lines.next()) |line| {
-        if (line.len < 2 or line[0] != 'n') continue;
+        if (line.len < 2) continue;
+        if (line[0] == 'p') {
+            current_pid = std.fmt.parseInt(std.posix.pid_t, line[1..], 10) catch null;
+            continue;
+        }
+        if (line[0] != 'n') continue;
         found = true;
+        if (current_pid) |pid| listeners.add(pid);
         const name = line[1..];
         const sep: []const u8 = if (ports.len > 0) ", " else "";
         if (ports.len + sep.len + name.len > ports.buf.len) continue;
@@ -626,6 +763,82 @@ fn listening(alloc: std.mem.Allocator, io: std.Io, pgid: std.posix.pid_t, ports:
         ports.len += sep.len + name.len;
     }
     return found;
+}
+
+/// Whether `pgid` has any live process outside the listening server's own
+/// subtree (such as a foreground `sleep`, `curl`, or test runner running
+/// alongside a backgrounded server). Fails safe (returns true, deferring to
+/// `agent.bash_timeout`) on `ps` errors, truncation, or overflow so a valid
+/// command is never falsely killed; returns false if `ps` is absent.
+fn hasSiblingWork(alloc: std.mem.Allocator, io: std.Io, pgid: std.posix.pid_t, listeners: []const std.posix.pid_t) bool {
+    if (listeners.len == 0) return false;
+    const result = std.process.run(alloc, io, .{
+        .argv = &.{ "ps", "-e", "-o", "pid=,ppid=,pgid=,stat=" },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = lsof_timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
+    }) catch |err| return err != error.FileNotFound;
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return true;
+
+    var procs: [256]Proc = undefined;
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+        const pid_s = fields.next() orelse continue;
+        const ppid_s = fields.next() orelse continue;
+        const pgid_s = fields.next() orelse continue;
+        const stat_s = fields.next() orelse continue;
+        // Skip zombies: an unreaped exited child is not active foreground work.
+        if (stat_s.len > 0 and stat_s[0] == 'Z') continue;
+        const row_pgid = std.fmt.parseInt(std.posix.pid_t, pgid_s, 10) catch continue;
+        if (row_pgid != pgid) continue;
+        const pid = std.fmt.parseInt(std.posix.pid_t, pid_s, 10) catch continue;
+        const ppid = std.fmt.parseInt(std.posix.pid_t, ppid_s, 10) catch continue;
+        if (count >= procs.len) return true;
+        procs[count] = .{ .pid = pid, .ppid = ppid };
+        count += 1;
+    }
+    return hasForegroundSibling(pgid, procs[0..count], listeners);
+}
+
+/// Pure component check over the processes in `pgid`: removing the shell
+/// `pgid` splits its children into independent job subtrees. Returns true
+/// when any non-shell process belongs to a subtree containing no listener.
+/// When `pgid` itself is a listener (e.g. `exec uvicorn --workers 2`), every
+/// process in the group belongs to that server, so returns false.
+fn hasForegroundSibling(pgid: std.posix.pid_t, procs: []const Proc, listeners: []const std.posix.pid_t) bool {
+    if (procs.len == 0 or listeners.len == 0) return false;
+    if (containsPid(listeners, pgid)) return false;
+    var in_server: [256]bool = @splat(false);
+    const n = @min(procs.len, in_server.len);
+    for (procs[0..n], 0..) |p, i| {
+        if (p.pid != pgid and containsPid(listeners, p.pid)) in_server[i] = true;
+    }
+    var changed = true;
+    var pass: usize = 0;
+    while (changed and pass < n) : (pass += 1) {
+        changed = false;
+        for (procs[0..n], 0..) |child, ci| {
+            if (child.pid == pgid or child.ppid == pgid) continue;
+            for (procs[0..n], 0..) |parent, pi| {
+                if (parent.pid == pgid or parent.pid != child.ppid) continue;
+                if (in_server[ci] and !in_server[pi]) {
+                    in_server[pi] = true;
+                    changed = true;
+                } else if (in_server[pi] and !in_server[ci]) {
+                    in_server[ci] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (procs[0..n], 0..) |p, i| {
+        if (p.pid != pgid and !in_server[i]) return true;
+    }
+    return false;
 }
 
 /// Where a child of the workspace starts. The agent's workspace is the
@@ -720,6 +933,18 @@ const WorkspaceLookup = struct {
 };
 
 extern "c" fn waitid(idtype: c_int, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
+
+/// Blocks until `pid` has exited without reaping it (`WNOWAIT`), so its exit
+/// status is locked in and its PGID remains pinned until `Child.wait`.
+fn waitExitedNoReap(pid: std.posix.pid_t) void {
+    const p_pid: c_int = 1; // P_PID on Linux and Darwin
+    var info = std.mem.zeroes(std.c.siginfo_t);
+    const nowait: c_int = if (builtin.os.tag.isDarwin()) 0x20 else 0x01000000;
+    const options: c_int = 4 | nowait; // WEXITED | WNOWAIT
+    while (waitid(p_pid, @intCast(pid), &info, options) != 0) { // checked: a child's pid, positive
+        if (std.c._errno().* != @backingInt(std.posix.E.INTR)) return;
+    }
+}
 
 /// Whether `pid` has exited, without reaping it (`WNOWAIT`): `Child.wait`
 /// still reaps it and frees its pipes.
@@ -2170,4 +2395,107 @@ test "the child runs with no editor, pager, credential prompt, or ssh question" 
     try testing.expect(started.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds < 20 * std.time.ns_per_s);
     try testing.expect(commit.is_error);
     try testing.expect(std.mem.indexOf(u8, commit.text, "empty commit message") != null);
+}
+
+test "orphan background process with redirected stdio is reaped on clean exit with zero idle delay" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    // Normal command pays no grace_ms delay and gets no orphan note.
+    const fast_start = std.Io.Clock.awake.now(testing.io);
+    var plain = try run(fixture.ws, alloc, "{\"command\":\"echo ok\"}");
+    defer plain.deinit(alloc);
+    const fast_ns = fast_start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(!plain.is_error);
+    try testing.expectEqualStrings("ok\n", plain.text);
+    try testing.expect(fast_ns < grace_ms * std.time.ns_per_ms);
+
+    // Background daemon with redirected stdio is killed when the shell exits.
+    var orphan = try run(fixture.ws, alloc, "{\"command\":\"sleep 60 >/dev/null 2>&1 & echo $! > bg.pid; echo done\"}");
+    defer orphan.deinit(alloc);
+    try testing.expect(!orphan.is_error);
+    try testing.expect(std.mem.startsWith(u8, orphan.text, "done\n"));
+    try testing.expect(std.mem.indexOf(u8, orphan.text, "stopped a background process left running") != null);
+    const text = try fixture.tmp.dir.readFileAlloc(testing.io, "bg.pid", alloc, .limited(32));
+    defer alloc.free(text);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
+    var gone = false;
+    for (0..200) |_| {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch {
+            gone = true;
+            break;
+        };
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(gone);
+}
+
+test "hasForegroundSibling distinguishes foreground servers from background servers with sibling work" {
+    // Foreground server: sh(10) -> python(11, listener).
+    try testing.expect(!hasForegroundSibling(10, &.{ .{ .pid = 10, .ppid = 1 }, .{ .pid = 11, .ppid = 10 } }, &.{11}));
+    // Foreground dev wrapper: sh(10) -> npm(11) -> {vite(12, listener), esbuild(13)}.
+    try testing.expect(!hasForegroundSibling(10, &.{
+        .{ .pid = 10, .ppid = 1 },
+        .{ .pid = 11, .ppid = 10 },
+        .{ .pid = 12, .ppid = 11 },
+        .{ .pid = 13, .ppid = 11 },
+    }, &.{12}));
+    // Exec'd shell listening directly (including multi-worker children).
+    try testing.expect(!hasForegroundSibling(10, &.{.{ .pid = 10, .ppid = 1 }}, &.{10}));
+    try testing.expect(!hasForegroundSibling(10, &.{
+        .{ .pid = 10, .ppid = 1 },
+        .{ .pid = 11, .ppid = 10 },
+        .{ .pid = 12, .ppid = 10 },
+    }, &.{10}));
+    // Background server + foreground sleep: sh(10) -> server(11, listener) and sh(10) -> sleep(12).
+    try testing.expect(hasForegroundSibling(10, &.{
+        .{ .pid = 10, .ppid = 1 },
+        .{ .pid = 11, .ppid = 10 },
+        .{ .pid = 12, .ppid = 10 },
+    }, &.{11}));
+    // Subshell-backgrounded server (reparented to 1) + foreground test runner.
+    try testing.expect(hasForegroundSibling(10, &.{
+        .{ .pid = 10, .ppid = 1 },
+        .{ .pid = 11, .ppid = 1 },
+        .{ .pid = 12, .ppid = 10 },
+        .{ .pid = 13, .ppid = 12 },
+    }, &.{11}));
+}
+
+test "backgrounded TCP listener with quiet foreground sleep is not killed as a foreground server" {
+    const alloc = testing.allocator;
+    if (!haveTools(alloc)) return error.SkipZigTest;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // Sleep longer than server_quiet_ms (300 ms in tests) while the server is backgrounded.
+    var result = try run(fixture.ws, alloc, "{\"command\":\"python3 -c \\\"import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); time.sleep(60)\\\" >/dev/null 2>&1 & PID=$!; sleep 1; kill $PID; echo finished\"}");
+    defer result.deinit(alloc);
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.text, "server in the foreground") == null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "finished") != null);
+}
+
+test "effectiveTimeout clamps model requests to [1, host_timeout] and bash enforces shorter timeout" {
+    try testing.expectEqual(@as(usize, 300), effectiveTimeout(300, null));
+    try testing.expectEqual(@as(usize, 60), effectiveTimeout(300, 60));
+    try testing.expectEqual(@as(usize, 300), effectiveTimeout(300, 900));
+    try testing.expectEqual(@as(usize, 600), effectiveTimeout(600, null));
+    try testing.expectEqual(@as(usize, 600), effectiveTimeout(600, 900));
+    try testing.expectEqual(@as(usize, 900), effectiveTimeout(1200, 1200));
+    try testing.expectEqual(@as(usize, 1), effectiveTimeout(300, 0));
+    try testing.expectEqual(@as(usize, 1), effectiveTimeout(300, -5));
+    try testing.expectEqual(@as(usize, 1), effectiveTimeout(0, null));
+
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const started = std.Io.Clock.awake.now(testing.io);
+    var result = try run(fixture.ws, alloc, "{\"command\":\"sleep 10\",\"timeout\":1}");
+    defer result.deinit(alloc);
+    const elapsed_ns = started.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(result.is_error);
+    try testing.expect(elapsed_ns < 8 * std.time.ns_per_s);
+    try testing.expect(std.mem.indexOf(u8, result.text, "timed out after 1 s") != null);
+    try testing.expectEqualStrings("timed out after 1 s · 0 lines", result.summary.?);
 }

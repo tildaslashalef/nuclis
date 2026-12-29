@@ -22,6 +22,7 @@ const web_fetch = @import("web_fetch.zig");
 const web_context = @import("web_context.zig");
 const load_skill = @import("load_skill.zig");
 const skills_mod = @import("../skills.zig");
+const app_config = @import("app").config;
 const web = @import("app").web;
 
 pub const Allocator = std.mem.Allocator;
@@ -60,6 +61,8 @@ pub const Workspace = struct {
     web_page_chars: u32 = web.tools.max_page_chars,
     /// Discovered skills for this session; null or empty omits `load_skill`.
     skills: ?*const skills_mod.Catalog = null,
+    /// Host ceiling in seconds for one `bash` command (`agent.bash_timeout`).
+    bash_timeout: usize = app_config.default_bash_timeout,
 
     /// Whether a canonical path is the workspace's or a scratch directory's.
     fn allowed(self: Workspace, abs: []const u8) bool {

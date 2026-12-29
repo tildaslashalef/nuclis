@@ -453,6 +453,10 @@ pub const Config = struct {
         /// offers to continue), 1..`max_steps`, for every model and `--print`
         /// alike.
         max_steps: usize = default_max_steps,
+        /// Wall-clock deadline in seconds for one `bash` command,
+        /// 1..`max_bash_timeout`. Models may pass a shorter `timeout`, never a
+        /// longer one.
+        bash_timeout: usize = default_bash_timeout,
         /// Offer `web_search` and `web_fetch`, and `web_context` when the
         /// service answers it, served by `web.url`. Off by default: the
         /// tools and their guidelines are absent until set.
@@ -539,6 +543,10 @@ pub const default_thinking_budget: usize = 2048;
 /// `/steps` is held to.
 pub const default_max_steps: usize = 32;
 pub const max_steps: usize = 128;
+
+/// `agent.bash_timeout`'s default and host ceiling (seconds).
+pub const default_bash_timeout: usize = 300;
+pub const max_bash_timeout: usize = 900;
 
 /// One registry entry: what it overrides for one model and, outside the
 /// catalogue, where the model lives. `path` (relative to `<root>/models`
@@ -1017,6 +1025,10 @@ fn validate(cfg: *const Config, diag: *Diagnostic) !void {
         diag.set("agent.max_steps must be 1..{d} (found {d})", .{ max_steps, cfg.agent.max_steps });
         return error.InvalidConfigValue;
     }
+    if (cfg.agent.bash_timeout == 0 or cfg.agent.bash_timeout > max_bash_timeout) {
+        diag.set("agent.bash_timeout must be 1..{d} (found {d})", .{ max_bash_timeout, cfg.agent.bash_timeout });
+        return error.InvalidConfigValue;
+    }
     try validateSampling(cfg.generation.sampling, "generation.sampling", diag);
     try validateWeb(cfg, diag);
     try validateRange(cfg.serve.transcription_bytes, "serve.transcription_bytes", max_transcription_bytes, diag);
@@ -1179,6 +1191,8 @@ pub const Resolved = struct {
     thinking_budget: usize,
     /// `agent.max_steps` or `--max-steps`: a turn's step budget.
     max_steps: usize,
+    /// `agent.bash_timeout`: host ceiling in seconds for one `bash` command.
+    bash_timeout: usize,
     /// The agent's token cache budgets.
     cache: Config.Cache,
     /// The search service the agent's web tools use; null unless
@@ -1378,6 +1392,7 @@ pub fn resolve(loaded: *const Loaded, model: ?[]const u8, flags: Flags, command:
         .skills_ignore = cfg.agent.skills_ignore.names,
         .thinking_budget = thinking_budget.value,
         .max_steps = flags.max_steps orelse cfg.agent.max_steps,
+        .bash_timeout = cfg.agent.bash_timeout,
         .cache = cfg.cache,
         .web_url = if (cfg.agent.web) cfg.web.url else null,
         .config_file = if (loaded.found) loaded.path else null,
@@ -1877,7 +1892,7 @@ pub const Effective = struct {
     engine: struct { model: []const u8, backend: Backend, ctx_size: usize, kv_precision: KvPrecision, kv_paging: KvPaging },
     /// `draft_max_depth` is the resolved cap, 0 when drafting has none.
     generation: struct { max_tokens: usize, think: Effort, speculative: bool, draft_length: usize, draft_max_depth: usize, image_max_tokens: ImageMaxTokens, sampling: inference.sampling.Options },
-    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, skills: []const u8, skills_ignore: SkillNames, thinking_budget: usize, max_steps: usize, web: bool },
+    agent: struct { think: Effort, fold_thinking: bool, theme: ThemeName, instructions: []const u8, skills: []const u8, skills_ignore: SkillNames, thinking_budget: usize, max_steps: usize, bash_timeout: usize, web: bool },
     decide: Config.Decide,
     embed: Config.Embed,
     speech: Config.Speech,
@@ -1898,7 +1913,7 @@ pub const Effective = struct {
             .profile = gen.profile,
             .engine = .{ .model = gen.model, .backend = gen.backend, .ctx_size = gen.ctx_size, .kv_precision = gen.kv_precision, .kv_paging = gen.kv_paging },
             .generation = .{ .max_tokens = gen.max_tokens, .think = gen.think, .speculative = gen.speculative, .draft_length = gen.draft_length, .draft_max_depth = gen.draft_max_depth orelse 0, .image_max_tokens = gen.image_max_tokens, .sampling = gen.samplingOptions() },
-            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .skills = agent.skills, .skills_ignore = loaded.config.agent.skills_ignore, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .web = loaded.config.agent.web },
+            .agent = .{ .think = agent.think, .fold_thinking = agent.fold_thinking, .theme = agent.theme, .instructions = agent.instructions, .skills = agent.skills, .skills_ignore = loaded.config.agent.skills_ignore, .thinking_budget = agent.thinking_budget, .max_steps = agent.max_steps, .bash_timeout = agent.bash_timeout, .web = loaded.config.agent.web },
             .decide = loaded.config.decide,
             .embed = loaded.config.embed,
             .speech = loaded.config.speech,
@@ -3066,5 +3081,29 @@ test "kv_paging defaults to off, validates bounds, resolves across layers, and r
         var d: Diagnostic = .{};
         try std.testing.expectError(case.err, fromText(alloc, case.text, "bad.json", &d));
         try std.testing.expect(std.mem.indexOf(u8, d.message(), case.needle) != null);
+    }
+}
+
+test "agent.bash_timeout parses, defaults to 300, and enforces 1..max_bash_timeout" {
+    const alloc = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var empty = try fromText(alloc, "{}", "empty.json", &diag);
+    defer empty.deinit();
+    try std.testing.expectEqual(default_bash_timeout, empty.config.agent.bash_timeout);
+    try std.testing.expectEqual(default_bash_timeout, resolve(&empty, null, .{}, .agent).bash_timeout);
+
+    var custom = try fromText(alloc, "{\"agent\": {\"bash_timeout\": 600}}", "custom.json", &diag);
+    defer custom.deinit();
+    try std.testing.expectEqual(@as(usize, 600), custom.config.agent.bash_timeout);
+    try std.testing.expectEqual(@as(usize, 600), resolve(&custom, null, .{}, .agent).bash_timeout);
+
+    var max_ok = try fromText(alloc, "{\"agent\": {\"bash_timeout\": 900}}", "max.json", &diag);
+    defer max_ok.deinit();
+    try std.testing.expectEqual(max_bash_timeout, max_ok.config.agent.bash_timeout);
+
+    for ([_][]const u8{ "{\"agent\": {\"bash_timeout\": 0}}", "{\"agent\": {\"bash_timeout\": 901}}" }) |bad| {
+        var d: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidConfigValue, fromText(alloc, bad, "bad.json", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.message(), "agent.bash_timeout must be 1..900") != null);
     }
 }
