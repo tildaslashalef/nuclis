@@ -619,6 +619,25 @@ pub const Completer = struct {
         from: enum { prefill, memory, disk } = .prefill,
     };
 
+    /// Whether the session holds at most a primed system prefix (no user turns
+    /// fed yet). Used by interactive frontends to re-prime immediately on
+    /// effort changes before Turn 1.
+    pub fn isIdle(self: *const Completer) bool {
+        return self.seen.items.len <= self.primed_len;
+    }
+
+    /// Updates `self.effort` and, while the session is idle (`isIdle()`),
+    /// re-primes the system prefix at the new effort immediately (restoring
+    /// from memory/disk cache or prefilling) so Turn 1 achieves `reuse = .full`
+    /// and `lost_tokens = 0`. Returns null without touching the session when a
+    /// conversation is already active or when already primed at `effort`.
+    pub fn reprimeIfIdle(self: *Completer, effort: Profile.Effort, system: []const u8, definitions: []const Profile.ToolDefinition) !?Primed {
+        self.effort = effort;
+        if (!self.isIdle()) return null;
+        if (self.seen.items.len > 0 and self.seen_effort == effort) return null;
+        return try self.prime(system, definitions);
+    }
+
     /// Puts the system block and tools in the session now, so the first turn
     /// — and every session that starts from the same prefix — pays only its
     /// own message: restored from the memory tier, else the disk tier, else
@@ -1035,11 +1054,11 @@ pub const Completer = struct {
     fn run(context: *anyopaque, messages: []const Profile.Message, definitions: []const Profile.ToolDefinition, media: []const Media, sink: *Sink) anyerror!Reply {
         const self: *Completer = @ptrCast(@alignCast(context));
         var replay: ?Replay = null;
-        // What the session held for this conversation when the step began;
-        // a primed system block alone is a new conversation's.
+        // What the session held when the step began, including any primed
+        // system block. `Completer.reset(null)` clears `seen` lazily without
+        // resetting the model yet, so empty `seen` carries no held prefix.
         const rewound_before = self.rewound;
-        const held_before = self.eng.model.session().position + rewound_before;
-        const conversation = self.seen.items.len > self.primed_len or rewound_before > 0;
+        const held_before = if (self.seen.items.len > 0) self.eng.model.session().position + rewound_before else rewound_before;
         self.rewound = 0;
         const profile = self.eng.profile orelse return error.UnsupportedPromptTemplate;
         for (media) |item| if (item.kind == .audio and profile.audioPlaceholder() == null) return error.AudioUnsupported;
@@ -1174,14 +1193,11 @@ pub const Completer = struct {
         self.budget_stop = outcome.stop == .token_budget or outcome.stop == .context_limit;
         const window_end = outcome.stop == .context_limit or (outcome.stop == .token_budget and limit < step_cap);
         if (window_end) self.overflow = .{ .needed = reused + tokens.len + step_cap, .capacity = session.capacity };
-        const lost = if (conversation or replay != null) held_before -| reused else 0;
-        const reuse: Reuse = if (replay) |r| .of(r.cause) else if (!conversation)
-            .first
-        else if (lost == 0) .full else if (rewound_before + self.rewound > 0) .rewound else .reset;
+        const classified = classifyReuse(held_before, reused, rewound_before + self.rewound, replay);
         // A rewind inside this step is already counted in `lost`.
         self.rewound = 0;
         if (outcome.stop == .cancelled) self.settleCancel();
-        return .{ .outcome = outcome, .replay = replay, .window_end = window_end, .prompt_tokens = reused + tokens.len, .reused_tokens = reused, .reuse = reuse, .lost_tokens = lost };
+        return .{ .outcome = outcome, .replay = replay, .window_end = window_end, .prompt_tokens = reused + tokens.len, .reused_tokens = reused, .reuse = classified.reuse, .lost_tokens = classified.lost };
     }
 
     /// The spans and concatenated rows for the media runs in `tokens`
@@ -1202,6 +1218,17 @@ pub const Completer = struct {
         return try self.eng.mediaSpans(self.alloc, tokens, images.items, clips.items);
     }
 };
+
+/// Classifies a step's prefix reuse and lost tokens from what the session held
+/// before the step (`held_before`), how many tokens it kept (`reused`), any
+/// mark rewind (`rewound`), and any replay cause (`replay`).
+pub fn classifyReuse(held_before: usize, reused: usize, rewound: usize, replay: ?Replay) struct { reuse: Reuse, lost: usize } {
+    const lost = held_before -| reused;
+    const reuse: Reuse = if (replay) |r| .of(r.cause) else if (held_before == 0)
+        .first
+    else if (lost == 0) .full else if (rewound > 0) .rewound else .reset;
+    return .{ .reuse = reuse, .lost = lost };
+}
 
 /// The tokens a completion may generate after a prompt of `prompt` tokens
 /// fed at `position` in a window of `capacity`, from an output buffer of
@@ -1353,4 +1380,63 @@ test "an Inkling 2 call with unsorted argument keys misses increment but matches
     // but `markPrefixMatches` still matches `prompt1` so rewind stays one step.
     try testing.expect(increment(seen, full) == null);
     try testing.expect(markPrefixMatches(seen, full, mark_bytes));
+}
+
+test "idle effort re-prime preserves full prefix reuse and zero lost tokens on Turn 1" {
+    const alloc = testing.allocator;
+    var c: Completer = undefined;
+    c.seen = .empty;
+    defer c.seen.deinit(alloc);
+    c.primed_len = 0;
+    c.seen_effort = .low;
+    c.effort = .low;
+
+    const system = "You are concise.";
+    const tools = [_]Profile.ToolDefinition{.{
+        .name = "read_file",
+        .description = "Read a file.",
+        .parameters = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+    }};
+
+    // Startup prime at .low: session is idle.
+    const prefix_low = try Profile.qwen4.prefix(alloc, &.{.{ .role = .system, .content = system }}, &tools, .low, .{});
+    defer alloc.free(prefix_low);
+    try c.seen.appendSlice(alloc, prefix_low);
+    c.primed_len = prefix_low.len;
+    c.seen_effort = .low;
+    try testing.expect(c.isIdle());
+
+    // Calling reprimeIfIdle with the same effort is a no-op (returns null without touching eng).
+    try testing.expect((try c.reprimeIfIdle(.low, system, &tools)) == null);
+
+    // Without re-priming, switching effort to .high invalidates the .low prefix on Turn 1.
+    const turn1_high = try Profile.qwen4.render(alloc, &.{
+        .{ .role = .system, .content = system },
+        .{ .role = .user, .content = "hello" },
+    }, &tools, .high, .{});
+    defer alloc.free(turn1_high);
+    try testing.expect(increment(c.seen.items, turn1_high) == null);
+    const missed = classifyReuse(3300, 0, 0, .{ .cause = .effort });
+    try testing.expectEqual(Reuse.effort, missed.reuse);
+    try testing.expectEqual(@as(usize, 3300), missed.lost);
+
+    // After idle re-prime at .high, Turn 1 continues the primed prefix with reuse = .full and lost = 0.
+    const prefix_high = try Profile.qwen4.prefix(alloc, &.{.{ .role = .system, .content = system }}, &tools, .high, .{});
+    defer alloc.free(prefix_high);
+    c.seen.clearRetainingCapacity();
+    try c.seen.appendSlice(alloc, prefix_high);
+    c.primed_len = prefix_high.len;
+    c.seen_effort = .high;
+    try testing.expect(c.isIdle());
+    try testing.expect(increment(c.seen.items, turn1_high) != null);
+    const hit = classifyReuse(3300, 3300, 0, null);
+    try testing.expectEqual(Reuse.full, hit.reuse);
+    try testing.expectEqual(@as(usize, 0), hit.lost);
+
+    // Once Turn 1 has fed beyond `primed_len`, the session is no longer idle and
+    // `reprimeIfIdle` updates `c.effort` without wiping the active conversation.
+    try c.seen.appendSlice(alloc, "user turn 1");
+    try testing.expect(!c.isIdle());
+    try testing.expect((try c.reprimeIfIdle(.xhigh, system, &tools)) == null);
+    try testing.expectEqual(Profile.Effort.xhigh, c.effort);
 }

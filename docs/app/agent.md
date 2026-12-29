@@ -31,7 +31,7 @@ definitions are `app/web/` (`client.zig`, `tools.zig`), because
 | File | Holds | Key symbols |
 | --- | --- | --- |
 | `agent/root.zig` | the package root; names every file so its tests run | — |
-| `agent/loop.zig` | the loop: steps, budgets, tool execution, compaction, hand-off | `Agent` (`init`, `turn`, `proceed`, `steer`, `restore`, `adoptSystem`, `handoff`, `abortTurn`), `Events`, `Record`, `Step`, `Result`, `Stop`, `resultBudget`, `low_water_percent`, `max_turns` |
+| `agent/loop.zig` | the loop: steps, budgets, tool execution, compaction, hand-off | `Agent` (`init`, `turn`, `proceed`, `steer`, `restore`, `adoptSystem`, `handoff`, `abortTurn`), `Events`, `Record`, `Step`, `Result`, `Stop`, `resultBudget`, `low_water_percent`, `max_replay_tokens`, `max_turns` |
 | `agent/event.zig` | the typed event union every consumer reads | `Event` (`writeJson`), `StopReason`, `TurnStats`, `Replay`, `Phase` |
 | `agent/diff.zig` | a pure line diff: structured rows and unified text from one edit script | `compute`, `Diff`, `Row`, `cloneRows`, `context_lines`, `unified_context_lines` |
 | `agent/tools/root.zig` | the registry, the workspace, argument checks | `Tool`, `Result`, `Workspace` (`resolve`, `resolveTarget`, `replaceFile`, `webTier`, `hasSkills`, `offeredTools`), `Tick`, `Web`, `Offered`, `offered`, `findOffered`, `checkArguments` |
@@ -215,9 +215,10 @@ last `boundary` (`resume.lastBoundary`, `Completer.resumeFrom`).
 ## Compaction and the hand-off
 
 When a render does not fit the window (`completer.Overflow`), `compact`
-makes one decision, cutting until the render is at or below
-`low_water_percent` (50) of the prompt ceiling, so the following steps do
-not compact again at once:
+cuts to `low_water_percent` (50) of the prompt ceiling so following steps do
+not re-compact at once. When `target` and the post-cut estimate both exceed
+`max_replay_tokens` (32,768), `compact` hands off directly instead of
+mutating Turn 1 and triggering a full KV re-prefill; otherwise it runs:
 
 1. drop the reasoning of steps before the last `keep_steps` (`reasoning_dropped`);
 2. shorten earlier `write_file` and `edit_file` arguments to their path and

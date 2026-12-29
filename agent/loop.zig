@@ -200,6 +200,14 @@ pub const min_result_budget: usize = 256;
 /// (docs/app/agent-surface.md § The loop).
 pub const low_water_percent: usize = 50;
 
+/// Largest post-cut prompt (tokens) worth re-prefilling verbatim after cheap
+/// cuts mutate Turn 1. On 32k–64k windows `target <= max_replay_tokens`, so
+/// cheap cuts still run first; on 128k–256k windows where surviving tokens
+/// after `dropReasoning` + `stubArguments` still exceed `max_replay_tokens`,
+/// `compact` goes straight to `handoff()` instead of forcing a multi-minute
+/// full KV re-prefill.
+pub const max_replay_tokens: usize = 32_768;
+
 /// One history message, owned by the loop. `reasoning` is empty except on an
 /// assistant step. `tool_calls` are the calls the assistant requested (with
 /// host ids assigned), and `tool_call_id` marks a `.tool` result.
@@ -980,6 +988,19 @@ pub const Agent = struct {
         const target = self.model.window(self.model.context).ceiling() * low_water_percent / 100;
         var tokens = try self.measured();
         const before = tokens;
+        // On large windows (128k–256k, where `target > max_replay_tokens`),
+        // mutating Turn 1 via cheap cuts invalidates the KV prefix and forces
+        // a full re-prefill of all surviving tokens. When surviving tokens
+        // after cheap cuts would still exceed `max_replay_tokens`, hand off
+        // directly (~3k–5k tokens) instead of paying a multi-minute replay;
+        // fall back to cheap cuts and turn dropping if hand-off cannot run.
+        var handoff_tried = false;
+        if (self.handoff_enabled and target > max_replay_tokens and tokens > target) {
+            if (try self.estimateAfterCheapCuts() > max_replay_tokens) {
+                handoff_tried = true;
+                if (try self.handoff("")) return true;
+            }
+        }
         // The cheap cuts first: what the model wrote earlier and no longer
         // needs verbatim. Then a hand-off, which keeps every request; turns
         // and results are dropped only when it cannot run.
@@ -1005,7 +1026,7 @@ pub const Agent = struct {
             cuts.after = tokens;
         }
         if (tokens <= target) return cheap;
-        if (self.handoff_enabled) {
+        if (self.handoff_enabled and !handoff_tried) {
             try self.announce(cuts);
             if (try self.handoff("")) return true;
         }
@@ -1037,6 +1058,40 @@ pub const Agent = struct {
             if (seen == keep_steps) return i;
         }
         return 0;
+    }
+
+    /// Estimates the rendered token count after `dropReasoning` and
+    /// `stubArguments` without mutating `self.history`, so large-context
+    /// compaction can choose `handoff()` before paying a Turn 1 KV rewrite.
+    fn estimateAfterCheapCuts(self: *Agent) !usize {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const end = self.keptFrom();
+        var msgs = try std.ArrayList(Profile.Message).initCapacity(a, self.history.items.len + 1);
+        msgs.appendAssumeCapacity(.{ .role = .system, .content = self.system });
+        for (self.history.items, 0..) |item, i| {
+            var calls = item.tool_calls;
+            if (i < end and item.role == .assistant and item.tool_calls.len > 0) {
+                const copy = try a.dupe(Profile.ToolCall, item.tool_calls);
+                for (copy) |*call| {
+                    if (try handoff_mod.argumentStub(a, call.name, call.arguments)) |stub| {
+                        call.arguments = stub;
+                    }
+                }
+                calls = copy;
+            }
+            msgs.appendAssumeCapacity(.{
+                .role = item.role,
+                .content = item.content,
+                .images = item.refs,
+                .audio = item.clips,
+                .reasoning_content = if (i < end and item.role == .assistant) "" else item.reasoning,
+                .tool_calls = calls,
+                .tool_call_id = item.tool_call_id,
+            });
+        }
+        return self.model.measure(self.model.context, msgs.items, self.tool_defs);
     }
 
     /// Empties the reasoning of every step before the kept ones; recorded
@@ -3811,6 +3866,89 @@ test "compaction drops earlier turns before it elides the turn's own results" {
     try testing.expectEqual(@as(usize, 1), capture.notices);
     try testing.expect(std.mem.startsWith(u8, capture.last_notice.items, "── context compacted · "));
     try testing.expect(std.mem.indexOf(u8, capture.last_notice.items, "1 older turn dropped") != null);
+}
+
+test "large-context compaction prefers handoff over cheap cuts when surviving replay exceeds max_replay_tokens" {
+    const alloc = testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "one" });
+    const big_write: Profile.ToolCall = .{ .id = 0, .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"" ++ @as([1200]u8, @splat('x')) ++ "\"}" };
+    const read_b: Profile.ToolCall = .{ .id = 0, .name = "read_file", .arguments = "{\"path\":\"b.txt\"}" };
+
+    // 256k window: target = 131,072 > max_replay_tokens (32,768).
+    // Conversation carries ~133k tokens of non-cuttable user text (above
+    // `target`) plus cuttable Turn 1 reasoning and write_file args: cheap cuts
+    // would still leave > 32,768 tokens to re-prefill, so `compact` goes
+    // straight to `handoff()` without emitting cheap-cut compactions.
+    const big_prompt = try alloc.alloc(u8, (131_072 + 2048) * 4);
+    defer alloc.free(big_prompt);
+    @memset(big_prompt, 'q');
+
+    {
+        var stub: Stub = .{
+            .answers = &.{ "", "", "", "Summary: large session.", "done" },
+            .thinking = &.{ &@as([2000]u8, @splat('t')), "r", "r" },
+            .calls = &.{ &.{big_write}, &.{read_b}, &.{read_b} },
+            .context_full_at = 3,
+            .window_now = .{ .capacity = 262_144, .reserve = 0 },
+        };
+        var capture = Capture.init(alloc);
+        defer capture.deinit();
+        var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+        defer agent.deinit();
+
+        try testing.expectEqual(Stop.done, try agent.turn(big_prompt, &.{}));
+        // Direct hand-off: no cheap-cut compactions recorded, history replaced by hand-off + final answer.
+        try testing.expectEqual(@as(usize, 0), capture.compactions);
+        try testing.expectEqual(@as(usize, 2), agent.history.items.len);
+        try testing.expect(std.mem.startsWith(u8, agent.history.items[0].content, handoff_mod.header));
+        try testing.expect(std.mem.indexOf(u8, agent.history.items[0].content, "Summary: large session.") != null);
+    }
+
+    // With `handoff_enabled == false`, cheap cuts still run on the same 256k window.
+    {
+        var stub: Stub = .{
+            .answers = &.{ "", "", "", "done" },
+            .thinking = &.{ &@as([2000]u8, @splat('t')), "r", "r" },
+            .calls = &.{ &.{big_write}, &.{read_b}, &.{read_b} },
+            .context_full_at = 3,
+            .window_now = .{ .capacity = 262_144, .reserve = 0 },
+        };
+        var capture = Capture.init(alloc);
+        defer capture.deinit();
+        var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+        defer agent.deinit();
+        agent.handoff_enabled = false;
+
+        try testing.expectEqual(Stop.done, try agent.turn(big_prompt, &.{}));
+        try testing.expectEqual(@as(usize, 0), agent.history.items[1].reasoning.len);
+        try testing.expect(std.mem.startsWith(u8, agent.history.items[1].tool_calls[0].arguments, "{\"path\":\"a.txt\",\"content\":\"[shortened to fit the context:"));
+        try testing.expect(capture.compactions >= 1);
+    }
+
+    // If direct hand-off fails (empty summary), `compact` falls back to cheap
+    // cuts without invoking `handoff()` a second time in the same step.
+    {
+        var stub: Stub = .{
+            .answers = &.{ "", "", "", "", "done" },
+            .thinking = &.{ &@as([2000]u8, @splat('t')), "r", "r" },
+            .calls = &.{ &.{big_write}, &.{read_b}, &.{read_b} },
+            .context_full_at = 3,
+            .window_now = .{ .capacity = 262_144, .reserve = 0 },
+        };
+        var capture = Capture.init(alloc);
+        defer capture.deinit();
+        var agent = try Agent.init(alloc, testing.io, fixture.ws, stub.model(), capture.eventsSeam(), budget_default, .{ .root = fixture.ws.root });
+        defer agent.deinit();
+
+        try testing.expectEqual(Stop.done, try agent.turn(big_prompt, &.{}));
+        try testing.expectEqual(@as(usize, 0), agent.history.items[1].reasoning.len);
+        try testing.expect(capture.compactions >= 1);
+        // 3 tool steps + 1 failed direct handoff + 1 retry step = 5 answers
+        // (would consume a 6th if handoff ran a second time after cheap cuts).
+        try testing.expectEqual(@as(usize, 5), stub.index);
+    }
 }
 
 test "several turns dropped in one step are one notice and one record each" {

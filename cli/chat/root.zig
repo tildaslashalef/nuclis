@@ -271,6 +271,9 @@ const Ui = struct {
     /// A session path to replay on the next main-loop pass, set by the picker
     /// and consumed there because the loop owns the session file. Owned.
     resume_request: ?[]u8 = null,
+    /// An idle effort change requested a system-block re-prime on the next
+    /// main-loop pass (after `ahead.settle()` and outside `poll()`).
+    reprime_request: bool = false,
     /// The images and clips of the turn being sent, shown under its prompt
     /// when the loop's `user` event arrives (`send`). Borrowed from the
     /// agent's history for the turn.
@@ -1145,6 +1148,7 @@ const Ui = struct {
                     const at = std.mem.indexOfScalar(Profile.Effort, levels, self.profile.nearestEffort(self.effort)).?;
                     self.effort = levels[(at + 1) % levels.len];
                     self.record(.{ .effort = .{ .effort = @tagName(self.effort) } });
+                    if (self.completer.isIdle()) self.reprime_request = true;
                 },
                 'n' => self.newSession(),
                 's' => try self.toggleSpeculative(),
@@ -1534,8 +1538,9 @@ const Ui = struct {
         } else if (effort_changed) {
             var note: [64]u8 = undefined;
             try self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — effort {s}", .{@tagName(chosen.effort)}) catch "  — effort changed" });
-            // The effort is part of the system block: prime it again.
-            primeSession(self);
+            // The effort is part of the system block: prime it on the main loop
+            // after `ahead.settle()`.
+            self.reprime_request = true;
         } else {
             var note: [96]u8 = undefined;
             try self.emit(.{ .notice = std.fmt.bufPrint(&note, "  — already on {s}", .{name}) catch "  — already on it" });
@@ -1860,7 +1865,11 @@ const Ui = struct {
 /// or a window too small leaves the session unprimed with a notice; the
 /// turn itself then reports what does not fit.
 fn primeSession(ui: *Ui) void {
-    ui.completer.effort = ui.effort;
+    if (ui.completer.isIdle() and ui.completer.seen.items.len > 0 and ui.completer.seen_effort == ui.effort) {
+        ui.completer.effort = ui.effort;
+        return;
+    }
+    ui.cancel_pending = false;
     ui.busy = true;
     ui.warming = true;
     ui.status = "warming up";
@@ -1878,7 +1887,14 @@ fn primeSession(ui: *Ui) void {
         ui.stats = .{};
         interrupt.clear();
     }
-    const primed = ui.completer.prime(ui.agent.system, ui.agent.tool_defs) catch |err| {
+    const primed_opt: ?completer_mod.Completer.Primed = (blk: {
+        if (ui.completer.isIdle()) break :blk ui.completer.reprimeIfIdle(ui.effort, ui.agent.system, ui.agent.tool_defs);
+        ui.completer.effort = ui.effort;
+        break :blk if (ui.completer.prime(ui.agent.system, ui.agent.tool_defs)) |p|
+            @as(?completer_mod.Completer.Primed, p)
+        else |err|
+            err;
+    }) catch |err| {
         var note: [192]u8 = undefined;
         const text = if (err == error.ContextFull) blk: {
             const overflow = ui.completer.overflow orelse loop.Overflow{ .needed = 0, .capacity = ui.eng.model.session().capacity };
@@ -1887,6 +1903,7 @@ fn primeSession(ui: *Ui) void {
         ui.emit(.{ .notice = text }) catch {};
         return;
     };
+    const primed = primed_opt orelse return;
     if (primed.tokens > 0) {
         var note: [192]u8 = undefined;
         const elapsed = seconds(ui.turn_started, std.Io.Clock.awake.now(ui.io));
@@ -3172,7 +3189,12 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: *const std.process.Env
             try ui.poll(100);
             // Everything below uses the engine, except a plain submit, whose
             // turn settles the encode with its own label (`loadMedia`).
-            if (ui.ctx_request != null or ui.draft_request or ui.model_request != null or ui.new_session or ui.resume_request != null or ui.quit) ahead.settle();
+            if (ui.ctx_request != null or ui.draft_request or ui.model_request != null or ui.new_session or ui.resume_request != null or ui.reprime_request or ui.quit) ahead.settle();
+            if (ui.reprime_request) {
+                ui.reprime_request = false;
+                primeSession(&ui);
+                continue;
+            }
             if (ui.draft_request) {
                 ui.draft_request = false;
                 var drafted = open.settings;
