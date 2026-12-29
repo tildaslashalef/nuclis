@@ -180,11 +180,20 @@ def html_page(fragment, columns, rows):
     )
 
 
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+BROWSERS = (
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+)
 
 
 def chrome():
-    return CHROME if os.path.exists(CHROME) else shutil.which("google-chrome") or shutil.which("chromium")
+    env = os.environ.get("CHROME_PATH")
+    if env and os.path.exists(env):
+        return env
+    for path in BROWSERS:
+        if os.path.exists(path):
+            return path
+    return shutil.which("brave-browser") or shutil.which("google-chrome") or shutil.which("chromium")
 
 
 def png(html_path, png_path, columns, rows):
