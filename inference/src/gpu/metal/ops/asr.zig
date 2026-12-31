@@ -112,6 +112,18 @@ pub fn asrAddScaled(self: *Backend, x: Buffer, y: Buffer, count: usize, factor: 
     if (count == 0 or !std.math.isFinite(factor) or x.len < count * 4 or y.len < count * 4) return error.InvalidShape;
     try self.dispatch(.asr_add_scaled, &.{ x, y }, AsrScaleParams{ .count = @intCast(count), .factor = factor }, perElement(count), 256, .{});
 }
+/// Fused `layerNorm` + `silu` over `spec.rows` rows of `spec.width` (`output`
+/// may alias `input` exactly, matching `layerNorm` then `silu`).
+pub fn asrLayerNormSilu(self: *Backend, input: Buffer, weight: Buffer, bias: Buffer, output: Buffer, spec: Backend.Norm) !void {
+    if (spec.rows == 0 or spec.width == 0 or spec.in_stride < spec.width or spec.out_stride < spec.width or !std.math.isFinite(spec.eps) or spec.eps < 0) return error.InvalidShape;
+    if (input.len < ((spec.rows - 1) * spec.in_stride + spec.width) * 4 or output.len < ((spec.rows - 1) * spec.out_stride + spec.width) * 4) return error.InvalidShape;
+    if (weight.len < spec.width * 4 or bias.len < spec.width * 4) return error.InvalidShape;
+    if (Buffer.overlaps(output, ((spec.rows - 1) * spec.out_stride + spec.width) * 4, input, ((spec.rows - 1) * spec.in_stride + spec.width) * 4)) {
+        if (output.id != input.id or output.offset != input.offset or spec.in_stride != spec.out_stride) return error.InvalidShape;
+    }
+    const p: Backend.LayerNormParams = .{ .width = @intCast(spec.width), .in_stride = @intCast(spec.in_stride), .out_stride = @intCast(spec.out_stride), .eps = spec.eps };
+    try self.dispatch(.asr_layernorm_silu, &.{ input, weight, bias, output }, p, @intCast(spec.rows), 256, .{});
+}
 pub const AsrRowsMatmulParams = extern struct { columns: u32, rows: u32, in_stride: u32, out_stride: u32, epilogue: u32, factor: f32, matrices: u32 };
 /// What `asrMatmulRows` does with each product `s`.
 pub const AsrEpilogue = union(enum) {
@@ -122,6 +134,10 @@ pub const AsrEpilogue = union(enum) {
     /// Row r of the output is `s_r · σ(s_{r + rows/2})`: the convolution
     /// module's GLU, `rows / 2` wide.
     glu,
+    /// `out = s + bias`: fused bias add (one matrix only).
+    bias: Buffer,
+    /// `out = max(s + bias, 0)`: fused bias add and ReLU (one matrix only).
+    bias_relu: Buffer,
 };
 /// One matrix of an `asrMatmulRows` call and where its rows go.
 pub const AsrProduct = struct { weights: Buffer, output: Buffer };
@@ -133,7 +149,7 @@ pub fn asrMatmulRowsTakes(encoding: u32) bool {
 }
 /// `out_i[t][r] = Σ_c w_i[r][c] · x[t][c]` for `tokens` ≤ 8 rows over one to
 /// three matrices of `shape` and its encoding (a chunk's q, k and v at
-/// once; `asrMatmulRowsTakes`), each weight row read once, with `epilogue` applied (`.glu` takes one matrix). Runs
+/// once; `asrMatmulRowsTakes`), each weight row read once, with `epilogue` applied (`.glu`, `.bias`, and `.bias_relu` take one matrix). Runs
 /// the instantiation for the next power of two of `tokens`: the rows past
 /// `tokens` (up to 8 of `input` and each output) are scratch, as `matmul`'s
 /// padding is. Requires rows % 4 == 0 and
@@ -146,7 +162,11 @@ pub fn asrMatmulRows(self: *Backend, shape: Matrix, products: []const AsrProduct
         1 => 8,
         else => 2,
     };
-    if (products.len == 0 or products.len > 3 or (epilogue == .glu and products.len != 1)) return error.InvalidShape;
+    const single_only = switch (epilogue) {
+        .glu, .bias, .bias_relu => true,
+        else => false,
+    };
+    if (products.len == 0 or products.len > 3 or (single_only and products.len != 1)) return error.InvalidShape;
     if (tokens == 0 or tokens > asr_matmul_rows_max or in_stride < shape.columns or in_stride % 4 != 0) return error.InvalidShape;
     const width = if (epilogue == .glu) shape.rows / 2 else shape.rows;
     if (out_stride < width) return error.InvalidShape;
@@ -159,6 +179,13 @@ pub fn asrMatmulRows(self: *Backend, shape: Matrix, products: []const AsrProduct
         if (product.output.len < ((padded - 1) * out_stride + width) * 4 or product.output.offset % 4 != 0) return error.InvalidShape;
         buffers[i] = product.weights;
         buffers[4 + i] = product.output;
+    }
+    switch (epilogue) {
+        .bias, .bias_relu => |bias_buf| {
+            if (bias_buf.len < width * 4 or bias_buf.offset % 4 != 0) return error.InvalidShape;
+            buffers[6] = bias_buf;
+        },
+        else => {},
     }
     buffers[3] = input;
     const kernels: [4]root.Kernel = switch (shape.encoding) {
@@ -177,6 +204,8 @@ pub fn asrMatmulRows(self: *Backend, shape: Matrix, products: []const AsrProduct
             .silu => 1,
             .accumulate => 2,
             .glu => 3,
+            .bias => 4,
+            .bias_relu => 5,
         },
         .factor = switch (epilogue) {
             .accumulate => |f| f,

@@ -645,6 +645,7 @@ pub const Backend = struct {
     pub const asrMatmulRows = asr_ops.asrMatmulRows;
     pub const asrMatmulRowsTakes = asr_ops.asrMatmulRowsTakes;
     pub const asrFlatten = asr_ops.asrFlatten;
+    pub const asrLayerNormSilu = asr_ops.asrLayerNormSilu;
     pub const CohereRowsParams = cohere_ops.CohereRowsParams;
     pub const cohereBiasSilu = cohere_ops.cohereBiasSilu;
     pub const CohereFlattenParams = cohere_ops.CohereFlattenParams;

@@ -276,6 +276,16 @@ pub const Plan = struct {
         if (silu) try b.silu(output, n * out_stride);
     }
 
+    /// `output = W · input + bias` (and ReLU when `relu`) over `n` rows: fuses
+    /// the bias epilogue into `asrMatmulRows` for a chunk's few rows, falling
+    /// back to `tile` + bias kernel for larger batches.
+    fn productBias(self: *Plan, w: Weight, bias: Buffer, input: Buffer, in_stride: usize, output: Buffer, out_stride: usize, n: usize, relu: bool) !void {
+        const b = &self.backend;
+        if (fewRows(w, n)) return b.asrMatmulRows(w.matrix, &.{.{ .weights = w.buffer, .output = output }}, input, in_stride, out_stride, n, if (relu) .{ .bias_relu = bias } else .{ .bias = bias });
+        try self.tile(w, input, in_stride, output, out_stride, n);
+        if (relu) try b.asrBiasRelu(output, bias, out_stride, n) else try b.addBiasRows(output, bias, out_stride, n, out_stride);
+    }
+
     /// `x += factor · W · input` over `n` rows (the tile's product goes
     /// through `t`).
     fn residual(self: *Plan, w: Weight, input: Buffer, in_stride: usize, n: usize, factor: f32) !void {
@@ -328,11 +338,15 @@ pub const Stream = struct {
     pending_rows: usize = 0,
     row: usize = 0,
     /// Per block, keys then values: `cache_rows` rows each, the `held`
-    /// cached ones first.
+    /// cached ones starting at row `cache_base` (lazy compaction: `asrShift`
+    /// runs only when `cache_base + held + matmulPadded(n) > cache_rows`).
     cache: Buffer,
+    cache_base: usize = 0,
     held: usize = 0,
-    /// Per block, the last `kernel − 1` GLU rows, then a batch's.
+    /// Per block, the last `kernel − 1` GLU rows starting at row
+    /// `history_base`, then a batch's (lazy compaction).
     history: Buffer,
+    history_base: usize = 0,
     /// `linear_1`'s bias plus the column of the prompt's one-hot.
     prompt_bias: []f32,
     /// The CPU prediction network: its state, `g`, and the rows decoded.
@@ -523,7 +537,9 @@ pub const Stream = struct {
         for (&self.queues) |*q| q.* = .{ .buffer = q.buffer };
         self.pending_rows = 0;
         self.row = 0;
+        self.cache_base = 0;
         self.held = 0;
+        self.history_base = 0;
         @memset(self.history.floats()[0 .. c.blocks * historyRows(c) * c.hidden], 0);
         self.finished = false;
         self.stats = .{};
@@ -650,8 +666,7 @@ pub const Stream = struct {
                 const at = self.pending_rows * h * 4;
                 const out = self.pending.slice(at, self.pending.len - at);
                 try b.asrFlatten(plan.sub, plan.dw, rows, c.columns(3), c.channels);
-                try plan.product(plan.linear, plan.dw, c.subWidth(), out, h, rows, false);
-                try b.addBiasRows(out, plan.linear_bias, h, rows, h);
+                try plan.productBias(plan.linear, plan.linear_bias, plan.dw, c.subWidth(), out, h, rows, false);
                 if (taps) |tap| try b.copy(tap, out, rows * h);
                 sub_first = self.row + self.pending_rows;
                 sub_rows = rows;
@@ -661,10 +676,14 @@ pub const Stream = struct {
         const whole = if (last) self.pending_rows else self.pending_rows / chunk * chunk;
         if (whole > max_rows) return error.InvalidShape;
         const first = self.row;
+        var next_cache_base = self.cache_base;
+        var next_history_base = self.history_base;
         if (whole > 0) {
             try b.copy(plan.x, self.pending, whole * h);
             try b.asrShift(self.pending, h, self.pending_rows - whole, whole, 1, 0);
-            try self.recordBlocks(whole, taps);
+            const bases = try self.recordBlocks(whole, taps);
+            next_cache_base = bases.cache_base;
+            next_history_base = bases.history_base;
             if (self.beam_width == 1) try self.recordJoint(0, 0, @min(joint_rows, whole));
             recorded = true;
         }
@@ -679,7 +698,13 @@ pub const Stream = struct {
         try b.commit();
         self.pending_rows -= whole;
         self.row += whole;
-        self.held = @min(c.left, self.held + whole);
+        if (whole > 0) {
+            const total = self.held + whole;
+            const keep = @min(c.left, total);
+            self.cache_base = next_cache_base + (total - keep);
+            self.held = keep;
+            self.history_base = next_history_base + whole;
+        }
         if (whole == 0 and sub_rows == 0) {
             if (last and self.beam_width > 1) {
                 try self.beam.?.writeBestTokens(tokens, true);
@@ -720,8 +745,10 @@ pub const Stream = struct {
     }
 
     /// `n` rows from `plan.x` through every block, the prompt block and the
-    /// projector into `plan.e`; the caches move past them.
-    fn recordBlocks(self: *Stream, n: usize, taps: ?Buffer) !void {
+    /// projector into `plan.e`; lazily compacts `cache` and `history` only
+    /// when the sliding window would pass the plane end, returning the bases
+    /// used for this chunk so `advance` updates them after `commit`.
+    fn recordBlocks(self: *Stream, n: usize, taps: ?Buffer) !struct { cache_base: usize, history_base: usize } {
         const plan = self.plan;
         const b = &plan.backend;
         const c = plan.config();
@@ -730,17 +757,35 @@ pub const Stream = struct {
         const spec: Backend.Norm = .{ .rows = n, .width = h, .in_stride = h, .out_stride = h, .eps = encoder.epsilon };
         const chunk = self.lookahead + 1;
         const plane = cache_rows * h * 4;
-        const history = historyRows(c) * h * 4;
+        const hist_rows = historyRows(c);
+        const history = hist_rows * h * 4;
         const relk_rows = c.positions() * h * 4;
+
+        // Compact cache / history planes only when `n` (with matmul padding)
+        // would reach past the plane capacity; otherwise advance in place.
+        const padded = Backend.matmulPadded(n);
+        var cache_base = self.cache_base;
+        if (cache_base + self.held + padded > cache_rows) {
+            try b.asrShift(self.cache, h, self.held, cache_base, 2 * c.blocks, cache_rows * h);
+            cache_base = 0;
+        }
+        var history_base = self.history_base;
+        if (history_base + (c.kernel - 1) + padded > hist_rows) {
+            try b.asrShift(self.history, h, c.kernel - 1, history_base, c.blocks, hist_rows * h);
+            history_base = 0;
+        }
+        const cache_off = cache_base * h * 4;
+        const hist_off = history_base * h * 4;
+
         for (plan.blocks, 0..) |blk, il| {
             try self.feedForward(blk.norm_ff1, blk.ff1_in, blk.ff1_out, n);
             // Attention: this chunk's keys and values after the cached ones.
             try b.layerNorm(plan.x, blk.norm_attention.weight, blk.norm_attention.bias, plan.t, spec);
-            const keys = self.cache.slice(2 * il * plane, plane);
-            const values = self.cache.slice((2 * il + 1) * plane, plane);
+            const keys = self.cache.slice(2 * il * plane + cache_off, plane - cache_off);
+            const values = self.cache.slice((2 * il + 1) * plane + cache_off, plane - cache_off);
             const held = self.held * h * 4;
-            const new_keys = keys.slice(held, plane - held);
-            const new_values = values.slice(held, plane - held);
+            const new_keys = keys.slice(held, keys.len - held);
+            const new_values = values.slice(held, values.len - held);
             if (Plan.fewRows(blk.q, n) and blk.k.matrix.encoding == blk.q.matrix.encoding and blk.v.matrix.encoding == blk.q.matrix.encoding) {
                 try b.asrMatmulRows(blk.q.matrix, &.{ .{ .weights = blk.q.buffer, .output = plan.q }, .{ .weights = blk.k.buffer, .output = new_keys }, .{ .weights = blk.v.buffer, .output = new_values } }, plan.t, h, h, n, .store);
             } else {
@@ -761,8 +806,8 @@ pub const Stream = struct {
             try plan.residual(blk.o, plan.attn, h, n, 1);
             // The convolution module over the held GLU rows and these.
             try b.layerNorm(plan.x, blk.norm_conv.weight, blk.norm_conv.bias, plan.t, spec);
-            const gated = self.history.slice(il * history, history);
-            const new_gated = gated.slice((c.kernel - 1) * h * 4, history - (c.kernel - 1) * h * 4);
+            const gated = self.history.slice(il * history + hist_off, history - hist_off);
+            const new_gated = gated.slice((c.kernel - 1) * h * 4, gated.len - (c.kernel - 1) * h * 4);
             if (Plan.fewRows(blk.pointwise1, n)) {
                 try b.asrMatmulRows(blk.pointwise1.matrix, &.{.{ .weights = blk.pointwise1.buffer, .output = new_gated }}, plan.t, h, h, n, .glu);
             } else {
@@ -770,19 +815,12 @@ pub const Stream = struct {
                 try b.asrGlu(plan.wide, new_gated, h, n);
             }
             try b.asrDepthwise(gated, blk.depthwise, plan.q, h, n, c.kernel);
-            try b.layerNorm(plan.q, blk.conv_norm.weight, blk.conv_norm.bias, plan.q, spec);
-            try b.silu(plan.q, n * h);
+            try b.asrLayerNormSilu(plan.q, blk.conv_norm.weight, blk.conv_norm.bias, plan.q, spec);
             try plan.residual(blk.pointwise2, plan.q, h, n, 1);
             try self.feedForward(blk.norm_ff2, blk.ff2_in, blk.ff2_out, n);
             try b.layerNorm(plan.x, blk.norm_out.weight, blk.norm_out.bias, plan.x, spec);
             if (taps) |tap| try b.copy(tap.slice((1 + il) * max_rows * h * 4, max_rows * h * 4), plan.x, n * h);
         }
-        // Keys and values of the last `left` rows stay for the next chunk.
-        const total = self.held + n;
-        const keep = @min(c.left, total);
-        try b.asrShift(self.cache, h, keep, total - keep, 2 * c.blocks, cache_rows * h);
-        // And the last `kernel − 1` GLU rows.
-        try b.asrShift(self.history, h, c.kernel - 1, n, c.blocks, historyRows(c) * h);
         // The prompt block per prompt, the alternates' first so that
         // `plan.enc` ends holding this stream's own rows.
         var i = self.alternates.items.len + 1;
@@ -790,15 +828,13 @@ pub const Stream = struct {
             i -= 1;
             // linear_1 over the row, its one-hot column in the bias.
             const bias = plan.prompt_bias.slice(i * c.prompt_hidden * 4, c.prompt_hidden * 4);
-            try plan.product(plan.prompt_in, plan.x, h, plan.inner, c.prompt_hidden, n, false);
-            try b.asrBiasRelu(plan.inner, bias, c.prompt_hidden, n);
-            try plan.product(plan.prompt_out, plan.inner, c.prompt_hidden, plan.enc, h, n, false);
-            try b.addBiasRows(plan.enc, plan.prompt_out_bias, h, n, h);
+            try plan.productBias(plan.prompt_in, bias, plan.x, h, plan.inner, c.prompt_hidden, n, true);
+            try plan.productBias(plan.prompt_out, plan.prompt_out_bias, plan.inner, c.prompt_hidden, plan.enc, h, n, false);
             const e = plan.rowsOf(i);
-            try plan.product(plan.projector, plan.enc, h, e, t.hidden, n, false);
-            try b.addBiasRows(e, plan.projector_bias, t.hidden, n, t.hidden);
+            try plan.productBias(plan.projector, plan.projector_bias, plan.enc, h, e, t.hidden, n, false);
         }
         if (taps) |tap| try b.copy(tap.slice((1 + c.blocks) * max_rows * h * 4, max_rows * h * 4), plan.enc, n * h);
+        return .{ .cache_base = cache_base, .history_base = history_base };
     }
 
     /// x += ½ · W_out silu(W_in LN(x)) over `n` rows.
@@ -820,8 +856,7 @@ pub const Stream = struct {
         const b = &plan.backend;
         const t = plan.transducer.config;
         try b.asrJoint(plan.rowsOf(which).slice(first * t.hidden * 4, n * t.hidden * 4), plan.g, plan.jin, t.hidden, n);
-        try plan.product(plan.head, plan.jin, t.hidden, plan.logits, t.vocab, n, false);
-        try b.addBiasRows(plan.logits, plan.head_bias, t.vocab, n, t.vocab);
+        try plan.productBias(plan.head, plan.head_bias, plan.jin, t.hidden, plan.logits, t.vocab, n, false);
     }
 
     /// Greedy decoding by `decoder` of prompt `which`'s `n` projected rows,
@@ -895,8 +930,7 @@ pub const Stream = struct {
                 for (gs, 0..) |g, bi| rnnt.jointInput(e_row, g, jin[bi * cfg.hidden ..][0..cfg.hidden]);
                 try p.backend.begin();
                 errdefer p.backend.discard();
-                try p.product(p.head, p.jin, cfg.hidden, p.logits, cfg.vocab, gs.len, false);
-                try p.backend.addBiasRows(p.logits, p.head_bias, cfg.vocab, gs.len, cfg.vocab);
+                try p.productBias(p.head, p.head_bias, p.jin, cfg.hidden, p.logits, cfg.vocab, gs.len, false);
                 try p.backend.commit();
                 s.stats.joint_batches += 1;
                 s.stats.joint_ns += lapse(p.io, started);

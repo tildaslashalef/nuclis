@@ -265,6 +265,7 @@ const shipped = enum(u32) {
     asr_matmul_rows_q8_0_t4,
     asr_matmul_rows_q8_0_t8,
     asr_flatten,
+    asr_layernorm_silu,
     tts_codebook_sum,
     tts_gather,
     tts_depthwise,

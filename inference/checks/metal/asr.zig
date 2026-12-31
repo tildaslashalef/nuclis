@@ -135,20 +135,43 @@ pub fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
         try b.commit();
         for (0..3) |r| for (0..17) |f| for (0..64) |c| if (out_flat.floats()[(r * 64 + c) * 17 + f] != flat[(r * 17 + f) * 64 + c]) return error.MetalMismatch;
     }
+    // Fused LayerNorm + SiLU matches separate LayerNorm then SiLU bit for bit.
+    {
+        const ln_in = try Fill.values(arena, random, n * h, 2);
+        const ln_w = try Fill.values(arena, random, h, 1);
+        const ln_b = try Fill.values(arena, random, h, 0.5);
+        const ref_buf = try upload(b, ln_in);
+        const fused_buf = try upload(b, ln_in);
+        const w_buf = try upload(b, ln_w);
+        const b_buf = try upload(b, ln_b);
+        const spec: Backend.Norm = .{ .rows = n, .width = h, .in_stride = h, .out_stride = h, .eps = ne.epsilon };
+        try b.begin();
+        try b.layerNorm(ref_buf, w_buf, b_buf, ref_buf, spec);
+        try b.silu(ref_buf, n * h);
+        try b.asrLayerNormSilu(fused_buf, w_buf, b_buf, fused_buf, spec);
+        try b.commit();
+        for (fused_buf.floats()[0 .. n * h], ref_buf.floats()[0 .. n * h]) |got, w| if (got != w) return error.MetalMismatch;
+    }
     // The few-rows product in F32, F16 and Q8_0: three matrices at once, each
-    // epilogue, 1–8 rows (3 and 5 run the next power of two over scratch
-    // rows), against F64 over the decoded weights. A SIMD group takes 256
-    // Q8_0 columns a pass, 128 of the others: 256 columns are whole passes,
-    // 640 end in half a Q8_0 one, 4,352 are the widest matrix. A sum's
-    // rounding grows with its terms, so every width is also held relative
-    // to Σ|w·x|, carried through the epilogue.
+    // epilogue (including fused bias and bias_relu), 1–8 rows (3 and 5 run
+    // the next power of two over scratch rows), against F64 over the decoded
+    // weights. A SIMD group takes 256 Q8_0 columns a pass, 128 of the others:
+    // 256 columns are whole passes, 640 end in half a Q8_0 one, 4,352 are the
+    // widest matrix. A sum's rounding grows with its terms, so every width is
+    // also held relative to Σ|w·x|, carried through the epilogue.
     var product_worst: check_stats.Worst = .{};
     var terms_worst: check_stats.Worst = .{};
     {
         const rows = 48;
-        for ([_]usize{ 256, 640, 4352 }) |columns| for ([_]u32{ 0, 1, 8 }) |encoding| for ([_]usize{ 1, 3, 5, 8 }) |tokens| for ([_]Backend.AsrEpilogue{ .store, .silu, .{ .accumulate = 0.5 }, .glu }) |epilogue| {
+        const epilogue_bias = try Fill.values(arena, random, rows, 1);
+        const epilogue_bias_buf = try upload(b, epilogue_bias);
+        for ([_]usize{ 256, 640, 4352 }) |columns| for ([_]u32{ 0, 1, 8 }) |encoding| for ([_]usize{ 1, 3, 5, 8 }) |tokens| for ([_]Backend.AsrEpilogue{ .store, .silu, .{ .accumulate = 0.5 }, .glu, .{ .bias = epilogue_bias_buf }, .{ .bias_relu = epilogue_bias_buf } }) |epilogue| {
             const x_stride = columns + 4;
-            const matrices: usize = if (epilogue == .glu) 1 else 3;
+            const single = switch (epilogue) {
+                .glu, .bias, .bias_relu => true,
+                else => false,
+            };
+            const matrices: usize = if (single) 1 else 3;
             const activations = try Fill.values(arena, random, 8 * x_stride, 1);
             const width: usize = if (epilogue == .glu) rows / 2 else rows;
             var products: [3]Backend.AsrProduct = undefined;
@@ -185,6 +208,8 @@ pub fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
                     .silu => s / (1 + @exp(-s)),
                     .accumulate => |f| before[m][t * width + r] + f * s,
                     .glu => s / (1 + @exp(-dot[1])),
+                    .bias => s + epilogue_bias[r],
+                    .bias_relu => @max(s + epilogue_bias[r], 0),
                 };
                 const got = products[m].output.floats()[t * width + r];
                 if (columns == 256) product_worst.observe(@abs(got - w) / @max(1, @abs(w)));
@@ -193,6 +218,7 @@ pub fn checkAsrKernels(alloc: std.mem.Allocator, b: *Backend) !void {
                     .store, .silu => terms[0],
                     .accumulate => |f| @abs(before[m][t * width + r]) + f * terms[0],
                     .glu => terms[0] + @abs(s) * terms[1] / 4,
+                    .bias, .bias_relu => terms[0] + @abs(epilogue_bias[r]),
                 };
                 terms_worst.observe(@abs(got - w) / scale);
             };
