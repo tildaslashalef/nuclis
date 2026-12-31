@@ -134,7 +134,10 @@ decisions, proposed targets, and measured results.
   them until reuse justifies moving them to `inference/`.
 - `site/` is the engine.nuclis.dev website: static files, no build. It is
   public and shows the last public release, on GitHub (v1.3.0): its links
-  and its latest-release lookup stay there.
+  and its latest-release lookup stay there. A push to `origin` does not
+  deploy it; `npx wrangler deploy` in `site/` does, on the user's word. A
+  push to GitHub's `main` deploys it too, through Cloudflare's Workers
+  Builds.
 
 ## Engineering rules
 
