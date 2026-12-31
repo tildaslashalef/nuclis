@@ -133,7 +133,7 @@ decisions, proposed targets, and measured results.
 - Keep application utilities in the lowest application package that needs
   them until reuse justifies moving them to `inference/`.
 - `site/` is the engine.nuclis.dev website: static files, no build. It is
-  public and shows the last public release, on GitHub (v1.1.0): its links
+  public and shows the last public release, on GitHub (v1.3.0): its links
   and its latest-release lookup stay there.
 
 ## Engineering rules
@@ -267,7 +267,7 @@ a Zig upgrade is its own unit
 
 There is no CI. Releases are built, packaged, and published on the Forgejo
 repository from this machine, once `main` is pushed. The files of versions
-up to v1.1.0 are on GitHub, where nothing is pushed any more.
+up to v1.3.0 are on GitHub, where nothing is pushed any more.
 
 When the user says "release", an agent:
 
@@ -383,7 +383,7 @@ project's choices:
 
 - **Hosting:** forgejo (`git config forgejo.repo` at `git config forgejo.url`);
   pull requests, Actions, and the wiki are off; no runners.
-- **GitHub:** frozen at v1.1.0; push nothing there.
+- **GitHub:** frozen at v1.3.0; push nothing there.
 - **Proposals:** issues; decided design goes into the owning doc under `docs/`.
 - **Owner:** the maintainer.
 - **Extra labels:** `type/perf`.

@@ -261,7 +261,7 @@ highlights, a version-string mismatch in either binary, an `origin` that is
 not the repository the clone's git config names (`forgejo.url`,
 `forgejo.repo`), one that cannot be read without signing in, or a published
 file that differs from `dist/` (`scripts/repo/release.py`). `forgejo-cli`
-holds the token. The files of versions up to v1.1.0 are on GitHub.
+holds the token. The files of versions up to v1.3.0 are on GitHub.
 
 ## Third-party material
 

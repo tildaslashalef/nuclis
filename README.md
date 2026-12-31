@@ -162,6 +162,9 @@ records for [Inkling 2 Mini](docs/benchmarks.md#inkling-2-mini),
 
 ## Contributions
 
+v1.3.0 is the last release published on GitHub; development continues in a
+private repository.
+
 nuclis is a personal project: the work is set by what I want to
 understand next, so outside changes are not merged. Fork freely under the
 licence.
