@@ -1,14 +1,15 @@
 //! `glob` — workspace-relative file paths matching one pattern.
 //!
 //! Supports `*` (any run within a segment), `?` (one character), `[...]`
-//! classes, and `**` (zero or more path segments). Hidden entries are skipped
-//! unless the pattern itself names one (starts with `.` or contains `/.`).
-//! At most `max_results` paths, sorted, with no symlink following — the host
-//! constants keep a deep tree from consuming the turn. A symlink the pattern
-//! could reach is counted and named in the note, so an empty list is not read
-//! as "nothing there".
+//! classes, and `**` (zero or more path segments). Hidden entries, `.gitignore`
+//! rules (`ignore.zig`), and generated trees (`node_modules`, `target`, …) are
+//! skipped unless the pattern names them. At most `max_results` paths, sorted,
+//! with no symlink following — the host constants keep a deep tree from
+//! consuming the turn. A symlink the pattern could reach is counted and named
+//! in the note, so an empty list is not read as "nothing there".
 const std = @import("std");
 const root = @import("root.zig");
+const ignore = @import("ignore.zig");
 
 pub const tool: root.Tool = .{
     .name = "glob",
@@ -24,6 +25,8 @@ const max_results: usize = 200;
 /// Paths collected before sorting: the shown 200 are the first sorted ones
 /// of these, and a walk that reaches this many stops.
 const max_collected: usize = 10_000;
+/// Generated trees skipped unless named explicitly in the pattern (matches `grep.zig`).
+const skip_dirs = [_][]const u8{ "node_modules", "target", "zig-out", "vendor", "dist", "__pycache__" };
 
 const Args = struct { pattern: []const u8 };
 
@@ -40,8 +43,16 @@ fn run(workspace: root.Workspace, alloc: std.mem.Allocator, arguments: []const u
         for (found.items) |path| alloc.free(path);
         found.deinit(alloc);
     }
-    var walker: Walker = .{ .alloc = alloc, .io = workspace.io, .pattern = pattern, .found = &found, .allow_hidden = namesHidden(pattern) };
-    try walker.walk(workspace.dir, "");
+    var walker: Walker = .{
+        .alloc = alloc,
+        .io = workspace.io,
+        .pattern = pattern,
+        .found = &found,
+        .allow_hidden = namesHidden(pattern),
+        .rules = .{ .alloc = alloc },
+    };
+    defer walker.rules.deinit();
+    try walker.walk(workspace.dir, "", false);
     std.mem.sort([]u8, found.items, {}, lessThan);
 
     const shown = found.items[0..@min(found.items.len, max_results)];
@@ -85,12 +96,27 @@ fn namesHidden(pattern: []const u8) bool {
     return std.mem.startsWith(u8, pattern, ".") or std.mem.indexOf(u8, pattern, "/.") != null;
 }
 
+/// Whether `pattern` contains a literal directory segment (before the final
+/// `/`) equal to `name`.
+fn namesDirSegment(pattern: []const u8, name: []const u8) bool {
+    const last_slash = std.mem.lastIndexOfScalar(u8, pattern, '/') orelse return false;
+    var segs = std.mem.splitScalar(u8, pattern[0..last_slash], '/');
+    while (segs.next()) |seg| if (std.mem.eql(u8, seg, name)) return true;
+    return false;
+}
+
+fn skipped(name: []const u8) bool {
+    for (skip_dirs) |dir| if (std.mem.eql(u8, name, dir)) return true;
+    return false;
+}
+
 const Walker = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     pattern: []const u8,
     found: *std.ArrayList([]u8),
     allow_hidden: bool,
+    rules: ignore.Rules,
     collect_limit: usize = max_collected,
     /// The walk stopped at `collect_limit`.
     capped: bool = false,
@@ -98,7 +124,9 @@ const Walker = struct {
     /// Symlinks the pattern could reach, as a file or as a directory to walk.
     symlinks: usize = 0,
 
-    fn walk(self: *Walker, dir: std.Io.Dir, prefix: []const u8) std.mem.Allocator.Error!void {
+    fn walk(self: *Walker, dir: std.Io.Dir, prefix: []const u8, in_explicit: bool) std.mem.Allocator.Error!void {
+        const pushed = try self.rules.push(self.io, dir, prefix);
+        defer if (pushed) self.rules.pop();
         var iterable = dir.openDir(self.io, if (prefix.len == 0) "." else prefix, .{ .iterate = true }) catch {
             self.unreadable += 1;
             return;
@@ -119,11 +147,20 @@ const Walker = struct {
             const path = try std.fs.path.join(self.alloc, &.{ prefix, entry.name });
             defer self.alloc.free(path);
             switch (entry.kind) {
-                .directory => try self.walk(dir, path),
-                .file => if (matchPattern(self.pattern, path)) {
-                    const owned = try self.alloc.dupe(u8, path);
-                    errdefer self.alloc.free(owned);
-                    try self.found.append(self.alloc, owned);
+                .directory => {
+                    if (!couldDescend(self.pattern, 0, path, 0)) continue;
+                    const explicit = in_explicit or namesDirSegment(self.pattern, entry.name);
+                    if (!explicit and (skipped(entry.name) or self.rules.ignored(path, true))) continue;
+                    try self.walk(dir, path, explicit);
+                },
+                .file => {
+                    const explicit = in_explicit or std.mem.eql(u8, self.pattern, path);
+                    if (!explicit and self.rules.ignored(path, false)) continue;
+                    if (matchPattern(self.pattern, path)) {
+                        const owned = try self.alloc.dupe(u8, path);
+                        errdefer self.alloc.free(owned);
+                        try self.found.append(self.alloc, owned);
+                    }
                 },
                 .sym_link => if (matchPattern(self.pattern, path) or couldDescend(self.pattern, 0, path, 0)) {
                     self.symlinks += 1;
@@ -338,4 +375,39 @@ test "glob counts the symlinks the pattern could reach, and does not follow them
     var real = try run(ws, testing.allocator, "{\"pattern\":\"real/*\"}");
     defer real.deinit(testing.allocator);
     try testing.expectEqualStrings("real/hosts", real.text);
+}
+
+test "glob skips .gitignore matches and generated trees unless named explicitly" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root_path);
+    const ws: root.Workspace = .{ .io = testing.io, .dir = tmp.dir, .root = root_path };
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitignore", .data = "*.log\nbuild/*\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "debug.log", .data = "" });
+    try tmp.dir.createDirPath(testing.io, "build");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build/package.json", .data = "" });
+    try tmp.dir.createDirPath(testing.io, "node_modules/rootpkg");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "node_modules/rootpkg/package.json", .data = "" });
+    try tmp.dir.createDirPath(testing.io, "web/node_modules/pkg");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "web/package.json", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "web/node_modules/pkg/package.json", .data = "" });
+
+    var pkgs = try run(ws, testing.allocator, "{\"pattern\":\"**/package.json\"}");
+    defer pkgs.deinit(testing.allocator);
+    try testing.expectEqualStrings("web/package.json", pkgs.text);
+
+    var logs = try run(ws, testing.allocator, "{\"pattern\":\"*.log\"}");
+    defer logs.deinit(testing.allocator);
+    try testing.expectEqualStrings("", logs.text);
+
+    // Explicitly naming a skipped or gitignored directory walks into it
+    // without descending into unrelated subtrees of the same name.
+    var explicit = try run(ws, testing.allocator, "{\"pattern\":\"web/node_modules/**/package.json\"}");
+    defer explicit.deinit(testing.allocator);
+    try testing.expectEqualStrings("web/node_modules/pkg/package.json", explicit.text);
+
+    var ignored_dir = try run(ws, testing.allocator, "{\"pattern\":\"build/*.json\"}");
+    defer ignored_dir.deinit(testing.allocator);
+    try testing.expectEqualStrings("build/package.json", ignored_dir.text);
 }

@@ -514,11 +514,12 @@ pub const Agent = struct {
 
     /// Renders a resumed session under its recorded system block `text`, the
     /// one its cached turns were saved under, when it differs from the fresh
-    /// one only in its date, instructions, or skills index (`system_prompt.sameBut`):
-    /// the tools, workspace, and prompt are this process's. Null (none recorded,
-    /// or a new conversation), or a block that differs in more, renders the
-    /// fresh one, recorded at the next turn. Whether `text` was kept over a
-    /// different fresh block.
+    /// one only in its date or skills index (`system_prompt.sameBut`): the
+    /// tools, workspace, project instructions, and prompt are this process's.
+    /// Null (none recorded, or a new conversation), or a block that differs in
+    /// more (including new or edited instructions), renders the fresh one,
+    /// recorded at the next turn. Whether `text` was kept over a different
+    /// fresh block.
     pub fn adoptSystem(self: *Agent, text: ?[]const u8) Allocator.Error!bool {
         const same = if (text) |t| std.mem.eql(u8, t, self.fresh_system) else false;
         const keep = if (text) |t| !same and system_prompt.sameBut(t, self.fresh_system) else false;
@@ -3591,8 +3592,8 @@ test "a resumed session renders under its recorded system block, and /new under 
     _ = try agent.turn("first", &.{});
     _ = try agent.turn("second", &.{});
     try testing.expectEqual(@as(usize, 1), capture.systems);
-    // A resume takes the session's own block, though instructions or the
-    // date changed since, and records none: the file holds it.
+    // A resume takes the session's own block when only the date or skills
+    // index changed since, and records none: the file holds it.
     agent.resetConversation();
     const older = try std.mem.replaceOwned(u8, alloc, agent.fresh_system, "Today is 2026-11-20.", "Today is 2026-09-22.");
     defer alloc.free(older);
@@ -3600,9 +3601,13 @@ test "a resumed session renders under its recorded system block, and /new under 
     try testing.expectEqualStrings(older, agent.system);
     _ = try agent.turn("third", &.{});
     try testing.expectEqual(@as(usize, 1), capture.systems);
-    // One that differs in more (another workspace, other tools) is not kept:
-    // the fresh block renders, and is recorded at the next turn.
+    // One that differs in instructions or more (another workspace, other tools)
+    // is not kept: the fresh block renders, and is recorded at the next turn.
     agent.resetConversation();
+    const with_ins = try std.fmt.allocPrint(alloc, "{s}\n<project_instructions file=\"AGENTS.md\">\nUse Brave.\n</project_instructions>\n", .{older});
+    defer alloc.free(with_ins);
+    try testing.expect(!try agent.adoptSystem(with_ins));
+    try testing.expect(agent.system.ptr == agent.fresh_system.ptr);
     try testing.expect(!try agent.adoptSystem("You are a prompt for other tools."));
     try testing.expect(agent.system.ptr == agent.fresh_system.ptr);
     _ = try agent.turn("fourth", &.{});

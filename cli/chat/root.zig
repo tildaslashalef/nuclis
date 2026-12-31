@@ -2626,7 +2626,11 @@ fn performResume(ui: *Ui, alloc: std.mem.Allocator, io: std.Io, path: []const u8
     ui.tr.reset();
     const rows = try resume_mod.replay(a, ui.tr, loaded, .{ .width = ui.columnsFor(), .th = ui.th });
     if (rows.len > 0) try ui.scr.insertAbove(rows);
-    if (own_system) try ui.emit(.{ .notice = "  — kept the session's own system prompt; /new reads the instructions file and the date again" });
+    if (own_system) {
+        try ui.emit(.{ .notice = "  — kept the session's own system prompt; /new reads the date and skills again" });
+    } else if (built.system) |recorded| if (!std.mem.eql(u8, recorded, ui.agent.fresh_system)) {
+        try ui.emit(.{ .notice = "  — reloaded system prompt (instructions or tools changed)" });
+    };
     ui.bar = .{};
     ui.status = "resumed";
 }

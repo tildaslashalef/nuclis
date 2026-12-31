@@ -21,7 +21,7 @@
 //! omitted count marked between them.
 //!
 //! The child sees a **minimal environment**: only `PATH`, `HOME`, `LANG`,
-//! `TERM`, and `TMPDIR` are forwarded from the parent, so a secret sitting in
+//! `TERM`, `TMPDIR`, and `CHROME_PATH` are forwarded from the parent, so a secret sitting in
 //! the parent environment (an API token, credentials) is not reachable from
 //! the model's commands; fixed host values (`fixed_env`) turn off git's
 //! editor, pager, and credential prompt, and ssh's questions. `expand_arg0` is off: `/bin/sh` is
@@ -62,7 +62,7 @@ const poll_ms: i64 = 100;
 /// How long a stopped command's group has to exit on TERM before KILL.
 const grace_ms: i64 = 2000;
 /// Only these names cross into the child; everything else is dropped.
-const forward_env = [_][]const u8{ "PATH", "HOME", "LANG", "TERM", "TMPDIR" };
+const forward_env = [_][]const u8{ "PATH", "HOME", "LANG", "TERM", "TMPDIR", "CHROME_PATH" };
 /// Set in the child whatever the parent has: no editor, pager, or credential
 /// prompt can wait on a terminal the command does not have. With
 /// `GIT_EDITOR=true` a `git commit` without `-m` aborts on the empty message.
@@ -425,8 +425,12 @@ fn execute(workspace: root.Workspace, alloc: std.mem.Allocator, command: []const
         .signal => true,
         else => false,
     };
-    if (sandboxed and exit_nonzero and hasPermissionError(text.items)) {
-        try text.appendSlice(alloc, "\n" ++ sandbox_eperm_note);
+    if (sandboxed) {
+        if (builtin.os.tag.isDarwin() and hasNestedSandboxError(text.items)) {
+            try text.appendSlice(alloc, "\n" ++ sandbox_nested_note);
+        } else if (exit_nonzero and hasPermissionError(text.items)) {
+            try text.appendSlice(alloc, "\n" ++ sandbox_eperm_note);
+        }
     }
     // Blank output from a clean run reads to a model like a broken tool, not
     // like its own script matching nothing; say which it was.
@@ -468,6 +472,7 @@ fn childEnv(alloc: std.mem.Allocator, workspace: root.Workspace) std.mem.Allocat
 }
 
 pub const sandbox_eperm_note = "[bash: the Safe Auto sandbox blocks deleting files outside the workspace and /tmp, and protects ~/Downloads, sibling repos, dotfiles, and credentials]";
+pub const sandbox_nested_note = "[bash: Safe Auto runs inside a macOS Seatbelt sandbox that cannot nest and hides ~/Library/Keychains; Chromium/Brave needs --no-sandbox --use-mock-keychain --user-data-dir=/tmp/...]";
 
 /// Whether a command's output contains a kernel permission denial that warrants
 /// appending `sandbox_eperm_note`.
@@ -475,6 +480,19 @@ pub fn hasPermissionError(output: []const u8) bool {
     return std.mem.indexOf(u8, output, "Operation not permitted") != null or
         std.mem.indexOf(u8, output, "Permission denied") != null or
         std.mem.indexOf(u8, output, "EPERM") != null;
+}
+
+/// Whether a command's output shows a nested-sandbox or Keychain-blocked
+/// failure (such as Chromium/Brave launched inside macOS Seatbelt).
+pub fn hasNestedSandboxError(output: []const u8) bool {
+    if (std.mem.indexOf(u8, output, "sandbox initialization failed") != null or
+        std.mem.indexOf(u8, output, "Failed to initialize sandbox") != null)
+    {
+        return true;
+    }
+    return std.mem.indexOf(u8, output, "Encryption is not available") != null and
+        (std.mem.indexOf(u8, output, "login_database") != null or
+            std.mem.indexOf(u8, output, "os_crypt") != null);
 }
 
 /// Static classification of an obviously destructive out-of-workspace command
@@ -3018,14 +3036,15 @@ test "yolo mode lifts static guard and minimal env filter while keeping fixed_en
     var parent = std.process.Environ.Map.init(alloc);
     defer parent.deinit();
     try parent.put("PATH", fallback_path);
+    try parent.put("CHROME_PATH", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
     try parent.put("MY_SECRET_TOKEN", "top-secret-42");
     try parent.put("GIT_EDITOR", "vim");
 
     var safe_ws = fixture.ws;
     safe_ws.environ = &parent;
-    var safe_env = try run(safe_ws, alloc, "{\"command\":\"printf '%s|%s' \\\"$MY_SECRET_TOKEN\\\" \\\"$GIT_EDITOR\\\"\"}");
+    var safe_env = try run(safe_ws, alloc, "{\"command\":\"printf '%s|%s|%s' \\\"$MY_SECRET_TOKEN\\\" \\\"$GIT_EDITOR\\\" \\\"$CHROME_PATH\\\"\"}");
     defer safe_env.deinit(alloc);
-    try testing.expectEqualStrings("|true", safe_env.text);
+    try testing.expectEqualStrings("|true|/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", safe_env.text);
 
     var yolo_ws = fixture.ws;
     yolo_ws.environ = &parent;
@@ -3045,6 +3064,15 @@ test "hasPermissionError detects kernel sandbox denial messages" {
     try testing.expect(hasPermissionError("open: Permission denied\n"));
     try testing.expect(hasPermissionError("error.EPERM\n"));
     try testing.expect(!hasPermissionError("exit code 1\n"));
+}
+
+test "hasNestedSandboxError detects Chromium Seatbelt and Keychain denials" {
+    try testing.expect(hasNestedSandboxError("sandbox initialization failed: Operation not permitted\n"));
+    try testing.expect(hasNestedSandboxError("aperitif: Failed to initialize sandbox\n"));
+    try testing.expect(hasNestedSandboxError("ERROR:login_database_async_helper.cc:100] Encryption is not available.\n"));
+    try testing.expect(hasNestedSandboxError("ERROR:os_crypt_mac.mm] Encryption is not available.\n"));
+    try testing.expect(!hasNestedSandboxError("Encryption is not available.\n"));
+    try testing.expect(!hasNestedSandboxError("rm: /Users/alef/Downloads/a: Operation not permitted\n"));
 }
 
 test "scanSubstitutions handles unclosed backticks and trailing escapes without panicking" {
@@ -3094,6 +3122,13 @@ test "Safe Auto OS sandbox blocks sibling writes and appends EPERM note while al
     if (builtin.os.tag.isDarwin()) {
         try testing.expect(escaped.is_error);
         try testing.expect(std.mem.indexOf(u8, escaped.text, sandbox_eperm_note) != null);
+
+        // Nested-sandbox / Keychain diagnostics fire even when a trailing shell
+        // step masks the child's exit code.
+        var nested = try run(ws, alloc, "{\"command\":\"echo 'aperitif: Failed to initialize sandbox'; true\"}");
+        defer nested.deinit(alloc);
+        try testing.expect(!nested.is_error);
+        try testing.expect(std.mem.indexOf(u8, nested.text, sandbox_nested_note) != null);
     } else if (escaped.is_error) {
         try testing.expect(std.mem.indexOf(u8, escaped.text, sandbox_eperm_note) != null);
     }

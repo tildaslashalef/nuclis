@@ -154,20 +154,21 @@ Landlock syscalls keep everything outside workspace, temp, and caches
 read-only (failing closed on errors, degrading on older kernels). A static
 guard (`destructiveRefusal`) blocks out-of-workspace `rm`/`rmdir`,
 `sudo`/`doas`, `dd of=/dev/...`, `mkfs*`, destructive `diskutil`, and
-out-of-workspace recursive `chmod`/`chown`; kernel denials append a note.
+out-of-workspace recursive `chmod`/`chown`; kernel denials and nested Seatbelt/Keychain failures append a note.
 User `!` commands (`runTyped`) run unsandboxed. On disposable VMs, `nuclis
 agent --yolo` confirms `yolo` on a TTY and lifts the OS sandbox, static and
 git discard guards, `Workspace` file jail, and env filter while keeping host
-bounds and `fixed_env`. The child sees only `PATH`, `HOME`, `LANG`, `TERM`, and
-`TMPDIR` from the parent (or the full parent environment in `--yolo` mode)
+bounds and `fixed_env`. The child sees only `PATH`, `HOME`, `LANG`, `TERM`,
+`TMPDIR`, and `CHROME_PATH` from the parent (or the full parent environment in `--yolo` mode)
 plus fixed values (`fixed_env`) that silence git's editor, pager, and
 prompts and ssh's questions. A git command that would discard uncommitted
 work (`discardsWork`) is refused as a result. While it runs, `bash` calls
 the workspace's `Tick` once per poll so the chat surface can read Ctrl-C (a
 key, not a signal, in raw mode) and repaint; print mode installs none.
 
-`grep` is literal and native, honours `.gitignore` (`tools/ignore.zig`),
-and follows no symlinks; a regex is one `bash` call away. `edit_file`
+`grep` (literal, native) and `glob` honour `.gitignore` (`tools/ignore.zig`),
+skip generated trees (`node_modules`, `target`, …) unless named, and follow
+no symlinks; a regex is one `bash` call away. `edit_file`
 validates up to `max_edits` hunks in one pass (all or none), reporting all
 failing edits with approximate near-miss hints down to 0.45 similarity;
 `write_file` replace keeps its diff for the transcript (`echo = false`)
@@ -208,7 +209,7 @@ list from the entries, applying each recorded cut where it was written, so
 the resumed conversation is the one the model last saw. `Agent.restore`
 appends it to a fresh loop and continues the correlation ids past the
 highest restored one; `Agent.adoptSystem` renders under the session's own
-system block when only its date, instructions, or skills index differ. The next turn
+system block when only its date or skills index differ (reloading when project instructions change). The next turn
 prefills the replay, unless the token cache restores a state at the file's
 last `boundary` (`resume.lastBoundary`, `Completer.resumeFrom`).
 

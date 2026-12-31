@@ -190,24 +190,29 @@ pub fn build(alloc: Allocator, options: Options) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Whether two built texts differ at most in their date, instructions, and
-/// skills index: what a resumed session may keep from its own
-/// (`loop.Agent.adoptSystem`), since its tools, workspace, and prompt are
-/// the current ones.
+/// Whether two built texts differ at most in their date and skills index:
+/// what a resumed session may keep from its own (`loop.Agent.adoptSystem`),
+/// since its tools, workspace, project instructions, and prompt are the
+/// current ones.
 pub fn sameBut(a: []const u8, b: []const u8) bool {
     const ka = core(a);
     const kb = core(b);
     return std.mem.eql(u8, ka.before, kb.before) and std.mem.eql(u8, ka.after, kb.after);
 }
 
-/// The text before the instructions and skills sections, split around its date.
+/// The text before the trailing skills section, split around its date, so
+/// project instructions stay part of the comparison while date and skill
+/// index edits preserve cache reuse.
 fn core(text: []const u8) struct { before: []const u8, after: []const u8 } {
-    const ins_at = std.mem.indexOf(u8, text, "\n<project_instructions file=\"") orelse text.len;
-    const skills_at = std.mem.indexOf(u8, text, "\n<available_skills>\n") orelse text.len;
-    const body = text[0..@min(ins_at, skills_at)];
+    const skills_at = if (std.mem.endsWith(u8, text, "</available_skills>\n"))
+        std.mem.lastIndexOf(u8, text, "\n<available_skills>\n") orelse text.len
+    else
+        text.len;
+    const body = text[0..skills_at];
+    const ins_at = std.mem.indexOf(u8, body, "\n<project_instructions file=\"") orelse body.len;
     const lead = "Today is ";
     const date_len = "2026-09-22. ".len;
-    if (std.mem.indexOf(u8, body, lead)) |at| if (at + lead.len + date_len <= body.len) {
+    if (std.mem.indexOf(u8, body[0..ins_at], lead)) |at| if (at + lead.len + date_len <= ins_at) {
         return .{ .before = body[0..at], .after = body[at + lead.len + date_len ..] };
     };
     return .{ .before = body, .after = "" };
@@ -217,16 +222,35 @@ fn core(text: []const u8) struct { before: []const u8, after: []const u8 } {
 
 const testing = std.testing;
 
-test "a resumed session may keep its own date and instructions, nothing else" {
+test "a resumed session may keep its own date, but reloads when instructions or tools change" {
     const alloc = testing.allocator;
     var name = "CLAUDE.md".*;
     var rules_text = "Use bun.".*;
+    var edited_text = "Use brave.".*;
     const ins: Instructions = .{ .name = &name, .text = &rules_text };
+    const edited: Instructions = .{ .name = &name, .text = &edited_text };
     const then = try build(alloc, .{ .root = "/w", .date = "2026-09-22" });
     defer alloc.free(then);
-    const now = try build(alloc, .{ .root = "/w", .date = "2026-11-20", .instructions = ins });
-    defer alloc.free(now);
-    try testing.expect(sameBut(then, now));
+    const later = try build(alloc, .{ .root = "/w", .date = "2026-11-20" });
+    defer alloc.free(later);
+    try testing.expect(sameBut(then, later));
+    const then_ins = try build(alloc, .{ .root = "/w", .date = "2026-09-22", .instructions = ins });
+    defer alloc.free(then_ins);
+    const later_ins = try build(alloc, .{ .root = "/w", .date = "2026-11-20", .instructions = ins });
+    defer alloc.free(later_ins);
+    try testing.expect(sameBut(then_ins, later_ins));
+    const edited_ins = try build(alloc, .{ .root = "/w", .date = "2026-11-20", .instructions = edited });
+    defer alloc.free(edited_ins);
+    try testing.expect(!sameBut(then, later_ins));
+    try testing.expect(!sameBut(then_ins, edited_ins));
+    // "Today is " inside project instructions is never masked as a host date.
+    var date_a = "Today is 2026-01-01. Use Brave.".*;
+    var date_b = "Today is 2026-12-31. Use Brave.".*;
+    const override_a = try build(alloc, .{ .root = "/w", .override = "Custom.", .instructions = .{ .name = &name, .text = &date_a } });
+    defer alloc.free(override_a);
+    const override_b = try build(alloc, .{ .root = "/w", .override = "Custom.", .instructions = .{ .name = &name, .text = &date_b } });
+    defer alloc.free(override_b);
+    try testing.expect(!sameBut(override_a, override_b));
     const elsewhere = try build(alloc, .{ .root = "/x", .date = "2026-09-22" });
     defer alloc.free(elsewhere);
     try testing.expect(!sameBut(then, elsewhere));
