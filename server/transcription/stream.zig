@@ -159,7 +159,7 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
     const session = arena.create(Session) catch return .fromError(arena, .init(.internal_server_error, "internal", "out of memory"));
     session.* = .{
         .service = service,
-        .gpa = service.slot.gpa,
+        .gpa = service.pool.gpa,
         .directory = located.directory,
         .name = name,
         .bytes = located.bytes,
@@ -172,11 +172,14 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
     return .{ .status = .switching_protocols, .body = "", .upgrade = .{ .context = session, .run = Session.run, .note = Session.writtenNote } };
 }
 
-/// The open model's name, when it streams.
+/// An open model's name, when one streams (most recently used first).
 fn openStreaming(service: *Service, arena: std.mem.Allocator, io: std.Io) ?[]const u8 {
-    const name = (service.slot.openName(io, arena) catch null) orelse return null;
-    const recognizer = service.recognizer(arena, io, name) orelse return null;
-    return if (recognizer.streams()) name else null;
+    const names = service.pool.openNames(io, arena) catch return null;
+    for (names) |name| {
+        const recognizer = service.recognizer(arena, io, name) orelse continue;
+        if (recognizer.streams()) return name;
+    }
+    return null;
 }
 
 fn refuse(arena: std.mem.Allocator, status: std.http.Status, code: []const u8, param: ?[]const u8, comptime format: []const u8, args: anytype) http.Response {
@@ -686,8 +689,8 @@ const Session = struct {
         if (self.transcriber == null) {
             // Opening may close the language model a generation runs on:
             // it waits for the generation, not between its steps.
-            // A slot another model holds opens nothing: that is refused now.
-            if (item.short and self.service.slot.held == 0 and !self.service.slot.isOpen(io, self.directory)) {
+            // A pool whose slots other models all hold opens nothing: that is refused now.
+            if (item.short and self.service.pool.canAcquire(self.directory) and !self.service.pool.isOpen(io, self.directory)) {
                 item.short = false;
                 return .again;
             }
@@ -748,10 +751,10 @@ const Session = struct {
     }
 
     fn open(self: *Session, io: std.Io) !void {
-        const slot = &self.service.slot;
-        // Another transcription model in use cannot be replaced under it.
-        if (slot.held > 0 and !slot.isOpen(io, self.directory)) return error.ModelBusy;
-        const acquired = try slot.acquire(io, self.directory, self.name, self.bytes);
+        const pool = &self.service.pool;
+        // Every transcription slot held by other models cannot be replaced under them.
+        if (!pool.canAcquire(self.directory)) return error.ModelBusy;
+        const acquired = try pool.acquire(io, self.directory, self.name, self.bytes);
         // The handshake refuses every other engine.
         const model = switch (acquired.model.engine) {
             .nemotron_asr => |m| m,
@@ -765,7 +768,7 @@ const Session = struct {
             self.transcriber = null;
             return err;
         };
-        slot.hold(io, true);
+        pool.hold(io, self.directory, true);
         self.mutex.lockUncancelable(io);
         self.has_transcriber = true;
         self.mutex.unlock(io);
@@ -916,7 +919,7 @@ const Session = struct {
         if (self.transcriber) |*t| {
             t.deinit();
             self.transcriber = null;
-            self.service.slot.hold(io, false);
+            self.service.pool.hold(io, self.directory, false);
         }
         if (self.phrases) |*p| p.deinit();
         self.phrases = null;
@@ -1257,21 +1260,48 @@ test "live: a session answers pings and bad messages, reports a model that fails
     try std.testing.expect(std.mem.indexOf(u8, Session.writtenNote(upgrade.context), "closed 1011: model_failed") != null);
 }
 
-test "live: a slot another model holds is refused at once, not after the generation" {
+test "live: a pool whose slots other models all hold is refused at once, not after the generation" {
+    const Fake = struct {
+        var nemotron_model: asr.Model = undefined;
+        fn open(gpa: std.mem.Allocator, _: std.Io, _: []const u8, _: @import("model.zig").Pool.Options) anyerror!*@import("model.zig").Model {
+            nemotron_model.metal = null;
+            const m = try gpa.create(@import("model.zig").Model);
+            m.* = .{ .gpa = gpa, .engine = .{ .nemotron_asr = &nemotron_model } };
+            return m;
+        }
+        fn close(m: *@import("model.zig").Model, _: std.Io) void {
+            std.testing.allocator.destroy(m);
+        }
+    };
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
+    f.service.pool.open_fn = Fake.open;
+    f.service.pool.close_fn = Fake.close;
     const io = std.testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const ws: websocket.Handshake = .{ .connection_upgrade = true, .key = "dGhlIHNhbXBsZSBub25jZQ==", .version = "13" };
-    const response = handle(&f.service, arena_state.allocator(), io, .{ .method = .GET, .path = path, .query = "", .body = "", .websocket = ws });
-    const session: *Session = @ptrCast(@alignCast(response.upgrade.?.context));
-    defer session.free();
-    f.service.slot.held = 1;
-    defer f.service.slot.held = 0;
-    _ = Session.step(&session.item, io);
-    try std.testing.expect(session.item.short and session.broken);
-    try std.testing.expectEqual(Code.try_again, session.ended.?.server.code);
-    try std.testing.expectEqualStrings("busy", session.ended.?.server.reason);
+
+    // With one other model held, a second slot is still free: opening yields for a generation rather than refusing.
+    _ = try f.service.pool.acquire(io, "/other/one", "one", 1);
+    f.service.pool.hold(io, "/other/one", true);
+    defer f.service.pool.hold(io, "/other/one", false);
+    const r1 = handle(&f.service, arena_state.allocator(), io, .{ .method = .GET, .path = path, .query = "", .body = "", .websocket = ws });
+    const s1: *Session = @ptrCast(@alignCast(r1.upgrade.?.context));
+    defer s1.free();
+    try std.testing.expectEqual(gpu.Item.After.again, Session.step(&s1.item, io));
+    try std.testing.expect(!s1.item.short and !s1.broken);
+
+    // With both slots held by other models, a third is refused at once.
+    _ = try f.service.pool.acquire(io, "/other/two", "two", 1);
+    f.service.pool.hold(io, "/other/two", true);
+    defer f.service.pool.hold(io, "/other/two", false);
+    const r2 = handle(&f.service, arena_state.allocator(), io, .{ .method = .GET, .path = path, .query = "", .body = "", .websocket = ws });
+    const s2: *Session = @ptrCast(@alignCast(r2.upgrade.?.context));
+    defer s2.free();
+    _ = Session.step(&s2.item, io);
+    try std.testing.expect(s2.item.short and s2.broken);
+    try std.testing.expectEqual(Code.try_again, s2.ended.?.server.code);
+    try std.testing.expectEqualStrings("busy", s2.ended.?.server.reason);
 }

@@ -369,6 +369,7 @@ fn sounds(text: []const u8) bool {
             continue;
         }
         const punctuation = c == 0xA1 or c == 0xAB or c == 0xBB or c == 0xBF or
+            c == 0x060C or c == 0x061B or c == 0x061F or c == 0x06D4 or c == 0x0964 or c == 0x0965 or
             (c >= 0x2000 and c <= 0x206F) or (c >= 0x3000 and c <= 0x303F) or (c >= 0xFF01 and c <= 0xFF0F);
         if (!punctuation) return true;
     }
@@ -379,7 +380,7 @@ fn sounds(text: []const u8) bool {
 /// closing quotes or brackets.
 fn endsSentence(text: []const u8) bool {
     const closers = [_][]const u8{ "\"", "'", ")", "]", "”", "’", "»" };
-    const terminals = [_][]const u8{ ".", "?", "!", "…", "。", "？", "！" };
+    const terminals = [_][]const u8{ ".", "?", "!", "…", "。", "？", "！", "؟", "۔", "।", "॥" };
     var rest = std.mem.trimEnd(u8, text, " ");
     strip: while (true) {
         for (closers) |c| if (std.mem.endsWith(u8, rest, c)) {
@@ -639,6 +640,32 @@ test "segments end at terminal punctuation, a pause, or the length bound; tags n
     try std.testing.expectEqual(@as(usize, 2), long.segments.items.len);
     try std.testing.expectEqual(@as(u64, max_segment_rows * row_ms), long.segments.items[1].start_ms);
     try std.testing.expect(long.segments.items[0].language == null);
+}
+
+test "segments end at Arabic question mark and Urdu/Devanagari full stops" {
+    var s: Segmenter = .init(std.testing.allocator, "ar");
+    defer s.deinit();
+    try feed(&s, &.{
+        .{ .row = 0, .text = " أين" },
+        .{ .row = 2, .text = " المفتاح" },
+        .{ .row = 5, .text = "؟" }, // late punctuation must not move word end_ms
+        .{ .row = 7, .text = " المفتاح" },
+        .{ .row = 9, .text = " هنا" },
+        .{ .row = 10, .text = "." },
+        .{ .row = 12, .text = " جواب" },
+        .{ .row = 13, .text = "۔" },
+        .{ .row = 15, .text = " अंत" },
+        .{ .row = 16, .text = "।" },
+    });
+    try s.settle(16, true);
+    try std.testing.expectEqual(@as(usize, 4), s.segments.items.len);
+    try std.testing.expectEqualStrings("أين المفتاح؟", s.segments.items[0].text);
+    try std.testing.expectEqual(@as(u64, 0), s.segments.items[0].start_ms);
+    try std.testing.expectEqual(@as(u64, 240), s.segments.items[0].end_ms);
+    try std.testing.expectEqualStrings("المفتاح هنا.", s.segments.items[1].text);
+    try std.testing.expectEqualStrings("جواب۔", s.segments.items[2].text);
+    try std.testing.expectEqualStrings("अंत।", s.segments.items[3].text);
+    try std.testing.expect(!sounds("؟") and !sounds("۔") and !sounds("।") and !sounds("،"));
 }
 
 test "words: a leading space starts one, punctuation joins it, times span its sounding rows" {

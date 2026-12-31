@@ -43,7 +43,7 @@ Three layers stay apart, and the package's shape follows from it:
 | `server/gpu.zig` | `Executor` (`submit`, `wait`, `withdraw`, `poll`, `run`, `runShort`, `stop`, `stats`) and `Item` |
 | `server/memory.zig` | `Budget` (`reserve`, `canFit`, `add`, `resize`, `remove`, `touch`, `pin`, `keep`, `snapshot`, `refusal`, `measure`, `load`), `Kind`, `Closer`, `defaultLimit` |
 | `server/batch.zig` | `Batcher(Job, Pool, hooks)`: the arrival-order queue the decision and embedding services share |
-| `server/slot.zig` | `Slot(Model, kind)`: one open model of a single-model kind; `Opening` opens any kind on the worker |
+| `server/slot.zig` | `Slot(Model, kind)` and `Pool(Model, kind, cap)`: open models of a kind, independently held and budgeted; `Opening` opens any kind on the worker |
 | `server/pipe.zig` | `Pipe`: bounded byte queue from the worker to a streaming connection |
 | `server/models.zig` | `GET /v1/models` and `GET /v1/models/{id}`, OpenAI's shape plus a `nuclis` object per entry |
 | `server/multipart.zig` | bounded `multipart/form-data` reader over a body already held whole |
@@ -53,7 +53,7 @@ Three layers stay apart, and the package's shape follows from it:
 | `server/decisions/` | `service.zig` (`POST /v1/decisions`, `POST /v1/systemone`), `pool.zig` (at most `capacity` = 2 open), `batcher.zig` |
 | `server/embeddings/` | `service.zig` (`POST /v1/embeddings`), `pool.zig` (one open), `batcher.zig` (packs inputs while they fit `pass_rows`) |
 | `server/speech/` | `service.zig` (`POST /v1/audio/speech`), `wire.zig` (PCM, WAV header, `speech.audio.delta` / `speech.audio.done` events), `voices.zig` (`/v1/audio/voices`: `POST`, `GET`, `DELETE`) |
-| `server/transcription/` | `service.zig` (the slot), `file.zig` (`POST /v1/audio/transcriptions`), `chunked.zig` (Cohere Transcribe over 35 s chunks), `stream.zig` (`GET /v1/audio/transcriptions/stream`, WebSocket), `model.zig` |
+| `server/transcription/` | `service.zig` (the pool, up to `capacity` = 2 open), `file.zig` (`POST /v1/audio/transcriptions`), `chunked.zig` (Cohere Transcribe over 35 s chunks), `stream.zig` (`GET /v1/audio/transcriptions/stream`, WebSocket), `model.zig` |
 | `server/verify.zon` | the server's gate manifest |
 
 ### Routes
@@ -145,8 +145,10 @@ worker; `snapshot` may be called from any task.
   connection's task before the job is queued, the head waits for the
   prompt's prefill so a refusal is still a status, and audio streams a
   chunk of frames per short item.
-- *Transcription* keeps one transcriber (Nemotron ASR or Cohere Transcribe)
-  in a `Slot`. A file is decoded piece by piece (2.56 s for Nemotron, up to
+- *Transcription* keeps up to two transcribers open side by side
+  (`transcription/model.zig` `capacity` = 2, e.g. Nemotron ASR for live
+  streams and Cohere Transcribe for dictation and files), each independently
+  held while in use. A file is decoded piece by piece (2.56 s for Nemotron, up to
   35 s for Cohere), never held whole; a live session is a WebSocket whose
   one short item per session owns its `Transcriber`.
 

@@ -1,5 +1,7 @@
-//! What the transcription slot holds: Nemotron ASR or Cohere Transcribe,
-//! opened from its GGUF. Opened, used, and closed by the GPU worker only. docs/guide/api-transcription.md.
+//! What the transcription pool holds: up to two open models (e.g. Nemotron
+//! ASR for live streams and Cohere Transcribe for dictation and files),
+//! opened from their GGUFs. Opened, used, and closed by the GPU worker only.
+//! docs/guide/api.md § Memory.
 const std = @import("std");
 const inference = @import("inference");
 const audio_catalog = @import("app").audio.catalog;
@@ -9,7 +11,9 @@ const slot_mod = @import("../slot.zig");
 const asr = inference.transcription.stream;
 const cohere = inference.transcription.file;
 
-pub const Slot = slot_mod.Slot(Model, .transcription);
+/// Open transcription models kept side by side (streaming + whole-recording).
+pub const capacity = 2;
+pub const Pool = slot_mod.Pool(Model, .transcription, capacity);
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -29,9 +33,9 @@ pub const Model = struct {
     }
 };
 
-/// The slot's constructor: the GGUF at `path`, on the engine its header
+/// The pool's constructor: the GGUF at `path`, on the engine its header
 /// names now.
-pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Slot.Options) anyerror!*Model {
+pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Pool.Options) anyerror!*Model {
     const model = try gpa.create(Model);
     errdefer gpa.destroy(model);
     var diag: config.Diagnostic = .{};
@@ -52,7 +56,7 @@ pub fn close(model: *Model, io: std.Io) void {
 }
 
 /// The GGUF, with its Metal plan when the server runs on Metal.
-fn openNemotron(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Slot.Options) !*asr.Model {
+fn openNemotron(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Pool.Options) !*asr.Model {
     const model = try asr.Model.open(gpa, io, path);
     errdefer model.close();
     if (options.metal) try model.openMetal();
@@ -63,7 +67,7 @@ fn openNemotron(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: S
 /// whole group, the boundary head, and what each stream keeps for the word
 /// times, made here and not by the first file that needs them, so that what
 /// the budget counts does not grow later.
-fn openCohere(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Slot.Options) !*cohere.Model {
+fn openCohere(gpa: std.mem.Allocator, io: std.Io, path: []const u8, options: Pool.Options) !*cohere.Model {
     const model = try cohere.Model.open(gpa, io, path);
     errdefer model.close(io);
     if (options.metal) {

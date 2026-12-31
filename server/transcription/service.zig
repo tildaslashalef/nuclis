@@ -1,7 +1,8 @@
-//! The transcription models `nuclis serve` keeps: one open at a time
-//! (`slot.zig`), counted in the memory budget, listed by `GET /v1/models`,
-//! opened at start by `--model` or `--pin`. A route that transcribes
-//! acquires it on the GPU worker. docs/guide/api.md § Memory.
+//! The transcription models `nuclis serve` keeps: up to `capacity` (2) open
+//! at a time (`model.zig` `Pool`, so Nemotron ASR and Cohere Transcribe stay
+//! open side by side), counted in the memory budget, listed by `GET
+//! /v1/models`, opened at start by `--model` or `--pin`. A route that
+//! transcribes acquires its model on the GPU worker. docs/guide/api.md § Memory.
 const std = @import("std");
 const inference = @import("inference");
 const config = @import("app").config;
@@ -16,11 +17,12 @@ const file = @import("file.zig");
 const chunked = @import("chunked.zig");
 const model_mod = @import("model.zig");
 
-pub const Slot = model_mod.Slot;
+pub const capacity = model_mod.capacity;
+pub const Pool = model_mod.Pool;
 
 pub const Service = struct {
     executor: *gpu.Executor,
-    slot: Slot,
+    pool: Pool,
     root: ?[]const u8,
     registry: config.Models,
     /// `transcribe.model`: what a request that names none gets.
@@ -31,12 +33,12 @@ pub const Service = struct {
 
     /// `root` and `registry` are borrowed for the service's lifetime.
     pub fn init(gpa: std.mem.Allocator, executor: *gpu.Executor, metal: bool, root: ?[]const u8, registry: config.Models, default_model: []const u8) Service {
-        return .{ .executor = executor, .slot = .init(gpa, model_mod.open, model_mod.close, .{ .metal = metal }), .root = root, .registry = registry, .default_model = default_model };
+        return .{ .executor = executor, .pool = .init(gpa, model_mod.open, model_mod.close, .{ .metal = metal }), .root = root, .registry = registry, .default_model = default_model };
     }
 
     /// After the executor's worker stopped.
     pub fn deinit(self: *Service, io: std.Io) void {
-        self.slot.deinit(io);
+        self.pool.deinit(io);
     }
 
     pub fn register(self: *Service, gpa: std.mem.Allocator, router: *router_mod.Router, listing: *models.Models) !void {
@@ -48,7 +50,7 @@ pub const Service = struct {
     /// Opens `name` now (a `--model` or `--pin` of `nuclis serve`) through the GPU.
     pub fn preload(self: *Service, arena: std.mem.Allocator, io: std.Io, name: []const u8, diag: *config.Diagnostic) !void {
         const located = try audio_catalog.locate(arena, io, self.root, self.registry, name, .transcription, false, diag);
-        var opening: slot_mod.Opening(Slot.acquire) = .{ .target = &self.slot, .args = .{ located.directory, name, located.bytes } };
+        var opening: slot_mod.Opening(Pool.acquire) = .{ .target = &self.pool, .args = .{ located.directory, name, located.bytes } };
         try self.executor.submit(io, &opening.item);
         opening.item.done.waitUncancelable(io);
         if (opening.failed) |err| {
@@ -68,7 +70,7 @@ pub const Service = struct {
     fn list(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, out: *std.ArrayList(models.Entry)) anyerror!void {
         const self: *Service = @ptrCast(@alignCast(context));
         const first = out.items.len;
-        try speech.listAudio(arena, io, self.root, self.registry, .transcription, self.default_model, null, &self.slot, out);
+        try speech.listAudio(arena, io, self.root, self.registry, .transcription, self.default_model, null, &self.pool, out);
         for (out.items[first..]) |*e| {
             const details = &e.details.object;
             var diag: config.Diagnostic = .{};
@@ -82,7 +84,7 @@ pub const Service = struct {
             }
             const languages = (try audio_catalog.transcriptionLanguages(arena, io, resolved.directory)) orelse &.{};
             try details.put(arena, "streaming", if (engine) |known| .{ .bool = known.streams() } else .null);
-            try details.put(arena, "backend", .{ .string = if (self.slot.options.metal) "metal" else "cpu" });
+            try details.put(arena, "backend", .{ .string = if (self.pool.options.metal) "metal" else "cpu" });
             try details.put(arena, "languages", .{ .array = try models.strings(arena, languages) });
             try details.put(arena, "options", .{ .object = if (engine) |known| try requestOptions(arena, known, languages) else .empty });
         }

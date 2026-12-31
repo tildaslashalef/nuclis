@@ -194,16 +194,17 @@ pub const Named = struct {
     language: ?[]const u8 = null,
     embedding: ?[]const u8 = null,
     speech: ?[]const u8 = null,
-    transcription: ?[]const u8 = null,
+    transcription: std.ArrayList([]const u8) = .empty,
 };
 
 pub fn byKind(arena: std.mem.Allocator, io: std.Io, registry: config.Models, names: []const []const u8, diag: *config.Diagnostic) !Named {
-    const capacity = @import("decisions/pool.zig").capacity;
+    const decision_capacity = @import("decisions/pool.zig").capacity;
+    const transcription_capacity = transcription.capacity;
     var named: Named = .{};
     for (names) |name| switch (servedKind(io, registry, name)) {
         .decision => {
-            if (named.decision.items.len == capacity) {
-                diag.set("at most {d} decision models with --model (the server keeps {d} open)", .{ capacity, capacity });
+            if (named.decision.items.len == decision_capacity) {
+                diag.set("at most {d} decision models with --model (the server keeps {d} open)", .{ decision_capacity, decision_capacity });
                 return error.InvalidOptionValue;
             }
             try named.decision.append(arena, name);
@@ -230,11 +231,11 @@ pub fn byKind(arena: std.mem.Allocator, io: std.Io, registry: config.Models, nam
             named.speech = name;
         },
         .transcription => {
-            if (named.transcription) |first| {
-                diag.set("{s} and {s} are both transcription models; the server keeps one open", .{ first, name });
+            if (named.transcription.items.len == transcription_capacity) {
+                diag.set("at most {d} transcription models with --model (the server keeps {d} open)", .{ transcription_capacity, transcription_capacity });
                 return error.InvalidOptionValue;
             }
-            named.transcription = name;
+            try named.transcription.append(arena, name);
         },
     };
     return named;
@@ -323,12 +324,13 @@ const Server = struct {
         const language = self.chat.language.openName(io, arena) catch null;
         const embedding = self.embeddings.pool.openName(io, arena) catch null;
         const voice = self.speech.slot.openName(io, arena) catch null;
-        const ears = self.transcription.slot.openName(io, arena) catch null;
+        const ears = self.transcription.pool.openName(io, arena) catch null;
+        const ears_all = self.transcription.pool.openNames(io, arena) catch &.{};
         const resident = self.memory.snapshot(io, arena) catch &.{};
         const web_state = self.web_health.state(io, self.chat.web, arena);
         const flights = self.book.inFlight(io, arena) catch &.{};
         var out: std.Io.Writer.Allocating = .init(arena);
-        writeHealth(&out.writer, self.version, self.backend, open, .{ .language = language, .embedding = embedding, .speech = voice, .transcription = ears }, web_state, .{ .limit = self.memory.limit, .models = resident }, stats, batching, self.embeddings.batcher.stats(io), self.speech.stats(io), self.active.load(.monotonic), flights) catch
+        writeHealth(&out.writer, self.version, self.backend, open, .{ .language = language, .embedding = embedding, .speech = voice, .transcription = ears, .transcriptions = ears_all }, web_state, .{ .limit = self.memory.limit, .models = resident }, stats, batching, self.embeddings.batcher.stats(io), self.speech.stats(io), self.active.load(.monotonic), flights) catch
             return .fromError(arena, .init(.internal_server_error, "internal", "out of memory"));
         return .{ .body = out.written() };
     }
@@ -384,8 +386,9 @@ const Server = struct {
 };
 
 const Memory = struct { limit: u64, models: []const memory.Budget.Model };
-/// The open model of each kind the server keeps one of.
-const Open = struct { language: ?[]const u8 = null, embedding: ?[]const u8 = null, speech: ?[]const u8 = null, transcription: ?[]const u8 = null };
+/// The open model of each kind (`transcription` is the most recently used
+/// transcription model for compatibility; `transcriptions` lists all open).
+const Open = struct { language: ?[]const u8 = null, embedding: ?[]const u8 = null, speech: ?[]const u8 = null, transcription: ?[]const u8 = null, transcriptions: []const []const u8 = &.{} };
 
 /// `webState`, kept for `ttl_ns`: a poller of `/v1/health` must not wait
 /// on the search service each time. Two requests past the time may both ask.
@@ -444,6 +447,8 @@ fn writeHealth(out: *std.Io.Writer, version: []const u8, backend: inference.deci
     try s.write(singles.speech);
     try s.objectField("transcription");
     try s.write(singles.transcription);
+    try s.objectField("transcriptions");
+    try s.write(singles.transcriptions);
     try s.objectField("web");
     try s.write(web_state);
     try s.objectField("memory");
@@ -580,7 +585,7 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, context: Context, options: Opti
     server.decisions.pool.budget = &server.memory;
     server.chat.language.budget = &server.memory;
     server.speech.slot.budget = &server.memory;
-    server.transcription.slot.budget = &server.memory;
+    server.transcription.pool.budget = &server.memory;
     server.transcription.files.max_bytes = context.loaded.config.serve.transcription_bytes;
     server.transcription.files.timeout_ns = @as(u64, options.timeout) * std.time.ns_per_s;
     try server.memory.keep(options.pins.items);
@@ -643,7 +648,7 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, context: Context, options: Opti
         server.speech.preload(arena_state.allocator(), io, name, diag) catch |err| return tooLarge(io, &server.memory, diag, "speech", name, err);
         try printOpened(out, ui, io, name, "speech", started);
     }
-    if (named.transcription) |name| {
+    for (named.transcription.items) |name| {
         const started = std.Io.Clock.awake.now(io);
         server.transcription.preload(arena_state.allocator(), io, name, diag) catch |err| return tooLarge(io, &server.memory, diag, "transcription", name, err);
         try printOpened(out, ui, io, name, "transcription", started);
@@ -674,7 +679,7 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, context: Context, options: Opti
         try warnings.append(arena, .{ "listening beyond this machine", try std.fmt.allocPrint(arena, "{s}; the API has no authentication", .{options.host}) });
     var notice_buf: [96]u8 = undefined;
     if (config.pastSupported(&notice_buf, context.loaded.config.engine.ctx_size)) |notice| try warnings.append(arena, .{ try arena.dupe(u8, notice), "" });
-    if (named.decision.items.len > 0 or named.language != null or named.embedding != null or named.speech != null or named.transcription != null) try out.writeByte('\n');
+    if (named.decision.items.len > 0 or named.language != null or named.embedding != null or named.speech != null or named.transcription.items.len > 0) try out.writeByte('\n');
     try kit.blocks.detail(out, ui, &.{.{ .fields = fields.items }});
     if (warnings.items.len > 0) try out.writeByte('\n');
     for (warnings.items) |w| try kit.blocks.result(out, ui, .warning, w[0], w[1]);
@@ -790,11 +795,15 @@ test "--model names sort by kind, each within what its service keeps open" {
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "decision models") != null);
     try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, .{}, &.{ "qwen4-35b-a3b", "other.gguf" }, &diag));
     try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, .{}, &.{ "embeddinggemma-2", "embeddinggemma-2" }, &diag));
-    // One of each kind together: the voice assistant's set.
-    const voice = try byKind(arena, io, .{}, &.{ "gemma-4-e4b-qat", "qwen3-tts-1.7b-customvoice", "nemotron-asr-0.6b" }, &diag);
+    // One of each kind together, plus two transcription models side by side.
+    const voice = try byKind(arena, io, .{}, &.{ "gemma-4-e4b-qat", "qwen3-tts-1.7b-customvoice", "nemotron-asr-0.6b", "cohere-transcribe-2.0-nano" }, &diag);
     try std.testing.expectEqualStrings("gemma-4-e4b-qat", voice.language.?);
     try std.testing.expectEqualStrings("qwen3-tts-1.7b-customvoice", voice.speech.?);
-    try std.testing.expectEqualStrings("nemotron-asr-0.6b", voice.transcription.?);
+    try std.testing.expectEqual(@as(usize, 2), voice.transcription.items.len);
+    try std.testing.expectEqualStrings("nemotron-asr-0.6b", voice.transcription.items[0]);
+    try std.testing.expectEqualStrings("cohere-transcribe-2.0-nano", voice.transcription.items[1]);
+    try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, .{}, &.{ "nemotron-asr-0.6b", "cohere-transcribe-2.0-nano", "nemotron-asr-0.6b" }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "transcription models") != null);
     try std.testing.expectError(error.InvalidOptionValue, byKind(arena, io, tuned, &.{ "qwen3-tts-1.7b-customvoice", "cloner" }, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "both speech models") != null);
 }
@@ -906,6 +915,7 @@ test "health reports the queue and the open models" {
     try std.testing.expectEqual(@as(i64, 4), parsed.value.object.get("embeddings").?.object.get("passes").?.integer);
     try std.testing.expectEqualStrings("qwen3-tts-1.7b-customvoice", parsed.value.object.get("speech").?.string);
     try std.testing.expect(parsed.value.object.get("transcription").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("transcriptions").?.array.items.len);
     const models_list = parsed.value.object.get("memory").?.object.get("models").?.array.items;
     try std.testing.expect(models_list[0].object.get("pinned").?.bool and !models_list[1].object.get("pinned").?.bool);
     try std.testing.expect(!models_list[0].object.get("in_use").?.bool and models_list[1].object.get("in_use").?.bool);

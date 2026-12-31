@@ -72,10 +72,11 @@ model also counts its attention cache, active drafter, image projector once
 used, and saved prefix states (`cache.memory_bytes`). Per-request buffers
 (uploads, live sessions) are not counted.
 
-The server keeps at most two decision models open and one model of each
-other kind. Before opening a new model, least-recently-used models close
-until it fits; an in-use model is never closed (the waiting request queues).
-A model exceeding the whole budget returns `model_too_large`.
+The server keeps at most two decision models and two transcription models
+open, and one model of each other kind (so Nemotron ASR and Cohere Transcribe
+can stay open side by side). Before opening a new model, least-recently-used
+models close until it fits; an in-use model is never closed (the waiting
+request queues). A model exceeding the whole budget returns `model_too_large`.
 
 **Pinned models** (`--pin`, `serve.pin`) open at start and are never evicted
 for budget, so a voice stack stays warm:
@@ -684,6 +685,7 @@ speakers, saved voices, languages, `sample_rate`), `repo`, `revision`.
   "embedding": null,
   "speech": null,
   "transcription": "nemotron-asr-0.6b",
+  "transcriptions": ["nemotron-asr-0.6b", "cohere-transcribe-2.0-nano"],
   "web": "off",
   "memory": {"limit": 34359738368, "resident": 20154736640,
              "models": [{"name": "inkling-2-mini", "kind": "language", "bytes": 19254736640, "pinned": false, "in_use": true}]},
@@ -697,9 +699,10 @@ speakers, saved voices, languages, `sample_rate`), `repo`, `revision`.
 ```
 
 `loaded` lists open decision models; `language`, `embedding`, `speech`, and
-`transcription` name the open model of each kind; `web` is `off`, `ok`, or
-`down` (5 s health probe); `memory`, `queue`, per-service counters, and
-`in_flight` show live load.
+`transcription` name the open model of each kind (`transcription` is the most
+recently used when two are open, and `transcriptions` lists all open
+transcription models); `web` is `off`, `ok`, or `down` (5 s health probe);
+`memory`, `queue`, per-service counters, and `in_flight` show live load.
 
 ## The request log
 

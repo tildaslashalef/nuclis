@@ -328,17 +328,20 @@ pub const Files = struct {
         return .{ .body = out, .content_type = contentType(parsed.format), .note = job.note };
     }
 
-    /// The open model's name when it takes `request`, which names none:
-    /// what another client opened must not refuse it.
+    /// An open model's name when one takes `request`, which names none:
+    /// what another client opened must not refuse it. Most recently used first.
     fn openFor(self: *Files, arena: std.mem.Allocator, io: std.Io, request: Request) ?[]const u8 {
         const service = self.service;
-        const name = (service.slot.openName(io, arena) catch null) orelse return null;
-        var diag: config.Diagnostic = .{};
-        const located = audio_catalog.locate(arena, io, service.root, service.registry, name, .transcription, false, &diag) catch return null;
-        var problem: Problem = .{};
-        const engine = located.engine.?; // checked: `locate` sets it for a transcription model
-        admitTo(arena, io, name, located.directory, engine, request, &problem) catch return null;
-        return name;
+        const names = service.pool.openNames(io, arena) catch return null;
+        for (names) |name| {
+            var diag: config.Diagnostic = .{};
+            const located = audio_catalog.locate(arena, io, service.root, service.registry, name, .transcription, false, &diag) catch continue;
+            var problem: Problem = .{};
+            const engine = located.engine.?; // checked: `locate` sets it for a transcription model
+            admitTo(arena, io, name, located.directory, engine, request, &problem) catch continue;
+            return name;
+        }
+        return null;
     }
 
     const Queued = union(enum) { refused: http.Response, job: *Job };
@@ -346,7 +349,7 @@ pub const Files = struct {
     /// Everything before the wait: the job in the queue, or why not.
     fn enqueue(self: *Files, arena: std.mem.Allocator, io: std.Io, body: []const u8, content_type: ?[]const u8, peer: ?http.Peer, fields: request_log.Fields) Queued {
         const service = self.service;
-        const gpa = service.slot.gpa;
+        const gpa = service.pool.gpa;
         var problem: Problem = .{};
         const parsed = parse(arena, body, content_type, &problem) catch |err| return switch (err) {
             error.Refused => .{ .refused = refusal(arena, .bad_request, problem.code, problem.param, "{s}", .{problem.message}) },
@@ -483,7 +486,7 @@ pub const Files = struct {
             // is running: it waits for the generation, not between its
             // steps. The job stays queued, where its deadline or its
             // client's leaving can still take it back.
-            if (item.short and !(next.short() and self.service.slot.isOpen(io, next.directory))) {
+            if (item.short and !(next.short() and self.service.pool.isOpen(io, next.directory))) {
                 item.short = false;
                 self.mutex.unlock(io);
                 return .again;
@@ -558,16 +561,16 @@ pub const Files = struct {
 
     /// Opens the model if needed, holds it, and sets the job's transcriber.
     fn start(self: *Files, io: std.Io, job: *Job) !void {
-        const slot = &self.service.slot;
-        const gpa = slot.gpa;
+        const pool = &self.service.pool;
+        const gpa = pool.gpa;
         job.started = std.Io.Clock.awake.now(io);
         job.last_progress = job.started;
-        const acquired = try slot.acquire(io, job.directory, job.name, job.bytes);
+        const acquired = try pool.acquire(io, job.directory, job.name, job.bytes);
         job.load_ns = acquired.load_ns;
-        slot.hold(io, true);
+        pool.hold(io, job.directory, true);
         job.holding = true;
         errdefer {
-            slot.hold(io, false);
+            pool.hold(io, job.directory, false);
             job.holding = false;
         }
         switch (acquired.model.engine) {
@@ -610,7 +613,7 @@ pub const Files = struct {
     /// The job is over: its transcriber freed, the model no longer held,
     /// the stream closed, its waiter woken.
     fn finish(self: *Files, io: std.Io, job: *Job) void {
-        const gpa = self.service.slot.gpa;
+        const gpa = self.service.pool.gpa;
         job.writeNote();
         if (job.run) |*r| r.deinit(gpa);
         job.run = null;
@@ -621,7 +624,7 @@ pub const Files = struct {
         job.transcriber = null;
         if (job.phrases) |*p| p.deinit();
         job.phrases = null;
-        if (job.holding) self.service.slot.hold(io, false);
+        if (job.holding) self.service.pool.hold(io, job.directory, false);
         job.holding = false;
         job.pending.deinit(gpa);
         job.pending = .empty;
@@ -729,7 +732,7 @@ const Job = struct {
         if (self.over) {
             self.elapsed_ns = nanos(self.started, now);
             if (self.request.alternatives) if (self.transcriber) |*t| {
-                var a: std.heap.ArenaAllocator = .init(self.files.service.slot.gpa);
+                var a: std.heap.ArenaAllocator = .init(self.files.service.pool.gpa);
                 if (t.alternatives(a.allocator())) |alts| {
                     self.alternatives_arena = a;
                     self.alternatives = alts;
@@ -745,7 +748,7 @@ const Job = struct {
     /// Whether its pieces may run between a generation's steps: a chunk of
     /// Cohere Transcribe takes 0.2 s on Metal and seconds on the CPU.
     fn short(self: *const Job) bool {
-        return self.engine == .nemotron_asr or self.files.service.slot.options.metal;
+        return self.engine == .nemotron_asr or self.files.service.pool.options.metal;
     }
 
     fn writeDelta(w: *std.Io.Writer, lead: []const u8, text: []const u8) !void {
@@ -773,7 +776,7 @@ const Job = struct {
     }
 
     fn queueEvents(self: *Job, now: std.Io.Timestamp, finalized: usize) !void {
-        const gpa = self.files.service.slot.gpa;
+        const gpa = self.files.service.pool.gpa;
         var out: std.Io.Writer.Allocating = .fromArrayList(gpa, &self.pending);
         defer self.pending = out.toArrayList();
         const w = &out.writer;
@@ -825,7 +828,7 @@ const Job = struct {
     }
 
     fn queueError(self: *Job) void {
-        const gpa = self.files.service.slot.gpa;
+        const gpa = self.files.service.pool.gpa;
         var out: std.Io.Writer.Allocating = .fromArrayList(gpa, &self.pending);
         defer self.pending = out.toArrayList();
         out.writer.writeAll("data: ") catch return;
@@ -1050,7 +1053,7 @@ const Job = struct {
                 if (self.cancel.load(.acquire)) self.files.unpark(io);
             }
         }
-        self.free(self.files.service.slot.gpa);
+        self.free(self.files.service.pool.gpa);
     }
 
     fn free(self: *Job, gpa: std.mem.Allocator) void {
@@ -1343,7 +1346,7 @@ test "files: a model that fails to open fails its request, and the next one too"
     f.service.files.timeout_ns = 60 * std.time.ns_per_s;
     var budget: @import("../memory.zig").Budget = .init(std.testing.allocator, 1 << 30);
     defer budget.deinit();
-    f.service.slot.budget = &budget;
+    f.service.pool.budget = &budget;
     var worker = try io.concurrent(gpu.Executor.run, .{ &f.executor, io });
     var joined = false;
     defer if (!joined) {
@@ -1366,7 +1369,7 @@ test "files: a model that fails to open fails its request, and the next one too"
     try std.testing.expect(f.service.files.item.short);
     try std.testing.expect(!f.service.files.scheduled and f.service.files.waiting == 0);
     try std.testing.expectEqual(@as(u64, 0), budget.resident(io));
-    try std.testing.expectEqual(@as(u32, 0), f.service.slot.held);
+    try std.testing.expectEqual(@as(u32, 0), f.service.pool.totalHeld());
 }
 
 /// `Files.answer` on its own task, its arena apart.
@@ -1500,7 +1503,7 @@ test "files: an unknown language is refused before the queue" {
 test "files: without a model, the open one only when it takes the request" {
     const Fake = struct {
         var cohere_model: cohere.Model = undefined;
-        fn open(gpa: std.mem.Allocator, _: std.Io, _: []const u8, _: service_mod.Slot.Options) anyerror!*model_mod.Model {
+        fn open(gpa: std.mem.Allocator, _: std.Io, _: []const u8, _: service_mod.Pool.Options) anyerror!*model_mod.Model {
             const model = try gpa.create(model_mod.Model);
             cohere_model.metal = null;
             model.* = .{ .gpa = gpa, .engine = .{ .cohere_transcribe = &cohere_model } };
@@ -1515,15 +1518,15 @@ test "files: without a model, the open one only when it takes the request" {
     try f.init(4);
     defer f.deinit();
     const files = &f.service.files;
-    f.service.slot.open_fn = Fake.open;
-    f.service.slot.close_fn = Fake.close;
+    f.service.pool.open_fn = Fake.open;
+    f.service.pool.close_fn = Fake.close;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const name = "cohere-transcribe-2.0-nano";
     const gguf = "models/handy-computer/cohere-transcribe-2.0-nano-gguf/cohere-transcribe-2.0-nano-Q8_0.gguf";
     try f.tmp.dir.writeFile(io, .{ .sub_path = gguf, .data = try testNames(arena) });
-    _ = try f.service.slot.acquire(io, try std.fs.path.join(arena, &.{ f.root, gguf }), name, 1);
+    _ = try f.service.pool.acquire(io, try std.fs.path.join(arena, &.{ f.root, gguf }), name, 1);
     var problem: Problem = .{};
     const cases = [_]struct { fields: []const [2][]const u8, open: bool }{
         .{ .fields = &.{}, .open = true },
