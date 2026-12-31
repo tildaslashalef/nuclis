@@ -907,6 +907,10 @@ pub const Agent = struct {
             try self.appendItem(.assistant, self.answer.written(), self.thinking.written(), calls, null, &.{});
             if (calls.len == 0) return .done;
             try self.execute(calls, budgetNote(self.turn_budget -| completed));
+            // A cancel during tool execution already stopped the tool and answered
+            // remaining calls; end the turn here instead of invoking another model
+            // step while interrupted (which would reset the live session state).
+            if (interrupt.requested()) return .cancelled;
             try self.deliverSteering();
             if (self.cut_streak >= max_cut_streak) {
                 try self.events.send(self.events.context, .{ .notice = "  — two steps in a row wrote only tool calls that did not parse; the turn stops" });
@@ -3366,7 +3370,11 @@ test "a cancel between calls answers the rest without running them" {
     defer interrupt.clear();
     // Pending before the calls run, as a Ctrl-C during the first would be.
     interrupt.request();
-    _ = try agent.turn("read both", &.{});
+    try testing.expectEqual(Stop.cancelled, try agent.turn("read both", &.{}));
+    // Ending right after tool execution avoids a cancelled model step that
+    // would reset the live KV/recurrent state.
+    try testing.expectEqual(@as(usize, 1), stub.index);
+    try testing.expectEqual(@as(usize, 1), capture.assistant_records);
     try testing.expectEqual(@as(usize, 2), capture.results.items.len);
     try testing.expect(std.mem.indexOf(u8, capture.results.items[0], "a") != null);
     try testing.expectEqualStrings("[not run: the user cancelled the turn]", capture.results.items[1]);
