@@ -249,19 +249,36 @@ pub const choose_again_rows = 13;
 /// Rows after a settled stretch's last text within which another
 /// language's word is the same word, heard a row or two later: 320 ms.
 pub const echo_rows = 4;
+/// Rows of silence from the incumbent after which another language writing
+/// cleanly past it triggers a mid-utterance code-switch handoff: 320 ms.
+pub const switch_gap_rows = 4;
+/// Distinct text rows a switching language must write strictly after the
+/// incumbent's last text row before taking over a code-switch handoff.
+pub const switch_min_rows = 2;
 /// Coverage margin for a later-listed language to replace an earlier one:
 /// at least `coverage_num / coverage_den`× (1.5×) as many text rows and at
-/// least `coverage_min_diff` (3) more text rows.
+/// least `coverage_min_diff` (3) more text rows (or `cross_script_min_diff` =
+/// 2 when the two write different scripts, e.g. English vs Arabic).
 pub const coverage_num: usize = 3;
 pub const coverage_den: usize = 2;
 pub const coverage_min_diff: usize = 3;
+pub const cross_script_min_diff: usize = 2;
+/// Short-stretch acoustic confidence tie-breaker between distinct-script
+/// listed languages (e.g. a 1–4 row Arabic reply vs 1-word Latin noise):
+/// skipped whenever phrase boosting touched either hypothesis.
+pub const short_tie_max_rows: usize = 4;
+pub const confidence_margin: f32 = 0.75;
 
 /// Pure row-by-row multi-language arbiter over per-language token lists
-/// (docs/models/nemotron-asr.md § Prompt profile). List order is priority:
-/// the earliest listed language with text in the open stretch keeps it unless
-/// a later one out-covers it by `(coverage_num/coverage_den, coverage_min_diff)`;
-/// `auto` (last) replaces only while writing the same script. Advancing by any
-/// partition of rows produces the exact same output.
+/// (docs/models/nemotron-asr.md § Languages and phrases). List order is
+/// priority: the earliest listed language with text in the open stretch keeps
+/// it unless a later one out-covers it (or beats it on acoustic confidence
+/// across different scripts on a short unboosted stretch); `auto` (last)
+/// replaces only while writing the same script. When the incumbent pauses
+/// `switch_gap_rows` while another language writes cleanly past it (mid-utterance
+/// code-switching, e.g. English/Arabic), the incumbent's stretch settles and
+/// hands off without discarding its words. Advancing by any partition of rows
+/// produces the exact same output.
 pub const Arbiter = struct {
     /// The open stretch's language, once one wrote text in it.
     chosen: ?usize = null,
@@ -281,8 +298,8 @@ pub const Arbiter = struct {
     };
 
     /// Replays row by row from `arbitrated` to `total_rows`, settling stretches
-    /// that pause `choose_again_rows` (or on `final`), and updates `out`.
-    /// Returns whether `out` changed.
+    /// that pause `choose_again_rows` or hand off on a code-switch (or on
+    /// `final`), and updates `out`. Returns whether `out` changed.
     pub fn advance(
         self: *Arbiter,
         alloc: std.mem.Allocator,
@@ -303,6 +320,24 @@ pub const Arbiter = struct {
         var rows = self.arbitrated;
         while (rows < total_rows) {
             rows += 1;
+            // Check mid-utterance code-switch handoff before re-picking the
+            // whole stretch, so a continuing second language settles the first
+            // instead of overwriting it.
+            if (self.chosen) |cur| {
+                const cur_slice = openSlice(lists[cur], self.start[cur], rows);
+                if (lastTextRow(cur_slice, ctx, infoFn)) |spoke| {
+                    if (rows >= spoke + switch_gap_rows and rows < spoke + choose_again_rows) {
+                        if (self.handoffCandidate(lists, has_fallback, cur, spoke, rows, ctx, infoFn)) |next| {
+                            try replaceTail(alloc, out, self.settled, cur_slice);
+                            self.handoffAt(lists, cur, spoke, rows, out.items.len, ctx, infoFn);
+                            self.chosen = next;
+                            self.last = next;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
             const k = self.pickAt(lists, has_fallback, rows, ctx, infoFn) orelse continue;
             self.chosen = k;
             self.last = k;
@@ -337,8 +372,55 @@ pub const Arbiter = struct {
         return changed or out.items.len != before_len;
     }
 
-    fn outcovers(candidate: usize, incumbent: usize) bool {
-        return candidate * coverage_den >= incumbent * coverage_num and candidate >= incumbent + coverage_min_diff;
+    fn outcovers(candidate: usize, incumbent: usize, min_diff: usize) bool {
+        return candidate * coverage_den >= incumbent * coverage_num and candidate >= incumbent + min_diff;
+    }
+
+    /// Whether another language is cleanly continuing after incumbent `cur`
+    /// stopped at `spoke` (mid-utterance code-switch), rather than overlapping
+    /// and out-covering `cur`'s own stretch.
+    fn handoffCandidate(
+        self: *const Arbiter,
+        lists: []const []const rnnt.Token,
+        has_fallback: bool,
+        cur: usize,
+        spoke: usize,
+        rows: usize,
+        ctx: anytype,
+        comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo,
+    ) ?usize {
+        const cur_slice = openSlice(lists[cur], self.start[cur], rows);
+        const cur_rows = sliceTextRows(cur_slice, ctx, infoFn);
+        if (cur_rows == 0) return null;
+        const cur_script = firstScriptOf(cur_slice, ctx, infoFn);
+        const listed = if (has_fallback) lists.len - 1 else lists.len;
+        // Prefer listed languages in priority order.
+        var best: ?usize = null;
+        var best_tail: usize = 0;
+        for (0..listed) |i| {
+            if (i == cur) continue;
+            const slice = openSlice(lists[i], self.start[i], rows);
+            const tail = tailTextRows(slice, spoke, ctx, infoFn);
+            if (tail < switch_min_rows) continue;
+            const overlap = prefixTextRows(slice, spoke, ctx, infoFn);
+            // If `i` already transcribed much of `cur`'s stretch, it is a
+            // competing reading of the whole stretch, not a code-switch.
+            if (overlap * 2 >= cur_rows) continue;
+            if (best == null or tail > best_tail) {
+                best = i;
+                best_tail = tail;
+            }
+        }
+        if (best != null or !has_fallback) return best;
+        const f = lists.len - 1;
+        if (f == cur) return null;
+        const f_slice = openSlice(lists[f], self.start[f], rows);
+        const f_tail = tailTextRows(f_slice, spoke, ctx, infoFn);
+        if (f_tail < switch_min_rows) return null;
+        const f_overlap = prefixTextRows(f_slice, spoke, ctx, infoFn);
+        if (f_overlap * 2 >= cur_rows) return null;
+        const f_script = tailFirstScriptOf(f_slice, spoke, ctx, infoFn);
+        return if (cur_script != .none and f_script != .none and f_script != cur_script) f else null;
     }
 
     fn pickAt(
@@ -352,13 +434,30 @@ pub const Arbiter = struct {
         const listed = if (has_fallback) lists.len - 1 else lists.len;
         var best: ?usize = null;
         var best_rows: usize = 0;
+        var best_slice: []const rnnt.Token = &.{};
+        var best_script: Script = .none;
         for (0..listed) |i| {
             const slice = openSlice(lists[i], self.start[i], rows);
             const r = sliceTextRows(slice, ctx, infoFn);
             if (r == 0) continue;
-            if (best == null or outcovers(r, best_rows)) {
+            const s = firstScriptOf(slice, ctx, infoFn);
+            if (best == null) {
                 best = i;
                 best_rows = r;
+                best_slice = slice;
+                best_script = s;
+                continue;
+            }
+            const distinct = best_script != .none and s != .none and s != best_script;
+            const min_diff = if (distinct) cross_script_min_diff else coverage_min_diff;
+            const wins_coverage = outcovers(r, best_rows, min_diff);
+            const wins_confidence = distinct and best_rows <= short_tie_max_rows and r >= best_rows and
+                moreConfident(slice, best_slice, ctx, infoFn);
+            if (wins_coverage or wins_confidence) {
+                best = i;
+                best_rows = r;
+                best_slice = slice;
+                best_script = s;
             }
         }
         if (!has_fallback) return best;
@@ -367,9 +466,36 @@ pub const Arbiter = struct {
         const f_rows = sliceTextRows(f_slice, ctx, infoFn);
         if (f_rows == 0) return best;
         const b = best orelse return f;
-        if (!outcovers(f_rows, best_rows)) return b;
-        const b_slice = openSlice(lists[b], self.start[b], rows);
-        return if (firstScriptOf(b_slice, ctx, infoFn) == firstScriptOf(f_slice, ctx, infoFn)) f else b;
+        if (!outcovers(f_rows, best_rows, coverage_min_diff)) return b;
+        return if (best_script == firstScriptOf(f_slice, ctx, infoFn)) f else b;
+    }
+
+    /// Settles on a mid-utterance code-switch at `spoke`: advances each
+    /// language past `spoke` (without skipping `echo_rows` past it, so the
+    /// switching language's first word right after `spoke` stays intact).
+    fn handoffAt(
+        self: *Arbiter,
+        lists: []const []const rnnt.Token,
+        cur: usize,
+        spoke: usize,
+        rows: usize,
+        settled_len: usize,
+        ctx: anytype,
+        comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo,
+    ) void {
+        self.settled = settled_len;
+        self.chosen = null;
+        for (lists, 0..) |list, i| {
+            const end = self.start[i] + openSlice(list, self.start[i], rows).len;
+            var at = self.start[i];
+            if (i == cur) {
+                while (at < end and list[at].row <= spoke + echo_rows) at += 1;
+            } else {
+                while (at < end and list[at].row <= spoke) at += 1;
+            }
+            while (at < end and infoFn(ctx, list[at].id).continuation) at += 1;
+            self.start[i] = at;
+        }
     }
 
     fn settleAt(
@@ -411,6 +537,70 @@ pub const Arbiter = struct {
             }
         }
         return count;
+    }
+
+    fn prefixTextRows(tokens: []const rnnt.Token, upto: usize, ctx: anytype, comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo) usize {
+        var count: usize = 0;
+        var last: ?u32 = null;
+        for (tokens) |t| {
+            if (t.row > upto) break;
+            if (!infoFn(ctx, t.id).writes_text) continue;
+            if (last != t.row) {
+                count += 1;
+                last = t.row;
+            }
+        }
+        return count;
+    }
+
+    fn tailTextRows(tokens: []const rnnt.Token, after: usize, ctx: anytype, comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo) usize {
+        var count: usize = 0;
+        var last: ?u32 = null;
+        for (tokens) |t| {
+            if (t.row <= after) continue;
+            if (!infoFn(ctx, t.id).writes_text) continue;
+            if (last != t.row) {
+                count += 1;
+                last = t.row;
+            }
+        }
+        return count;
+    }
+
+    fn tailFirstScriptOf(tokens: []const rnnt.Token, after: usize, ctx: anytype, comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo) Script {
+        for (tokens) |t| {
+            if (t.row <= after) continue;
+            const s = infoFn(ctx, t.id).script;
+            if (s != .none) return s;
+        }
+        return .none;
+    }
+
+    /// Whether `candidate` has clearly higher mean plain-logit log probability
+    /// than `incumbent`, when neither stretch used phrase boosting and both
+    /// recorded acoustic scores (`logp < 0`).
+    fn moreConfident(
+        candidate: []const rnnt.Token,
+        incumbent: []const rnnt.Token,
+        ctx: anytype,
+        comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo,
+    ) bool {
+        const cand = meanTextLogp(candidate, ctx, infoFn) orelse return false;
+        const inc = meanTextLogp(incumbent, ctx, infoFn) orelse return false;
+        return cand >= inc + confidence_margin;
+    }
+
+    fn meanTextLogp(tokens: []const rnnt.Token, ctx: anytype, comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo) ?f32 {
+        var sum: f64 = 0;
+        var count: usize = 0;
+        for (tokens) |t| {
+            if (!infoFn(ctx, t.id).writes_text) continue;
+            if (t.boosted or t.logp == 0) return null;
+            sum += t.logp;
+            count += 1;
+        }
+        if (count == 0) return null;
+        return @floatCast(sum / @as(f64, @floatFromInt(count)));
     }
 
     fn lastTextRow(tokens: []const rnnt.Token, ctx: anytype, comptime infoFn: fn (@TypeOf(ctx), u32) TokenInfo) ?usize {
@@ -686,6 +876,8 @@ pub const Transcriber = struct {
         self.prompt = prompts[0];
         self.own.clearRetainingCapacity();
         self.arbiter = .{ .settled = self.tokens.items.len, .arbitrated = self.rowsDecoded() };
+        const idle_reset: usize = if (prompts.len > 1) choose_again_rows else 0;
+        for (0..self.languageCount()) |i| self.hypothesis(i).decoder.idle_reset_rows = idle_reset;
         self.setBoost(boost);
     }
 
@@ -784,18 +976,26 @@ pub const Transcriber = struct {
         return out;
     }
 
-    /// The locale of the last language tag emitted; with several
-    /// languages and no tag, the locale of the one chosen last; else null.
+    /// The locale of the active or most recent stretch's language: with
+    /// several languages, a chosen non-`auto` language names its locale even
+    /// before terminal punctuation (so mid-utterance code-switching reports
+    /// the new language immediately); otherwise the last language tag emitted.
     pub fn language(self: *const Transcriber) ?[]const u8 {
+        if (self.languageCount() > 1) {
+            if (self.arbiter.chosen orelse self.arbiter.last) |idx| {
+                const p = self.languagePrompt(idx);
+                if (p != self.model.default_prompt) {
+                    if (self.model.localeOf(p)) |locale| return locale;
+                }
+            }
+        }
         var i = self.tokens.items.len;
         while (i > 0) {
             i -= 1;
             const id = self.tokens.items[i].id;
             if (id < self.model.tags.len) if (self.model.tags[id]) |tag| return tag;
         }
-        if (self.languageCount() == 1) return null;
-        const last = self.arbiter.last orelse return null;
-        return self.model.localeOf(@constCast(self).hypothesis(last).prompt);
+        return null;
     }
 };
 /// A writing system, as far as telling one language's transcript from
@@ -1040,4 +1240,69 @@ test "arbiter: auto fallback respects script and coverage margin" {
     const only_auto = try runArbiter(alloc, &.{ &empty, &auto_latin }, true, 25, 4);
     defer alloc.free(only_auto);
     try std.testing.expectEqualSlices(rnnt.Token, &auto_latin, only_auto);
+}
+
+test "arbiter: mid-utterance English/Arabic code-switching preserves both halves and is push-size invariant" {
+    const alloc = std.testing.allocator;
+    // English on rows 1..5, short 2-row breath, Arabic on rows 7..10, short
+    // breath, back to English on rows 12..15 (no 1.04 s pause anywhere).
+    const en = [_]rnnt.Token{
+        .{ .id = 1, .row = 1 },
+        .{ .id = 2, .row = 2 },
+        .{ .id = 3, .row = 3 },
+        .{ .id = 4, .row = 4 },
+        .{ .id = 5, .row = 5 },
+        .{ .id = 6, .row = 12 },
+        .{ .id = 7, .row = 13 },
+        .{ .id = 8, .row = 14 },
+        .{ .id = 9, .row = 15 },
+    };
+    const ar = [_]rnnt.Token{
+        .{ .id = 200, .row = 7 },
+        .{ .id = 201, .row = 8 },
+        .{ .id = 202, .row = 9 },
+        .{ .id = 203, .row = 10 },
+    };
+    const lists = [_][]const rnnt.Token{ &en, &ar };
+    const whole = try runArbiter(alloc, &lists, false, 30, 30);
+    defer alloc.free(whole);
+    // All 5 English + 4 Arabic + 4 English tokens preserved in order!
+    try std.testing.expectEqual(@as(usize, 13), whole.len);
+    try std.testing.expectEqual(@as(u32, 1), whole[0].id);
+    try std.testing.expectEqual(@as(u32, 5), whole[4].id);
+    try std.testing.expectEqual(@as(u32, 200), whole[5].id);
+    try std.testing.expectEqual(@as(u32, 203), whole[8].id);
+    try std.testing.expectEqual(@as(u32, 6), whole[9].id);
+    try std.testing.expectEqual(@as(u32, 9), whole[12].id);
+
+    for ([_]usize{ 1, 2, 3, 4, 7, 15 }) |step| {
+        const piece = try runArbiter(alloc, &lists, false, 30, step);
+        defer alloc.free(piece);
+        try std.testing.expectEqualSlices(rnnt.Token, whole, piece);
+    }
+}
+
+test "arbiter: cross-script short reply beats 1-row noise and breaks ties by acoustic confidence unless boosted" {
+    const alloc = std.testing.allocator;
+    // 1-row Latin hallucination vs 3-row Arabic reply: Arabic wins (+2 cross-script margin).
+    const en_noise = [_]rnnt.Token{.{ .id = 1, .row = 1 }};
+    const ar_reply = [_]rnnt.Token{ .{ .id = 200, .row = 1 }, .{ .id = 201, .row = 2 }, .{ .id = 202, .row = 3 } };
+    const picked = try runArbiter(alloc, &.{ &en_noise, &ar_reply }, false, 20, 4);
+    defer alloc.free(picked);
+    try std.testing.expectEqualSlices(rnnt.Token, &ar_reply, picked);
+
+    // 2-row Latin low-confidence guess vs 2-row Arabic high-confidence reply:
+    // Arabic wins by plain-logit confidence (>= +0.75 nats).
+    const en_low = [_]rnnt.Token{ .{ .id = 1, .row = 1, .logp = -2.2 }, .{ .id = 2, .row = 2, .logp = -2.0 } };
+    const ar_high = [_]rnnt.Token{ .{ .id = 200, .row = 1, .logp = -0.3 }, .{ .id = 201, .row = 2, .logp = -0.4 } };
+    const by_conf = try runArbiter(alloc, &.{ &en_low, &ar_high }, false, 20, 4);
+    defer alloc.free(by_conf);
+    try std.testing.expectEqualSlices(rnnt.Token, &ar_high, by_conf);
+
+    // If the earlier language had a boosted token, confidence tie-breaking is
+    // skipped so phrase boosting never penalizes a language.
+    const en_boosted = [_]rnnt.Token{ .{ .id = 1, .row = 1, .logp = -2.2, .boosted = true }, .{ .id = 2, .row = 2, .logp = -2.0 } };
+    const kept_boosted = try runArbiter(alloc, &.{ &en_boosted, &ar_high }, false, 20, 4);
+    defer alloc.free(kept_boosted);
+    try std.testing.expectEqualSlices(rnnt.Token, &en_boosted, kept_boosted);
 }

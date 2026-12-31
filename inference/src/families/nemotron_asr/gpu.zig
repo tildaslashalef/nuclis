@@ -776,12 +776,12 @@ pub const Stream = struct {
             if (decoder.observer) |o| o.record(o.context, .{ .row = decoder.row, .logits = logits, .token = k });
             if (k == t.blank or plan.transducer.endsRow(k, previous)) {
                 i += 1;
-                decoder.row += 1;
+                if (try decoder.endRow(symbols > 0)) count = 0;
                 symbols = 0;
                 previous = null;
                 continue;
             }
-            try tokens.append(self.alloc, .{ .id = k, .row = @intCast(decoder.row) });
+            try tokens.append(self.alloc, .{ .id = k, .row = @intCast(decoder.row), .logp = decoder.last_logp, .boosted = decoder.last_boosted });
             const started = std.Io.Clock.awake.now(plan.io);
             try decoder.predict(k);
             self.stats.lstm_steps += 1;
@@ -792,7 +792,7 @@ pub const Stream = struct {
             previous = k;
             if (symbols == t.max_symbols) {
                 i += 1;
-                decoder.row += 1;
+                _ = try decoder.endRow(true);
                 symbols = 0;
                 previous = null;
             }

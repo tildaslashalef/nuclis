@@ -83,21 +83,30 @@ own language and returns nothing for most others.
 
 **Several languages.** `--language de-DE,ar,en-US,auto` takes up to
 `max_languages` = 4 prompts for one encoder pass, then per language the
-prompt block, the projector, and its own greedy `Decoder`
+prompt block, the projector, and its own `Decoder`
 (`Transcriber.setLanguages`; `Model.languages` refuses an unknown,
 duplicate, or fifth locale, and `auto` anywhere but last). List order is
 priority: within an open stretch the earliest listed language that wrote
 text keeps it unless a later one out-covers it by at least 3/2 as many
 text rows and at least 3 more (`coverage_num`/`coverage_den`,
-`coverage_min_diff`). `auto` is the fallback: chosen when no listed
-language wrote text, or when it out-covers the incumbent by the same
-margin in the same script (`scriptOf`). The `Arbiter` replays row by row,
-so the choice is independent of push size. A stretch settles
-`choose_again_rows` = 13 rows (1.04 s) after the chosen language's last
-text (`Transcriber.settled`, `Transcriber.settledRows`); each language's
-next stretch begins `echo_rows` = 4 rows past the last text. Opt-in
-`Transcriber.alternatives` returns every listed language's reading
-(`--alternatives`).
+`coverage_min_diff`; or 2 more across distinct scripts such as Latin vs
+Arabic, `cross_script_min_diff`, plus an acoustic log-probability
+tie-breaker on short unboosted cross-script replies of at most 4 rows).
+`auto` is the fallback: chosen when no listed language wrote text, or when
+it out-covers the incumbent by the same margin in the same script
+(`scriptOf`). The `Arbiter` replays row by row, so the choice is
+independent of push size. A stretch settles `choose_again_rows` = 13 rows
+(1.04 s) after the chosen language's last text (`Transcriber.settled`,
+`Transcriber.settledRows`); each language's next stretch begins `echo_rows`
+= 4 rows past the last text. For mid-utterance code-switching (e.g.
+English/Arabic in one sentence), if the incumbent goes silent for
+`switch_gap_rows` = 4 rows (320 ms) while another language that did not
+overlap its stretch writes at least `switch_min_rows` = 2 rows past it,
+the incumbent settles without losing its words and hands off immediately.
+Each multi-language decoder resets its own LSTM after `choose_again_rows`
+consecutive blank rows so stale context from another language does not
+suppress words after a switch. Opt-in `Transcriber.alternatives` returns
+every listed language's reading (`--alternatives`).
 
 **Phrase boosting** (`--phrase`, at most `max_phrases` = 64 of at most 48
 bytes; `boost.zig`). A phrase is matched as text against the pieces the
@@ -180,8 +189,10 @@ speed are the benchmark driver's, not gates: [benchmarks.md](../benchmarks.md).
   whole and streamed give the same tokens on the CPU.
 - **The repeated-word rule** keeps a word-start piece from repeating on
   the row that emitted it.
-- **Language arbitration without log-probabilities**: coverage of text
-  rows only, so phrase boosting never penalizes a language.
+- **Language arbitration**: coverage of text rows with mid-utterance
+  code-switch handoff and cross-script short-reply confidence tie-breaking
+  (disabled whenever phrase boosting touched either stretch, so boosting
+  never penalizes a language).
 
 ## Known limits
 

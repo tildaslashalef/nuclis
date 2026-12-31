@@ -82,8 +82,14 @@ pub const Binding = struct {
 };
 
 /// An emitted token and the encoder row it was emitted at (start time
-/// `row · seconds_per_row`).
-pub const Token = struct { id: u32, row: u32 };
+/// `row · seconds_per_row`), with the step's plain-logit log probability
+/// and whether phrase boosting overrode the plain argmax.
+pub const Token = struct {
+    id: u32,
+    row: u32,
+    logp: f32 = 0,
+    boosted: bool = false,
+};
 
 /// One greedy step as an observer sees it: the row, the joint's logits,
 /// and the token chosen (the blank included).
@@ -115,6 +121,16 @@ pub const Decoder = struct {
     /// The greedy path's log probability since the last reset: every step's
     /// chosen output, blanks included, under the plain logits.
     score: f64 = 0,
+    /// Plain-logit log probability and boost flag of the most recent `pick`.
+    last_logp: f32 = 0,
+    last_boosted: bool = false,
+    /// When nonzero (multi-language streams), reset the LSTM after this many
+    /// consecutive blank rows so stale context from another language does not
+    /// suppress the first words after a switch. Row-driven, so push-size
+    /// invariant.
+    idle_reset_rows: usize = 0,
+    silent_rows: usize = 0,
+    has_emitted: bool = false,
     // Scratch, one step's worth.
     embedded: []f32,
     gates: []f32,
@@ -160,8 +176,37 @@ pub const Decoder = struct {
         @memset(self.c, 0);
         self.row = 0;
         self.score = 0;
+        self.last_logp = 0;
+        self.last_boosted = false;
+        self.silent_rows = 0;
+        self.has_emitted = false;
         self.boosting.reset();
         try self.predict(self.weights.config.blank);
+    }
+
+    /// Finishes the current encoder row (`emitted_any`: whether a non-blank
+    /// token was emitted on it). Advances `row`, and when `idle_reset_rows`
+    /// consecutive blank rows have passed since the last emission, resets the
+    /// LSTM state without changing `row` or `score`. Returns true when `g`
+    /// changed due to an idle reset.
+    pub fn endRow(self: *Decoder, emitted_any: bool) !bool {
+        self.row += 1;
+        if (emitted_any) {
+            self.silent_rows = 0;
+            self.has_emitted = true;
+            return false;
+        }
+        self.silent_rows += 1;
+        if (self.idle_reset_rows > 0 and self.has_emitted and self.silent_rows >= self.idle_reset_rows) {
+            @memset(self.h, 0);
+            @memset(self.c, 0);
+            self.silent_rows = 0;
+            self.has_emitted = false;
+            self.boosting.reset();
+            try self.predict(self.weights.config.blank);
+            return true;
+        }
+        return false;
     }
 
     /// Decodes `rows` (`n × encoder`, the encoder's output after the prompt
@@ -187,12 +232,12 @@ pub const Decoder = struct {
         while (symbols < c.max_symbols) {
             const k = try self.argmaxJoint(e);
             if (k == c.blank or self.weights.endsRow(k, previous)) break;
-            try out.append(self.alloc, .{ .id = k, .row = @intCast(self.row) });
+            try out.append(self.alloc, .{ .id = k, .row = @intCast(self.row), .logp = self.last_logp, .boosted = self.last_boosted });
             try self.predict(k);
             previous = k;
             symbols += 1;
         }
-        self.row += 1;
+        _ = try self.endRow(symbols > 0);
     }
 
     /// `head · relu(e + g) + b`; the first largest logit's index.
@@ -212,10 +257,15 @@ pub const Decoder = struct {
         return self.boosting.choose(b, logits, k);
     }
 
-    /// `choose`, with the choice's log probability added to `score`.
+    /// `choose`, with the choice's log probability added to `score` and kept
+    /// in `last_logp` / `last_boosted`.
     pub fn pick(self: *Decoder, logits: []const f32) u32 {
-        const k = self.choose(logits);
-        self.score += logProbability(logits, k);
+        const plain: u32 = @intCast(argmax(logits));
+        const k = if (self.boost) |b| self.boosting.choose(b, logits, plain) else plain;
+        const lp = logProbability(logits, k);
+        self.score += lp;
+        self.last_logp = @floatCast(lp);
+        self.last_boosted = k != plain;
         return k;
     }
 
@@ -488,4 +538,33 @@ test "language tags: <ll-CC> pieces only" {
     try std.testing.expectEqualStrings("en-US", languageTag("<en-US>").?);
     for ([_][]const u8{ "<unk>", "<pad>", "<blank>", "<DE-de>", "de-DE", "<de_DE>", "<deu-DE>" }) |p|
         try std.testing.expectEqual(@as(?[]const u8, null), languageTag(p));
+}
+
+test "idle LSTM reset after blank rows stays push-size invariant" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var synthetic = try Synthetic.init(gpa, tiny, 17);
+    defer synthetic.deinit(gpa);
+    const bias: []f32 = @constCast(synthetic.weights.head.bias.?);
+    bias[tiny.blank] += 2.0;
+    var prng = std.Random.DefaultPrng.init(18);
+    var rows: [32 * tiny.encoder]f32 = undefined;
+    for (&rows) |*v| v.* = prng.random().float(f32) * 3 - 1.5;
+
+    var whole: std.ArrayList(Token) = .empty;
+    defer whole.deinit(gpa);
+    var decoder = try Decoder.init(gpa, io, &synthetic.weights);
+    defer decoder.deinit();
+    decoder.idle_reset_rows = 3;
+    try decoder.push(&rows, &whole);
+
+    var pieces: std.ArrayList(Token) = .empty;
+    defer pieces.deinit(gpa);
+    try decoder.reset();
+    var at: usize = 0;
+    for ([_]usize{ 1, 2, 5, 4, 20 }) |n| {
+        try decoder.push(rows[at * tiny.encoder ..][0 .. n * tiny.encoder], &pieces);
+        at += n;
+    }
+    try std.testing.expectEqualSlices(Token, whole.items, pieces.items);
 }
