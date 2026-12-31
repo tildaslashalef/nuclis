@@ -30,12 +30,14 @@ each one command away, with embeddings and typed decisions beside them:
   a choice, a level) about text or JSON in one pass with **Laya**
   (`laya`).
 
-![nuclis agent with Inkling 2 Mini finding and fixing a failing test, then adding one](docs/media/agent.gif)
+![nuclis agent with Qwen4 35B-A3B building a Go command from one prompt, then charting nuclis's own sources with it](docs/media/agent.gif)
 
-*`nuclis agent` with Inkling 2 Mini on an M4 Pro, speculative decoding on:
-it finds the broken `rect_perimeter` in a small Python project, fixes it,
-adds a test for a square, and runs the suite. Recorded in real time,
-pauses over 1.5 s shortened (`scripts/app/agent-demo.py`).*
+*`nuclis agent` 1.3.0 with Qwen4 35B-A3B on an M4 Pro, at a 256K context with
+an FP8 KV cache, speculative decoding on. From one prompt in an empty folder
+it looks up GitHub's language colors on the web, writes a Go command and its
+tests, adds a flag asked for while it was still writing, and runs it; the
+command then charts nuclis's own sources. The agent's work, 1m 38s, plays at
+three times its speed, the typing in real time (`scripts/app/agent-demo.py`).*
 
 **Why another local engine?** nuclis is built in my free time to
 understand how an inference stack actually works, from GGUF bytes on disk
@@ -71,6 +73,27 @@ base URL: Chat Completions (streaming, tool calls, images, audio, prefix
 caching), embeddings, speech synthesis and voice cloning, whole-file and
 live WebSocket transcription, and TypeSafe's Jev decision routes. See
 [docs/guide/api.md](docs/guide/api.md) for every route and request shape.
+
+## Web search for a local agent
+
+A local model knows nothing newer than its training. With
+[Holocron](https://github.com/tildaslashalef/holocron), a small search
+server I wrote for nuclis (one static Go binary), `nuclis agent` can search
+the web, read a page as clean Markdown, or gather passages from several
+pages in one call. Point nuclis at the one you run:
+
+```sh
+nuclis config set web.url https://search.example.net
+nuclis config set agent.web true
+```
+
+The model still runs on your machine; only the searches and the pages it
+asks for leave it, through Holocron and the search provider you gave it a
+key for (Parallel or Brave). Holocron refuses private network addresses, so
+a page cannot steer the agent into your LAN. Web tools are off until you
+turn them on, `serve.web` gives them to the API too, and any service that
+speaks the same small HTTP contract works
+([docs/guide/configuration.md](docs/guide/configuration.md#web-tools)).
 
 ## Models
 

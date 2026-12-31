@@ -64,10 +64,10 @@
   });
 
   // ---------- the agent replay ----------
-  // Transcribed from docs/media/agent.gif and its session file: Inkling 2 Mini,
-  // speculative decoding on. Each step's thinking and writing run at the
-  // recorded times with pauses over 1.5 s shortened, as in the recording; the
-  // bar carries each step's recorded context and rates.
+  // Transcribed from docs/media/agent.gif and its session file: Qwen4 35B-A3B,
+  // speculative decoding on, web tools on. Each step's thinking and writing run
+  // at the recorded times with pauses over 1.5 s shortened; the bar carries the
+  // context and rates it showed.
   const mark = [
     ".__   __.  __    __    ______  __       __       _______.",
     "|  \\ |  | |  |  |  |  /      ||  |     |  |     /       |",
@@ -77,14 +77,17 @@
     "|__| \\__|  \\______/   \\______||_______||__| |_______/",
   ];
   const head = [
-    { text: "nuclis agent 1.0.0", cls: "t-greenb" },
-    { text: "inkling-2-mini · Inkling-2-Mini · metal · kv f16 · inkling2 profile", cls: "t-dim" },
-    { text: "ctx 65536 · think medium · /private/tmp/playground", cls: "t-dim" },
+    { text: "nuclis agent 1.3.0", cls: "t-greenb" },
+    { text: "qwen4-35b-a3b · Qwen4-35B-A3B · metal · kv fp8_e4m3 · qwen4 profile", cls: "t-dim" },
+    { text: "ctx 262144 · think low · /private/tmp/tally", cls: "t-dim" },
   ];
   const W = Math.max(...mark.map((l) => l.length), ...head.map((h) => h.text.length));
   const boxed = (text, cls = "") =>
     `<span class="t-green">│</span>  <span class="${cls}">${esc(text)}</span>${" ".repeat(W + 2 - text.length)}<span class="t-green">│</span>`;
-  const warmed = `<span class="t-dim">  — warmed up in 10.8s · 2957 tokens</span>`;
+  const warmed = [
+    `<span class="t-dim">  — warmed up in 0.0s · 2800 tokens, restored from disk</span>`,
+    `<span class="t-dim">  — context 262144 is past the supported 65536: unmeasured by the gates</span>`,
+  ];
   const banner = [
     `<span class="t-green">┌${"─".repeat(W + 4)}┐</span>`,
     ...mark.map((l) => boxed(l, "t-green")),
@@ -92,44 +95,50 @@
     ...head.map((h) => boxed(h.text, h.cls)),
     `<span class="t-green">└${"─".repeat(W + 4)}┘</span>`,
     "",
-    warmed,
+    ...warmed,
   ];
   // The TUI drops the boxed mark for plain lines when the terminal is narrow.
-  const bannerNarrow = [...head.map((h) => ` <span class="${h.cls}">${esc(h.text)}</span>`), "", warmed];
+  const bannerNarrow = [...head.map((h) => ` <span class="${h.cls}">${esc(h.text)}</span>`), "", ...warmed];
   const narrowTerm = matchMedia("(max-width: 760px)");
   const bannerRows = () => (narrowTerm.matches ? bannerNarrow : banner);
 
   const half = (ln, mk, body, cls) =>
     `<span class="half ${cls}"><span class="t-ln">${ln}</span> <span class="m">${mk}</span>${body}</span>`;
-  const ctxHalf = (ln, s) => half(ln, " ", `   ${esc(s)}`, "t-dim");
+  const ctxHalf = (ln, s) => half(ln, " ", ` ${esc(s)}`, "t-dim");
   // A narrow screen shows one column: a context row's left copy, and both
   // halves of a changed row, stacked; an added row's empty left half hides.
   const sep = `<span class="t-sep"> │ </span>`;
   const pair = (l, r) => l + sep + r;
   const same = (n, s, m = n) => pair(ctxHalf(n, s), ctxHalf(m, s).replace('class="half', 'class="half ctx-r'));
-  const added = (n, s) => pair(half("", " ", "", "t-dim ctx-r"), half(n, "+", `   ${esc(s)}`, "t-add"));
-  const diffRect = [
-    `<span class="t-dhead">▾ src/shapes/rect.py  +1 −1</span>`,
-    same("12", `   """Perimeter of a rectangle. Raises ValueErr`),
-    same("13", `   if width < 0 or height < 0:`),
-    same("14", `       raise ValueError("sides must be non-nega`),
-    pair(half("15", "−", `    return <b>width + height</b>`, "t-rm"), half("15", "+", `    return <b>2 * (width + height)</b>`, "t-add")),
-    `└ Edited src/shapes/rect.py: +1 −1 lines`,
+  const added = (n, s) => pair(half("", " ", "", "t-dim ctx-r"), half(n, "+", ` ${esc(s)}`, "t-add"));
+  const wrote = [
+    `<span class="t-dhead">▾ main.go  +169 −0</span>`,
+    added("26", "var languages = []language{"),
+    added("27", `{"Go", []string{".go"}, [3]int{0, 173, 216}`),
+    added("28", `{"Python", []string{".py"}, [3]int{53, 114,`),
+    added("33", `{"Objective-C", []string{".m", ".mm"}, [3]i`),
+    added("35", `{"Zig", []string{".zig"}, [3]int{236, 145, `),
+    added("36", `{"Metal", []string{".metal"}, [3]int{143, 2`),
+    added("37", "}"),
+    `<span class="t-dim">… 162 more lines</span>`,
+    `└ Wrote 169 lines to main.go`,
   ];
-  const diffTest = [
-    `<span class="t-dhead">▾ tests/test_shapes.py  +5 −0</span>`,
-    same("27", `   def test_perimeter(self):`),
-    same("28", `       self.assertEqual(rect_perimeter(3, 4), 1`),
-    same("29", ""),
-    added("30", " def test_square(self):"),
-    added("31", "     # A square is a rectangle with equal sid"),
-    added("32", "     self.assertEqual(rect_area(5, 5), 25)"),
-    added("33", "     self.assertEqual(rect_perimeter(5, 5), 2"),
-    added("34", ""),
-    same("30", "", "35"),
-    same("31", `if __name__ == "__main__":`, "36"),
-    same("32", `    unittest.main()`, "37"),
-    `└ Edited tests/test_shapes.py: +5 −0 lines`,
+  const diffTop = [
+    `<span class="t-dhead">▾ main.go  +11 −3</span>`,
+    pair(half("103", "−", ` func renderChart(counts map[string]int) st`, "t-rm"), half("103", "+", ` func renderChart(counts map[string]int, to`, "t-add")),
+    added("131", "if top > 0 && top < len(rows) {"),
+    added("132", "rows = rows[:top]"),
+    same("152", "func main() {", "155"),
+    added("156", `top := flag.Int("top", 0, "show only the N`),
+    pair(half("167", "−", ` fmt.Print(renderChart(tally(root)))`, "t-rm"), half("175", "+", ` fmt.Print(renderChart(tally(root), *top))`, "t-add")),
+    `└ Edited main.go: +11 −3 lines`,
+  ];
+  const wroteTest = [
+    `<span class="t-dhead">▾ main_test.go  +107 −0</span>`,
+    added("10", "func writeFile(t *testing.T, dir, name, con"),
+    added("11", "t.Helper()"),
+    `<span class="t-dim">… 105 more lines</span>`,
+    `└ Wrote 107 lines to main_test.go`,
   ];
 
   const call = (s, cls = "t-bul") => `<span class="${cls}">●</span> <span class="t-call">${esc(s)}</span>`;
@@ -137,36 +146,48 @@
   const dim = (s) => `<span class="t-dim">${esc(s)}</span>`;
   // Markdown's code spans and bold, as the TUI renders them.
   const md = (s) => esc(s).replace(/`([^`]+)`/g, '<span class="t-green">$1</span>').replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
-  const refused = "bash: not run: this command writes a workspace file through the shell. Use edit_file to change a file (old_string copied from it, new_string; several changes as edits) and write_file to create one: they check the path and show the user the change. A scratch file under /tmp may still be written with bash.";
+  const steer = "also add a -top N flag that shows only the N largest";
+  const user = (s) => `<span class="t-user">${esc(s)}</span>`;
+  const linguist = "https://raw.githubusercontent.com/github-linguist/linguist/main/lib/linguist/languages.yml";
 
   // Each step as recorded: its thinking seconds, its narration, the rows it
-  // adds, the tokens it wrote and their rate, and the context and prefill
-  // rate after it.
+  // adds, the tokens it wrote, the rates the bar showed, and the context after
+  // it. `steer` is typed while the step writes and reaches the model after it.
   const steps = [
-    { think: 0.2, lines: [call("Bash(ls -la && cat README* 2>/dev/null | head -50)")], gen: 55, tg: 56.9, pp: 40, ctx: 3039 },
-    { lines: [call("Bash(make test 2>&1 | tail -30)")], gen: 38, tg: 47.5, pp: 241, ctx: 3647 },
-    { lines: [call("Bash(find src tests -type f | head -20 && cat Makefile)")], gen: 41, tg: 45.1, pp: 235, ctx: 3958 },
-    { lines: [call("Read(src/shapes/rect.py)"), res("lines 1 to 15 of 15"), call("Read(tests/test_shapes.py)"), res("lines 1 to 32 of 32"), dim("Read 2 files, ran 3 shell commands")], gen: 75, tg: 52.4, pp: 259, ctx: 4264 },
-    { think: 0.8, say: "The bug is in `rect_perimeter` — it returns `width + height` instead of `2 * (width + height)`. I'll fix it and add a square test.", lines: [call("Bash(cat src/shapes/__init__.py src/cli.py)")], gen: 121, tg: 47.8, pp: 262, ctx: 4823 },
-    { lines: [call("Bash(python3 - <<'EOF'…)", "t-bul-fail"), res("$ python3 - <<'EOF' (+7 lines)"), `<span class="t-err">└ ${esc(refused)}</span>`, dim("Ran 1 shell command, 1 call failed")], gen: 130, tg: 50.0, pp: 274, ctx: 5464 },
-    { think: 0.8, lines: [call("Edit(src/shapes/rect.py)", "t-bul-edit"), ...diffRect, dim("Wrote 1 file")], gen: 100, tg: 47.4, pp: 158, ctx: 5641, tool: "Edit" },
-    { think: 1.5, say: "Now I'll add a square test to the rect tests.", lines: [call("Edit(tests/test_shapes.py)", "t-bul-edit"), ...diffTest], gen: 263, tg: 46.3, pp: 134, ctx: 5968, tool: "Edit" },
-    { lines: [call("Bash(make test)"), dim("Ran 1 shell command, wrote 1 file")], gen: 29, tg: 56.1, pp: 183, ctx: 6101 },
+    { think: 16.3, lines: [call("Search(github-linguist languages.yml Metal shader color hex Rust Zig)"), dim("└ 8 results"), call("Bash(go version && ls)"), dim("└ exit 0 · 1 line"), dim("Ran 1 shell command, searched the web 1 time")], gen: 939, tg: 54, pp: null, ctx: 3853 },
+    { think: 2.8, say: "Metal is #8f14e9. Let me confirm the rest from linguist's languages.yml.", lines: [call("Fetch(https://raw.githubusercontent.com/github-linguist/linguist/main/lib/ling…)"), res(linguist), dim("└ the parts that answer, 7941 characters"), dim("Fetched 1 page")], gen: 267, tg: 60, pp: 334, ctx: 5274 },
+    { think: 2.2, say: "Colors confirmed (C/C++/Obj-C are the well-known #555555/#f34b7d/#438eff). Writing main.go now.", steer, lines: [call("Write(main.go)", "t-bul-edit"), ...wrote, user(steer), dim("Wrote 1 file")], gen: 1724, tg: 66, pp: 462, ctx: 10359, tool: "Write" },
+    { think: 1.3, lines: [call("Edit(main.go)", "t-bul-edit"), ...diffTop, dim("Wrote 1 file")], gen: 474, tg: 69, pp: 462, ctx: 10910, tool: "Edit" },
+    { say: "Now main_test.go, then build and run.", lines: [call("Write(main_test.go)", "t-bul-edit"), ...wroteTest], gen: 1115, tg: 68, pp: 462, ctx: 12377, tool: "Write" },
+    { lines: [call("Bash(go mod init tally 2>/dev/null; gofmt -l . && go vet ./... && go test ./.…)"), dim("└ exit 0 · 6 lines · 1.1s"), dim("Ran 1 shell command, wrote 1 file")], gen: 84, tg: 68, pp: 462, ctx: 12514, tool: "Bash" },
+    { think: 1.2, say: "gofmt flagged main.go (table alignment) — fixing and re-running with a mixed-language demo folder:", lines: [call("Bash(gofmt -w main.go && go build -o tally . && go test ./... && mkdir -p /tm…)"), dim("└ exit 0 · 10 lines"), dim("Ran 1 shell command")], gen: 265, tg: 63, pp: 462, ctx: 12917, tool: "Bash" },
   ];
   const answer = [
-    "All 6 tests pass.",
+    "Done. `tally` is built and working: `main.go` + `main_test.go`, stdlib only.",
     "",
-    "• **Bug:** `rect_perimeter` in `src/shapes/rect.py` returned `width + height` (7 for 3×4) instead of `2 * (width + height)`. Fixed.",
-    "• **Test added:** `test_square` in `tests/test_shapes.py` — a 5×5 square: area 25, perimeter 20.",
-    "• **Result:** `make test` — 6 tests, all ok.",
+    "• Ten languages (Go, Python, JavaScript, TypeScript, C, C++, Objective-C, Rust, Zig, Metal) keyed by extension, each drawn in its GitHub linguist color as 24-bit ANSI (`\\x1b[38;2;r;g;bm`) — colors verified against linguist's languages.yml.",
+    "• Files read concurrently: one goroutine per file, capped at `runtime.NumCPU()` by a semaphore, results merged under a mutex.",
+    "• New `-top N` flag: `./tally -top 3 <folder>` shows only the three largest; negative values exit with a message.",
+    "• Blank lines don't count; unknown extensions and unreadable files are skipped.",
+    "• `go vet`, `go test` (4 tests: line counting, tally over a mixed folder, `-top` truncation, language coverage), `gofmt` clean, and a demo run on a mixed folder sorted largest-first as expected.",
+    "",
+    "One oddity outside the request: `.m` is Objective-C here, so C headers with `.m`-adjacent naming (e.g. some modules) would count as Obj-C too.",
   ];
-  const last = { gen: 116, tg: 43.8, pp: 222, ctx: 6369 };
-  const summary = dim("  — 10 steps · 31s · 2 files changed: rect.py, test_shapes.py");
-  const prompt = "The tests fail. Find the bug, fix it, add a test for a square, and run the tests again.";
+  const last = { gen: 296, tg: 63, pp: 413, ctx: 13495 };
+  const summary = dim("  — 8 steps · 1m 38s · 2 files changed: main.go, main_test.go");
+  const prompt = "Build tally, a small Go command run as `./tally [flags] <folder>`: count lines of code per language, reading files concurrently, and print a bar chart, largest first. Ten common languages are enough, Zig, Metal, and Objective-C among them; search the web for GitHub's colors and draw each bar in its own, as a 24-bit ANSI color (decimal r;g;b). Standard library only, main.go and main_test.go. Build ./tally and try it.";
+  // Back in the shell: the finished command on nuclis's own sources, its bars
+  // at half length where the terminal is narrow.
+  const bar = (name, cls, n, count) => `${name.padEnd(13)}<span class="${cls}">${"█".repeat(narrowTerm.matches ? Math.ceil(n / 2) : n)}</span> ${count}`;
+  const shell = () => [
+    { cmd: "ls && go test ./...", rows: ["go.mod  main.go  main_test.go  tally", "ok      tally   0.202s"] },
+    { cmd: "./tally -top 4 /tmp/nuclis", rows: [bar("Zig", "l-zig", 40, 187724), bar("Python", "l-python", 2, 11590), bar("Metal", "l-metal", 2, 10121), bar("Objective-C", "l-objc", 1, 1029)] },
+  ];
 
   const out = $("#term-out");
   const st = { act: $("#st-act"), step: $("#st-step"), gauge: $("#st-gauge"), pct: $("#st-pct"), rate: $("#st-rate") };
-  const WINDOW = 65536, BUDGET = 32;
+  const WINDOW = 262144, BUDGET = 64;
+  const term = $("#term");
   let run = 0;
 
   const sleep = (ms, id) => new Promise((ok, no) => setTimeout(() => (id === run ? ok() : no()), ms));
@@ -182,21 +203,21 @@
   // The bar's three zones, as `src/tui/status.zig` paints them.
   const activity = (dot, words, after = "") =>
     (st.act.innerHTML = `<span class="${dot}">${dot === "t-dim" ? "○" : "●"}</span> ${esc(words)}${after ? ` <span class="t-dim">${esc(after)}</span>` : ""}`);
-  const setStep = (n) => (st.step.innerHTML = n ? `step ${n}<span class="t-dim">/${BUDGET}</span>` : "");
+  const setStep = (n, steering) => (st.step.innerHTML = n ? `step ${n}<span class="t-dim">/${BUDGET}</span>${steering ? "   steering ×1" : ""}` : "");
   const setCtx = (used) => {
     const filled = Math.floor((used * 10) / WINDOW);
     st.gauge.innerHTML = `<span class="t-green">${"▰".repeat(filled)}</span><span class="t-dim">${"▱".repeat(10 - filled)}</span>`;
     st.pct.textContent = `${Math.floor((used * 100) / WINDOW)}%`;
   };
   const setRate = (pp, tg, lastTurn) =>
-    (st.rate.innerHTML = pp == null ? "" : `${lastTurn ? '<span class="t-dim">last turn</span> ' : ""}<span class="t-dim">↓</span>${Math.round(pp)} <span class="t-dim">↑</span>${Math.round(tg)} <span class="t-dim">tok/s</span>`);
+    (st.rate.innerHTML = tg == null ? "" : `${lastTurn ? '<span class="t-dim">last turn</span> ' : ""}<span class="t-dim">↓</span>${pp == null ? "—" : Math.round(pp)} <span class="t-dim">↑</span>${Math.round(tg)} <span class="t-dim">tok/s</span>`);
 
   const answerRows = () => answer.map((l) => (l ? md(l) : "")).map((h) => (h.startsWith("•") ? h.replace("•", '<span class="t-bullet">•</span>') : h));
 
   const finalState = () => {
     out.innerHTML = "";
     bannerRows().forEach(add);
-    add(`<span class="t-user">${esc(prompt)}</span>`);
+    add(user(prompt));
     add("");
     steps.forEach((s) => {
       if (s.think) add(`<span class="t-think">▸ Thought for ${s.think.toFixed(1)}s (Tab to unfold)</span>`);
@@ -207,20 +228,23 @@
     add(summary);
     activity("t-dim", "ready"); setStep(0); setCtx(last.ctx); setRate(last.pp, last.tg, true);
     setInput("");
+    shell().forEach(({ cmd, rows }) => [`$ ${esc(cmd)}`, ...rows].forEach(add));
+    term.classList.add("in-shell");
   };
 
   async function play() {
     const id = ++run;
+    term.classList.remove("in-shell");
     out.innerHTML = ""; placeholder.textContent = idleHint; setInput("");
-    activity("t-dim", "ready"); setStep(0); setCtx(2957); setRate(null);
+    activity("t-dim", "ready"); setStep(0); setCtx(2800); setRate(null, null);
     if (reduced) return finalState();
 
     bannerRows().forEach(add);
     await sleep(700, id);
-    for (let i = 1; i <= prompt.length; i++) { setInput(prompt.slice(0, i)); await sleep(24, id); }
+    for (let i = 1; i <= prompt.length; i++) { setInput(prompt.slice(0, i)); if (i % 3 === 0) await sleep(24, id); }
     await sleep(350, id);
     setInput(""); placeholder.textContent = busyHint;
-    add(`<span class="t-user">${esc(prompt)}</span>`);
+    add(user(prompt));
     add("");
 
     const thinking = async (secs) => {
@@ -244,13 +268,19 @@
         await sleep(240, id);
         if (s.think) await thinking(s.think);
         if (s.say) add(md(s.say));
+        if (s.steer) {
+          activity("t-blue", `composing ${s.tool}`);
+          for (let k = 1; k <= s.steer.length; k++) { setInput(s.steer.slice(0, k)); await sleep(24, id); }
+          await sleep(300, id);
+          setInput(""); setStep(i + 1, true);
+        }
         await writing(s);
         setRate(s.pp, s.tg);
         for (const l of s.lines) { add(l); await sleep(l.includes('class="half') ? 60 : 200, id); }
         setCtx(s.ctx);
         await sleep(220, id);
       }
-      setStep(10);
+      setStep(steps.length + 1);
       activity("t-aqua", "reading");
       await sleep(240, id);
       activity("t-yellow", "answering");
@@ -265,6 +295,16 @@
       setCtx(last.ctx); setRate(last.pp, last.tg, true);
       activity("t-dim", "ready"); setStep(0);
       placeholder.textContent = idleHint;
+      await sleep(2500, id);
+      term.classList.add("in-shell");
+      add("");
+      for (const { cmd, rows } of shell()) {
+        const line = add("$ ");
+        for (let k = 1; k <= cmd.length; k++) { line.textContent = `$ ${cmd.slice(0, k)}`; await sleep(24, id); }
+        await sleep(400, id);
+        for (const row of rows) { add(row); await sleep(120, id); }
+        await sleep(600, id);
+      }
     } catch { /* a newer play() took over */ }
   }
 
@@ -272,7 +312,7 @@
   const io = new IntersectionObserver((es) => {
     if (es.some((e) => e.isIntersecting)) { io.disconnect(); play(); }
   }, { threshold: 0.3 });
-  io.observe($("#term"));
+  io.observe(term);
 
   // ---------- charts ----------
   const tip = $("#tip");

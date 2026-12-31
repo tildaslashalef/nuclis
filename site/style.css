@@ -230,7 +230,7 @@ p code, dd code, li code { background: var(--paper-2); padding: .08em .35em; bor
 .term-bar span { margin-left: 10px; }
 .term-body { padding: 14px 18px 10px; }
 .term-scroll { height: 430px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
-#term-out > div { white-space: pre-wrap; min-height: 1.55em; }
+#term-out > div { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.55em; }
 .term-input { margin-top: 10px; height: 64px; padding: 6px 12px; border: 1px solid var(--t-green); border-radius: 3px; position: relative; }
 .t-prompt { color: var(--t-fg); margin-right: .6ch; }
 .t-cursor { display: inline-block; width: .6em; height: 1.15em; background: #F4F4F4; vertical-align: -.2em; }
@@ -260,6 +260,12 @@ p code, dd code, li code { background: var(--paper-2); padding: .08em .35em; bor
 .t-add { background: #2F3A1E; }
 .t-add b { background: #4B5A1F; color: var(--t-lime); font-weight: 400; }
 .t-add .m { color: var(--t-lime); }
+/* GitHub's language colors, as the recorded chart draws them. */
+.l-zig { color: #EC915C; }
+.l-python { color: #3572A5; }
+.l-metal { color: #8F14E9; }
+.l-objc { color: #438EFF; }
+.in-shell .term-input, .in-shell .term-status { visibility: hidden; }
 .t-ln, .t-sep { color: var(--t-dim); }
 .half { white-space: pre; display: inline-block; width: 50ch; overflow: hidden; vertical-align: top; }
 

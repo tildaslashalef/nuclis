@@ -198,7 +198,8 @@ loop.
 
 The agent and the server can search the web and read pages
 (`web_search`, `web_fetch`, `web_context`) through a search service you
-run or trust. They are off until a service is named:
+run or trust, such as [Holocron](https://github.com/tildaslashalef/holocron),
+the one written for nuclis. They are off until a service is named:
 
 ```sh
 nuclis config set web.url https://search.example.net
