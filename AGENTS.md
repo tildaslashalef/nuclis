@@ -331,9 +331,10 @@ local branches, which are not pushed. To land a branch: rebase it onto
 (`git merge --ff-only`), push `main`, and delete the branch. `main` stays
 linear, without merge commits.
 
-**Authorized without asking:** commits on local branches. **Ask first, every
-time:** merging into `main`, pushing it, a tag, a release. **Never:** a force
-push, rewriting `main`'s history, or pushing to GitHub.
+**Authorized without asking:** committing verified changes, fast-forwarding
+verified branches into `main`, and pushing `main` to `origin`. **Ask first,
+every time:** a tag or a release. **Never:** a force push, rewriting `main`'s
+history, or pushing to GitHub.
 
 ### Code comments
 
@@ -391,8 +392,8 @@ project's choices:
 - **Version command for bug reports:** `nuclis --version`.
 - **Milestones & units:** a milestone's branch is named in its Forgejo
   description. One commit per unit on the milestone branch (`Closes #N`, plus
-  `status/done`); milestone lands by fast-forward into `main` on the user's
-  "merge". Before each unit's commit: `make check`, `make verify-auto` (+ tiers
+  `status/done`); milestone lands by fast-forward into `main` and push to
+  `origin` once checks pass. Before each unit's commit: `make check`, `make verify-auto` (+ tiers
   it names), `make build-linux`, then `scripts/local/test-linux.sh`.
 - **Waiting upstream:** Zig, a model or drafter release, or Apple.
 
