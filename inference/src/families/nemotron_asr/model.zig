@@ -689,6 +689,17 @@ pub const Transcriber = struct {
         self.setBoost(boost);
     }
 
+    /// Changes the encoder's lookahead (`0`, `3`, `6`, or `13` rows of 80 ms)
+    /// from the next chunk on; encoder caches and tokens so far stay.
+    pub fn setLookahead(self: *Transcriber, lookahead: usize) !void {
+        if (std.mem.indexOfScalar(usize, &encoder.lookaheads, lookahead) == null) return error.UnsupportedLookahead;
+        switch (self.run) {
+            .cpu => |*r| r.stream.lookahead = lookahead,
+            .metal => |*s| s.lookahead = lookahead,
+        }
+        self.lookahead = lookahead;
+    }
+
     /// Phrases to lean toward from the next row on, or none; `boost` is
     /// borrowed and must outlive its use here.
     pub fn setBoost(self: *Transcriber, boost: ?*const rnnt_boost.Boost) void {
@@ -717,6 +728,12 @@ pub const Transcriber = struct {
     /// The text so far: special tokens (the language tags) skipped.
     pub fn writeText(self: *const Transcriber, out: *std.Io.Writer) std.Io.Writer.Error!void {
         try self.model.writeTokensText(self.tokens.items, out);
+    }
+
+    /// The immutable prefix of the text so far (`tokens[0..settled()]`):
+    /// special tokens skipped.
+    pub fn writeSettledText(self: *const Transcriber, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        try self.model.writeTokensText(self.tokens.items[0..self.settled()], out);
     }
 
     /// The prompt id of the `i`-th listed language.

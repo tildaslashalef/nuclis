@@ -1,14 +1,16 @@
 //! `GET /v1/audio/transcriptions/stream`: live transcription over a
 //! WebSocket. The client streams 16 kHz mono s16le PCM in binary messages
-//! and sends `finish`, `reset`, `language`, and `phrases` as JSON text; the server
-//! answers `ready`, `partial` (when the hypothesis changes), `final` (after
-//! `finish`, with word times) and `error`. A connection is one `Session`:
+//! and sends `finish` (with optional `pad_ms`), `reset`, `language`,
+//! `phrases`, `lookahead`, and `silence_gate` as JSON text; the server
+//! answers `ready`, `partial` (with `settled` text and `language` when the
+//! hypothesis changes), `final` (after `finish`, with word times) and `error`.
+//! A connection is one `Session`:
 //! a reader task takes frames off the socket, the connection's task writes
 //! what is queued for the client, and one short GPU item per session owns
 //! its `Transcriber` (created, pushed one encoder chunk per run, and freed
 //! on the worker), so chunks run between a chat generation's steps. The
-//! model is the service's slot's, shared and held while any session uses
-//! it. docs/guide/api-transcription.md § Live transcription.
+//! model is the service's pool's, shared and held while any session uses
+//! it. docs/guide/api.md § Live transcription.
 const std = @import("std");
 const inference = @import("inference");
 const config = @import("app").config;
@@ -48,6 +50,13 @@ const retry_ms = 20;
 const max_locale = 64;
 /// The longest text message: a command, never a transcript.
 const max_command = 8192;
+/// Maximum synthetic silence tail appended on `finish` (`pad_ms`).
+pub const max_pad_ms: u32 = 1000;
+/// Idle silence gate: RMS threshold (~-45 dBFS), 20 ms detection frame,
+/// and 400 ms rolling pre-roll kept so word onsets are never clipped.
+pub const gate_threshold: f32 = 0.005623;
+pub const gate_frame_samples: usize = 320;
+pub const gate_preroll_samples: usize = 6400;
 
 /// What the service keeps for this route.
 pub const Live = struct {
@@ -59,11 +68,16 @@ pub fn register(service: *Service, gpa: std.mem.Allocator, router: *router_mod.R
     try router.add(gpa, .GET, path, .{ .context = service, .handle = handle });
 }
 
-/// The samples after which chunk `chunk` of an utterance is complete: its
-/// last row reads mel frame `8·row` (nemotron-asr.md § Cache-aware streaming).
+/// Samples after which encoder row `last_row` is complete: it reads mel
+/// frame `8 · last_row` (nemotron-asr.md § Architecture and numerical contract).
+pub fn rowEnd(last_row: u64) u64 {
+    return mel.Spec.nemotron.frameEnd(@intCast(8 * last_row)); // checked: rows of one utterance; `usize` is 64 bits on every target
+}
+
+/// The samples after which chunk `chunk` of an utterance is complete at a
+/// fixed `lookahead`.
 pub fn chunkEnd(lookahead: usize, chunk: u64) u64 {
-    const last_row = (chunk + 1) * (lookahead + 1) - 1;
-    return mel.Spec.nemotron.frameEnd(@intCast(8 * last_row)); // checked: chunks of one utterance; `usize` is 64 bits on every target
+    return rowEnd((chunk + 1) * (lookahead + 1) - 1);
 }
 
 // ----- the handshake -----
@@ -75,6 +89,9 @@ pub const Query = struct {
     lookahead: usize = 3,
     /// Include per-language `alternatives` on each `final` event.
     alternatives: bool = false,
+    /// Hold silent audio in a 400 ms pre-roll ring until speech crosses
+    /// `gate_threshold`, avoiding idle GPU wakeups.
+    silence_gate: bool = false,
 };
 
 /// The query's fields, or the reason it is refused (`param` names the field).
@@ -94,13 +111,18 @@ fn parseQuery(request: http.Request, problem: *Problem) error{Refused}!Query {
         q.lookahead = n;
     }
     if (request.param("alternatives")) |a| {
-        if (std.ascii.eqlIgnoreCase(a, "true") or std.mem.eql(u8, a, "1")) {
-            q.alternatives = true;
-        } else if (std.ascii.eqlIgnoreCase(a, "false") or std.mem.eql(u8, a, "0")) {
-            q.alternatives = false;
-        } else return problem.refuse("alternatives", "\"alternatives\" takes true or false");
+        q.alternatives = parseBool(a) orelse return problem.refuse("alternatives", "\"alternatives\" takes true or false");
+    }
+    if (request.param("silence_gate")) |g| {
+        q.silence_gate = parseBool(g) orelse return problem.refuse("silence_gate", "\"silence_gate\" takes true or false");
     }
     return q;
+}
+
+fn parseBool(value: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(value, "true") or std.mem.eql(u8, value, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "false") or std.mem.eql(u8, value, "0")) return false;
+    return null;
 }
 
 const language_message = "\"language\" is a locale (en-US, de-DE, fr), auto, or a list of up to four (ar,en,auto)";
@@ -166,6 +188,7 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
         .lookahead = query.lookahead,
         .language = query.language,
         .alternatives = query.alternatives,
+        .gate = .{ .enabled = query.silence_gate },
         .note_buffer = arena.alloc(u8, 256) catch return .fromError(arena, .init(.internal_server_error, "internal", "out of memory")),
         .fields = request.fields,
     };
@@ -198,8 +221,14 @@ pub const Command = struct {
     locale_len: usize = 0,
     /// `phrases`: owned, each phrase and the list (`deinit`).
     phrases: ?[][]u8 = null,
+    /// `finish`: optional synthetic silence tail in milliseconds (0..max_pad_ms).
+    pad_ms: u32 = 0,
+    /// `lookahead`: new lookahead in 80 ms rows (0, 3, 6, or 13).
+    lookahead: usize = 3,
+    /// `silence_gate`: whether idle silence gating is enabled.
+    enabled: bool = false,
 
-    pub const Kind = enum { finish, reset, language, phrases };
+    pub const Kind = enum { finish, reset, language, phrases, lookahead, silence_gate };
 
     pub fn deinit(self: *Command, gpa: std.mem.Allocator) void {
         const list = self.phrases orelse return;
@@ -229,6 +258,16 @@ fn parseCommand(gpa: std.mem.Allocator, text: []const u8, problem: *Problem) err
     };
     const kind = std.meta.stringToEnum(Command.Kind, kind_text) orelse return problem.refuse("type", type_message);
     var command: Command = .{ .kind = kind };
+    if (kind == .finish) {
+        if (o.get("pad_ms")) |pad| switch (pad) {
+            .integer => |n| {
+                if (n < 0 or n > max_pad_ms) return problem.refuse("pad_ms", pad_message);
+                command.pad_ms = @intCast(n); // checked: bounded to 0..max_pad_ms above
+            },
+            .null => {},
+            else => return problem.refuse("pad_ms", pad_message),
+        };
+    }
     if (kind == .language) {
         const locale = switch (o.get("language") orelse .null) {
             .string => |s| s,
@@ -239,10 +278,26 @@ fn parseCommand(gpa: std.mem.Allocator, text: []const u8, problem: *Problem) err
         command.locale_len = locale.len;
     }
     if (kind == .phrases) command.phrases = try parsePhrases(gpa, o.get("phrases") orelse .null, problem);
+    if (kind == .lookahead) {
+        const n: usize = switch (o.get("lookahead") orelse .null) {
+            .integer => |v| if (v >= 0 and v <= 64) @intCast(v) else std.math.maxInt(usize), // checked: bounded to 0..64
+            else => return problem.refuse("lookahead", lookahead_message),
+        };
+        if (std.mem.indexOfScalar(usize, &lookaheads, n) == null) return problem.refuse("lookahead", lookahead_message);
+        command.lookahead = n;
+    }
+    if (kind == .silence_gate) {
+        command.enabled = switch (o.get("enabled") orelse .null) {
+            .bool => |b| b,
+            else => return problem.refuse("enabled", "\"enabled\" is true or false"),
+        };
+    }
     return command;
 }
 
-const type_message = "\"type\" is finish, reset, language, or phrases";
+const type_message = "\"type\" is finish, reset, language, phrases, lookahead, or silence_gate";
+const pad_message = std.fmt.comptimePrint("\"pad_ms\" is a whole number of milliseconds from 0 to {d}", .{max_pad_ms});
+const lookahead_message = "\"lookahead\" takes 0, 3, 6, or 13 (rows of 80 ms)";
 const phrases_message = std.fmt.comptimePrint("\"phrases\" is an array of at most {d} words or names, each at most {d} bytes", .{ boost.max_phrases, boost.max_phrase_bytes });
 
 /// The `phrases` of a command, copied; `[]` clears them.
@@ -291,6 +346,79 @@ fn sample(b: [2]u8) f32 {
     return @as(f32, @floatFromInt(std.mem.readInt(i16, &b, .little))) / 32768.0;
 }
 
+/// Opt-in idle silence gate: holds quiet audio in a bounded 400 ms pre-roll
+/// buffer until a 20 ms frame exceeds `gate_threshold`, avoiding idle GPU
+/// wakeups while preserving word onsets and fresh encoder caches.
+pub const SilenceGate = struct {
+    enabled: bool = false,
+    open: bool = false,
+    preroll: std.ArrayList(f32) = .empty,
+    frame: [gate_frame_samples]f32 = undefined,
+    frame_len: usize = 0,
+
+    pub fn deinit(self: *SilenceGate, gpa: std.mem.Allocator) void {
+        self.preroll.deinit(gpa);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *SilenceGate) void {
+        self.open = false;
+        self.preroll.clearRetainingCapacity();
+        self.frame_len = 0;
+    }
+
+    pub fn setEnabled(self: *SilenceGate, enabled: bool) void {
+        if (self.enabled == enabled) return;
+        self.enabled = enabled;
+        if (!enabled) {
+            self.open = false;
+            self.preroll.clearRetainingCapacity();
+            self.frame_len = 0;
+        }
+    }
+
+    /// Feeds decoded PCM samples into `out`. While enabled and closed, quiet
+    /// frames stay in `preroll` and nothing is appended to `out`; once a frame
+    /// crosses `gate_threshold`, `preroll` plus the frame and remaining
+    /// samples flush to `out` and the gate stays open until `reset`.
+    pub fn feed(self: *SilenceGate, gpa: std.mem.Allocator, samples: []const f32, out: *std.ArrayList(f32)) !bool {
+        if (!self.enabled or self.open) {
+            try out.appendSlice(gpa, samples);
+            return true;
+        }
+        var at: usize = 0;
+        while (at < samples.len) {
+            const need = gate_frame_samples - self.frame_len;
+            const take = @min(need, samples.len - at);
+            @memcpy(self.frame[self.frame_len..][0..take], samples[at..][0..take]);
+            self.frame_len += take;
+            at += take;
+            if (self.frame_len < gate_frame_samples) break;
+            var energy: f64 = 0;
+            for (self.frame) |s| energy += @as(f64, s) * s;
+            const rms: f32 = @floatCast(@sqrt(energy / gate_frame_samples));
+            if (rms >= gate_threshold) {
+                self.open = true;
+                try out.ensureUnusedCapacity(gpa, self.preroll.items.len + gate_frame_samples + (samples.len - at));
+                out.appendSliceAssumeCapacity(self.preroll.items);
+                out.appendSliceAssumeCapacity(&self.frame);
+                out.appendSliceAssumeCapacity(samples[at..]);
+                self.preroll.clearRetainingCapacity();
+                self.frame_len = 0;
+                return true;
+            }
+            try self.preroll.appendSlice(gpa, &self.frame);
+            if (self.preroll.items.len > gate_preroll_samples) {
+                const drop_n = self.preroll.items.len - gate_preroll_samples;
+                std.mem.copyForwards(f32, self.preroll.items, self.preroll.items[drop_n..]);
+                self.preroll.shrinkRetainingCapacity(gate_preroll_samples);
+            }
+            self.frame_len = 0;
+        }
+        return false;
+    }
+};
+
 // ----- the server's events -----
 
 /// A word with its times: the grouping the file route and `nuclis
@@ -317,13 +445,17 @@ pub fn writeReady(out: *std.Io.Writer, model: []const u8, lookahead: usize, lang
     try s.endObject();
 }
 
-pub fn writePartial(out: *std.Io.Writer, text: []const u8, audio_seconds: f64) !void {
+pub fn writePartial(out: *std.Io.Writer, text: []const u8, settled: []const u8, language: ?[]const u8, audio_seconds: f64) !void {
     var s: std.json.Stringify = .{ .writer = out };
     try s.beginObject();
     try s.objectField("type");
     try s.write("partial");
     try s.objectField("text");
     try s.write(text);
+    try s.objectField("settled");
+    try s.write(settled);
+    try s.objectField("language");
+    try s.write(language);
     try s.objectField("audio_seconds");
     try writeSeconds(&s, audio_seconds);
     try s.endObject();
@@ -405,14 +537,18 @@ const Session = struct {
     wake: bool = false,
     /// Samples received and not pushed: `pending[0]` is sample `consumed`.
     pending: std.ArrayList(f32) = .empty,
+    /// Opt-in idle silence gate (holds pre-roll until speech starts).
+    gate: SilenceGate = .{},
+    /// Scratch buffer for decoding incoming binary PCM before the gate.
+    decoded: std.ArrayList(f32) = .empty,
     odd: ?u8 = null,
     received: u64 = 0,
     /// The request's log fields, filled when the session ends.
     fields: request_log.Fields = .{},
     consumed: u64 = 0,
-    /// The utterance in progress began at this sample; its chunks pushed.
+    /// The utterance in progress began at this sample; encoder rows scheduled.
     utterance_start: u64 = 0,
-    chunks: u64 = 0,
+    rows_scheduled: u64 = 0,
     commands: std.ArrayList(Command) = .empty,
     /// Server frames for the connection's task to send.
     outgoing: std.ArrayList(u8) = .empty,
@@ -435,8 +571,12 @@ const Session = struct {
     /// The phrases the transcriber leans toward, which it borrows.
     phrases: ?boost.Boost = null,
     scratch: std.ArrayList(f32) = .empty,
-    /// The text of the last partial sent.
+    /// The text, settled prefix, and language of the last partial sent.
     shown: std.ArrayList(u8) = .empty,
+    shown_settled: std.ArrayList(u8) = .empty,
+    shown_language: [16]u8 = undefined,
+    shown_language_len: usize = 0,
+    has_shown_language: bool = false,
     item: gpu.Item = .{ .run = step, .short = true },
 
     /// The connection's task, after the `101`.
@@ -573,18 +713,35 @@ const Session = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.broken) return true;
-        if (self.pending.items.len + (bytes.len + 1) / 2 > max_backlog_samples) {
+        const incoming = (bytes.len + 1) / 2;
+        const extra = if (self.gate.enabled and !self.gate.open) self.gate.preroll.items.len + self.gate.frame_len else 0;
+        if (self.pending.items.len + incoming + extra > max_backlog_samples) {
             self.queueErrorLocked(io, "audio_backlog", "more than 10 s of audio waits for the GPU; the stream is closed");
             if (self.ended == null) self.ended = .{ .server = .{ .code = Code.policy, .reason = "audio backlog over 10 s" } };
             self.signal(io);
             return false;
         }
         const before = self.pending.items.len;
-        appendPcm(self.gpa, &self.pending, &self.odd, bytes) catch {
-            if (self.ended == null) self.ended = .{ .server = .{ .code = Code.internal, .reason = "out of memory" } };
-            self.signal(io);
-            return false;
-        };
+        if (self.gate.enabled and !self.gate.open) {
+            self.decoded.clearRetainingCapacity();
+            appendPcm(self.gpa, &self.decoded, &self.odd, bytes) catch {
+                if (self.ended == null) self.ended = .{ .server = .{ .code = Code.internal, .reason = "out of memory" } };
+                self.signal(io);
+                return false;
+            };
+            const opened = self.gate.feed(self.gpa, self.decoded.items, &self.pending) catch {
+                if (self.ended == null) self.ended = .{ .server = .{ .code = Code.internal, .reason = "out of memory" } };
+                self.signal(io);
+                return false;
+            };
+            if (!opened) return true;
+        } else {
+            appendPcm(self.gpa, &self.pending, &self.odd, bytes) catch {
+                if (self.ended == null) self.ended = .{ .server = .{ .code = Code.internal, .reason = "out of memory" } };
+                self.signal(io);
+                return false;
+            };
+        }
         self.received += self.pending.items.len - before;
         self.kick(io);
         return true;
@@ -627,7 +784,7 @@ const Session = struct {
     }
 
     fn nextBoundary(self: *const Session) u64 {
-        return self.utterance_start + chunkEnd(self.lookahead, self.chunks);
+        return self.utterance_start + rowEnd(self.rows_scheduled + self.lookahead);
     }
 
     fn queueFrame(self: *Session, io: std.Io, opcode: websocket.Opcode, payload: []const u8) void {
@@ -731,10 +888,12 @@ const Session = struct {
             .command => |*c| {
                 defer c.deinit(self.gpa);
                 switch (c.kind) {
-                    .finish => self.finishUtterance(io, c.at),
+                    .finish => self.finishUtterance(io, c.at, c.pad_ms),
                     .reset => self.resetUtterance(io, c.at),
                     .language => self.setLanguage(io, c.localeName()),
                     .phrases => self.setPhrases(io, c.phrases.?), // checked: a phrases command always carries its list
+                    .lookahead => self.setLookahead(io, c.lookahead),
+                    .silence_gate => self.setSilenceGate(io, c.enabled),
                 }
             },
         }
@@ -801,21 +960,48 @@ const Session = struct {
         const emitted = t.push(self.scratch.items) catch |err| return self.pushFailed(io, err);
         self.mutex.lockUncancelable(io);
         self.drop(boundary);
-        self.chunks += 1;
+        self.rows_scheduled += self.lookahead + 1;
         const start = self.utterance_start;
         self.mutex.unlock(io);
         if (emitted == 0) return;
         var text: std.Io.Writer.Allocating = .init(self.gpa);
         defer text.deinit();
         t.writeText(&text.writer) catch return;
+        var settled_buf: std.Io.Writer.Allocating = .init(self.gpa);
+        defer settled_buf.deinit();
+        t.writeSettledText(&settled_buf.writer) catch return;
         // The model ends a tagged sentence with a space, then the tag.
         const trimmed = std.mem.trim(u8, text.written(), " ");
-        if (std.mem.eql(u8, trimmed, self.shown.items)) return;
+        const settled = std.mem.trim(u8, settled_buf.written(), " ");
+        const lang = t.language();
+        const same_lang = if (lang) |l|
+            self.has_shown_language and std.mem.eql(u8, self.shown_language[0..self.shown_language_len], l)
+        else
+            !self.has_shown_language;
+        if (std.mem.eql(u8, trimmed, self.shown.items) and std.mem.eql(u8, settled, self.shown_settled.items) and same_lang) return;
         self.shown.clearRetainingCapacity();
         self.shown.appendSlice(self.gpa, trimmed) catch return;
+        self.shown_settled.clearRetainingCapacity();
+        self.shown_settled.appendSlice(self.gpa, settled) catch return;
+        if (lang) |l| {
+            const n = @min(l.len, self.shown_language.len);
+            @memcpy(self.shown_language[0..n], l[0..n]);
+            self.shown_language_len = n;
+            self.has_shown_language = true;
+        } else {
+            self.shown_language_len = 0;
+            self.has_shown_language = false;
+        }
         var w: std.Io.Writer.Allocating = .init(self.gpa);
-        writePartial(&w.writer, trimmed, @as(f64, @floatFromInt(boundary - start)) / sample_rate) catch return w.deinit();
+        writePartial(&w.writer, trimmed, settled, lang, @as(f64, @floatFromInt(boundary - start)) / sample_rate) catch return w.deinit();
         self.queueEvent(io, &w);
+    }
+
+    fn clearShown(self: *Session) void {
+        self.shown.clearRetainingCapacity();
+        self.shown_settled.clearRetainingCapacity();
+        self.shown_language_len = 0;
+        self.has_shown_language = false;
     }
 
     /// Mutex held: the samples up to `to` were pushed or dropped.
@@ -830,7 +1016,8 @@ const Session = struct {
     fn restart(self: *Session, at: u64) void {
         self.drop(at);
         self.utterance_start = at;
-        self.chunks = 0;
+        self.rows_scheduled = 0;
+        self.gate.reset();
     }
 
     /// A push that failed leaves the stream unusable until reset: the
@@ -839,15 +1026,16 @@ const Session = struct {
         var buffer: [128]u8 = undefined;
         self.queueError(io, "model_failed", std.fmt.bufPrint(&buffer, "the transcription failed ({s}); the utterance is dropped", .{@errorName(err)}) catch "the transcription failed");
         self.transcriber.?.reset() catch |e| return self.fail(io, e); // checked: `step` returns before any push while the transcriber is null
-        self.shown.clearRetainingCapacity();
+        self.clearShown();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.restart(self.consumed + self.scratch.items.len);
     }
 
     /// Ends the utterance at sample `at` (`scratch` holds what is left of
-    /// it), sends its final, and starts the next.
-    fn finishUtterance(self: *Session, io: std.Io, at: u64) void {
+    /// it), optionally appending `pad_ms` ms of trailing silence before
+    /// finishing, sends its final, and starts the next.
+    fn finishUtterance(self: *Session, io: std.Io, at: u64, pad_ms: u32) void {
         const t = &self.transcriber.?; // checked: `step` returns before any command while the transcriber is null
         self.mutex.lockUncancelable(io);
         const start = self.utterance_start;
@@ -861,6 +1049,15 @@ const Session = struct {
         var alts: ?[]const asr.Alternative = null;
         if (at > start) {
             if (self.scratch.items.len > 0) _ = t.push(self.scratch.items) catch |err| return self.pushFailed(io, err);
+            if (pad_ms > 0) {
+                const zeros: [1600]f32 = @splat(0);
+                var left: usize = @as(usize, pad_ms) * (sample_rate / 1000);
+                while (left > 0) {
+                    const n = @min(left, zeros.len);
+                    _ = t.push(zeros[0..n]) catch |err| return self.pushFailed(io, err);
+                    left -= n;
+                }
+            }
             _ = t.finish() catch |err| return self.pushFailed(io, err);
             var segmenter: transcript.Segmenter = .init(arena, null);
             _ = segmenter.update(t.model, t.tokens.items, t.rowsDecoded(), true) catch {};
@@ -875,7 +1072,7 @@ const Session = struct {
         writeFinal(&w.writer, text, language, words, @as(f64, @floatFromInt(at - start)) / sample_rate, alts) catch {};
         self.queueEvent(io, &w);
         if (at > start) t.reset() catch |err| return self.fail(io, err);
-        self.shown.clearRetainingCapacity();
+        self.clearShown();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.restart(at);
@@ -884,10 +1081,24 @@ const Session = struct {
 
     fn resetUtterance(self: *Session, io: std.Io, at: u64) void {
         self.transcriber.?.reset() catch |err| return self.fail(io, err); // checked: `step` returns before any command while the transcriber is null
-        self.shown.clearRetainingCapacity();
+        self.clearShown();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.restart(at);
+    }
+
+    fn setLookahead(self: *Session, io: std.Io, lookahead: usize) void {
+        const t = &self.transcriber.?; // checked: `step` returns before any command while the transcriber is null
+        t.setLookahead(lookahead) catch |err| return self.fail(io, err);
+        self.mutex.lockUncancelable(io);
+        self.lookahead = lookahead;
+        self.mutex.unlock(io);
+    }
+
+    fn setSilenceGate(self: *Session, io: std.Io, enabled: bool) void {
+        self.mutex.lockUncancelable(io);
+        self.gate.setEnabled(enabled);
+        self.mutex.unlock(io);
     }
 
     fn setLanguage(self: *Session, io: std.Io, locale: []const u8) void {
@@ -925,8 +1136,10 @@ const Session = struct {
         self.phrases = null;
         self.scratch.deinit(self.gpa);
         self.shown.deinit(self.gpa);
+        self.shown_settled.deinit(self.gpa);
         self.scratch = .empty;
         self.shown = .empty;
+        self.shown_settled = .empty;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.has_transcriber = false;
@@ -963,6 +1176,8 @@ const Session = struct {
 
     fn free(self: *Session) void {
         self.pending.deinit(self.gpa);
+        self.gate.deinit(self.gpa);
+        self.decoded.deinit(self.gpa);
         for (self.commands.items) |*c| c.deinit(self.gpa);
         self.commands.deinit(self.gpa);
         self.outgoing.deinit(self.gpa);
@@ -1034,28 +1249,32 @@ test "chunk boundaries: the processor's sample counts at every lookahead" {
     }
 }
 
-test "the query: lookahead, language, model, each refused by name" {
+test "the query: lookahead, language, model, alternatives, silence_gate, each refused by name" {
     var problem: Problem = .{};
-    const q = try parseQuery(.{ .method = .GET, .path = path, .query = "model=nemotron-asr-0.6b&language=de-DE&lookahead=13&alternatives=true", .body = "" }, &problem);
+    const q = try parseQuery(.{ .method = .GET, .path = path, .query = "model=nemotron-asr-0.6b&language=de-DE&lookahead=13&alternatives=true&silence_gate=true", .body = "" }, &problem);
     try std.testing.expectEqualStrings("nemotron-asr-0.6b", q.model.?);
     try std.testing.expectEqualStrings("de-DE", q.language.?);
     try std.testing.expectEqual(@as(usize, 13), q.lookahead);
-    try std.testing.expect(q.alternatives);
+    try std.testing.expect(q.alternatives and q.silence_gate);
     const listed = try parseQuery(.{ .method = .GET, .path = path, .query = "language=ar,en-US,auto", .body = "" }, &problem);
     try std.testing.expectEqualStrings("ar,en-US,auto", listed.language.?);
     const defaults = try parseQuery(.{ .method = .GET, .path = path, .query = "language=auto", .body = "" }, &problem);
-    try std.testing.expect(defaults.language == null and defaults.model == null and !defaults.alternatives);
+    try std.testing.expect(defaults.language == null and defaults.model == null and !defaults.alternatives and !defaults.silence_gate);
     try std.testing.expectEqual(@as(usize, 3), defaults.lookahead);
-    for ([_][2][]const u8{ .{ "lookahead=1", "lookahead" }, .{ "lookahead=x", "lookahead" }, .{ "language=", "language" }, .{ "language=de%2DDE", "language" }, .{ "language=ar,,en", "language" }, .{ "language=ar,", "language" }, .{ "model=../x", "model" }, .{ "alternatives=yes", "alternatives" } }) |case| {
+    for ([_][2][]const u8{ .{ "lookahead=1", "lookahead" }, .{ "lookahead=x", "lookahead" }, .{ "language=", "language" }, .{ "language=de%2DDE", "language" }, .{ "language=ar,,en", "language" }, .{ "language=ar,", "language" }, .{ "model=../x", "model" }, .{ "alternatives=yes", "alternatives" }, .{ "silence_gate=on", "silence_gate" } }) |case| {
         try std.testing.expectError(error.Refused, parseQuery(.{ .method = .GET, .path = path, .query = case[0], .body = "" }, &problem));
         try std.testing.expectEqualStrings(case[1], problem.param.?);
     }
 }
 
-test "commands: finish, reset, language, phrases; anything else is refused with a reason" {
+test "commands: finish, reset, language, phrases, lookahead, silence_gate; anything else is refused" {
     const gpa = std.testing.allocator;
     var problem: Problem = .{};
-    try std.testing.expectEqual(Command.Kind.finish, (try parseCommand(gpa, "{\"type\":\"finish\"}", &problem)).kind);
+    const plain_finish = try parseCommand(gpa, "{\"type\":\"finish\"}", &problem);
+    try std.testing.expectEqual(Command.Kind.finish, plain_finish.kind);
+    try std.testing.expectEqual(@as(u32, 0), plain_finish.pad_ms);
+    const padded_finish = try parseCommand(gpa, "{\"type\":\"finish\",\"pad_ms\":320}", &problem);
+    try std.testing.expectEqual(@as(u32, 320), padded_finish.pad_ms);
     try std.testing.expectEqual(Command.Kind.reset, (try parseCommand(gpa, "{\"type\": \"reset\", \"extra\": 1}", &problem)).kind);
     const language = try parseCommand(gpa, "{\"type\":\"language\",\"language\":\"fr-FR\"}", &problem);
     try std.testing.expectEqualStrings("fr-FR", language.localeName());
@@ -1066,11 +1285,70 @@ test "commands: finish, reset, language, phrases; anything else is refused with 
     var cleared = try parseCommand(gpa, "{\"type\":\"phrases\",\"phrases\":[]}", &problem);
     defer cleared.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), cleared.phrases.?.len);
-    for ([_][]const u8{ "finish", "[]", "{\"type\":\"session.update\"}", "{\"type\":3}", "{\"type\":\"language\"}", "{\"type\":\"language\",\"language\":\"a b\"}", "{}", "{\"type\":\"phrases\"}", "{\"type\":\"phrases\",\"phrases\":[\"ok\",3]}", "{\"type\":\"phrases\",\"phrases\":[\" \"]}", "{\"type\":\"phrases\",\"phrases\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"]}" }) |text| {
+    const la = try parseCommand(gpa, "{\"type\":\"lookahead\",\"lookahead\":0}", &problem);
+    try std.testing.expectEqual(Command.Kind.lookahead, la.kind);
+    try std.testing.expectEqual(@as(usize, 0), la.lookahead);
+    const sg = try parseCommand(gpa, "{\"type\":\"silence_gate\",\"enabled\":true}", &problem);
+    try std.testing.expectEqual(Command.Kind.silence_gate, sg.kind);
+    try std.testing.expect(sg.enabled);
+    for ([_][]const u8{
+        "finish",
+        "[]",
+        "{\"type\":\"session.update\"}",
+        "{\"type\":3}",
+        "{\"type\":\"finish\",\"pad_ms\":-1}",
+        "{\"type\":\"finish\",\"pad_ms\":1001}",
+        "{\"type\":\"finish\",\"pad_ms\":\"320\"}",
+        "{\"type\":\"language\"}",
+        "{\"type\":\"language\",\"language\":\"a b\"}",
+        "{}",
+        "{\"type\":\"phrases\"}",
+        "{\"type\":\"phrases\",\"phrases\":[\"ok\",3]}",
+        "{\"type\":\"phrases\",\"phrases\":[\" \"]}",
+        "{\"type\":\"phrases\",\"phrases\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"]}",
+        "{\"type\":\"lookahead\"}",
+        "{\"type\":\"lookahead\",\"lookahead\":1}",
+        "{\"type\":\"lookahead\",\"lookahead\":\"3\"}",
+        "{\"type\":\"silence_gate\"}",
+        "{\"type\":\"silence_gate\",\"enabled\":\"true\"}",
+    }) |text| {
         errdefer std.debug.print("text: {s}\n", .{text});
         try std.testing.expectError(error.Refused, parseCommand(gpa, text, &problem));
         try std.testing.expect(problem.message.len > 0);
     }
+}
+
+test "silence gate: holds quiet frames in 400 ms pre-roll, opens on speech, resets cleanly" {
+    const gpa = std.testing.allocator;
+    var gate: SilenceGate = .{ .enabled = true };
+    defer gate.deinit(gpa);
+    var out: std.ArrayList(f32) = .empty;
+    defer out.deinit(gpa);
+
+    // 1 s of quiet audio: stays closed, outputs nothing, pre-roll capped at 400 ms.
+    const quiet: [gate_frame_samples]f32 = @splat(0.001);
+    for (0..50) |_| try std.testing.expect(!(try gate.feed(gpa, &quiet, &out)));
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try std.testing.expectEqual(gate_preroll_samples, gate.preroll.items.len);
+
+    // Speech arrives: flushes 400 ms pre-roll + speech frame + trailing samples.
+    var speech: [gate_frame_samples + 100]f32 = @splat(0.05);
+    speech[gate_frame_samples] = 0.25;
+    try std.testing.expect(try gate.feed(gpa, &speech, &out));
+    try std.testing.expect(gate.open);
+    try std.testing.expectEqual(gate_preroll_samples + speech.len, out.items.len);
+    try std.testing.expectEqual(@as(f32, 0.001), out.items[0]);
+    try std.testing.expectEqual(@as(f32, 0.25), out.items[gate_preroll_samples + gate_frame_samples]);
+
+    // Once open, quiet audio passes through until reset.
+    try std.testing.expect(try gate.feed(gpa, &quiet, &out));
+    try std.testing.expectEqual(gate_preroll_samples + speech.len + quiet.len, out.items.len);
+
+    // Reset closes the gate again.
+    gate.reset();
+    out.clearRetainingCapacity();
+    try std.testing.expect(!(try gate.feed(gpa, &quiet, &out)));
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
 test "PCM: little-endian 16-bit as audio.decode reads it, a sample split across messages" {
@@ -1089,8 +1367,8 @@ test "PCM: little-endian 16-bit as audio.decode reads it, a sample split across 
 test "events as the client reads them" {
     var buffer: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
-    try writePartial(&w, "hello \"you\"", 1.28);
-    try std.testing.expectEqualStrings("{\"type\":\"partial\",\"text\":\"hello \\\"you\\\"\",\"audio_seconds\":1.280}", w.buffered());
+    try writePartial(&w, "hello \"you\"", "hello", "en-US", 1.28);
+    try std.testing.expectEqualStrings("{\"type\":\"partial\",\"text\":\"hello \\\"you\\\"\",\"settled\":\"hello\",\"language\":\"en-US\",\"audio_seconds\":1.280}", w.buffered());
     w.end = 0;
     try writeFinal(&w, "Hi.", "en-US", &.{.{ .word = "Hi.", .start_ms = 240, .end_ms = 400 }}, 0.75, null);
     try std.testing.expectEqualStrings("{\"type\":\"final\",\"text\":\"Hi.\",\"language\":\"en-US\",\"words\":[{\"word\":\"Hi.\",\"start\":0.240,\"end\":0.400}],\"audio_seconds\":0.750}", w.buffered());

@@ -596,17 +596,24 @@ real-time microphone audio using Nemotron ASR (Cohere Transcribe returns
 
 Query parameters: `model`, `language` (`auto`, locale, or up to 4),
 `lookahead` (`0|3|6|13` → partial every 80/320/560/1,120 ms),
-`alternatives` (`true`). Pre-upgrade refusals use the standard HTTP error
-envelope (`426`, `400`, `404`, `529 busy` at 16 live sessions).
+`alternatives` (`true`), `silence_gate` (`true`: hold silent audio in a 400 ms
+pre-roll buffer until speech exceeds −45 dBFS, avoiding idle GPU wakeups).
+Pre-upgrade refusals use the standard HTTP error envelope (`426`, `400`,
+`404`, `529 busy` at 16 live sessions).
 
 - **Client → Server:** binary frames of raw 16 kHz mono 16-bit LE PCM (any
   chunk size), plus JSON text commands (≤ 8 KiB): `{"type": "finish"}`
-  (finalize utterance and start next), `{"type": "reset"}` (discard current
-  utterance), `{"type": "language", "language": "de-DE"}`, and
-  `{"type": "phrases", "phrases": ["Siobhan"]}`.
+  (finalize utterance and start next; optional `"pad_ms": 0..1000` appends
+  trailing silence at GPU speed to resolve boundary words without real-time
+  waiting), `{"type": "reset"}` (discard current utterance),
+  `{"type": "language", "language": "de-DE"}`,
+  `{"type": "phrases", "phrases": ["Siobhan"]}`,
+  `{"type": "lookahead", "lookahead": 0}` (switch lookahead mid-session,
+  e.g. `0` during TTS playback for fast barge-in), and
+  `{"type": "silence_gate", "enabled": true}` (toggle idle silence gating).
 - **Server → Client (JSON text frames):**
   - `{"type": "ready", "model": "nemotron-asr-0.6b", "lookahead": 3, "language": "auto", "sample_rate": 16000}`
-  - `{"type": "partial", "text": "…", "audio_seconds": 2.813}` (full utterance so far — replace previous partial)
+  - `{"type": "partial", "text": "…", "settled": "…", "language": "en-US", "audio_seconds": 2.813}` (full utterance so far — replace previous partial; `settled` is the immutable prefix, `language` is the active or detected locale or `null`)
   - `{"type": "final", "text": "…", "language": "en-US", "words": [{"word": "…", "start": 0.8, "end": 1.2}], "audio_seconds": 4.160}`
   - `{"type": "error", "code": "…", "message": "…"}` (`invalid_message`, `invalid_language`, `audio_backlog` / close `1008` past 10 s queued, `model_failed`, `model_too_large`, `busy`)
 
