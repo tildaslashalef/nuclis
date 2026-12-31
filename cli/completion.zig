@@ -460,6 +460,7 @@ pub const commands = [_]Command{
     .{ .name = "transcribe", .summary = "speech to text, by Nemotron 3.5 ASR or Cohere Transcribe", .actions = &.{.{ .positionals = &.{.file}, .flags = &.{
         .{ .name = "--stream", .summary = "80 ms pieces, partials as they change" },
         .{ .name = "--lookahead", .value = .{ .choice = &.{ "0", "3", "6", "13" } }, .summary = "rows of 80 ms the encoder waits for" },
+        .{ .name = "--beam", .value = .{ .choice = &.{ "1", "2", "4", "8" } }, .summary = "RNN-T beam width (1 greedy, up to 8)" },
         .{ .name = "--language", .value = .text, .summary = "a locale, auto, or a list (ar,en-US,auto)" },
         .{ .name = "--clean", .summary = "Cohere Transcribe: no fillers or repetitions" },
         .{ .name = "--model", .value = .file, .summary = "a transcription model's name or path" },

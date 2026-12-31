@@ -1,9 +1,10 @@
 //! `GET /v1/audio/transcriptions/stream`: live transcription over a
 //! WebSocket. The client streams 16 kHz mono s16le PCM in binary messages
 //! and sends `finish` (with optional `pad_ms`), `reset`, `language`,
-//! `phrases`, `lookahead`, and `silence_gate` as JSON text; the server
-//! answers `ready`, `partial` (with `settled` text and `language` when the
-//! hypothesis changes), `final` (after `finish`, with word times) and `error`.
+//! `phrases`, `lookahead`, `beam`, and `silence_gate` as JSON text; the
+//! server answers `ready`, `partial` (with `settled` text and `language`
+//! when the hypothesis changes), `final` (after `finish`, with word times)
+//! and `error`.
 //! A connection is one `Session`:
 //! a reader task takes frames off the socket, the connection's task writes
 //! what is queued for the client, and one short GPU item per session owns
@@ -87,6 +88,8 @@ pub const Query = struct {
     /// A `prompt_dictionary` key; null is the model's default (`auto`).
     language: ?[]const u8 = null,
     lookahead: usize = 3,
+    /// RNN-T beam width (`1` is greedy; `2..=asr.max_beam` enables beam search).
+    beam: usize = 1,
     /// Include per-language `alternatives` on each `final` event.
     alternatives: bool = false,
     /// Hold silent audio in a 400 ms pre-roll ring until speech crosses
@@ -109,6 +112,11 @@ fn parseQuery(request: http.Request, problem: *Problem) error{Refused}!Query {
         const n = std.fmt.parseInt(usize, r, 10) catch std.math.maxInt(usize);
         if (std.mem.indexOfScalar(usize, &lookaheads, n) == null) return problem.refuse("lookahead", "\"lookahead\" takes 0, 3, 6, or 13 (rows of 80 ms)");
         q.lookahead = n;
+    }
+    if (request.param("beam")) |b| {
+        const n = std.fmt.parseInt(usize, b, 10) catch 0;
+        if (n < 1 or n > asr.max_beam) return problem.refuse("beam", beam_message);
+        q.beam = n;
     }
     if (request.param("alternatives")) |a| {
         q.alternatives = parseBool(a) orelse return problem.refuse("alternatives", "\"alternatives\" takes true or false");
@@ -186,6 +194,7 @@ fn handle(context: *anyopaque, arena: std.mem.Allocator, io: std.Io, request: ht
         .name = name,
         .bytes = located.bytes,
         .lookahead = query.lookahead,
+        .beam = query.beam,
         .language = query.language,
         .alternatives = query.alternatives,
         .gate = .{ .enabled = query.silence_gate },
@@ -225,10 +234,12 @@ pub const Command = struct {
     pad_ms: u32 = 0,
     /// `lookahead`: new lookahead in 80 ms rows (0, 3, 6, or 13).
     lookahead: usize = 3,
+    /// `beam`: RNN-T beam width (1..asr.max_beam).
+    beam: usize = 1,
     /// `silence_gate`: whether idle silence gating is enabled.
     enabled: bool = false,
 
-    pub const Kind = enum { finish, reset, language, phrases, lookahead, silence_gate };
+    pub const Kind = enum { finish, reset, language, phrases, lookahead, beam, silence_gate };
 
     pub fn deinit(self: *Command, gpa: std.mem.Allocator) void {
         const list = self.phrases orelse return;
@@ -286,6 +297,14 @@ fn parseCommand(gpa: std.mem.Allocator, text: []const u8, problem: *Problem) err
         if (std.mem.indexOfScalar(usize, &lookaheads, n) == null) return problem.refuse("lookahead", lookahead_message);
         command.lookahead = n;
     }
+    if (kind == .beam) {
+        const n: usize = switch (o.get("beam") orelse .null) {
+            .integer => |v| if (v >= 1 and v <= asr.max_beam) @intCast(v) else 0, // checked: bounded to 1..asr.max_beam
+            else => return problem.refuse("beam", beam_message),
+        };
+        if (n < 1 or n > asr.max_beam) return problem.refuse("beam", beam_message);
+        command.beam = n;
+    }
     if (kind == .silence_gate) {
         command.enabled = switch (o.get("enabled") orelse .null) {
             .bool => |b| b,
@@ -295,9 +314,10 @@ fn parseCommand(gpa: std.mem.Allocator, text: []const u8, problem: *Problem) err
     return command;
 }
 
-const type_message = "\"type\" is finish, reset, language, phrases, lookahead, or silence_gate";
+const type_message = "\"type\" is finish, reset, language, phrases, lookahead, beam, or silence_gate";
 const pad_message = std.fmt.comptimePrint("\"pad_ms\" is a whole number of milliseconds from 0 to {d}", .{max_pad_ms});
 const lookahead_message = "\"lookahead\" takes 0, 3, 6, or 13 (rows of 80 ms)";
+const beam_message = std.fmt.comptimePrint("\"beam\" takes a whole number from 1 to {d}", .{asr.max_beam});
 const phrases_message = std.fmt.comptimePrint("\"phrases\" is an array of at most {d} words or names, each at most {d} bytes", .{ boost.max_phrases, boost.max_phrase_bytes });
 
 /// The `phrases` of a command, copied; `[]` clears them.
@@ -525,6 +545,7 @@ const Session = struct {
     name: []const u8,
     bytes: u64,
     lookahead: usize,
+    beam: usize = 1,
     language: ?[]const u8,
     alternatives: bool = false,
     note_buffer: []u8,
@@ -893,6 +914,7 @@ const Session = struct {
                     .language => self.setLanguage(io, c.localeName()),
                     .phrases => self.setPhrases(io, c.phrases.?), // checked: a phrases command always carries its list
                     .lookahead => self.setLookahead(io, c.lookahead),
+                    .beam => self.setBeam(io, c.beam),
                     .silence_gate => self.setSilenceGate(io, c.enabled),
                 }
             },
@@ -923,6 +945,11 @@ const Session = struct {
         const languages = if (self.language) |l| try model.languages(l, &prompts) else 1;
         self.transcriber = try asr.Transcriber.init(self.gpa, model, self.lookahead, prompts[0], if (model.metal != null) .metal else .cpu);
         if (languages > 1) self.transcriber.?.setLanguages(prompts[0..languages]) catch |err| { // checked: assigned on the line above
+            self.transcriber.?.deinit(); // checked: assigned above
+            self.transcriber = null;
+            return err;
+        };
+        if (self.beam > 1) self.transcriber.?.setBeam(self.beam) catch |err| { // checked: assigned above
             self.transcriber.?.deinit(); // checked: assigned above
             self.transcriber = null;
             return err;
@@ -1095,6 +1122,14 @@ const Session = struct {
         self.mutex.unlock(io);
     }
 
+    fn setBeam(self: *Session, io: std.Io, width: usize) void {
+        const t = &self.transcriber.?; // checked: `step` returns before any command while the transcriber is null
+        t.setBeam(width) catch |err| return self.fail(io, err);
+        self.mutex.lockUncancelable(io);
+        self.beam = width;
+        self.mutex.unlock(io);
+    }
+
     fn setSilenceGate(self: *Session, io: std.Io, enabled: bool) void {
         self.mutex.lockUncancelable(io);
         self.gate.setEnabled(enabled);
@@ -1249,25 +1284,27 @@ test "chunk boundaries: the processor's sample counts at every lookahead" {
     }
 }
 
-test "the query: lookahead, language, model, alternatives, silence_gate, each refused by name" {
+test "the query: lookahead, beam, language, model, alternatives, silence_gate, each refused by name" {
     var problem: Problem = .{};
-    const q = try parseQuery(.{ .method = .GET, .path = path, .query = "model=nemotron-asr-0.6b&language=de-DE&lookahead=13&alternatives=true&silence_gate=true", .body = "" }, &problem);
+    const q = try parseQuery(.{ .method = .GET, .path = path, .query = "model=nemotron-asr-0.6b&language=de-DE&lookahead=13&beam=4&alternatives=true&silence_gate=true", .body = "" }, &problem);
     try std.testing.expectEqualStrings("nemotron-asr-0.6b", q.model.?);
     try std.testing.expectEqualStrings("de-DE", q.language.?);
     try std.testing.expectEqual(@as(usize, 13), q.lookahead);
+    try std.testing.expectEqual(@as(usize, 4), q.beam);
     try std.testing.expect(q.alternatives and q.silence_gate);
     const listed = try parseQuery(.{ .method = .GET, .path = path, .query = "language=ar,en-US,auto", .body = "" }, &problem);
     try std.testing.expectEqualStrings("ar,en-US,auto", listed.language.?);
     const defaults = try parseQuery(.{ .method = .GET, .path = path, .query = "language=auto", .body = "" }, &problem);
     try std.testing.expect(defaults.language == null and defaults.model == null and !defaults.alternatives and !defaults.silence_gate);
     try std.testing.expectEqual(@as(usize, 3), defaults.lookahead);
-    for ([_][2][]const u8{ .{ "lookahead=1", "lookahead" }, .{ "lookahead=x", "lookahead" }, .{ "language=", "language" }, .{ "language=de%2DDE", "language" }, .{ "language=ar,,en", "language" }, .{ "language=ar,", "language" }, .{ "model=../x", "model" }, .{ "alternatives=yes", "alternatives" }, .{ "silence_gate=on", "silence_gate" } }) |case| {
+    try std.testing.expectEqual(@as(usize, 1), defaults.beam);
+    for ([_][2][]const u8{ .{ "lookahead=1", "lookahead" }, .{ "lookahead=x", "lookahead" }, .{ "beam=0", "beam" }, .{ "beam=9", "beam" }, .{ "beam=x", "beam" }, .{ "language=", "language" }, .{ "language=de%2DDE", "language" }, .{ "language=ar,,en", "language" }, .{ "language=ar,", "language" }, .{ "model=../x", "model" }, .{ "alternatives=yes", "alternatives" }, .{ "silence_gate=on", "silence_gate" } }) |case| {
         try std.testing.expectError(error.Refused, parseQuery(.{ .method = .GET, .path = path, .query = case[0], .body = "" }, &problem));
         try std.testing.expectEqualStrings(case[1], problem.param.?);
     }
 }
 
-test "commands: finish, reset, language, phrases, lookahead, silence_gate; anything else is refused" {
+test "commands: finish, reset, language, phrases, lookahead, beam, silence_gate; anything else is refused" {
     const gpa = std.testing.allocator;
     var problem: Problem = .{};
     const plain_finish = try parseCommand(gpa, "{\"type\":\"finish\"}", &problem);
@@ -1288,6 +1325,9 @@ test "commands: finish, reset, language, phrases, lookahead, silence_gate; anyth
     const la = try parseCommand(gpa, "{\"type\":\"lookahead\",\"lookahead\":0}", &problem);
     try std.testing.expectEqual(Command.Kind.lookahead, la.kind);
     try std.testing.expectEqual(@as(usize, 0), la.lookahead);
+    const bm = try parseCommand(gpa, "{\"type\":\"beam\",\"beam\":4}", &problem);
+    try std.testing.expectEqual(Command.Kind.beam, bm.kind);
+    try std.testing.expectEqual(@as(usize, 4), bm.beam);
     const sg = try parseCommand(gpa, "{\"type\":\"silence_gate\",\"enabled\":true}", &problem);
     try std.testing.expectEqual(Command.Kind.silence_gate, sg.kind);
     try std.testing.expect(sg.enabled);
@@ -1308,6 +1348,9 @@ test "commands: finish, reset, language, phrases, lookahead, silence_gate; anyth
         "{\"type\":\"phrases\",\"phrases\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"]}",
         "{\"type\":\"lookahead\"}",
         "{\"type\":\"lookahead\",\"lookahead\":1}",
+        "{\"type\":\"beam\"}",
+        "{\"type\":\"beam\",\"beam\":0}",
+        "{\"type\":\"beam\",\"beam\":9}",
         "{\"type\":\"lookahead\",\"lookahead\":\"3\"}",
         "{\"type\":\"silence_gate\"}",
         "{\"type\":\"silence_gate\",\"enabled\":\"true\"}",

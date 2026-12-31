@@ -45,6 +45,9 @@ pub const Options = struct {
     clean: bool = false,
     lookahead: usize = 3,
     lookahead_named: bool = false,
+    /// RNN-T beam width (1..asr.max_beam; 1 is greedy).
+    beam: usize = 1,
+    beam_named: bool = false,
     /// A `prompt_dictionary` key; null is the model's default (`auto`).
     language: ?[]const u8 = null,
     backend: Backend = default_backend,
@@ -62,6 +65,7 @@ pub const Options = struct {
 pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
     var o: Options = .{};
     var lookahead_set = false;
+    var beam_set = false;
     var backend_set = false;
     var format_set = false;
     var i: usize = 0;
@@ -87,7 +91,7 @@ pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
             o.format = .json;
             continue;
         }
-        const takes_value = for ([_][]const u8{ "--lookahead", "--language", "--backend", "--model", "--format", "--phrase" }) |known| {
+        const takes_value = for ([_][]const u8{ "--lookahead", "--beam", "--language", "--backend", "--model", "--format", "--phrase" }) |known| {
             if (std.mem.eql(u8, word, known)) break true;
         } else false;
         if (!takes_value) {
@@ -110,6 +114,16 @@ pub fn parseArgs(args: []const []const u8, diag: *config.Diagnostic) !Options {
                 return error.InvalidOptionValue;
             }
             o.lookahead = n;
+        } else if (std.mem.eql(u8, word, "--beam")) {
+            if (beam_set) return error.DuplicateOption;
+            beam_set = true;
+            o.beam_named = true;
+            const n = std.fmt.parseInt(usize, value, 10) catch 0;
+            if (n < 1 or n > asr.max_beam) {
+                diag.set("--beam takes a whole number from 1 to {d}, not {s}", .{ asr.max_beam, value });
+                return error.InvalidOptionValue;
+            }
+            o.beam = n;
         } else if (std.mem.eql(u8, word, "--language")) {
             if (o.language != null) return error.DuplicateOption;
             o.language = value;
@@ -275,6 +289,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, engine: a
     });
     defer transcriber.deinit();
     if (languages > 1) try transcriber.setLanguages(prompts[0..languages]);
+    if (o.beam > 1) try transcriber.setBeam(o.beam);
     var phrases: ?boost.Boost = if (o.phrase_count == 0) null else model.boost(gpa, o.phrases(), boost.default_bonus, boost.default_follow) catch |err| switch (err) {
         error.InvalidPhrase => {
             diag.set("--phrase takes words: at most {d} bytes, no control characters", .{boost.max_phrase_bytes});
@@ -433,7 +448,7 @@ const CohereProgress = struct {
 /// chunks of at most 35 s as it decodes, each decoded greedily, on Metal
 /// several together, its words timed when the output shows times.
 fn runCohere(gpa: std.mem.Allocator, io: std.Io, model_path: []const u8, o: Options, out: *std.Io.Writer, ui: kit.Ui, step: *kit.Step, diag: *config.Diagnostic) !void {
-    const nemotron_only: ?[]const u8 = if (o.stream) "--stream" else if (o.lookahead_named) "--lookahead" else if (o.phrase_count > 0) "--phrase" else if (o.alternatives) "--alternatives" else null;
+    const nemotron_only: ?[]const u8 = if (o.stream) "--stream" else if (o.lookahead_named) "--lookahead" else if (o.beam_named) "--beam" else if (o.phrase_count > 0) "--phrase" else if (o.alternatives) "--alternatives" else null;
     if (nemotron_only) |flag| {
         diag.set("{s} is Nemotron ASR's; Cohere Transcribe transcribes whole recordings", .{flag});
         return error.InvalidOptionValue;

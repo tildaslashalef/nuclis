@@ -21,7 +21,7 @@ pub fn checkStreamFamily(comptime Family: type) void {
     inline for (.{ "architecture", "bindDiagnosed", "Refusal" }) |name| {
         if (!@hasDecl(Family.bind, name)) @compileError("streaming transcription family's bind lacks `" ++ name ++ "`");
     }
-    inline for (.{ "Model", "Transcriber", "Alternative", "max_languages" }) |name| {
+    inline for (.{ "Model", "Transcriber", "Alternative", "max_languages", "max_beam" }) |name| {
         if (!@hasDecl(Family.model, name)) @compileError("streaming transcription family's model lacks `" ++ name ++ "`");
     }
     if (!@hasDecl(Family.encoder, "lookaheads")) @compileError("streaming transcription family's encoder lacks `lookaheads`");
@@ -68,6 +68,8 @@ pub const stream = struct {
     pub const Alternative = nemotron_asr.model.Alternative;
     /// Languages one transcriber listens for at once.
     pub const max_languages = nemotron_asr.model.max_languages;
+    /// Largest RNN-T beam width (`1` is greedy).
+    pub const max_beam = nemotron_asr.model.max_beam;
     /// What a refused file failed, for the diagnostic.
     pub const Refusal = nemotron_asr.bind.Refusal;
     /// Checks a document's metadata and binds its tensors, saying why not.

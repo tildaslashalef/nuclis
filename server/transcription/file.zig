@@ -71,6 +71,9 @@ pub const Request = struct {
     stream: bool = false,
     lookahead: usize = 3,
     lookahead_named: bool = false,
+    /// Nemotron ASR's RNN-T beam width (1..asr.max_beam; 1 is greedy).
+    beam: usize = 1,
+    beam_named: bool = false,
     /// Cohere Transcribe's: null is verbatim.
     transcript_style: ?Style = null,
     /// Include per-language `alternatives` in JSON responses and `done` events.
@@ -149,6 +152,12 @@ pub fn parse(arena: std.mem.Allocator, body: []const u8, content_type: ?[]const 
                 return refusef(arena, problem, "invalid_request", name, "lookahead takes 0, 3, 6, or 13 (rows of 80 ms), not {s}", .{value});
             request.lookahead = n;
             request.lookahead_named = true;
+        } else if (std.mem.eql(u8, name, "beam")) {
+            const n = std.fmt.parseInt(usize, value, 10) catch 0;
+            if (n < 1 or n > asr.max_beam)
+                return refusef(arena, problem, "invalid_request", name, "beam takes a whole number from 1 to {d}, not {s}", .{ asr.max_beam, value });
+            request.beam = n;
+            request.beam_named = true;
         } else if (std.mem.eql(u8, name, "transcript_style")) {
             request.transcript_style = std.meta.stringToEnum(Style, value) orelse
                 return refusef(arena, problem, "invalid_request", name, "transcript_style takes verbatim or clean, not {s}", .{value});
@@ -180,7 +189,7 @@ fn admit(arena: std.mem.Allocator, engine: Recognizer, request: Request, problem
         .nemotron_asr => if (request.transcript_style != null)
             return refusef(arena, problem, "unsupported_feature", "transcript_style", "transcript_style is Cohere Transcribe's; Nemotron ASR has one style", .{}),
         .cohere_transcribe => {
-            const field: ?[]const u8 = if (request.lookahead_named) "lookahead" else if (request.phrases.len > 0) "phrases" else if (request.alternatives) "alternatives" else null;
+            const field: ?[]const u8 = if (request.lookahead_named) "lookahead" else if (request.beam_named) "beam" else if (request.phrases.len > 0) "phrases" else if (request.alternatives) "alternatives" else null;
             if (field) |f| return refusef(arena, problem, "unsupported_feature", f, "{s} is Nemotron ASR's; Cohere Transcribe does not take it", .{f});
             if (request.language) |l| if (!languageCode(l))
                 return refuse(problem, "language", "language takes one language code (ar, en, ja, …) or auto for Cohere Transcribe, not a locale or a list");
@@ -588,6 +597,7 @@ pub const Files = struct {
             job.transcriber = null;
         }
         if (languages > 1) try job.transcriber.?.setLanguages(prompts[0..languages]); // checked: assigned above
+        if (job.request.beam > 1) try job.transcriber.?.setBeam(job.request.beam); // checked: assigned above
         if (job.request.phrases.len > 0) {
             job.phrases = try model.boost(gpa, job.request.phrases, boost.default_bonus, boost.default_follow);
             job.transcriber.?.setBoost(&job.phrases.?); // checked: both assigned above

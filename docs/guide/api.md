@@ -568,10 +568,10 @@ curl -s localhost:9000/v1/audio/transcriptions -F file=@lecture.wav -F response_
 | `response_format` | `json` (default), `text`, `verbose_json`, `srt`, `vtt` |
 | `timestamp_granularities[]` | `segment`, `word`, or both (with `verbose_json` or `stream`) |
 | `stream` | `true`: SSE events (`transcript.text.delta`, `transcript.text.segment`, `: progress X of Y s`, `transcript.text.done`; not with `srt`/`vtt`) |
-| `lookahead`, `phrases`, `alternatives` | Nemotron only: `lookahead` `0|3|6|13` (80 ms rows); `phrases` JSON array (≤ 64 names, ≤ 48 B each, [languages & phrases](../models/nemotron-asr.md#languages-and-phrases)); `alternatives=true` returns each listed language's reading |
+| `lookahead`, `beam`, `phrases`, `alternatives` | Nemotron only: `lookahead` `0|3|6|13` (80 ms rows); `beam` `1..8` (default `1` greedy; `4` enables RNN-T beam search with completion-safe phrase boosting); `phrases` JSON array (≤ 64 names, ≤ 48 B each, [languages & phrases](../models/nemotron-asr.md#languages-and-phrases)); `alternatives=true` returns each listed language's reading |
 | `transcript_style` | Cohere only: `verbatim` (default) or `clean` |
 
-Decoding is greedy (`temperature` ignored). `prompt`, `include[]`, or
+Decoding is greedy by default (`beam=1`, `temperature` ignored; Nemotron accepts `beam=1..8`). `prompt`, `include[]`, or
 model-mismatched options return `400 unsupported_feature`; recordings over
 24 h on Cohere return `400 audio_too_long`. Files run sequentially (up to 16
 queued before `529 busy`) and yield to active chat generation (at most 25 %
@@ -596,6 +596,7 @@ real-time microphone audio using Nemotron ASR (Cohere Transcribe returns
 
 Query parameters: `model`, `language` (`auto`, locale, or up to 4),
 `lookahead` (`0|3|6|13` → partial every 80/320/560/1,120 ms),
+`beam` (`1..8`, default `1` greedy),
 `alternatives` (`true`), `silence_gate` (`true`: hold silent audio in a 400 ms
 pre-roll buffer until speech exceeds −45 dBFS, avoiding idle GPU wakeups).
 Pre-upgrade refusals use the standard HTTP error envelope (`426`, `400`,
@@ -609,7 +610,8 @@ Pre-upgrade refusals use the standard HTTP error envelope (`426`, `400`,
   `{"type": "language", "language": "de-DE"}`,
   `{"type": "phrases", "phrases": ["Siobhan"]}`,
   `{"type": "lookahead", "lookahead": 0}` (switch lookahead mid-session,
-  e.g. `0` during TTS playback for fast barge-in), and
+  e.g. `0` during TTS playback for fast barge-in),
+  `{"type": "beam", "beam": 4}` (switch RNN-T beam width `1..8`), and
   `{"type": "silence_gate", "enabled": true}` (toggle idle silence gating).
 - **Server → Client (JSON text frames):**
   - `{"type": "ready", "model": "nemotron-asr-0.6b", "lookahead": 3, "language": "auto", "sample_rate": 16000}`

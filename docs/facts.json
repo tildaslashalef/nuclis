@@ -421,6 +421,7 @@
       "flags": [
         "--stream",
         "--lookahead",
+        "--beam",
         "--language",
         "--clean",
         "--phrase",

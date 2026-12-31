@@ -137,11 +137,12 @@ utterance: the live route clears it after each final transcript and on
 
 | File | Holds |
 | --- | --- |
-| `model.zig` | `Model.open`, `Model.openMetal`, `Transcriber` (`push`, `finish`, `reset`, `setLanguages`, `setBoost`, `alternatives`), `Arbiter` |
+| `model.zig` | `Model.open`, `Model.openMetal`, `Transcriber` (`push`, `finish`, `reset`, `setLanguages`, `setBeam`, `setLookahead`, `setBoost`, `alternatives`), `Arbiter` |
 | `bind.zig` | `bind`, `bindDiagnosed`, `encoderWeights`, `transducerWeights`, `readPrompts`, `readTable` |
 | `encoder.zig` | `Config.nemotron`, `Encoder`, `Stream`, `FrontEnd` (CPU reference) |
 | `rnnt.zig` | `Config.nemotron`, `Decoder`, `Weights.endsRow`, `languageTag` |
-| `boost.zig` | `Boost`, `State` |
+| `beam.zig` | `Beam`, `max_beam` (time-synchronous RNN-T beam search) |
+| `boost.zig` | `Boost`, `State` (case-insensitive phrase boosting, completion-safe in beam search) |
 | `gpu.zig` | `Plan`, `Stream` on Metal |
 | `verify.zon` | the gates below |
 
@@ -207,5 +208,6 @@ speed are the benchmark driver's, not gates: [benchmarks.md](../benchmarks.md).
 - On Metal a whole clip and the same clip streamed are not bit for bit
   equal (a batch takes the tile, a chunk the few-rows product); both match
   the trace's tokens.
-- A short name said into the word before it is not lifted by phrase
-  boosting; it needs a beam.
+- A short name said into the word before it may not be lifted by greedy
+  decoding (`beam = 1`); raise `--beam` / `beam` (e.g. `4`) for beam
+  search with completion-safe phrase boosting.

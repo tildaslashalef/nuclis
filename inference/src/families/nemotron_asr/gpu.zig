@@ -18,6 +18,7 @@ const tensor_encoding = @import("../../core/encoding.zig");
 const mel = @import("../../media/mel.zig");
 const encoder = @import("encoder.zig");
 const rnnt = @import("rnnt.zig");
+const beam_mod = @import("beam.zig");
 
 const Backend = metal.Backend;
 const Buffer = metal.Buffer;
@@ -336,6 +337,9 @@ pub const Stream = struct {
     prompt_bias: []f32,
     /// The CPU prediction network: its state, `g`, and the rows decoded.
     decoder: rnnt.Decoder,
+    /// Beam width (`1` is greedy on `decoder`; `2..=max_beam` runs `beam`).
+    beam_width: usize = 1,
+    beam: ?beam_mod.Beam = null,
     /// Other prompts decoded over the same encoder rows, at most
     /// `max_prompts − 1`; their tokens stay in each `Alternate`.
     alternates: std.ArrayList(Alternate) = .empty,
@@ -346,11 +350,13 @@ pub const Stream = struct {
         /// As `Stream.prompt_bias`, for this prompt.
         bias: []f32,
         decoder: rnnt.Decoder,
+        beam: ?beam_mod.Beam = null,
         tokens: std.ArrayList(rnnt.Token) = .empty,
 
         fn deinit(self: *Alternate, alloc: std.mem.Allocator) void {
             alloc.free(self.bias);
             self.decoder.deinit();
+            if (self.beam) |*bm| bm.deinit();
             self.tokens.deinit(alloc);
         }
     };
@@ -414,6 +420,7 @@ pub const Stream = struct {
         for ([_]Buffer{ self.queues[0].buffer, self.queues[1].buffer, self.queues[2].buffer, self.pending, self.cache, self.history }) |buffer| b.release(buffer) catch {};
         self.alloc.free(self.prompt_bias);
         self.decoder.deinit();
+        if (self.beam) |*bm| bm.deinit();
         for (self.alternates.items) |*a| a.deinit(self.alloc);
         self.alternates.deinit(self.alloc);
         self.front.deinit(self.alloc);
@@ -443,6 +450,43 @@ pub const Stream = struct {
         }
     }
 
+    /// Sets the RNN-T beam width (`1` is greedy; `2..=max_beam` enables beam
+    /// search across the primary and every alternate decoder).
+    pub fn setBeam(self: *Stream, width: usize) !void {
+        if (width == 0 or width > beam_mod.max_beam) return error.InvalidBeamWidth;
+        if (width == self.beam_width) return;
+        const cur_row = if (self.beam) |b| b.row else self.decoder.row;
+        if (self.beam) |*bm| {
+            bm.deinit();
+            self.beam = null;
+        }
+        for (self.alternates.items) |*a| {
+            if (a.beam) |*bm| {
+                bm.deinit();
+                a.beam = null;
+            }
+        }
+        self.beam_width = width;
+        if (width > 1) {
+            var bm = try beam_mod.Beam.init(self.alloc, self.plan.io, self.plan.transducer, width);
+            errdefer bm.deinit();
+            bm.row = cur_row;
+            bm.boost = self.decoder.boost;
+            bm.idle_reset_rows = self.decoder.idle_reset_rows;
+            self.beam = bm;
+            for (self.alternates.items) |*a| {
+                var ab = try beam_mod.Beam.init(self.alloc, self.plan.io, self.plan.transducer, width);
+                ab.row = cur_row;
+                ab.boost = a.decoder.boost;
+                ab.idle_reset_rows = a.decoder.idle_reset_rows;
+                a.beam = ab;
+            }
+        } else {
+            self.decoder.row = cur_row;
+            for (self.alternates.items) |*a| a.decoder.row = cur_row;
+        }
+    }
+
     /// The alternate prompts from the next chunk on, replacing any before;
     /// their decoders start at this stream's row with no tokens.
     pub fn setAlternates(self: *Stream, prompts: []const usize) !void {
@@ -451,19 +495,27 @@ pub const Stream = struct {
         for (prompts) |p| if (p >= c.prompts) return error.UnsupportedPrompt;
         for (self.alternates.items) |*a| a.deinit(self.alloc);
         self.alternates.clearRetainingCapacity();
+        const cur_row = if (self.beam) |b| b.row else self.decoder.row;
         for (prompts) |p| {
             const bias = try self.alloc.alloc(f32, c.prompt_hidden);
             errdefer self.alloc.free(bias);
             try self.promptBias(p, bias);
             var decoder = try rnnt.Decoder.init(self.alloc, self.plan.io, self.plan.transducer);
             errdefer decoder.deinit();
-            decoder.row = self.decoder.row;
-            try self.alternates.append(self.alloc, .{ .prompt = p, .bias = bias, .decoder = decoder });
+            decoder.row = cur_row;
+            var ab: ?beam_mod.Beam = null;
+            if (self.beam_width > 1) {
+                var bm = try beam_mod.Beam.init(self.alloc, self.plan.io, self.plan.transducer, self.beam_width);
+                bm.row = cur_row;
+                ab = bm;
+            }
+            errdefer if (ab) |*bm| bm.deinit();
+            try self.alternates.append(self.alloc, .{ .prompt = p, .bias = bias, .decoder = decoder, .beam = ab });
         }
     }
 
     /// A new utterance: empty caches, the decoder from its start. The
-    /// lookahead and prompt stay.
+    /// lookahead, prompt, and beam width stay.
     pub fn reset(self: *Stream) !void {
         const c = self.plan.config();
         self.front.deinit(self.alloc);
@@ -476,8 +528,10 @@ pub const Stream = struct {
         self.finished = false;
         self.stats = .{};
         try self.decoder.reset();
+        if (self.beam) |*bm| try bm.reset();
         for (self.alternates.items) |*a| {
             try a.decoder.reset();
+            if (a.beam) |*bm| try bm.reset();
             a.tokens.clearRetainingCapacity();
         }
     }
@@ -611,15 +665,28 @@ pub const Stream = struct {
             try b.copy(plan.x, self.pending, whole * h);
             try b.asrShift(self.pending, h, self.pending_rows - whole, whole, 1, 0);
             try self.recordBlocks(whole, taps);
-            try self.recordJoint(0, 0, @min(joint_rows, whole));
+            if (self.beam_width == 1) try self.recordJoint(0, 0, @min(joint_rows, whole));
             recorded = true;
         }
-        if (!recorded) return b.discard();
+        if (!recorded) {
+            b.discard();
+            if (last and self.beam_width > 1) {
+                try self.beam.?.writeBestTokens(tokens, true);
+                for (self.alternates.items) |*a| try a.beam.?.writeBestTokens(&a.tokens, true);
+            }
+            return;
+        }
         try b.commit();
         self.pending_rows -= whole;
         self.row += whole;
         self.held = @min(c.left, self.held + whole);
-        if (whole == 0 and sub_rows == 0) return;
+        if (whole == 0 and sub_rows == 0) {
+            if (last and self.beam_width > 1) {
+                try self.beam.?.writeBestTokens(tokens, true);
+                for (self.alternates.items) |*a| try a.beam.?.writeBestTokens(&a.tokens, true);
+            }
+            return;
+        }
         self.stats.encode_ns += lapse(plan.io, started);
         if (whole > 0) {
             self.stats.chunks += 1;
@@ -635,10 +702,21 @@ pub const Stream = struct {
                 o.record(o.context, .prompt, first, tap.floats()[(1 + c.blocks) * stride ..][0 .. whole * h]);
             }
         }
-        if (whole == 0) return;
+        if (whole == 0) {
+            if (last and self.beam_width > 1) {
+                try self.beam.?.writeBestTokens(tokens, true);
+                for (self.alternates.items) |*a| try a.beam.?.writeBestTokens(&a.tokens, true);
+            }
+            return;
+        }
         if (self.rows_out) |list| try list.appendSlice(self.alloc, plan.enc.floats()[0 .. whole * h]);
-        try self.decode(0, &self.decoder, whole, @min(joint_rows, whole), tokens);
-        for (self.alternates.items, 1..) |*a, i| try self.decode(i, &a.decoder, whole, 0, &a.tokens);
+        if (self.beam_width > 1) {
+            try self.decodeBeam(0, &self.beam.?, whole, last, tokens);
+            for (self.alternates.items, 1..) |*a, i| try self.decodeBeam(i, &a.beam.?, whole, last, &a.tokens);
+        } else {
+            try self.decode(0, &self.decoder, whole, @min(joint_rows, whole), tokens);
+            for (self.alternates.items, 1..) |*a, i| try self.decode(i, &a.decoder, whole, 0, &a.tokens);
+        }
     }
 
     /// `n` rows from `plan.x` through every block, the prompt block and the
@@ -797,6 +875,37 @@ pub const Stream = struct {
                 previous = null;
             }
         }
+    }
+
+    /// Beam-search decoding of prompt `which`'s `n` projected rows: each
+    /// expansion round scores all active hypotheses (`1..beam_width <= 8`)
+    /// through `plan.head` in one Metal command buffer (`asrMatmulRows`).
+    fn decodeBeam(self: *Stream, which: usize, bm: *beam_mod.Beam, n: usize, final: bool, tokens: *std.ArrayList(rnnt.Token)) !void {
+        const plan = self.plan;
+        const t = plan.transducer.config;
+        const e_all = plan.rowsOf(which).floats();
+        const MetalScorer = struct {
+            stream: *Stream,
+            pub fn score(ctx: @This(), e_row: []const f32, gs: []const []const f32) ![]const f32 {
+                const s = ctx.stream;
+                const p = s.plan;
+                const cfg = p.transducer.config;
+                const started = std.Io.Clock.awake.now(p.io);
+                const jin = p.jin.floats();
+                for (gs, 0..) |g, bi| rnnt.jointInput(e_row, g, jin[bi * cfg.hidden ..][0..cfg.hidden]);
+                try p.backend.begin();
+                errdefer p.backend.discard();
+                try p.product(p.head, p.jin, cfg.hidden, p.logits, cfg.vocab, gs.len, false);
+                try p.backend.addBiasRows(p.logits, p.head_bias, cfg.vocab, gs.len, cfg.vocab);
+                try p.backend.commit();
+                s.stats.joint_batches += 1;
+                s.stats.joint_ns += lapse(p.io, started);
+                return p.logits.floats()[0 .. gs.len * cfg.vocab];
+            }
+        };
+        const scorer: MetalScorer = .{ .stream = self };
+        for (0..n) |i| try bm.decodeRow(e_all[i * t.hidden ..][0..t.hidden], scorer);
+        try bm.writeBestTokens(tokens, final);
     }
 };
 

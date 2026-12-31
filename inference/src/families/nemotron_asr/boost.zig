@@ -17,7 +17,7 @@ pub const default_follow: f32 = 6.0;
 const space = "\u{2581}";
 /// Phrase positions followed at once; more phrases sharing a prefix than
 /// this lose the latest starts, never a crash.
-const max_active = 16;
+const max_active = 64;
 
 pub const Error = std.mem.Allocator.Error || error{InvalidPhrase};
 
@@ -63,9 +63,9 @@ pub const Boost = struct {
                 var list: std.ArrayList(Step) = .empty;
                 errdefer list.deinit(alloc);
                 const rest = spelled[off..];
-                for (buckets.of(rest[0])) |token| {
+                for (buckets.of(std.ascii.toLower(rest[0]))) |token| {
                     const piece = pieces.piece(token).?; // checked: `Buckets.init` holds only tokens with a piece
-                    if (piece.len > rest.len or !std.mem.startsWith(u8, rest, piece)) continue;
+                    if (piece.len > rest.len or !startsWithIgnoreCase(rest, piece)) continue;
                     try list.append(alloc, .{ .token = token, .len = @intCast(piece.len) });
                 }
                 at.* = try list.toOwnedSlice(alloc);
@@ -138,13 +138,23 @@ const Buckets = struct {
         return self.tokens[self.starts[byte]..self.starts[@as(usize, byte) + 1]];
     }
 
-    /// The first byte of a piece a phrase may use, or null for none.
+    /// The first byte of a piece a phrase may use (ASCII-lowercased so
+    /// phrases match regardless of capitalization), or null for none.
     fn first(pieces: anytype, token: u32) ?u8 {
         if (pieces.isSpecial(token)) return null;
         const piece = pieces.piece(token) orelse return null;
-        return if (piece.len == 0) null else piece[0];
+        return if (piece.len == 0) null else std.ascii.toLower(piece[0]);
     }
 };
+
+/// Case-insensitive ASCII prefix match; non-ASCII UTF-8 bytes compare equal.
+fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (prefix.len > haystack.len) return false;
+    for (haystack[0..prefix.len], prefix) |a, b| {
+        if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
+    }
+    return true;
+}
 
 /// Whether `raw` can be a phrase: some text once trimmed, at most
 /// `max_phrase_bytes`, UTF-8 with no control character but spaces and tabs.
@@ -160,11 +170,15 @@ pub fn valid(raw: []const u8) bool {
 pub const State = struct {
     active: [max_active]Pos = undefined,
     len: usize = 0,
+    /// Provisional phrase bonus currently held by an in-progress phrase in
+    /// beam search (`advanceScored`), refunded if the phrase is abandoned.
+    pending: f32 = 0,
 
     const Pos = struct { phrase: u16, off: u16 };
 
     pub fn reset(self: *State) void {
         self.len = 0;
+        self.pending = 0;
     }
 
     /// The token to emit: `best` (the plain argmax) unless a piece that
@@ -192,6 +206,14 @@ pub const State = struct {
         }
     }
 
+    fn appendUnique(list: *[max_active]Pos, len: *usize, pos: Pos) void {
+        for (list[0..len.*]) |e| if (e.phrase == pos.phrase and e.off == pos.off) return;
+        if (len.* < max_active) {
+            list[len.*] = pos;
+            len.* += 1;
+        }
+    }
+
     /// Moves past an emitted `token`: positions it continues advance (a
     /// phrase it completes is done), the others are dropped, and phrases it
     /// starts begin.
@@ -201,20 +223,111 @@ pub const State = struct {
         for (self.active[0..self.len]) |pos| {
             for (boost.steps[pos.phrase][pos.off]) |step| if (step.token == token) {
                 const off = pos.off + step.len;
-                if (off < boost.phrases[pos.phrase].len and n < max_active) {
-                    next[n] = .{ .phrase = pos.phrase, .off = @intCast(off) };
-                    n += 1;
+                if (off < boost.phrases[pos.phrase].len) {
+                    appendUnique(&next, &n, .{ .phrase = pos.phrase, .off = @intCast(off) });
                 }
             };
         }
         for (boost.steps, 0..) |steps, i| for (steps[0]) |step| if (step.token == token) {
-            if (step.len < boost.phrases[i].len and n < max_active) {
-                next[n] = .{ .phrase = @intCast(i), .off = step.len };
-                n += 1;
+            if (step.len < boost.phrases[i].len) {
+                appendUnique(&next, &n, .{ .phrase = @intCast(i), .off = step.len });
             }
         };
         self.active = next;
         self.len = n;
+    }
+
+    /// Completion-safe advance for beam search: returns the score delta for
+    /// emitting `token`. Provisional bonus awarded inside a phrase is locked
+    /// in once a phrase completes and refunded in full if abandoned, so a
+    /// shared prefix ("English" when "England" is boosted) leaves zero
+    /// net distortion.
+    pub fn advanceScored(self: *State, boost: *const Boost, token: u32) f32 {
+        var next: [max_active]Pos = undefined;
+        var n: usize = 0;
+        var continued = false;
+        var completed_active = false;
+        for (self.active[0..self.len]) |pos| {
+            for (boost.steps[pos.phrase][pos.off]) |step| if (step.token == token) {
+                const off = pos.off + step.len;
+                if (off == boost.phrases[pos.phrase].len) {
+                    completed_active = true;
+                } else {
+                    continued = true;
+                    appendUnique(&next, &n, .{ .phrase = pos.phrase, .off = @intCast(off) });
+                }
+            };
+        }
+        var started = false;
+        var completed_single = false;
+        for (boost.steps, 0..) |steps, i| for (steps[0]) |step| if (step.token == token) {
+            if (step.len == space.len) continue;
+            if (step.len == boost.phrases[i].len) {
+                completed_single = true;
+            } else {
+                started = true;
+                appendUnique(&next, &n, .{ .phrase = @intCast(i), .off = step.len });
+            }
+        };
+        const old_pending = self.pending;
+        var delta: f32 = 0;
+        if (completed_active) {
+            delta = @max(boost.bonus, boost.follow - old_pending);
+            self.pending = 0;
+        } else if (completed_single) {
+            delta = boost.bonus - old_pending;
+            self.pending = 0;
+        } else if (continued) {
+            const add = @min(boost.bonus, @max(@as(f32, 0), boost.follow - old_pending));
+            delta = add;
+            self.pending = old_pending + add;
+        } else if (started) {
+            delta = boost.bonus - old_pending;
+            self.pending = boost.bonus;
+        } else {
+            delta = -old_pending;
+            self.pending = 0;
+        }
+        self.active = next;
+        self.len = n;
+        return delta;
+    }
+
+    /// Lookahead bonus hint for candidate selection in beam search.
+    pub fn bonusHint(self: *const State, boost: *const Boost, token: u32) f32 {
+        for (self.active[0..self.len]) |pos| {
+            for (boost.steps[pos.phrase][pos.off]) |step| if (step.token == token) return boost.follow;
+        }
+        for (boost.steps) |steps| for (steps[0]) |step| {
+            if (step.len == space.len) continue;
+            if (step.token == token) return boost.bonus;
+        };
+        return 0;
+    }
+
+    /// Collects distinct non-blank tokens that start or continue any phrase
+    /// from the current state into `out`, returning the count written.
+    pub fn collectCandidates(self: *const State, boost: *const Boost, vocab: usize, out: []u32) usize {
+        var n: usize = 0;
+        for (self.active[0..self.len]) |pos| {
+            for (boost.steps[pos.phrase][pos.off]) |step| {
+                if (step.token >= vocab) continue;
+                if (std.mem.indexOfScalar(u32, out[0..n], step.token) != null) continue;
+                if (n < out.len) {
+                    out[n] = step.token;
+                    n += 1;
+                }
+            }
+        }
+        for (boost.steps) |steps| for (steps[0]) |step| {
+            if (step.len == space.len or step.token >= vocab) continue;
+            if (std.mem.indexOfScalar(u32, out[0..n], step.token) != null) continue;
+            if (n < out.len) {
+                out[n] = step.token;
+                n += 1;
+            }
+        };
+        return n;
     }
 };
 
@@ -293,11 +406,42 @@ test "each phrase offset's steps are the naive scan's over the whole vocabulary"
         defer want.deinit(alloc);
         const rest = spelled[off..];
         for (pieces.list, 0..) |piece, id| {
-            if (pieces.isSpecial(@intCast(id)) or piece.len == 0 or !std.mem.startsWith(u8, rest, piece)) continue;
+            if (pieces.isSpecial(@intCast(id)) or piece.len == 0 or !startsWithIgnoreCase(rest, piece)) continue;
             try want.append(alloc, .{ .token = @intCast(id), .len = @intCast(piece.len) });
         }
         try std.testing.expectEqualSlices(Boost.Step, want.items, got);
     };
+}
+
+test "case-insensitive matching and completion-safe beam scoring" {
+    const alloc = std.testing.allocator;
+    // 0 ▁, 1 ▁muon, 2 ▁MU, 3 on, 4 ▁Eng, 5 land, 6 lish, 7 <blank>
+    const pieces: TestPieces = .{ .list = &.{ "▁", "▁muon", "▁MU", "on", "▁Eng", "land", "lish", "<blank>" } };
+    var boost = try Boost.init(alloc, &.{ "Muon", "England" }, 2.0, 6.0, pieces);
+    defer boost.deinit();
+
+    // "Muon" matches both "▁muon" and "▁MU" + "on" regardless of case.
+    var state: State = .{};
+    var logits: [8]f32 = @splat(0);
+    logits[7] = 1.5;
+    logits[1] = 0.2; // ▁muon + 2.0 = 2.2 > 1.5
+    try std.testing.expectEqual(@as(u32, 1), state.choose(&boost, &logits, 7));
+
+    // Completion-safe scoring: "▁Eng" + "lish" refunds provisional bonus to 0 net distortion.
+    var beam_state: State = .{};
+    const d1 = beam_state.advanceScored(&boost, 4); // ▁Eng starts England
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), d1, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), beam_state.pending, 1e-6);
+    const d2 = beam_state.advanceScored(&boost, 6); // lish abandons England
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), d2, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), beam_state.pending, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), d1 + d2, 1e-6);
+
+    // "▁Eng" + "land" locks in full follow bonus (2.0 + 4.0 = 6.0).
+    const c1 = beam_state.advanceScored(&boost, 4);
+    const c2 = beam_state.advanceScored(&boost, 5);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), c1 + c2, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), beam_state.pending, 1e-6);
 }
 
 test "a failed allocation frees what was built" {

@@ -14,6 +14,7 @@ pub const Refusal = parakeet.Refusal;
 const encoder = @import("encoder.zig");
 const rnnt = @import("rnnt.zig");
 const rnnt_boost = @import("boost.zig");
+const beam_mod = @import("beam.zig");
 const nemotron_metal = @import("gpu.zig");
 
 pub const Prompt = parakeet.Prompt;
@@ -243,6 +244,8 @@ pub const Engine = @import("../../core/backend.zig").Backend;
 
 /// Languages one transcriber listens for at once (`setLanguages`).
 pub const max_languages = nemotron_metal.max_prompts;
+/// Largest RNN-T beam width (`setBeam`).
+pub const max_beam = beam_mod.max_beam;
 /// Rows without text from the language that has the words, after which the
 /// next words choose again: 1.04 s, the transcript segmenter's pause.
 pub const choose_again_rows = 13;
@@ -635,6 +638,9 @@ pub const Transcriber = struct {
     lookahead: usize,
     /// The first language's prompt.
     prompt: usize,
+    /// RNN-T beam width (`1` is greedy; `2..=max_beam` enables beam search).
+    beam_width: usize = 1,
+    finished: bool = false,
     run: Run,
     /// Every token emitted since the last reset, language tags included.
     /// With several languages, the tokens of the language chosen for each
@@ -653,15 +659,16 @@ pub const Transcriber = struct {
         cpu: Cpu,
         metal: nemotron_metal.Stream,
     };
-    const Cpu = struct { stream: encoder.Stream, decoder: rnnt.Decoder };
+    const Cpu = struct { stream: encoder.Stream, decoder: rnnt.Decoder, beam: ?beam_mod.Beam = null };
 
     const Alternate = struct {
         prompt: usize,
         decoder: rnnt.Decoder,
+        beam: ?beam_mod.Beam = null,
         tokens: std.ArrayList(rnnt.Token) = .empty,
     };
 
-    const Hypothesis = struct { prompt: usize, decoder: *rnnt.Decoder, tokens: *std.ArrayList(rnnt.Token) };
+    const Hypothesis = struct { prompt: usize, decoder: *rnnt.Decoder, beam: *?beam_mod.Beam, tokens: *std.ArrayList(rnnt.Token) };
 
     /// `.metal` needs `model.openMetal()` first.
     pub fn init(alloc: std.mem.Allocator, model: *const Model, lookahead: usize, prompt: usize, engine: Engine) !Transcriber {
@@ -681,6 +688,7 @@ pub const Transcriber = struct {
             .cpu => |*r| {
                 r.stream.deinit();
                 r.decoder.deinit();
+                if (r.beam) |*bm| bm.deinit();
             },
             .metal => |*s| s.deinit(),
         }
@@ -696,6 +704,7 @@ pub const Transcriber = struct {
     fn dropAlternates(self: *Transcriber) void {
         for (self.alternates.items) |*a| {
             a.decoder.deinit();
+            if (a.beam) |*bm| bm.deinit();
             a.tokens.deinit(self.alloc);
         }
         self.alternates.clearRetainingCapacity();
@@ -725,15 +734,15 @@ pub const Transcriber = struct {
     }
 
     fn hypothesis(self: *Transcriber, i: usize) Hypothesis {
-        if (i == 0) return .{ .prompt = self.prompt, .decoder = self.firstDecoder(), .tokens = &self.own };
+        if (i == 0) return .{ .prompt = self.prompt, .decoder = self.firstDecoder(), .beam = self.firstBeam(), .tokens = &self.own };
         switch (self.run) {
             .cpu => {
                 const a = &self.alternates.items[i - 1];
-                return .{ .prompt = a.prompt, .decoder = &a.decoder, .tokens = &a.tokens };
+                return .{ .prompt = a.prompt, .decoder = &a.decoder, .beam = &a.beam, .tokens = &a.tokens };
             },
             .metal => |*s| {
                 const a = &s.alternates.items[i - 1];
-                return .{ .prompt = a.prompt, .decoder = &a.decoder, .tokens = &a.tokens };
+                return .{ .prompt = a.prompt, .decoder = &a.decoder, .beam = &a.beam, .tokens = &a.tokens };
             },
         }
     }
@@ -745,21 +754,34 @@ pub const Transcriber = struct {
         };
     }
 
+    fn firstBeam(self: *Transcriber) *?beam_mod.Beam {
+        return switch (self.run) {
+            .cpu => |*r| &r.beam,
+            .metal => |*s| &s.beam,
+        };
+    }
+
     /// Appends 16 kHz samples; returns how many tokens the rows they
-    /// completed emitted.
+    /// completed emitted (or at least 1 when a multi-language or beam-search
+    /// revision changed `tokens`).
     pub fn push(self: *Transcriber, pcm: []const f32) !usize {
         const before = self.tokens.items.len;
         const several = self.languageCount() > 1;
+        const prev_hash = if (!several and self.beam_width > 1) tokensHash(self.tokens.items) else 0;
         const out = if (several) &self.own else &self.tokens;
         switch (self.run) {
             .cpu => |*r| {
                 self.rows.clearRetainingCapacity();
                 try r.stream.push(pcm, &self.rows);
-                try self.decodeCpu(r, out);
+                try self.decodeCpu(r, out, false);
             },
             .metal => |*s| try s.push(pcm, out),
         }
         if (several) return if (try self.merge(false)) @max(1, self.tokens.items.len -| before) else 0;
+        if (self.beam_width > 1) {
+            const changed = self.tokens.items.len != before or tokensHash(self.tokens.items) != prev_hash;
+            return if (changed) @max(1, self.tokens.items.len -| before) else 0;
+        }
         return self.tokens.items.len - before;
     }
 
@@ -768,29 +790,44 @@ pub const Transcriber = struct {
     pub fn finish(self: *Transcriber) !usize {
         const before = self.tokens.items.len;
         const several = self.languageCount() > 1;
+        const prev_hash = if (!several and self.beam_width > 1) tokensHash(self.tokens.items) else 0;
         const out = if (several) &self.own else &self.tokens;
         switch (self.run) {
             .cpu => |*r| {
                 self.rows.clearRetainingCapacity();
                 try r.stream.finish(&self.rows);
-                try self.decodeCpu(r, out);
+                try self.decodeCpu(r, out, true);
             },
             .metal => |*s| try s.finish(out),
         }
+        self.finished = true;
         if (several) return if (try self.merge(true)) @max(1, self.tokens.items.len -| before) else 0;
+        if (self.beam_width > 1) {
+            const changed = self.tokens.items.len != before or tokensHash(self.tokens.items) != prev_hash;
+            return if (changed) @max(1, self.tokens.items.len -| before) else 0;
+        }
         return self.tokens.items.len - before;
     }
 
     /// The CPU's rows through every language's prompt block and decoder.
-    fn decodeCpu(self: *Transcriber, r: *Cpu, out: *std.ArrayList(rnnt.Token)) !void {
-        if (!r.stream.raw) return r.decoder.push(self.rows.items, out);
-        if (self.rows.items.len == 0) return;
+    fn decodeCpu(self: *Transcriber, r: *Cpu, out: *std.ArrayList(rnnt.Token), final: bool) !void {
+        if (!r.stream.raw) {
+            if (r.beam) |*bm| return bm.pushCpu(self.rows.items, out, final);
+            return r.decoder.push(self.rows.items, out);
+        }
+        if (self.rows.items.len == 0) {
+            if (final and self.beam_width > 1) {
+                try r.beam.?.writeBestTokens(out, true);
+                for (self.alternates.items) |*a| try a.beam.?.writeBestTokens(&a.tokens, true);
+            }
+            return;
+        }
         try self.prompted.resize(self.alloc, self.rows.items.len);
         try self.model.encoder.applyPrompt(self.alloc, self.rows.items, self.prompt, self.prompted.items);
-        try r.decoder.push(self.prompted.items, out);
+        if (r.beam) |*bm| try bm.pushCpu(self.prompted.items, out, final) else try r.decoder.push(self.prompted.items, out);
         for (self.alternates.items) |*a| {
             try self.model.encoder.applyPrompt(self.alloc, self.rows.items, a.prompt, self.prompted.items);
-            try a.decoder.push(self.prompted.items, &a.tokens);
+            if (a.beam) |*bm| try bm.pushCpu(self.prompted.items, &a.tokens, final) else try a.decoder.push(self.prompted.items, &a.tokens);
         }
     }
 
@@ -801,21 +838,40 @@ pub const Transcriber = struct {
         var lists: [max_languages][]const rnnt.Token = undefined;
         for (0..n) |i| lists[i] = self.languageTokens(i);
         const has_fallback = self.languagePrompt(n - 1) == self.model.default_prompt;
+        if (self.beam_width > 1) {
+            // Beam search can revise tail tokens of any hypothesis, so replay
+            // the pure arbiter over the latest lists to keep output consistent.
+            const prev_len = self.tokens.items.len;
+            const prev_hash = tokensHash(self.tokens.items);
+            self.arbiter = .{};
+            self.tokens.clearRetainingCapacity();
+            _ = try self.arbiter.advance(self.alloc, lists[0..n], has_fallback, self.rowsDecoded(), final, self.model, Model.tokenInfo, &self.tokens);
+            return self.tokens.items.len != prev_len or tokensHash(self.tokens.items) != prev_hash;
+        }
         return self.arbiter.advance(self.alloc, lists[0..n], has_fallback, self.rowsDecoded(), final, self.model, Model.tokenInfo, &self.tokens);
     }
 
     /// `tokens` up to here no longer change: the words before the open
-    /// stretch with several languages, every token with one.
+    /// stretch with several languages, the beam's common prefix when
+    /// `beam_width > 1`, and every token on single-language greedy.
     pub fn settled(self: *const Transcriber) usize {
-        return if (self.languageCount() > 1) self.arbiter.settled else self.tokens.items.len;
+        if (self.finished) return self.tokens.items.len;
+        if (self.languageCount() > 1) return self.arbiter.settled;
+        if (self.beam_width > 1) {
+            const bm = switch (self.run) {
+                .cpu => |r| r.beam,
+                .metal => |s| s.beam,
+            };
+            return if (bm) |b| @min(self.tokens.items.len, b.commonPrefixLen()) else self.tokens.items.len;
+        }
+        return self.tokens.items.len;
     }
 
     /// Rows up to which `tokens[0..settled()]` is complete: `rowsDecoded()`
-    /// unless an open multi-language stretch holds back later tokens.
+    /// unless an open multi-language stretch or beam tail holds back later tokens.
     pub fn settledRows(self: *const Transcriber) usize {
-        if (self.languageCount() > 1 and self.arbiter.chosen != null and self.arbiter.settled < self.tokens.items.len) {
-            return self.tokens.items[self.arbiter.settled].row;
-        }
+        const s = self.settled();
+        if (s < self.tokens.items.len) return self.tokens.items[s].row;
         return self.rowsDecoded();
     }
 
@@ -830,8 +886,10 @@ pub const Transcriber = struct {
                 r.stream.deinit();
                 r.stream = fresh;
                 try r.decoder.reset();
+                if (r.beam) |*bm| try bm.reset();
                 for (self.alternates.items) |*a| {
                     try a.decoder.reset();
+                    if (a.beam) |*bm| try bm.reset();
                     a.tokens.clearRetainingCapacity();
                 }
             },
@@ -840,6 +898,7 @@ pub const Transcriber = struct {
         self.tokens.clearRetainingCapacity();
         self.own.clearRetainingCapacity();
         self.arbiter = .{};
+        self.finished = false;
     }
 
     /// The languages to listen for from the next chunk on, at most
@@ -856,6 +915,7 @@ pub const Transcriber = struct {
             if (p == self.model.default_prompt and i + 1 != prompts.len) return error.FallbackNotLast;
         }
         const boost = self.firstDecoder().boost;
+        const cur_row = self.rowsDecoded();
         switch (self.run) {
             .cpu => |*r| {
                 r.stream.prompt = prompts[0];
@@ -864,8 +924,15 @@ pub const Transcriber = struct {
                 for (prompts[1..]) |p| {
                     var decoder = try rnnt.Decoder.init(self.alloc, self.model.io, &self.model.transducer_binding.weights);
                     errdefer decoder.deinit();
-                    decoder.row = r.decoder.row;
-                    try self.alternates.append(self.alloc, .{ .prompt = p, .decoder = decoder });
+                    decoder.row = cur_row;
+                    var ab: ?beam_mod.Beam = null;
+                    if (self.beam_width > 1) {
+                        var bm = try beam_mod.Beam.init(self.alloc, self.model.io, &self.model.transducer_binding.weights, self.beam_width);
+                        bm.row = cur_row;
+                        ab = bm;
+                    }
+                    errdefer if (ab) |*bm| bm.deinit();
+                    try self.alternates.append(self.alloc, .{ .prompt = p, .decoder = decoder, .beam = ab });
                 }
             },
             .metal => |*s| {
@@ -877,8 +944,63 @@ pub const Transcriber = struct {
         self.own.clearRetainingCapacity();
         self.arbiter = .{ .settled = self.tokens.items.len, .arbitrated = self.rowsDecoded() };
         const idle_reset: usize = if (prompts.len > 1) choose_again_rows else 0;
-        for (0..self.languageCount()) |i| self.hypothesis(i).decoder.idle_reset_rows = idle_reset;
+        for (0..self.languageCount()) |i| {
+            const hyp = self.hypothesis(i);
+            hyp.decoder.idle_reset_rows = idle_reset;
+            if (hyp.beam.*) |*bm| bm.idle_reset_rows = idle_reset;
+        }
         self.setBoost(boost);
+    }
+
+    /// Sets the RNN-T beam width (`1` is greedy; `2..=max_beam` enables beam
+    /// search across all active languages).
+    pub fn setBeam(self: *Transcriber, width: usize) !void {
+        if (width == 0 or width > max_beam) return error.InvalidBeamWidth;
+        if (width == self.beam_width) return;
+        const boost = self.firstDecoder().boost;
+        const cur_row = self.rowsDecoded();
+        switch (self.run) {
+            .cpu => |*r| {
+                if (r.beam) |*bm| {
+                    bm.deinit();
+                    r.beam = null;
+                }
+                for (self.alternates.items) |*a| {
+                    if (a.beam) |*bm| {
+                        bm.deinit();
+                        a.beam = null;
+                    }
+                }
+                if (width > 1) {
+                    var bm = try beam_mod.Beam.init(self.alloc, self.model.io, &self.model.transducer_binding.weights, width);
+                    errdefer bm.deinit();
+                    bm.row = cur_row;
+                    r.beam = bm;
+                    for (self.alternates.items) |*a| {
+                        var ab = try beam_mod.Beam.init(self.alloc, self.model.io, &self.model.transducer_binding.weights, width);
+                        ab.row = cur_row;
+                        a.beam = ab;
+                    }
+                } else {
+                    r.decoder.row = cur_row;
+                    for (self.alternates.items) |*a| a.decoder.row = cur_row;
+                }
+            },
+            .metal => |*s| try s.setBeam(width),
+        }
+        self.beam_width = width;
+        const idle_reset: usize = if (self.languageCount() > 1) choose_again_rows else 0;
+        for (0..self.languageCount()) |i| {
+            const hyp = self.hypothesis(i);
+            hyp.decoder.idle_reset_rows = idle_reset;
+            if (hyp.beam.*) |*bm| bm.idle_reset_rows = idle_reset;
+        }
+        self.setBoost(boost);
+    }
+
+    /// Current RNN-T beam width (`1` is greedy).
+    pub fn beamWidth(self: *const Transcriber) usize {
+        return self.beam_width;
     }
 
     /// Changes the encoder's lookahead (`0`, `3`, `6`, or `13` rows of 80 ms)
@@ -896,25 +1018,28 @@ pub const Transcriber = struct {
     /// borrowed and must outlive its use here.
     pub fn setBoost(self: *Transcriber, boost: ?*const rnnt_boost.Boost) void {
         for (0..self.languageCount()) |i| {
-            const d = self.hypothesis(i).decoder;
-            d.boost = boost;
-            d.boosting.reset();
+            const hyp = self.hypothesis(i);
+            hyp.decoder.boost = boost;
+            hyp.decoder.boosting.reset();
+            if (hyp.beam.*) |*bm| bm.boost = boost;
         }
     }
 
     /// Encoder rows decoded so far (80 ms each).
     pub fn rowsDecoded(self: *const Transcriber) usize {
         return switch (self.run) {
-            .cpu => |r| r.decoder.row,
-            .metal => |s| s.decoder.row,
+            .cpu => |r| if (r.beam) |b| b.row else r.decoder.row,
+            .metal => |s| if (s.beam) |b| b.row else s.decoder.row,
         };
     }
 
-    /// The greedy path's log probability since the last reset: the
+    /// The path's plain-logit log probability since the last reset: the
     /// language chosen last's, else the first's.
     pub fn score(self: *const Transcriber) f64 {
         const i = self.arbiter.last orelse 0;
-        return @constCast(self).hypothesis(i).decoder.score;
+        const hyp = @constCast(self).hypothesis(i);
+        if (hyp.beam.*) |b| return b.bestScore(self.finished);
+        return hyp.decoder.score;
     }
 
     /// The text so far: special tokens (the language tags) skipped.
@@ -998,6 +1123,15 @@ pub const Transcriber = struct {
         return null;
     }
 };
+fn tokensHash(tokens: []const rnnt.Token) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (tokens) |t| {
+        h = (h ^ @as(u64, t.id)) *% 0x100000001b3;
+        h = (h ^ @as(u64, t.row)) *% 0x100000001b3;
+    }
+    return h;
+}
+
 /// A writing system, as far as telling one language's transcript from
 /// another's needs.
 pub const Script = enum { none, latin, greek, cyrillic, hebrew, arabic, indic, thai, hangul, cjk, other };

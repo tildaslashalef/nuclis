@@ -116,6 +116,7 @@ test "the list: what each model takes, and whether it streams" {
         try std.testing.expectEqual(!whole, details.get("streaming").?.bool);
         try std.testing.expectEqualStrings("cpu", details.get("backend").?.string);
         try std.testing.expectEqual(!whole, options.contains("lookahead"));
+        try std.testing.expectEqual(!whole, options.contains("beam"));
         try std.testing.expectEqual(!whole, options.contains("phrases"));
         try std.testing.expectEqual(whole, options.contains("transcript_style"));
         try std.testing.expectEqual(!whole, details.get("limits").?.object.contains("max_phrases"));
@@ -154,6 +155,7 @@ fn requestOptions(arena: std.mem.Allocator, engine: audio_catalog.Recognizer, la
         return o;
     }
     try o.put(arena, "lookahead", try (Option{ .type = .@"enum", .values = try models.integers(arena, inference.transcription.stream.lookaheads), .default = .{ .integer = @intCast(defaults.lookahead) } }).value(arena)); // checked: a constant
+    try o.put(arena, "beam", try (Option{ .type = .integer, .min = .{ .integer = 1 }, .max = .{ .integer = @intCast(inference.transcription.stream.max_beam) }, .default = .{ .integer = @intCast(defaults.beam) } }).value(arena)); // checked: a constant
     try o.put(arena, "phrases", try (Option{ .type = .string_list, .max_items = inference.transcription.stream.boost.max_phrases, .max_bytes = inference.transcription.stream.boost.max_phrase_bytes, .default = .{ .array = .init(arena) } }).value(arena));
     return o;
 }

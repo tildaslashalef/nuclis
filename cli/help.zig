@@ -748,6 +748,8 @@ fn transcribe(p: *Page) !void {
     try more(p, "would, and print the transcript as it changes");
     try row(p, "--lookahead <n>", "rows of 80 ms each chunk waits for: 0, 3, 6,");
     try more(p, "or 13 (latency 80, 320, 560, 1120 ms); default 3");
+    try row(p, "--beam <n>", "RNN-T beam width, 1 to 8 (1 is greedy, default;");
+    try more(p, "4 improves accuracy and phrase boosting)");
     try row(p, "--language <code>", "the language to expect, a locale (en-US, de-DE,");
     try more(p, "fr, es-US, ...); default auto, which detects it.");
     try more(p, "Up to 4 as a list (ar,en-US,auto): each decodes,");
@@ -789,7 +791,7 @@ fn transcribe(p: *Page) !void {
     try plain(p, "cuts a recording over 35 s at its quietest moments as it decodes,");
     try plain(p, "into pieces of at most 35 s, each transcribed alone. With --segments, srt");
     try plain(p, "or vtt its words are aligned to the audio, to 10 ms; Chinese and Japanese");
-    try plain(p, "are timed token by token. --stream, --lookahead, --phrase, and");
+    try plain(p, "are timed token by token. --stream, --lookahead, --beam, --phrase, and");
     try plain(p, "--alternatives are Nemotron ASR's. Under auto it does not name the");
     try plain(p, "language.");
     try p.end();
@@ -903,7 +905,7 @@ fn serve(p: *Page) !void {
     try more(p, "authentication)");
     try row(p, "--port <n>", "default serve.port, 9000");
     try row(p, "--model <name|path>", "open a model at start, any kind: at most 2");
-    try more(p, "decision, 1 chat, 1 embedding, 1 speech, 1");
+    try more(p, "decision, 1 chat, 1 embedding, 1 speech, 2");
     try more(p, "transcription (what stays open); without it");
     try more(p, "nothing opens until its first request");
     try row(p, "--pin <name>", "open it at start, and never close it to make");
